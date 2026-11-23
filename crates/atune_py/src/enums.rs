@@ -64,7 +64,7 @@ use pyo3::prelude::{
     Bound, Py, PyAny, PyAnyMethods, PyDictMethods, PyListMethods, PyResult, Python,
 };
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyDict, PyList, PyString, PyType};
 
 use crate::PACKAGE;
 
@@ -213,25 +213,54 @@ fn build_str_enum<'py>(
     members: &[(&str, &str)],
 ) -> PyResult<Bound<'py, PyAny>> {
     let names = PyList::empty(py);
-    for (member, value) in members {
-        names.append((*member, *value))?;
-    }
+    append_enum_members(&names, members)?;
+    build_enum_class(py, name, doc, &names)
+}
+
+fn build_enum_class<'py>(
+    py: Python<'py>,
+    name: &str,
+    doc: &str,
+    names: &Bound<'_, PyList>,
+) -> PyResult<Bound<'py, PyAny>> {
     let string = py.get_type::<PyString>();
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("names", &names)?;
-    kwargs.set_item("type", &string)?;
-    kwargs.set_item("module", PACKAGE)?;
-    kwargs.set_item("qualname", name)?;
+    let kwargs = enum_class_kwargs(py, names, &string, name)?;
     let class = py
         .import("enum")?
         .getattr("Enum")?
         .call((name,), Some(&kwargs))?;
     class.setattr("__doc__", doc)?;
+    restore_str_methods(&class, &string)?;
+    Ok(class)
+}
+
+fn restore_str_methods(class: &Bound<'_, PyAny>, string: &Bound<'_, PyType>) -> PyResult<()> {
     // `enum.StrEnum` does exactly this, and it is 3.11+; the wheel is
     // `abi3-py310`. Without it `str(TrialState.COMPLETE)` is
     // `"TrialState.COMPLETE"` — a member that is a string everywhere except
     // where a user prints it.
     class.setattr("__str__", string.getattr("__str__")?)?;
     class.setattr("__format__", string.getattr("__format__")?)?;
-    Ok(class)
+    Ok(())
+}
+
+fn enum_class_kwargs<'py>(
+    py: Python<'py>,
+    names: &Bound<'_, PyList>,
+    string: &Bound<'py, PyType>,
+    name: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("names", names)?;
+    kwargs.set_item("type", string)?;
+    kwargs.set_item("module", PACKAGE)?;
+    kwargs.set_item("qualname", name)?;
+    Ok(kwargs)
+}
+
+fn append_enum_members(names: &Bound<'_, PyList>, members: &[(&str, &str)]) -> PyResult<()> {
+    for (member, value) in members {
+        names.append((*member, *value))?;
+    }
+    Ok(())
 }

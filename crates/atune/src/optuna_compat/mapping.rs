@@ -16,6 +16,8 @@
 //! about what was declared: a re-imported study is a closed one, which is
 //! also the honest shape — a policy is write-once at first declaration, and
 //! an import is a new study, not a resumed one.
+// Optuna interop uses converters only.
+
 use std::collections::HashSet;
 
 use atune_core::space::{CatChoiceValue, CatChoices, Distribution, ParamValue};
@@ -413,21 +415,20 @@ pub(crate) fn internal_repr(dist: &Distribution, value: &ParamValue) -> Option<f
 
 #[cfg(test)]
 mod tests {
-    use super::{direction_code, distribution_json, internal_repr, state_code};
     use atune_core::space::{CatChoices, Distribution, ParamValue};
     use atune_core::study::Direction;
     use atune_core::trial::TrialState;
 
     #[test]
     fn direction_and_state_codes_match_optuna() {
-        assert_eq!(direction_code(Direction::Minimize), 1);
-        assert_eq!(direction_code(Direction::Maximize), 2);
-        assert_eq!(state_code(TrialState::Running), 0);
-        assert_eq!(state_code(TrialState::Paused), 0);
-        assert_eq!(state_code(TrialState::Complete), 1);
-        assert_eq!(state_code(TrialState::Pruned), 2);
-        assert_eq!(state_code(TrialState::Failed), 3);
-        assert_eq!(state_code(TrialState::Waiting), 4);
+        assert_eq!(super::direction_code(Direction::Minimize), 1);
+        assert_eq!(super::direction_code(Direction::Maximize), 2);
+        assert_eq!(super::state_code(TrialState::Running), 0);
+        assert_eq!(super::state_code(TrialState::Paused), 0);
+        assert_eq!(super::state_code(TrialState::Complete), 1);
+        assert_eq!(super::state_code(TrialState::Pruned), 2);
+        assert_eq!(super::state_code(TrialState::Failed), 3);
+        assert_eq!(super::state_code(TrialState::Waiting), 4);
     }
 
     #[test]
@@ -435,7 +436,8 @@ mod tests {
         // Parse rather than byte-match: the exact shortest float rendering
         // (`1e-5` vs `0.00001`) is `serde_json`'s call, and Optuna reads either.
         let dist = Distribution::try_new_with_log_float(1e-5, 1e-2).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&distribution_json(&dist)).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&super::distribution_json(&dist)).unwrap();
         assert_eq!(value["name"], "FloatDistribution");
         assert_eq!(value["attributes"]["low"], 1e-5);
         assert_eq!(value["attributes"]["high"], 0.01);
@@ -445,7 +447,7 @@ mod tests {
 
     #[test]
     fn int_and_categorical_and_bool_json() {
-        let int: serde_json::Value = serde_json::from_str(&distribution_json(
+        let int: serde_json::Value = serde_json::from_str(&super::distribution_json(
             &Distribution::try_new_with_log_int(1, 512).unwrap(),
         ))
         .unwrap();
@@ -458,7 +460,7 @@ mod tests {
         let cat = Distribution::new_with_categorical_choices(
             CatChoices::try_new(["adam", "sgd"]).unwrap(),
         );
-        let cat: serde_json::Value = serde_json::from_str(&distribution_json(&cat)).unwrap();
+        let cat: serde_json::Value = serde_json::from_str(&super::distribution_json(&cat)).unwrap();
         assert_eq!(cat["name"], "CategoricalDistribution");
         assert_eq!(
             cat["attributes"]["choices"],
@@ -466,14 +468,14 @@ mod tests {
         );
 
         let boolean: serde_json::Value =
-            serde_json::from_str(&distribution_json(&Distribution::Bool)).unwrap();
+            serde_json::from_str(&super::distribution_json(&Distribution::Bool)).unwrap();
         assert_eq!(
             boolean["attributes"]["choices"],
             serde_json::json!([false, true])
         );
     }
 
-    /// each choice exports as its typed payload, unless two
+    /// Each choice exports as its typed payload, unless two
     /// payloads are equal in Python, where Optuna's index lookup would confuse
     /// them; such a set keeps its labels.
     #[test]
@@ -483,7 +485,8 @@ mod tests {
             let dist = Distribution::new_with_categorical_choices(
                 CatChoices::try_new_with_typed_choices(typed).unwrap(),
             );
-            let json: serde_json::Value = serde_json::from_str(&distribution_json(&dist)).unwrap();
+            let json: serde_json::Value =
+                serde_json::from_str(&super::distribution_json(&dist)).unwrap();
             json["attributes"]["choices"].clone()
         };
         assert_eq!(
@@ -526,26 +529,29 @@ mod tests {
     #[test]
     fn internal_repr_matches_optuna_to_internal_repr() {
         let float = Distribution::try_new_with_float(0.0, 1.0).unwrap();
-        assert_eq!(internal_repr(&float, &ParamValue::F64(0.25)), Some(0.25));
+        assert_eq!(
+            super::internal_repr(&float, &ParamValue::F64(0.25)),
+            Some(0.25)
+        );
 
         let int = Distribution::try_new_with_int(1, 10).unwrap();
-        assert_eq!(internal_repr(&int, &ParamValue::I64(7)), Some(7.0));
+        assert_eq!(super::internal_repr(&int, &ParamValue::I64(7)), Some(7.0));
 
         let cat = Distribution::new_with_categorical_choices(
             CatChoices::try_new(["a", "b", "c"]).unwrap(),
         );
-        assert_eq!(internal_repr(&cat, &ParamValue::Cat(2)), Some(2.0));
+        assert_eq!(super::internal_repr(&cat, &ParamValue::Cat(2)), Some(2.0));
 
         assert_eq!(
-            internal_repr(&Distribution::Bool, &ParamValue::Bool(true)),
+            super::internal_repr(&Distribution::Bool, &ParamValue::Bool(true)),
             Some(1.0)
         );
         assert_eq!(
-            internal_repr(&Distribution::Bool, &ParamValue::Bool(false)),
+            super::internal_repr(&Distribution::Bool, &ParamValue::Bool(false)),
             Some(0.0)
         );
 
         // A kind mismatch is dropped, never mis-encoded.
-        assert_eq!(internal_repr(&float, &ParamValue::I64(1)), None);
+        assert_eq!(super::internal_repr(&float, &ParamValue::I64(1)), None);
     }
 }

@@ -1,10 +1,9 @@
 //! Storage-free population controllers; learner state stays with the Python host.
 
 use atune_facade::pb2::{self, Action, Best, Explore, Feasibility};
-use atune_facade::space::Assignment;
-use pyo3::prelude::{
-    Bound, PyAnyMethods, PyDictMethods, PyErr, PyResult, Python, pyclass, pymethods,
-};
+use atune_facade::space::{Assignment, SpaceSchema};
+use pyo3::prelude;
+use pyo3::prelude::{Bound, PyAnyMethods, PyDictMethods, PyErr, PyResult, Python, pymethods};
 use pyo3::types::{PyBytes, PyDict};
 
 use crate::errors::{self, AtuneError};
@@ -17,7 +16,7 @@ use crate::{convert, history, state_blob};
 /// Report every member at a boundary, then apply each `decide()` exploit by
 /// copying the donor's learner into the recipient and installing its `params`.
 /// The controller updates its parameters before returning; the host owns weights.
-#[pyclass(module = "atune.pb2")]
+#[prelude::pyclass(module = "atune.pb2")]
 #[derive(Debug)]
 pub(crate) struct InRunPopulation {
     inner: pb2::InRunPopulation,
@@ -46,46 +45,26 @@ impl InRunPopulation {
         initial: Option<&Bound<'_, PyDict>>,
         seed: u64,
     ) -> PyResult<Self> {
-        let explore = match explore {
-            "pb2" => Explore::Pb2,
-            "perturb" => Explore::Perturb,
-            other => {
-                return Err(AtuneError::new_err(format!(
-                    "InRunPopulation(explore={other:?}): expected \"pb2\" or \"perturb\""
-                )));
-            }
-        };
+        let explore = parse_explore(explore)?;
         let space = history::space_from_py(search_space)?;
-        let mut builder = pb2::InRunPopulation::builder(space.clone(), members)
-            .direction(convert::direction_from_str(direction)?)
-            .explore(explore)
-            .quantile(quantile)
-            .ready_reports(ready_reports)
-            .resample_probability(resample_probability)
-            .candidates(candidates)
-            .start_fitness_input(start_fitness_input)
-            .max_observations(max_observations)
-            .trust_region(trust_region)
-            .seed(seed);
-        if let Some(initial) = initial {
-            for (member, params) in initial {
-                let params = params.cast::<PyDict>()?;
-                let mut assignment = Assignment::new();
-                for (name, value) in params {
-                    let name: String = name.extract()?;
-                    let spec = space.get(&name).ok_or_else(|| {
-                        AtuneError::new_err(format!("initial: unknown parameter {name:?}"))
-                    })?;
-                    assignment.insert(
-                        name,
-                        history::parameter_from_py(&value, spec.distribution())?,
-                    );
-                }
-                builder = builder.initial(member.extract()?, assignment);
-            }
-        }
         Ok(Self {
-            inner: builder.build().map_err(errors::err_to_py)?,
+            inner: build_inrun_population(
+                &space,
+                members,
+                &InRunSettings {
+                    direction,
+                    explore,
+                    quantile,
+                    ready_reports,
+                    resample_probability,
+                    candidates,
+                    start_fitness_input,
+                    max_observations,
+                    trust_region,
+                    seed,
+                },
+                initial,
+            )?,
         })
     }
 
@@ -194,7 +173,7 @@ impl InRunPopulation {
 /// every start if requested, train each listed slot for `step`, then report its
 /// final fitness. Apply every `decide()` action in order, then install `params`.
 /// Snapshots contain controller state only: save learners and archives too.
-#[pyclass(module = "atune.pb2")]
+#[prelude::pyclass(module = "atune.pb2")]
 #[derive(Debug)]
 pub(crate) struct Ipbt {
     inner: pb2::Ipbt,
@@ -309,41 +288,7 @@ impl Ipbt {
         py.detach(|| self.inner.decide())
             .map_err(errors::err_to_py)?
             .into_iter()
-            .map(|action| {
-                let dict = PyDict::new(py);
-                match action {
-                    Action::Copy { recipient, donor } => {
-                        dict.set_item("kind", "copy")?;
-                        dict.set_item("recipient", recipient)?;
-                        dict.set_item("donor", donor)?;
-                    }
-                    Action::Reinit {
-                        slot,
-                        shrink,
-                        perturb,
-                    } => {
-                        dict.set_item("kind", "reinit")?;
-                        dict.set_item("slot", slot)?;
-                        dict.set_item("shrink", shrink)?;
-                        dict.set_item("perturb", perturb)?;
-                    }
-                    Action::Retire { slot } => {
-                        dict.set_item("kind", "retire")?;
-                        dict.set_item("slot", slot)?;
-                    }
-                    Action::Archive { slot, restart } => {
-                        dict.set_item("kind", "archive")?;
-                        dict.set_item("slot", slot)?;
-                        dict.set_item("restart", restart)?;
-                    }
-                    _ => {
-                        return Err(errors::err_to_py(atune_facade::Error::Unsupported(
-                            format!("unsupported IPBT action: {action:?}"),
-                        )));
-                    }
-                }
-                Ok(dict)
-            })
+            .map(|action| action_dict(py, &action))
             .collect()
     }
 
@@ -351,27 +296,7 @@ impl Ipbt {
     fn best<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         self.inner
             .best()
-            .map(|best| {
-                let dict = PyDict::new(py);
-                match best {
-                    Best::Member { slot, fitness } => {
-                        dict.set_item("kind", "member")?;
-                        dict.set_item("slot", slot)?;
-                        dict.set_item("fitness", fitness)?;
-                    }
-                    Best::Archived { restart, fitness } => {
-                        dict.set_item("kind", "archived")?;
-                        dict.set_item("restart", restart)?;
-                        dict.set_item("fitness", fitness)?;
-                    }
-                    _ => {
-                        return Err(errors::err_to_py(atune_facade::Error::Unsupported(
-                            format!("unsupported IPBT best checkpoint: {best:?}"),
-                        )));
-                    }
-                }
-                Ok(dict)
-            })
+            .map(|best| best_dict(py, &best))
             .transpose()
     }
 
@@ -405,6 +330,143 @@ impl Ipbt {
             .restore(&state_blob::decode(snapshot, "population")?)
             .map_err(errors::err_to_py)
     }
+}
+
+fn initial_assignment(space: &SpaceSchema, params: &Bound<'_, PyDict>) -> PyResult<Assignment> {
+    let mut assignment = Assignment::new();
+    for (name, value) in params {
+        let name: String = name.extract()?;
+        let spec = space
+            .get(&name)
+            .ok_or_else(|| AtuneError::new_err(format!("initial: unknown parameter {name:?}")))?;
+        assignment.insert(
+            name,
+            history::parameter_from_py(&value, spec.distribution())?,
+        );
+    }
+    Ok(assignment)
+}
+
+struct InRunSettings<'a> {
+    direction: &'a str,
+    explore: Explore,
+    quantile: f64,
+    ready_reports: u32,
+    resample_probability: f64,
+    candidates: usize,
+    start_fitness_input: bool,
+    max_observations: usize,
+    trust_region: Option<f64>,
+    seed: u64,
+}
+
+fn parse_explore(explore: &str) -> PyResult<Explore> {
+    match explore {
+        "pb2" => Ok(Explore::Pb2),
+        "perturb" => Ok(Explore::Perturb),
+        other => Err(AtuneError::new_err(format!(
+            "InRunPopulation(explore={other:?}): expected \"pb2\" or \"perturb\""
+        ))),
+    }
+}
+
+fn build_inrun_population(
+    space: &SpaceSchema,
+    members: usize,
+    settings: &InRunSettings<'_>,
+    initial: Option<&Bound<'_, PyDict>>,
+) -> PyResult<pb2::InRunPopulation> {
+    let mut builder = pb2::InRunPopulation::builder((*space).clone(), members)
+        .direction(convert::direction_from_str(settings.direction)?)
+        .explore(settings.explore)
+        .quantile(settings.quantile)
+        .ready_reports(settings.ready_reports)
+        .resample_probability(settings.resample_probability)
+        .candidates(settings.candidates)
+        .start_fitness_input(settings.start_fitness_input)
+        .max_observations(settings.max_observations)
+        .trust_region(settings.trust_region)
+        .seed(settings.seed);
+    if let Some(initial) = initial {
+        for (member, params) in initial {
+            let params = params.cast::<PyDict>()?;
+            let assignment = initial_assignment(space, params)?;
+            builder = builder.initial(member.extract()?, assignment);
+        }
+    }
+    builder.build().map_err(errors::err_to_py)
+}
+
+fn action_dict<'py>(py: Python<'py>, action: &Action) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    match action {
+        Action::Copy { recipient, donor } => set_copy_action(&dict, *recipient, *donor)?,
+        Action::Reinit {
+            slot,
+            shrink,
+            perturb,
+        } => set_reinit_action(&dict, *slot, *shrink, *perturb)?,
+        Action::Retire { slot } => set_kind_and_slot(&dict, "retire", *slot)?,
+        Action::Archive { slot, restart } => set_archive_action(&dict, *slot, *restart)?,
+        _ => {
+            return Err(errors::err_to_py(atune_facade::Error::Unsupported(
+                format!("unsupported IPBT action: {action:?}"),
+            )));
+        }
+    }
+    Ok(dict)
+}
+
+fn set_copy_action(dict: &Bound<'_, PyDict>, recipient: usize, donor: usize) -> PyResult<()> {
+    dict.set_item("kind", "copy")?;
+    dict.set_item("recipient", recipient)?;
+    dict.set_item("donor", donor)
+}
+
+fn set_reinit_action(
+    dict: &Bound<'_, PyDict>,
+    slot: usize,
+    shrink: f64,
+    perturb: f64,
+) -> PyResult<()> {
+    set_kind_and_slot(dict, "reinit", slot)?;
+    dict.set_item("shrink", shrink)?;
+    dict.set_item("perturb", perturb)
+}
+
+fn set_archive_action(dict: &Bound<'_, PyDict>, slot: usize, restart: u32) -> PyResult<()> {
+    set_kind_and_slot(dict, "archive", slot)?;
+    dict.set_item("restart", restart)
+}
+
+fn set_kind_and_slot(dict: &Bound<'_, PyDict>, kind: &str, slot: usize) -> PyResult<()> {
+    dict.set_item("kind", kind)?;
+    dict.set_item("slot", slot)
+}
+
+fn best_dict<'py>(py: Python<'py>, best: &Best) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    match best {
+        Best::Member { slot, fitness } => set_member_best(&dict, *slot, *fitness)?,
+        Best::Archived { restart, fitness } => set_archived_best(&dict, *restart, *fitness)?,
+        _ => {
+            return Err(errors::err_to_py(atune_facade::Error::Unsupported(
+                format!("unsupported IPBT best checkpoint: {best:?}"),
+            )));
+        }
+    }
+    Ok(dict)
+}
+
+fn set_member_best(dict: &Bound<'_, PyDict>, slot: usize, fitness: f64) -> PyResult<()> {
+    set_kind_and_slot(dict, "member", slot)?;
+    dict.set_item("fitness", fitness)
+}
+
+fn set_archived_best(dict: &Bound<'_, PyDict>, restart: u32, fitness: f64) -> PyResult<()> {
+    dict.set_item("kind", "archived")?;
+    dict.set_item("restart", restart)?;
+    dict.set_item("fitness", fitness)
 }
 
 fn unknown(kind: &str, index: usize) -> PyErr {

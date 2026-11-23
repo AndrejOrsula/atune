@@ -1,9 +1,9 @@
 //! Backend-independent stale-worker fail-over.
 
 use super::{
-    Cursor, FailStaleRequest, FinalizationIntent, LeaseObservation, OutboxEffect,
-    OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPageRequest, OutboxRecord,
-    ReplacementOutcome, ReplacementSpec, Storage, TrialLifecycleStorage,
+    Cursor, FailStaleRequest, FinalizationIntent, LeaseObservation, OutboxCursor, OutboxEffect,
+    OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageItem, OutboxPageRequest,
+    OutboxRecord, ReplacementOutcome, ReplacementSpec, Storage, TrialLifecycleStorage,
 };
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
@@ -208,10 +208,6 @@ impl FailoverPolicy {
 ///
 /// [`Error::NotFound`] if the study does not exist; [`Error::Storage`] on a
 /// backend fault.
-#[expect(
-    clippy::too_many_lines,
-    reason = "preflight, durable recovery, and conditional commit stay together to make the zero-partial-write ordering auditable"
-)]
 pub fn fail_over_stale(
     storage: &dyn Storage,
     study: StudyId,
@@ -221,21 +217,40 @@ pub fn fail_over_stale(
     let lifecycle = storage.trial_lifecycle().ok_or_else(|| {
         Error::Unsupported("stale failover requires TrialLifecycleStorage".into())
     })?;
-    let grace = policy.grace_millis();
     // Enumerate through the trait, not through journal internals. Coalesce the
     // full sync because a conforming backend may expose historical mutations.
     let deltas = storage.sync(study, Cursor::BEGIN)?.deltas;
     let terminal_sequences = latest_terminal_sequences(&deltas);
-    let snapshots: Vec<FrozenTrial> = latest_snapshots(deltas)
-        .into_iter()
-        .filter(|trial| trial.state == TrialState::Running)
-        .collect();
+    let candidates = preflight_failover_candidates(storage, lifecycle, latest_snapshots(deltas))?;
+    // Recover a replacement whose earlier sweep committed stale failure and
+    // intent but lost the backend response before/while creating the child.
+    // This comes after preflight so a raw running trial cannot turn recovery
+    // into an otherwise surprising partial write. Page traversal itself is
+    // read-only; defer every effect until the complete history has been
+    // validated so a malformed later page cannot leave an earlier replacement
+    // created.
+    let effects = collect_recovery_effects(storage, lifecycle, study, &terminal_sequences)?;
+    policy.retain_candidates(
+        study,
+        &candidates.iter().map(|(trial, _)| trial.id).collect(),
+    )?;
+    replay_recovery_effects(storage, lifecycle, study, effects)?;
+    fail_stale_candidates(lifecycle, policy, study, now_millis, candidates)
+}
 
+fn preflight_failover_candidates(
+    storage: &dyn Storage,
+    lifecycle: &dyn TrialLifecycleStorage,
+    snapshots: Vec<FrozenTrial>,
+) -> Result<Vec<(FrozenTrial, LeaseObservation)>> {
     // Preflight every current running candidate before replaying an outbox or
     // committing any stale failure. A mixed legacy/lifecycle study is an
     // all-or-nothing refusal, independent of trial ordering.
     let mut candidates = Vec::with_capacity(snapshots.len());
-    for snapshot in snapshots {
+    for snapshot in snapshots
+        .into_iter()
+        .filter(|trial| trial.state == TrialState::Running)
+    {
         let trial = storage.get_trial(snapshot.id)?;
         if trial.state != TrialState::Running {
             continue;
@@ -256,147 +271,175 @@ pub fn fail_over_stale(
         }
         candidates.push((trial, observation));
     }
-    // Recover a replacement whose earlier sweep committed stale failure and
-    // intent but lost the backend response before/while creating the child.
-    // This comes after preflight so a raw running trial cannot turn recovery
-    // into an otherwise surprising partial write. Page traversal itself is
-    // read-only; defer every effect until the complete history has been
-    // validated so a malformed later page cannot leave an earlier replacement
-    // created.
-    let recovery_effects =
-        collect_recovery_effects(storage, lifecycle, study, &terminal_sequences)?;
-    let candidate_ids: BTreeSet<_> = candidates.iter().map(|(trial, _)| trial.id).collect();
-    policy.retain_candidates(study, &candidate_ids)?;
+    Ok(candidates)
+}
 
+fn replay_recovery_effects(
+    storage: &dyn Storage,
+    lifecycle: &dyn TrialLifecycleStorage,
+    study: StudyId,
+    effects: BTreeSet<OutboxEffectKey>,
+) -> Result<()> {
     // Re-read every selected key immediately before replay. The page payload
     // is only a traversal snapshot; phase/effect updates may have happened
     // while later pages were being read. The lifecycle operation is itself
     // idempotent, so completed effects from a Done record remain safe to
     // revisit and are not silently dropped.
-    let mut replay_effects = Vec::with_capacity(recovery_effects.len());
-    for effect_key in recovery_effects {
-        let record = lifecycle.get_outbox(effect_key.outbox())?.ok_or_else(|| {
+    let mut replay = Vec::with_capacity(effects.len());
+    for effect in effects {
+        let key = effect.outbox();
+        let record = lifecycle.get_outbox(key)?.ok_or_else(|| {
             Error::Conflict(format!(
                 "outbox {}:{} disappeared before recovery",
-                effect_key.outbox().trial_id(),
-                effect_key.outbox().epoch()
+                key.trial_id(),
+                key.epoch()
             ))
         })?;
-        if !validate_recovery_record(storage, study, effect_key.outbox(), &record)?
-            .contains(&effect_key)
-        {
+        if !validate_recovery_record(storage, study, key, &record)?.contains(&effect) {
             return Err(Error::Conflict(format!(
                 "outbox effect {}:{} disappeared or changed before recovery",
-                effect_key.outbox().trial_id(),
-                effect_key.effect_id()
+                key.trial_id(),
+                effect.effect_id()
             )));
         }
-        replay_effects.push(effect_key);
+        replay.push(effect);
     }
     // Only after every selected key has been reread and validated may recovery
     // execute the idempotent effects. A late missing or changed key therefore
     // cannot leave an earlier key replayed.
-    for effect_key in replay_effects {
-        lifecycle.create_replacement(effect_key)?;
+    for effect in replay {
+        lifecycle.create_replacement(effect)?;
     }
+    Ok(())
+}
 
+fn fail_stale_candidates(
+    lifecycle: &dyn TrialLifecycleStorage,
+    policy: &FailoverPolicy,
+    study: StudyId,
+    now_millis: u64,
+    candidates: Vec<(FrozenTrial, LeaseObservation)>,
+) -> Result<Vec<FailedOver>> {
     let mut failed = Vec::new();
     for (trial, observation) in candidates {
-        if !policy.proves_stale(study, observation, now_millis)? {
-            continue;
+        if policy.proves_stale(study, observation, now_millis)?
+            && let Some(result) =
+                fail_stale_candidate(lifecycle, policy, study, now_millis, &trial, &observation)?
+        {
+            failed.push(result);
         }
-        let last = observation
-            .heartbeat_millis()
-            .unwrap_or(trial.created_at_millis);
-        let message = format!(
-            "failed over by {}: lease unchanged for {grace} ms (last reported heartbeat {last} ms)",
-            policy.worker()
-        );
-        let requeue = policy.requeue();
-        let previous_owner = observation.owner().ok_or_else(|| {
-            Error::Storage(format!(
-                "stale trial {} has no owner in its observation",
-                trial.id
-            ))
-        })?;
-        let mut intent = FinalizationIntent::new();
-        if requeue {
-            intent = intent.with_effect(OutboxEffectIntent::new_with_replacement(
-                0,
-                ReplacementSpec::new(
-                    TrialTemplate::new_with_fixed_params(trial.params.clone()),
-                    trial.retries.saturating_add(1),
-                    Some(trial.id),
-                ),
-            ));
-        }
-        // Both outcomes are recorded. Losing the adjudication is the *normal*
-        // case under concurrency — the trial was alive after all, or another
-        // sweep won it — and a series that only counts the wins cannot show an
-        // operator that failover is thrashing.
-        if !lifecycle.fail_stale(
-            FailStaleRequest::new(observation, now_millis, grace, message).with_intent(intent),
-        )? {
-            telemetry::record(
-                Metric::FailoverOutcome,
-                Outcome::Lost,
-                observation.epoch(),
-                OperationId::NONE,
-            );
-            policy.clear_probe(study, trial.id)?;
-            continue;
-        }
+    }
+    Ok(failed)
+}
+
+fn fail_stale_candidate(
+    lifecycle: &dyn TrialLifecycleStorage,
+    policy: &FailoverPolicy,
+    study: StudyId,
+    now_millis: u64,
+    trial: &FrozenTrial,
+    observation: &LeaseObservation,
+) -> Result<Option<FailedOver>> {
+    let grace = policy.grace_millis();
+    let last = observation
+        .heartbeat_millis()
+        .unwrap_or(trial.created_at_millis);
+    let message = format!(
+        "failed over by {}: lease unchanged for {grace} ms (last reported heartbeat {last} ms)",
+        policy.worker()
+    );
+    let requeue = policy.requeue();
+    let previous_owner = observation.owner().ok_or_else(|| {
+        Error::Storage(format!(
+            "stale trial {} has no owner in its observation",
+            trial.id
+        ))
+    })?;
+    let intent = failover_intent(trial, requeue);
+    let request =
+        FailStaleRequest::new(*observation, now_millis, grace, message).with_intent(intent);
+    // Both outcomes are recorded. Losing the adjudication is the *normal*
+    // case under concurrency — the trial was alive after all, or another
+    // sweep won it — and a series that only counts the wins cannot show an
+    // operator that failover is thrashing.
+    if !lifecycle.fail_stale(request)? {
+        // Losing adjudication is normal under concurrency; retain its outcome
+        // and clear the probe before trying the next candidate.
         telemetry::record(
             Metric::FailoverOutcome,
-            Outcome::Ok,
+            Outcome::Lost,
             observation.epoch(),
             OperationId::NONE,
         );
-        // The trial is failed from here on, so it is logged before this sweep
-        // can stop: an error below or on a later trial loses only the
-        // caller's report, never the record of a committed fail-over.
-        // The durable outbox creates a replacement the error left uncreated
-        // on the next sweep.
-        let finished = finish_fail_over(
-            lifecycle,
-            policy,
-            study,
-            &trial,
-            previous_owner,
-            observation,
-            requeue,
-        );
-        match &finished {
-            Ok(replacement) => tracing::warn!(
-                target: "atune_core::storage",
-                study_id = study.get(),
-                trial_id = trial.id.get(),
-                previous_worker_id = previous_owner.get(),
-                replacement_trial_id = ?replacement.map(TrialId::get),
-                requeued = replacement.is_some(),
-                event = "stale_trial_failed_over",
-                "stale trial failed over"
-            ),
-            // Whether a replacement exists is unknown here: a backend may
-            // have created it before reporting the error.
-            Err(error) => tracing::warn!(
-                target: "atune_core::storage",
-                study_id = study.get(),
-                trial_id = trial.id.get(),
-                previous_worker_id = previous_owner.get(),
-                error = %error,
-                event = "stale_trial_failed_over",
-                "stale trial failed over; the sweep stopped after its commit"
-            ),
-        }
-        let replacement = finished?;
-        failed.push(FailedOver {
-            trial: trial.id,
-            previous_owner: Some(previous_owner),
-            replacement,
-        });
+        policy.clear_probe(study, trial.id)?;
+        return Ok(None);
     }
-    Ok(failed)
+    telemetry::record(
+        Metric::FailoverOutcome,
+        Outcome::Ok,
+        observation.epoch(),
+        OperationId::NONE,
+    );
+    // The trial is failed from here on, so it is logged before this sweep
+    // can stop: an error below or on a later trial loses only the
+    // caller's report, never the record of a committed fail-over.
+    // The durable outbox creates a replacement the error left uncreated
+    // on the next sweep.
+    let finished = finish_fail_over(
+        lifecycle,
+        policy,
+        study,
+        trial,
+        previous_owner,
+        *observation,
+        requeue,
+    );
+    // The trial is failed from here on, so log it before this sweep can stop:
+    // an error below or on a later trial loses only the caller's report, never
+    // the record of a committed fail-over. The durable outbox creates a
+    // replacement the error left uncreated on the next sweep.
+    log_failover_finish(study, trial.id, previous_owner, &finished);
+    Ok(Some(FailedOver {
+        trial: trial.id,
+        previous_owner: Some(previous_owner),
+        replacement: finished?,
+    }))
+}
+
+fn failover_intent(trial: &FrozenTrial, requeue: bool) -> FinalizationIntent {
+    if !requeue {
+        return FinalizationIntent::new();
+    }
+    FinalizationIntent::new().with_effect(OutboxEffectIntent::new_with_replacement(
+        0,
+        ReplacementSpec::new(
+            TrialTemplate::new_with_fixed_params(trial.params.clone()),
+            trial.retries.saturating_add(1),
+            Some(trial.id),
+        ),
+    ))
+}
+
+fn log_failover_finish(
+    study: StudyId,
+    trial: TrialId,
+    previous_owner: WorkerId,
+    finished: &Result<Option<TrialId>>,
+) {
+    match finished {
+        Ok(replacement) => tracing::warn!(
+            target: "atune_core::storage", study_id = study.get(), trial_id = trial.get(),
+            previous_worker_id = previous_owner.get(), replacement_trial_id = ?replacement.map(TrialId::get),
+            requeued = replacement.is_some(), event = "stale_trial_failed_over", "stale trial failed over"
+        ),
+        // Whether a replacement exists is unknown here: a backend may
+        // have created it before reporting the error.
+        Err(error) => tracing::warn!(
+            target: "atune_core::storage", study_id = study.get(), trial_id = trial.get(),
+            previous_worker_id = previous_owner.get(), error = %error,
+            event = "stale_trial_failed_over", "stale trial failed over; the sweep stopped after its commit"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -424,6 +467,8 @@ fn finish_fail_over(
         ));
     }
     let key = OutboxKey::new(trial.id, previous_owner, observation.epoch());
+    // Whether a replacement exists is unknown here: a backend may have
+    // created it before reporting the error.
     let replacement = match lifecycle.create_replacement(OutboxEffectKey::new(key, 0))? {
         ReplacementOutcome::Created(reservation)
         | ReplacementOutcome::AlreadyCreated(reservation) => Some(reservation.trial_id()),
@@ -441,10 +486,6 @@ fn finish_fail_over(
 /// preflight. Done records and already-completed effects are retained in the
 /// keyset; the lifecycle operation is idempotent and this preserves the legacy
 /// recovery behavior for a response lost after effect completion.
-#[expect(
-    clippy::too_many_lines,
-    reason = "page traversal validation stays together to make preflight ordering auditable"
-)]
 fn collect_recovery_effects(
     storage: &dyn Storage,
     lifecycle: &dyn TrialLifecycleStorage,
@@ -459,121 +500,181 @@ fn collect_recovery_effects(
 
     loop {
         let page = lifecycle.list_outbox_page(request.clone())?;
-        if let Some(horizon) = expected_horizon {
-            if page.horizon != horizon {
-                return Err(Error::Conflict(
-                    "outbox page horizon changed during failover traversal".into(),
-                ));
-            }
-        } else {
-            expected_horizon = Some(page.horizon);
-        }
-
-        if page.items.is_empty() && request.after().is_some() {
-            return Err(Error::Conflict(
-                "outbox page continuation returned an empty page".into(),
-            ));
-        }
-
-        let mut page_last = None;
-        for item in page.items {
-            let cursor = item.cursor;
-            if cursor.study() != study {
-                return Err(Error::Conflict(
-                    "outbox page returned a cursor for another study".into(),
-                ));
-            }
-            if cursor.horizon() != page.horizon {
-                return Err(Error::Conflict(
-                    "outbox page item cursor has an incompatible horizon".into(),
-                ));
-            }
-            if cursor.key() != item.record.key {
-                return Err(Error::Conflict(
-                    "outbox page item cursor does not match its record key".into(),
-                ));
-            }
-            if cursor.position() > page.horizon {
-                return Err(Error::Conflict(
-                    "outbox page item cursor is beyond its history horizon".into(),
-                ));
-            }
-            if terminal_sequences
-                .get(&cursor.key().trial_id())
-                .is_some_and(|sequence| cursor.position() != *sequence)
-            {
-                return Err(Error::Conflict(
-                    "outbox page item cursor has an incompatible terminal sequence".into(),
-                ));
-            }
-            if !seen_keys.insert(item.record.key) {
-                return Err(Error::Conflict(
-                    "outbox page traversal returned a duplicate record".into(),
-                ));
-            }
-            let position = (cursor.position(), cursor.key());
-            if previous.is_some_and(|previous| position <= previous) {
-                return Err(Error::Conflict(
-                    "outbox page traversal did not advance in terminal order".into(),
-                ));
-            }
-            previous = Some(position);
-            page_last = Some(cursor);
-
-            // Validate and scope the complete record before any replay. The
-            // backend page is study-scoped, but retaining the old list API's
-            // foreign-study filtering keeps a compatible custom backend from
-            // leaking another study into this failover.
-            effects.extend(validate_recovery_record(
-                storage,
-                study,
-                item.record.key,
-                &item.record,
-            )?);
-        }
-
-        match (page.more, page.next, page_last) {
-            (false, None, _) => break,
-            (false, Some(_), _) => {
-                return Err(Error::Conflict(
-                    "outbox page supplied a continuation after the final page".into(),
-                ));
-            }
-            (true, None, _) => {
-                return Err(Error::Conflict(
-                    "outbox page marked more data without a continuation".into(),
-                ));
-            }
-            (true, Some(_), None) => {
-                return Err(Error::Conflict(
-                    "outbox page marked more data without an item".into(),
-                ));
-            }
-            (true, Some(next), Some(last)) => {
-                if next != last || next.study() != study || next.horizon() != page.horizon {
-                    return Err(Error::Conflict(
-                        "outbox page continuation does not follow its final item".into(),
-                    ));
-                }
-                if next.position() > page.horizon {
-                    return Err(Error::Conflict(
-                        "outbox page continuation is beyond its history horizon".into(),
-                    ));
-                }
-                let next_position = (next.position(), next.key());
-                if request
-                    .after()
-                    .is_some_and(|after| next_position <= (after.position(), after.key()))
-                {
-                    return Err(Error::Conflict(
-                        "outbox page continuation did not advance".into(),
-                    ));
-                }
-                request = OutboxPageRequest::new_with_defaults(study).with_after(next);
-            }
+        check_page_header(&page, &request, &mut expected_horizon)?;
+        let page_last = collect_page_items(
+            storage,
+            study,
+            &page,
+            terminal_sequences,
+            &mut previous,
+            &mut seen_keys,
+            &mut effects,
+        )?;
+        match next_outbox_request(&page, page_last, &request, study)? {
+            Some(next) => request = OutboxPageRequest::new_with_defaults(study).with_after(next),
+            None => break,
         }
     }
     Ok(effects)
+}
+
+fn check_page_header(
+    page: &OutboxPage,
+    request: &OutboxPageRequest,
+    expected_horizon: &mut Option<u64>,
+) -> Result<()> {
+    if let Some(horizon) = *expected_horizon {
+        if page.horizon != horizon {
+            return Err(Error::Conflict(
+                "outbox page horizon changed during failover traversal".into(),
+            ));
+        }
+    } else {
+        *expected_horizon = Some(page.horizon);
+    }
+    if page.items.is_empty() && request.after().is_some() {
+        return Err(Error::Conflict(
+            "outbox page continuation returned an empty page".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn collect_page_items(
+    storage: &dyn Storage,
+    study: StudyId,
+    page: &OutboxPage,
+    terminal_sequences: &BTreeMap<TrialId, u64>,
+    previous: &mut Option<(u64, OutboxKey)>,
+    seen_keys: &mut BTreeSet<OutboxKey>,
+    effects: &mut BTreeSet<OutboxEffectKey>,
+) -> Result<Option<OutboxCursor>> {
+    let mut last = None;
+    for item in &page.items {
+        validate_page_item(
+            study,
+            page.horizon,
+            item,
+            terminal_sequences,
+            *previous,
+            seen_keys,
+        )?;
+        *previous = Some((item.cursor.position(), item.cursor.key()));
+        last = Some(item.cursor);
+        // Validate and scope the complete record before any replay. The
+        // backend page is study-scoped, but retaining the old list API's
+        // foreign-study filtering keeps a compatible custom backend from
+        // leaking another study into this failover.
+        effects.extend(validate_recovery_record(
+            storage,
+            study,
+            item.record.key,
+            &item.record,
+        )?);
+    }
+    Ok(last)
+}
+
+fn validate_page_item(
+    study: StudyId,
+    horizon: u64,
+    item: &OutboxPageItem,
+    terminal_sequences: &BTreeMap<TrialId, u64>,
+    previous: Option<(u64, OutboxKey)>,
+    seen_keys: &mut BTreeSet<OutboxKey>,
+) -> Result<()> {
+    let cursor = item.cursor;
+    if cursor.study() != study {
+        return Err(Error::Conflict(
+            "outbox page returned a cursor for another study".into(),
+        ));
+    }
+    if cursor.horizon() != horizon {
+        return Err(Error::Conflict(
+            "outbox page item cursor has an incompatible horizon".into(),
+        ));
+    }
+    if cursor.key() != item.record.key {
+        return Err(Error::Conflict(
+            "outbox page item cursor does not match its record key".into(),
+        ));
+    }
+    if cursor.position() > horizon {
+        return Err(Error::Conflict(
+            "outbox page item cursor is beyond its history horizon".into(),
+        ));
+    }
+    if terminal_sequences
+        .get(&cursor.key().trial_id())
+        .is_some_and(|sequence| cursor.position() != *sequence)
+    {
+        return Err(Error::Conflict(
+            "outbox page item cursor has an incompatible terminal sequence".into(),
+        ));
+    }
+    if !seen_keys.insert(item.record.key) {
+        return Err(Error::Conflict(
+            "outbox page traversal returned a duplicate record".into(),
+        ));
+    }
+    if previous.is_some_and(|previous| (cursor.position(), cursor.key()) <= previous) {
+        return Err(Error::Conflict(
+            "outbox page traversal did not advance in terminal order".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn next_outbox_request(
+    page: &OutboxPage,
+    last: Option<OutboxCursor>,
+    request: &OutboxPageRequest,
+    study: StudyId,
+) -> Result<Option<OutboxCursor>> {
+    match (page.more, page.next, last) {
+        (false, None, _) => Ok(None),
+        (false, Some(_), _) => Err(Error::Conflict(
+            "outbox page supplied a continuation after the final page".into(),
+        )),
+        (true, None, _) => Err(Error::Conflict(
+            "outbox page marked more data without a continuation".into(),
+        )),
+        (true, Some(_), None) => Err(Error::Conflict(
+            "outbox page marked more data without an item".into(),
+        )),
+        (true, Some(next), Some(last)) => {
+            validate_next_cursor(page, last, next, request, study)?;
+            Ok(Some(next))
+        }
+    }
+}
+
+fn validate_next_cursor(
+    page: &OutboxPage,
+    last: OutboxCursor,
+    next: OutboxCursor,
+    request: &OutboxPageRequest,
+    study: StudyId,
+) -> Result<()> {
+    if next != last || next.study() != study || next.horizon() != page.horizon {
+        return Err(Error::Conflict(
+            "outbox page continuation does not follow its final item".into(),
+        ));
+    }
+    if next.position() > page.horizon {
+        return Err(Error::Conflict(
+            "outbox page continuation is beyond its history horizon".into(),
+        ));
+    }
+    if request
+        .after()
+        .is_some_and(|after| (next.position(), next.key()) <= (after.position(), after.key()))
+    {
+        return Err(Error::Conflict(
+            "outbox page continuation did not advance".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Validates one page/re-read payload and returns its replacement effects when
@@ -584,6 +685,10 @@ fn validate_recovery_record(
     key: OutboxKey,
     record: &OutboxRecord,
 ) -> Result<BTreeSet<OutboxEffectKey>> {
+    // Validate and scope the complete record before any replay. The backend
+    // page is study-scoped, but retaining the old list API's foreign-study
+    // filtering keeps a compatible custom backend from leaking another study
+    // into this failover.
     if record.key != key {
         return Err(Error::Conflict(
             "outbox recovery record key does not match its requested key".into(),
@@ -604,6 +709,13 @@ fn validate_recovery_record(
             key.trial_id()
         )));
     }
+    collect_record_effects(key, record)
+}
+
+fn collect_record_effects(
+    key: OutboxKey,
+    record: &OutboxRecord,
+) -> Result<BTreeSet<OutboxEffectKey>> {
     let mut effect_ids = BTreeSet::new();
     let mut effects = BTreeSet::new();
     for effect in &record.intent.effects {
@@ -616,6 +728,15 @@ fn validate_recovery_record(
             effects.insert(effect.key(key));
         }
     }
+    validate_completed_effects(key, record, &effect_ids)?;
+    Ok(effects)
+}
+
+fn validate_completed_effects(
+    key: OutboxKey,
+    record: &OutboxRecord,
+    effect_ids: &BTreeSet<u32>,
+) -> Result<()> {
     for completed in &record.completed_effects {
         if completed.outbox() != key || !effect_ids.contains(&completed.effect_id()) {
             return Err(Error::Conflict(
@@ -623,7 +744,7 @@ fn validate_recovery_record(
             ));
         }
     }
-    Ok(effects)
+    Ok(())
 }
 
 /// Coalesces a full sync defensively, keeping the newest snapshot per trial.
@@ -675,14 +796,15 @@ fn newest_per_trial<D: Borrow<TrialDelta>>(
 
 #[cfg(test)]
 mod tests {
-    use super::{FailedOver, FailoverPolicy, fail_over_stale, latest_snapshots};
+    use super::{FailedOver, FailoverPolicy};
     use crate::error;
     use crate::id::{StudyId, TrialId, WorkerId};
     use crate::space::{Assignment, ParamValue};
     use crate::storage::{
         ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FinalizationIntent, MemStorage,
-        OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPhase, RenewRequest, ReplacementSpec,
-        ReservationOutcome, ReserveAndCreateRequest, Storage, TrialOwnerToken,
+        OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase,
+        RenewRequest, ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Storage,
+        TrialOwnerToken,
     };
     use crate::study::StudyConfig;
     use crate::telemetry::tests;
@@ -733,7 +855,7 @@ mod tests {
         let fresh = storage.get_trial(trial.id).unwrap();
 
         let snapshots =
-            latest_snapshots(vec![TrialDelta::new(1, stale), TrialDelta::new(2, fresh)]);
+            super::latest_snapshots(vec![TrialDelta::new(1, stale), TrialDelta::new(2, fresh)]);
         let [snapshot] = snapshots.as_slice() else {
             panic!(
                 "expected `snapshots` to have length 1, got {}",
@@ -741,6 +863,139 @@ mod tests {
             );
         };
         assert_eq!(snapshot.heartbeat_millis, Some(1_900));
+    }
+
+    #[test]
+    fn preflight_skips_a_candidate_that_finished_after_sync() {
+        let storage = MemStorage::new();
+        let study = storage
+            .create_study(StudyConfig::new("preflight-race"))
+            .unwrap();
+        let trial = running(&storage, study, None, WorkerId::new(4), 0);
+        let snapshot = storage.get_trial(trial).unwrap();
+        let lifecycle = storage.trial_lifecycle().unwrap();
+        let observation = lifecycle.observe(trial).unwrap();
+        assert!(
+            lifecycle
+                .fail_stale(FailStaleRequest::new(
+                    observation,
+                    1,
+                    0,
+                    "finished during preflight"
+                ))
+                .unwrap()
+        );
+
+        let candidates = super::preflight_failover_candidates(&storage, lifecycle, vec![snapshot])
+            .expect("a trial already finished during preflight is skipped");
+
+        assert!(candidates.is_empty());
+        assert_eq!(storage.get_trial(trial).unwrap().state, TrialState::Failed);
+    }
+
+    #[test]
+    fn outbox_continuation_requires_an_item_and_a_matching_cursor() {
+        let study = StudyId::new(1);
+        let request = OutboxPageRequest::new_with_defaults(study);
+        let key = OutboxKey::new(TrialId::new(2), WorkerId::new(3), 4);
+        let cursor = super::OutboxCursor::new(study, 9, 7, key);
+
+        assert!(
+            super::next_outbox_request(
+                &OutboxPage::new(Vec::new(), None, 9, false),
+                None,
+                &request,
+                study,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(matches!(
+            super::next_outbox_request(
+                &OutboxPage::new(Vec::new(), Some(cursor), 9, false),
+                None,
+                &request,
+                study,
+            ),
+            Err(error::Error::Conflict(_))
+        ));
+        assert!(matches!(
+            super::next_outbox_request(
+                &OutboxPage::new(Vec::new(), None, 9, true),
+                None,
+                &request,
+                study,
+            ),
+            Err(error::Error::Conflict(_))
+        ));
+        assert!(matches!(
+            super::next_outbox_request(
+                &OutboxPage::new(Vec::new(), Some(cursor), 9, true),
+                None,
+                &request,
+                study,
+            ),
+            Err(error::Error::Conflict(_))
+        ));
+        assert_eq!(
+            super::next_outbox_request(
+                &OutboxPage::new(Vec::new(), Some(cursor), 9, true),
+                Some(cursor),
+                &request,
+                study,
+            )
+            .unwrap(),
+            Some(cursor)
+        );
+    }
+
+    #[test]
+    fn recovery_validates_every_effect_before_creating_any_replacement() {
+        let storage = MemStorage::new();
+        let study = storage
+            .create_study(StudyConfig::new("replay-preflight"))
+            .unwrap();
+        let source = running(&storage, study, None, WorkerId::new(4), 0);
+        let lifecycle = storage.trial_lifecycle().unwrap();
+        let observation = lifecycle.observe(source).unwrap();
+        assert!(
+            lifecycle
+                .fail_stale(
+                    FailStaleRequest::new(observation, 1, 0, "replacement pending").with_intent(
+                        FinalizationIntent::new().with_effect(
+                            OutboxEffectIntent::new_with_replacement(
+                                0,
+                                ReplacementSpec::new(TrialTemplate::default(), 1, Some(source)),
+                            ),
+                        ),
+                    ),
+                )
+                .unwrap()
+        );
+        let valid_key = OutboxKey::new(
+            source,
+            observation.owner().expect("running source owner"),
+            observation.epoch(),
+        );
+        let missing_key = OutboxKey::new(TrialId::new(u64::MAX), WorkerId::new(9), 1);
+        let effects = [
+            OutboxEffectKey::new(valid_key, 0),
+            OutboxEffectKey::new(missing_key, 0),
+        ]
+        .into_iter()
+        .collect();
+
+        let error = super::replay_recovery_effects(&storage, lifecycle, study, effects)
+            .expect_err("the missing later outbox must stop recovery");
+
+        assert!(matches!(error, error::Error::Conflict(_)));
+        let history = storage.sync(study, Cursor::BEGIN).unwrap().deltas;
+        assert_eq!(
+            history.len(),
+            1,
+            "no replacement is created before full validation"
+        );
+        assert_eq!(storage.get_trial(source).unwrap().state, TrialState::Failed);
     }
 
     #[test]
@@ -752,15 +1007,15 @@ mod tests {
         let policy = FailoverPolicy::new(1_000, WorkerId::new(7));
         let backend: &dyn Storage = &storage;
         assert_eq!(
-            fail_over_stale(backend, study, 1_000, &policy).unwrap(),
+            super::fail_over_stale(backend, study, 1_000, &policy).unwrap(),
             [] as [FailedOver; 0]
         );
         assert_eq!(
-            fail_over_stale(backend, study, 1_999, &policy).unwrap(),
+            super::fail_over_stale(backend, study, 1_999, &policy).unwrap(),
             [] as [FailedOver; 0]
         );
 
-        let failed = fail_over_stale(backend, study, 2_000, &policy).unwrap();
+        let failed = super::fail_over_stale(backend, study, 2_000, &policy).unwrap();
         let [failure] = failed.as_slice() else {
             panic!("expected `failed` to have length 1, got {}", failed.len());
         };
@@ -788,18 +1043,22 @@ mod tests {
         let shared = FailoverPolicy::new(0, WorkerId::new(7));
         assert!(!shared.exclusive_owner());
         assert_eq!(
-            fail_over_stale(backend, study, 5, &shared).unwrap().len(),
+            super::fail_over_stale(backend, study, 5, &shared)
+                .unwrap()
+                .len(),
             0
         );
         assert_eq!(
-            fail_over_stale(backend, study, 5, &shared).unwrap().len(),
+            super::fail_over_stale(backend, study, 5, &shared)
+                .unwrap()
+                .len(),
             1
         );
 
         let second = running(&storage, study, None, WorkerId::new(5), 1_000);
         let exclusive = FailoverPolicy::new(60_000, WorkerId::new(7)).with_exclusive_owner(true);
         assert!(exclusive.exclusive_owner());
-        let failed = fail_over_stale(backend, study, 5, &exclusive).unwrap();
+        let failed = super::fail_over_stale(backend, study, 5, &exclusive).unwrap();
         let [failure] = failed.as_slice() else {
             panic!("expected `failed` to have length 1, got {}", failed.len());
         };
@@ -823,7 +1082,7 @@ mod tests {
                 .unwrap()
         );
 
-        let error = fail_over_stale(
+        let error = super::fail_over_stale(
             &storage,
             study,
             10_000,
@@ -848,7 +1107,7 @@ mod tests {
         let managed = running(&storage, study, None, WorkerId::new(4), 0);
         let policy = FailoverPolicy::new(1, WorkerId::new(7)).with_requeue(true);
         assert!(
-            fail_over_stale(&storage, study, 0, &policy)
+            super::fail_over_stale(&storage, study, 0, &policy)
                 .unwrap()
                 .is_empty(),
             "first sweep only records the managed lease proof"
@@ -878,7 +1137,7 @@ mod tests {
                 .try_transition(raw, TrialState::Waiting, TrialState::Running)
                 .unwrap()
         );
-        let error = fail_over_stale(&storage, study, 1, &policy).unwrap_err();
+        let error = super::fail_over_stale(&storage, study, 1, &policy).unwrap_err();
         assert!(matches!(error, error::Error::Unsupported(_)));
         assert_eq!(
             storage.get_trial(managed).unwrap().state,
@@ -918,13 +1177,13 @@ mod tests {
         let policy = FailoverPolicy::new(10, WorkerId::new(7));
 
         assert_eq!(
-            fail_over_stale(&storage, study, 1_000, &policy).unwrap(),
+            super::fail_over_stale(&storage, study, 1_000, &policy).unwrap(),
             [] as [FailedOver; 0]
         );
         lifecycle
             .renew(RenewRequest::new(healthy_token, 1))
             .unwrap();
-        let failed = fail_over_stale(&storage, study, 1_010, &policy).unwrap();
+        let failed = super::fail_over_stale(&storage, study, 1_010, &policy).unwrap();
 
         let [failure] = failed.as_slice() else {
             panic!("expected `failed` to have length 1, got {}", failed.len());
@@ -957,10 +1216,10 @@ mod tests {
 
         let policy = FailoverPolicy::new(1_000, WorkerId::new(3)).with_requeue(true);
         assert_eq!(
-            fail_over_stale(&storage, study, 0, &policy).unwrap(),
+            super::fail_over_stale(&storage, study, 0, &policy).unwrap(),
             [] as [FailedOver; 0]
         );
-        let failed = fail_over_stale(&storage, study, 1_000, &policy).unwrap();
+        let failed = super::fail_over_stale(&storage, study, 1_000, &policy).unwrap();
         let [failure] = failed.as_slice() else {
             panic!("expected `failed` to have length 1, got {}", failed.len());
         };
@@ -992,7 +1251,7 @@ mod tests {
                 .contains(&OutboxEffectKey::new(key, 0))
         );
         assert_eq!(
-            fail_over_stale(&storage, study, 2_000, &policy).unwrap(),
+            super::fail_over_stale(&storage, study, 2_000, &policy).unwrap(),
             [] as [FailedOver; 0]
         );
     }
@@ -1074,7 +1333,7 @@ mod tests {
         let second = running(&storage, study, None, WorkerId::new(2), 0);
         let policy = FailoverPolicy::new(1_000, WorkerId::new(3)).with_requeue(true);
         assert_eq!(
-            fail_over_stale(&storage, study, 0, &policy).unwrap(),
+            super::fail_over_stale(&storage, study, 0, &policy).unwrap(),
             [] as [FailedOver; 0]
         );
 
@@ -1082,8 +1341,9 @@ mod tests {
         let logged = Arc::clone(&events.0);
         let disarm = Disarm;
         super::FAIL_REPLACEMENT_OF.with(|fail| fail.set(Some(second)));
-        let swept =
-            subscriber::with_default(events, || fail_over_stale(&storage, study, 1_000, &policy));
+        let swept = subscriber::with_default(events, || {
+            super::fail_over_stale(&storage, study, 1_000, &policy)
+        });
         drop(disarm);
         let _ = swept.expect_err("the injected fault must reach the caller");
         assert_eq!(*logged.lock().unwrap(), [first.get(), second.get()]);
@@ -1091,9 +1351,9 @@ mod tests {
             assert_eq!(storage.get_trial(trial).unwrap().state, TrialState::Failed);
         }
 
-        fail_over_stale(&storage, study, 2_000, &policy).unwrap();
+        super::fail_over_stale(&storage, study, 2_000, &policy).unwrap();
         let history = storage.sync(study, Cursor::BEGIN).unwrap().deltas;
-        let replacements = latest_snapshots(history)
+        let replacements = super::latest_snapshots(history)
             .into_iter()
             .filter(|trial| trial.state == TrialState::Waiting)
             .count();

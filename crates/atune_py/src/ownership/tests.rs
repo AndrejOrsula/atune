@@ -7,7 +7,7 @@
 const PARKED_CLOSE_CHILD_MODE: &str = "ATUNE_PY_PARKED_CLOSE_CHILD";
 const PARKED_UNWIND_CHILD_MODE: &str = "ATUNE_PY_PARKED_UNWIND_CHILD";
 
-use super::{BorrowedCtx, CLEANUP_TARGET, ParkedTrial, Term, parse_term};
+use super::{BorrowedCtx, CLEANUP_TARGET, ParkedTrial, Term};
 use crate::errors;
 use atune_facade::atune_core::scheduler::{Command, Decision, Scheduler};
 use atune_facade::atune_core::study::StudyView;
@@ -1309,15 +1309,15 @@ fn explicit_complete_state_uses_the_default_value_validation() {
     crate::init_python();
     Python::attach(|py| {
         let value = PyFloat::new(py, 3.5);
-        let term = parse_term(Some(value.as_any()), Some("complete"), 1)
+        let term = super::parse_term(Some(value.as_any()), Some("complete"), 1)
             .expect("explicit completion accepts the objective values");
         assert!(
             matches!(&term, Term::Complete(outcome) if outcome.values() == [3.5]),
             "explicit completion records the supplied objective: {term:?}"
         );
-        let _ = parse_term(Some(value.as_any()), Some("complete"), 2)
+        let _ = super::parse_term(Some(value.as_any()), Some("complete"), 2)
             .expect_err("explicit completion checks the objective count");
-        let _ =
-            parse_term(None, Some("complete"), 1).expect_err("explicit completion needs a value");
+        let _ = super::parse_term(None, Some("complete"), 1)
+            .expect_err("explicit completion needs a value");
     });
 }

@@ -12,6 +12,8 @@ use super::importer::IMPORT_MODEL_ENTRIES_RESOURCE;
 use super::model::{PendingStudy, PendingTrial};
 use crate::constraint_order;
 
+type ParsedConstraintAttrs = (Option<Vec<f64>>, BTreeMap<String, f64>);
+
 /// Validates the study-wide constraint schema before destination creation.
 ///
 /// An empty vector is represented by `None` and remains undeclared. The first
@@ -92,6 +94,18 @@ pub(super) fn effective_constraints(
     trial: &PendingTrial,
     limit: usize,
 ) -> Result<Option<(Vec<String>, Vec<f64>)>> {
+    let (list, named) = constraint_attrs(trial, limit)?;
+    let mut merged: BTreeMap<String, f64> = list
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| (index.to_string(), value))
+        .collect();
+    merged.extend(named);
+    ordered_constraints(merged, limit)
+}
+
+fn constraint_attrs(trial: &PendingTrial, limit: usize) -> Result<ParsedConstraintAttrs> {
     let mut list = None;
     let mut named = BTreeMap::new();
     let attrs = if trial.system_attrs.is_empty() {
@@ -100,26 +114,42 @@ pub(super) fn effective_constraints(
         &trial.system_attrs
     };
     for (key, value) in attrs {
-        if (!trial.system_attrs.is_empty() && key == "constraints")
-            || (trial.system_attrs.is_empty() && key == "atune:constraints")
-        {
+        if is_list_constraint_attr(trial.system_attrs.is_empty(), key) {
             list = parse_constraints(value, limit)?;
-        } else if !trial.system_attrs.is_empty()
-            && let Some(key) = key.strip_prefix("constraints:")
-        {
-            let number = importer::tolerant_f64(value)
-                .filter(|number| number.is_finite())
-                .ok_or_else(|| importer::malformed("named constraint is not a finite number"))?;
+        } else if let Some(key) = named_constraint_key(trial.system_attrs.is_empty(), key) {
+            let number = parse_named_constraint(value)?;
             named.insert(key.to_owned(), number);
         }
     }
-    let mut merged: BTreeMap<String, f64> = list
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-        .map(|(index, value)| (index.to_string(), value))
-        .collect();
-    merged.extend(named);
+    Ok((list, named))
+}
+
+fn is_list_constraint_attr(user_attrs: bool, key: &str) -> bool {
+    if user_attrs {
+        key == "atune:constraints"
+    } else {
+        key == "constraints"
+    }
+}
+
+fn named_constraint_key(user_attrs: bool, key: &str) -> Option<&str> {
+    if user_attrs {
+        None
+    } else {
+        key.strip_prefix("constraints:")
+    }
+}
+
+fn parse_named_constraint(value: &Value) -> Result<f64> {
+    importer::tolerant_f64(value)
+        .filter(|number| number.is_finite())
+        .ok_or_else(|| importer::malformed("named constraint is not a finite number"))
+}
+
+fn ordered_constraints(
+    merged: BTreeMap<String, f64>,
+    limit: usize,
+) -> Result<Option<(Vec<String>, Vec<f64>)>> {
     if merged.is_empty() {
         return Ok(None);
     }

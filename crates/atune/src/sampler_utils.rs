@@ -53,13 +53,12 @@ pub(crate) fn orient(value: f64, direction: Direction) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_candidate_count;
 
     #[test]
     fn candidate_count_clamps_both_bounds() {
-        assert_eq!(clamp_candidate_count(0, 512), 1);
-        assert_eq!(clamp_candidate_count(1, 512), 1);
-        assert_eq!(clamp_candidate_count(512, 512), 512);
-        assert_eq!(clamp_candidate_count(513, 512), 512);
+        assert_eq!(super::clamp_candidate_count(0, 512), 1);
+        assert_eq!(super::clamp_candidate_count(1, 512), 1);
+        assert_eq!(super::clamp_candidate_count(512, 512), 512);
+        assert_eq!(super::clamp_candidate_count(513, 512), 512);
     }
 }

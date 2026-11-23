@@ -285,22 +285,30 @@ fn rescale_by_intercepts(
 /// `None` when the matrix is (numerically) singular — a pivot no larger than
 /// `n·ε` times the largest entry, the scale `numpy.linalg.matrix_rank` uses —
 /// or any input or result is non-finite.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "an objective count is far below 2^53"
-)]
 fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     let n = b.len();
     if a.len() != n || a.iter().any(|row| row.len() != n) {
         return None;
     }
+    if !eliminate(&mut a, &mut b) {
+        return None;
+    }
+    back_substitute(&a, &b)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the objective count is far below 2^53"
+)]
+fn eliminate(a: &mut [Vec<f64>], b: &mut [f64]) -> bool {
+    let n = b.len();
     let scale = a
         .iter()
         .flatten()
         .map(|value| value.abs())
         .fold(0.0_f64, f64::max);
     if !scale.is_finite() || scale == 0.0 {
-        return None;
+        return false;
     }
     let tolerance = scale * n as f64 * f64::EPSILON;
     for col in 0..n {
@@ -314,17 +322,32 @@ fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
                 .and_then(|row| row.get(col))
                 .map_or(0.0, |v| v.abs());
             left.total_cmp(&right)
-        })?;
+        });
+        let Some(pivot_row) = pivot_row else {
+            return false;
+        };
         a.swap(col, pivot_row);
         b.swap(col, pivot_row);
-        let pivot_values = a.get(col)?.clone();
-        let pivot = *pivot_values.get(col)?;
+        let Some(pivot_values) = a.get(col).cloned() else {
+            return false;
+        };
+        let Some(&pivot) = pivot_values.get(col) else {
+            return false;
+        };
         if pivot.abs() <= tolerance {
-            return None;
+            return false;
         }
-        let pivot_rhs = *b.get(col)?;
+        let Some(&pivot_rhs) = b.get(col) else {
+            return false;
+        };
         for row in (col + 1)..n {
-            let factor = a.get(row)?.get(col)? / pivot;
+            let Some(factor) = a
+                .get(row)
+                .and_then(|values| values.get(col))
+                .map(|v| v / pivot)
+            else {
+                return false;
+            };
             if let Some(target) = a.get_mut(row) {
                 let pivot_row_updates = target.iter_mut().zip(&pivot_values).skip(col);
                 for (value, above) in pivot_row_updates {
@@ -336,6 +359,11 @@ fn solve(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
             }
         }
     }
+    true
+}
+
+fn back_substitute(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
+    let n = b.len();
     let mut x = vec![0.0; n];
     for row in (0..n).rev() {
         let coefficients = a.get(row)?;

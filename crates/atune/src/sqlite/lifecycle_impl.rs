@@ -1,19 +1,23 @@
 //! `SQLite` trial-lifecycle trait implementation.
 
+use super::lifecycle::TrialStateRow;
 use super::{
-    AbandonRequest, BTreeMap, ClaimRequest, ClaimTarget, Clock, Error, FailStaleRequest,
-    FencedMutation, FencedMutationRequest, FinalizationAcquireRequest, FinalizationIntent,
-    FinalizationObservation, FinalizationToken, FinalizationWriteKind, FinalizedStateRequest,
-    LeaseObservation, LifecyclePlan, LifecycleRequest, OutboxAdvanceRequest, OutboxEffect,
-    OutboxEffectCompletion, OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase, OutboxRecord,
-    RenewRequest, ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, Result, Scope,
-    SqliteStorage, StudyId, TerminalOutcome, TerminalRequest, TrialId, TrialLifecycleStorage,
-    TrialLock, TrialOwnerToken, TrialReservation, TrialState, WorkerId, encode, lifecycle, outbox,
+    AbandonRequest, ClaimRequest, Clock, Error, FailStaleRequest, FencedMutationRequest,
+    FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation, FinalizationToken,
+    FinalizationWriteKind, FinalizedStateRequest, LeaseObservation, LifecyclePlan,
+    LifecycleRequest, OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxKey,
+    OutboxPage, OutboxPageRequest, OutboxPhase, OutboxRecord, RenewRequest, ReplacementOutcome,
+    ReservationOutcome, ReserveAndCreateRequest, Result, Scope, SqliteStorage, StateBlob, StudyId,
+    TerminalOutcome, TerminalRequest, TrialId, TrialLifecycleStorage, TrialLock, TrialOwnerToken,
+    TrialReservation, TrialState, WorkerId, encode, lifecycle, outbox,
 };
-use atune_core::storage::OutboxEffectKey;
+use atune_core::space::Distribution;
+use atune_core::storage::lifecycle::{LifecycleEffectTarget, state_scopes};
+use atune_core::storage::{OutboxEffectKey, ReplacementSpec};
 use atune_core::telemetry::OperationId;
 use core::ops::Deref;
 use rusqlite::{Connection, OptionalExtension};
+use std::collections::BTreeMap;
 
 impl TrialLifecycleStorage for SqliteStorage {
     fn observe_finalization(&self, study: StudyId) -> Result<FinalizationObservation> {
@@ -146,105 +150,7 @@ impl TrialLifecycleStorage for SqliteStorage {
     }
 
     fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
-        let trial = match request.target {
-            ClaimTarget::Reservation(reservation) => reservation.trial_id(),
-            ClaimTarget::Paused(trial) => trial,
-        };
-        self.write(|tx| {
-            let current = super::trial_state_row(tx, trial)?;
-            let expected = match request.target {
-                ClaimTarget::Reservation(_) => TrialState::Waiting,
-                ClaimTarget::Paused(_) => TrialState::Paused,
-            };
-            let states = if let Some((scope, _)) = request.state.as_ref() {
-                super::lifecycle_states(tx, [scope.clone()])?
-            } else {
-                BTreeMap::new()
-            };
-            let seen = super::lifecycle_seen(tx, current.study, &request.params)?;
-            let (next_epoch, next_heartbeat_seq) = {
-                let facts = super::lifecycle_facts(tx, trial, &seen, &states, None, &[])?;
-                let plan = super::plan_lifecycle(&facts, LifecycleRequest::Claim(&request))?;
-                let LifecyclePlan::Claim {
-                    epoch,
-                    heartbeat_seq,
-                    ..
-                } = plan
-                else {
-                    return Err(Error::Storage("claim planner returned wrong plan".into()));
-                };
-                (epoch, heartbeat_seq)
-            };
-            let state_data = request
-                .state
-                .as_ref()
-                .map(|(_, blob)| encode::to_json("a lifecycle state blob", &blob.data))
-                .transpose()?;
-
-            super::put_param_batch(
-                tx,
-                current.study,
-                trial,
-                request
-                    .params
-                    .iter()
-                    .map(|param| (&param.name, &param.distribution, &param.value)),
-            )?;
-            if let Some((scope, blob)) = &request.state {
-                super::put_state_row(
-                    tx,
-                    scope,
-                    blob,
-                    state_data.as_deref().ok_or_else(|| {
-                        Error::Storage("sqlite: missing lifecycle state encoding".into())
-                    })?,
-                )?;
-            }
-
-            let changed = tx
-                .execute(
-                    "UPDATE trial SET state = 'running', worker = ?1,
-                            heartbeat_millis = ?2
-                     WHERE id = ?3 AND state = ?4
-                       AND EXISTS (
-                           SELECT 1 FROM trial_lifecycle
-                           WHERE trial = ?3 AND owner IS NULL
-                       )",
-                    rusqlite::params![
-                        encode::to_i64(request.worker.get()),
-                        encode::to_i64(request.heartbeat_millis),
-                        encode::to_i64(trial.get()),
-                        expected.as_str(),
-                    ],
-                )
-                .map_err(|err| encode::sql("claiming a lifecycle trial", &err))?;
-            if changed == 0 {
-                return Err(Error::LeaseLost);
-            }
-            let metadata_changed = tx
-                .execute(
-                    "UPDATE trial_lifecycle
-                     SET owner = ?1, epoch = ?2, heartbeat_seq = ?3
-                     WHERE trial = ?4 AND owner IS NULL",
-                    rusqlite::params![
-                        encode::to_i64(request.worker.get()),
-                        encode::to_i64(next_epoch),
-                        encode::to_i64(next_heartbeat_seq),
-                        encode::to_i64(trial.get()),
-                    ],
-                )
-                .map_err(|err| encode::sql("recording the lifecycle claim", &err))?;
-            if metadata_changed == 0 {
-                return Err(Error::LeaseLost);
-            }
-            let lock = TrialLock {
-                study: current.study,
-                row: super::study_row(tx, current.study)?,
-            };
-            super::touch(tx, trial, &lock)?;
-
-            Ok(TrialOwnerToken::new(trial, request.worker, next_epoch))
-        })
+        self.write(|tx| lifecycle::claim_tx(tx, &request))
     }
 
     fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
@@ -263,333 +169,16 @@ impl TrialLifecycleStorage for SqliteStorage {
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one transaction owns stale-failure planning and application"
-    )]
     fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
-        // `now_millis` and `grace_millis` are caller proof metadata. The
-        // canonical sweeper proves that this complete observation stayed
-        // unchanged over its local interval; SQLite must not compare that
-        // clock with the owner's heartbeat clock. Its own clock is used only
-        // for the durable terminal timestamp below.
-        let FailStaleRequest {
-            observation,
-            reason,
-            intent,
-            now_millis,
-            grace_millis,
-            ..
-        } = request;
-        let trial = observation.trial_id();
+        // Caller timestamps prove the observation stayed unchanged; SQLite's
+        // clock supplies only the durable terminal timestamp.
         let finished_at = self.options.clock.now_millis();
-        self.write(|tx| {
-            let current = super::trial_state_row(tx, trial)?;
-            let targets = super::lifecycle_effect_targets(tx, &intent.effects)?;
-            let mut scopes = Vec::new();
-            if intent.sampler_state.is_some() {
-                scopes.push(Scope::Sampler(current.study));
-            }
-            if intent.scheduler_state.is_some() {
-                scopes.push(Scope::Scheduler(current.study));
-            }
-            let states = super::lifecycle_states(tx, scopes)?;
-            let seen = super::lifecycle_seen(tx, current.study, &[])?;
-            let existing_key = observation
-                .owner()
-                .map(|owner| OutboxKey::new(trial, owner, observation.epoch()));
-            let existing_outbox = existing_key
-                .map(|key| outbox::outbox_record(tx, key))
-                .transpose()?
-                .flatten();
-            let stale_request =
-                FailStaleRequest::new(observation, now_millis, grace_millis, reason.clone())
-                    .with_intent(intent.clone());
-            let plan = {
-                let facts = super::lifecycle_facts(
-                    tx,
-                    trial,
-                    &seen,
-                    &states,
-                    existing_outbox.as_ref(),
-                    &targets,
-                )?;
-                super::plan_lifecycle(&facts, LifecycleRequest::FailStale(&stale_request))?
-            };
-            let key = match plan {
-                LifecyclePlan::StaleRaceLost => return Ok(false),
-                LifecyclePlan::StaleWon { key } => {
-                    // A stale observation that lost its race is a successful
-                    // no-op, even after finalization ownership activates.
-                    // Check the canonical-state fence only for the winner,
-                    // before any terminal/outbox mutation can publish.
-                    if intent.sampler_state.is_some() || intent.scheduler_state.is_some() {
-                        super::validate_finalization_write(
-                            tx,
-                            current.study,
-                            None,
-                            FinalizationWriteKind::CanonicalState,
-                        )?;
-                    }
-                    key
-                }
-                _ => return Err(Error::Storage("stale planner returned wrong plan".into())),
-            };
-            let heartbeat = observation
-                .heartbeat_millis()
-                .ok_or_else(|| Error::Storage("sqlite: stale failure has no heartbeat".into()))?;
-            let owner = key.worker();
-            let changed = tx
-                .execute(
-                    "UPDATE trial SET state = 'failed', error = ?1,
-                            finished_at_millis = ?2
-                     WHERE id = ?3 AND state = ?4 AND heartbeat_millis = ?5",
-                    rusqlite::params![
-                        &reason,
-                        encode::to_i64(finished_at),
-                        encode::to_i64(trial.get()),
-                        observation.state().as_str(),
-                        encode::to_i64(heartbeat),
-                    ],
-                )
-                .map_err(|err| encode::sql("failing a stale lifecycle trial", &err))?;
-            if changed == 0 {
-                return Ok(false);
-            }
-            let metadata_changed = tx
-                .execute(
-                    "UPDATE trial_lifecycle SET owner = NULL
-                     WHERE trial = ?1 AND owner = ?2 AND epoch = ?3 AND heartbeat_seq = ?4",
-                    rusqlite::params![
-                        encode::to_i64(trial.get()),
-                        encode::to_i64(owner.get()),
-                        encode::to_i64(observation.epoch()),
-                        encode::to_i64(observation.heartbeat_seq()),
-                    ],
-                )
-                .map_err(|err| encode::sql("clearing a stale lifecycle owner", &err))?;
-            if metadata_changed == 0 {
-                return Err(Error::LeaseLost);
-            }
-            if let Some(state) = &intent.sampler_state {
-                let data = encode::to_json("a stale-failure sampler state", &state.data)?;
-                super::put_state_row(tx, &Scope::Sampler(current.study), state, &data)?;
-            }
-            if let Some(state) = &intent.scheduler_state {
-                let data = encode::to_json("a stale-failure scheduler state", &state.data)?;
-                super::put_state_row(tx, &Scope::Scheduler(current.study), state, &data)?;
-            }
-            let lock = TrialLock {
-                study: current.study,
-                row: super::study_row(tx, current.study)?,
-            };
-            super::touch(tx, trial, &lock)?;
-            outbox::insert_outbox(
-                tx,
-                &OutboxRecord {
-                    key,
-                    terminal: TerminalOutcome::Failed(reason),
-                    phase: OutboxPhase::Initial,
-                    intent,
-                    completed_effects: Vec::new(),
-                },
-            )?;
-            Ok(true)
-        })
+        self.write(|tx| fail_stale_tx(tx, request, finished_at))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "all mutation variants must share one SQLite owner check and transaction"
-    )]
     fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
         lifecycle::validate_fenced_mutation(&request.mutation)?;
-        self.write(|tx| {
-            let trial = request.token.trial_id();
-            let current = super::trial_state_row(tx, trial)?;
-            if matches!(
-                &request.mutation,
-                FencedMutation::PauseWithState {
-                    sampler_state: Some(_),
-                    ..
-                } | FencedMutation::PauseWithState {
-                    scheduler_state: Some(_),
-                    ..
-                }
-            ) {
-                super::validate_finalization_write(
-                    tx,
-                    current.study,
-                    None,
-                    FinalizationWriteKind::CanonicalState,
-                )?;
-            }
-            let scopes = match &request.mutation {
-                FencedMutation::PutState { scope, .. }
-                | FencedMutation::PutConstraints { scope, .. } => vec![scope.clone()],
-                FencedMutation::PauseWithState {
-                    sampler_state,
-                    scheduler_state,
-                } => {
-                    let mut scopes = Vec::new();
-                    if sampler_state.is_some() {
-                        scopes.push(Scope::Sampler(current.study));
-                    }
-                    if scheduler_state.is_some() {
-                        scopes.push(Scope::Scheduler(current.study));
-                    }
-                    scopes
-                }
-                FencedMutation::WriteParams(_)
-                | FencedMutation::Report { .. }
-                | FencedMutation::SetUserAttr { .. }
-                | FencedMutation::Pause => Vec::new(),
-                _ => {
-                    return Err(Error::Unsupported(
-                        "unsupported fenced mutation for SQLite storage".to_owned(),
-                    ));
-                }
-            };
-            let states = super::lifecycle_states(tx, scopes)?;
-            let seen = super::lifecycle_seen(tx, current.study, super::fenced_params(&request.mutation))?;
-            let (planned_pause, planned_constraint_arity) = {
-                let facts = super::lifecycle_facts(tx, trial, &seen, &states, None, &[])?;
-                let plan = super::plan_lifecycle(&facts, LifecycleRequest::Fenced(&request))?;
-                let LifecyclePlan::Fenced {
-                    pause,
-                    constraint_arity,
-                } = plan
-                else {
-                    return Err(Error::Storage("fenced planner returned wrong plan".into()));
-                };
-                (pause, constraint_arity)
-            };
-
-            let applied_pause = match request.mutation {
-                FencedMutation::WriteParams(batch) => {
-                    super::put_param_batch(
-                        tx,
-                        current.study,
-                        trial,
-                        batch
-                            .iter()
-                            .map(|param| (&param.name, &param.distribution, &param.value)),
-                    )?;
-                    false
-                }
-                FencedMutation::Report { step, values } => {
-                    super::put_report(tx, trial, step, &values)?;
-                    false
-                }
-                FencedMutation::SetUserAttr { key, value } => {
-                    lifecycle::put_trial_user_attr(tx, trial, &key, value)?;
-                    false
-                }
-                FencedMutation::PutState { scope, blob } => {
-                    let data = encode::to_json("a lifecycle state blob", &blob.data)?;
-                    super::put_state_row(tx, &scope, &blob, &data)?;
-                    false
-                }
-                FencedMutation::PutConstraints { scope, blob, arity } => {
-                    debug_assert_eq!(planned_constraint_arity, Some(arity), "the mutation must write the constraint arity the lifecycle planner validated");
-                    super::put_constraints(tx, current.study, &scope, &blob, arity)?;
-                    false
-                }
-                FencedMutation::Pause => {
-                    let changed = tx
-                        .execute(
-                            "UPDATE trial SET state = 'paused'
-                             WHERE id = ?1 AND state = 'running'
-                               AND EXISTS (
-                                   SELECT 1 FROM trial_lifecycle
-                                   WHERE trial = ?1 AND owner = ?2 AND epoch = ?3
-                               )",
-                            rusqlite::params![
-                                encode::to_i64(trial.get()),
-                                encode::to_i64(request.token.worker().get()),
-                                encode::to_i64(request.token.epoch()),
-                            ],
-                        )
-                        .map_err(|err| encode::sql("pausing a lifecycle trial", &err))?;
-                    if changed == 0 {
-                        return Err(Error::LeaseLost);
-                    }
-                    let metadata_changed = tx
-                        .execute(
-                            "UPDATE trial_lifecycle SET owner = NULL
-                             WHERE trial = ?1 AND owner = ?2 AND epoch = ?3",
-                            rusqlite::params![
-                                encode::to_i64(trial.get()),
-                                encode::to_i64(request.token.worker().get()),
-                                encode::to_i64(request.token.epoch()),
-                            ],
-                        )
-                        .map_err(|err| encode::sql("clearing a paused lifecycle owner", &err))?;
-                    if metadata_changed == 0 {
-                        return Err(Error::LeaseLost);
-                    }
-                    true
-                }
-                FencedMutation::PauseWithState {
-                    sampler_state,
-                    scheduler_state,
-                } => {
-                    if let Some(state) = sampler_state {
-                        let data = encode::to_json("a pause sampler state", &state.data)?;
-                        super::put_state_row(tx, &Scope::Sampler(current.study), &state, &data)?;
-                    }
-                    if let Some(state) = scheduler_state {
-                        let data = encode::to_json("a pause scheduler state", &state.data)?;
-                        super::put_state_row(tx, &Scope::Scheduler(current.study), &state, &data)?;
-                    }
-                    let changed = tx
-                        .execute(
-                            "UPDATE trial SET state = 'paused'
-                             WHERE id = ?1 AND state = 'running'
-                               AND EXISTS (
-                                   SELECT 1 FROM trial_lifecycle
-                                   WHERE trial = ?1 AND owner = ?2 AND epoch = ?3
-                               )",
-                            rusqlite::params![
-                                encode::to_i64(trial.get()),
-                                encode::to_i64(request.token.worker().get()),
-                                encode::to_i64(request.token.epoch()),
-                            ],
-                        )
-                        .map_err(|err| encode::sql("pausing a lifecycle trial with state", &err))?;
-                    if changed == 0 {
-                        return Err(Error::LeaseLost);
-                    }
-                    let metadata_changed = tx
-                        .execute(
-                            "UPDATE trial_lifecycle SET owner = NULL
-                             WHERE trial = ?1 AND owner = ?2 AND epoch = ?3",
-                            rusqlite::params![
-                                encode::to_i64(trial.get()),
-                                encode::to_i64(request.token.worker().get()),
-                                encode::to_i64(request.token.epoch()),
-                            ],
-                        )
-                        .map_err(|err| encode::sql("clearing a paused lifecycle owner", &err))?;
-                    if metadata_changed == 0 {
-                        return Err(Error::LeaseLost);
-                    }
-                    true
-                }
-                _ => {
-                    return Err(Error::Unsupported(
-                        "unsupported fenced mutation for SQLite storage".to_owned(),
-                    ));
-                }
-            };
-            debug_assert_eq!(planned_pause, applied_pause, "the lifecycle planner and this backend's mutation must agree on whether the commit pauses the trial");
-
-            let lock = TrialLock {
-                study: current.study,
-                row: super::study_row(tx, current.study)?,
-            };
-            super::touch(tx, trial, &lock)
-        })
+        self.write(|tx| super::fenced_mutate_tx(tx, request, None))
     }
 
     fn terminal(&self, request: TerminalRequest) -> Result<()> {
@@ -626,83 +215,7 @@ impl TrialLifecycleStorage for SqliteStorage {
     }
 
     fn advance_outbox(&self, request: OutboxAdvanceRequest) -> Result<OutboxPhase> {
-        self.write(|tx| {
-            let Some(record) = outbox::outbox_record(tx, request.key)? else {
-                return Err(outbox::missing_outbox(tx, request.key)?);
-            };
-            let trial = super::trial_state_row(tx, request.key.trial_id())?;
-            // Replaying an already-passed or done phase is a legacy-safe
-            // no-op.  Ownership activation must not turn that replay into a
-            // failure because it publishes nothing.  The owned counterpart
-            // validates its explicit token in `advance_outbox_tx`.
-            if record.phase.is_done() || record.phase > request.phase {
-                return Ok(record.phase);
-            }
-            if request.sampler_state.is_some()
-                || request.scheduler_state.is_some()
-                || matches!(request.phase, OutboxPhase::Initial | OutboxPhase::Sampler)
-            {
-                let kind = if request.sampler_state.is_some() || request.scheduler_state.is_some() {
-                    FinalizationWriteKind::CanonicalState
-                } else {
-                    FinalizationWriteKind::InitialSamplerAdvance
-                };
-                super::validate_finalization_write(tx, trial.study, None, kind)?;
-            }
-            let mut scopes = Vec::new();
-            if request.sampler_state.is_some() {
-                scopes.push(Scope::Sampler(trial.study));
-            }
-            if request.scheduler_state.is_some() {
-                scopes.push(Scope::Scheduler(trial.study));
-            }
-            let states = super::lifecycle_states(tx, scopes)?;
-            let targets = super::lifecycle_effect_targets(tx, &request.effects)?;
-            let seen = super::lifecycle_seen(tx, trial.study, &[])?;
-            let (phase, changed) = {
-                let facts = super::lifecycle_facts(
-                    tx,
-                    request.key.trial_id(),
-                    &seen,
-                    &states,
-                    Some(&record),
-                    &targets,
-                )?;
-                let plan =
-                    super::plan_lifecycle(&facts, LifecycleRequest::AdvanceOutbox(&request))?;
-                let LifecyclePlan::AdvanceOutbox { phase, changed } = plan else {
-                    return Err(Error::Storage("outbox planner returned wrong plan".into()));
-                };
-                (phase, changed)
-            };
-            if !changed {
-                return Ok(record.phase);
-            }
-            let mut record = record;
-            if let Some(state) = &request.sampler_state {
-                let data = encode::to_json("a finalization sampler state", &state.data)?;
-                super::put_state_row(tx, &Scope::Sampler(trial.study), state, &data)?;
-                record.intent.sampler_state = Some(state.clone());
-            }
-            if let Some(state) = &request.scheduler_state {
-                let data = encode::to_json("a finalization scheduler state", &state.data)?;
-                super::put_state_row(tx, &Scope::Scheduler(trial.study), state, &data)?;
-                record.intent.scheduler_state = Some(state.clone());
-            }
-            for effect in &request.effects {
-                if !record
-                    .intent
-                    .effects
-                    .iter()
-                    .any(|candidate| candidate.id == effect.id)
-                {
-                    record.intent.effects.push(effect.clone());
-                }
-            }
-            record.phase = phase;
-            outbox::update_outbox(tx, &record)?;
-            Ok(record.phase)
-        })
+        self.write(|tx| lifecycle::advance_outbox_legacy_tx(tx, &request))
     }
 
     fn advance_outbox_owned(
@@ -725,43 +238,7 @@ impl TrialLifecycleStorage for SqliteStorage {
     fn list_outbox(&self) -> Result<Vec<OutboxRecord>> {
         // One ordered scan of whole rows, not a key scan plus one read per
         // key.
-        self.read(|tx| {
-            let mut statement = tx
-                .prepare(
-                    "SELECT trial, worker, epoch, phase, terminal, intent, completed_effects
-                     FROM outbox ORDER BY trial ASC, worker ASC, epoch ASC",
-                )
-                .map_err(|err| encode::sql("listing finalization outboxes", &err))?;
-            let rows = statement
-                .query_map([], |row| {
-                    let key = OutboxKey::new(
-                        TrialId::new(encode::to_u64(row.get::<_, i64>(0)?)),
-                        WorkerId::new(encode::to_u64(row.get::<_, i64>(1)?)),
-                        encode::to_u64(row.get::<_, i64>(2)?),
-                    );
-                    Ok((
-                        key,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                    ))
-                })
-                .map_err(|err| encode::sql("listing finalization outbox rows", &err))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|err| encode::sql("reading finalization outbox rows", &err))?;
-            rows.into_iter()
-                .map(|(key, phase, terminal, intent, completed_effects)| {
-                    outbox::decode_outbox_record(
-                        key,
-                        &phase,
-                        &terminal,
-                        &intent,
-                        &completed_effects,
-                    )
-                })
-                .collect()
-        })
+        self.read(|tx| list_outbox_tx(tx))
     }
 
     fn list_outbox_page(&self, request: OutboxPageRequest) -> Result<OutboxPage> {
@@ -803,115 +280,9 @@ impl TrialLifecycleStorage for SqliteStorage {
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one transaction owns replacement planning and application"
-    )]
     fn create_replacement(&self, effect_key: OutboxEffectKey) -> Result<ReplacementOutcome> {
         let now = self.options.clock.now_millis();
-        self.write(|tx| {
-            let Some(mut record) = outbox::outbox_record(tx, effect_key.outbox())? else {
-                return Err(outbox::missing_outbox(tx, effect_key.outbox())?);
-            };
-            let effect = super::find_effect(&record, effect_key)?.clone();
-            let existing: Option<i64> = tx
-                .query_row(
-                    "SELECT replacement_trial FROM outbox_replacement
-                     WHERE trial = ?1 AND worker = ?2 AND epoch = ?3 AND effect = ?4",
-                    rusqlite::params![
-                        encode::to_i64(effect_key.outbox().trial_id().get()),
-                        encode::to_i64(effect_key.outbox().worker().get()),
-                        encode::to_i64(effect_key.outbox().epoch()),
-                        i64::from(effect_key.effect_id()),
-                    ],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|err| encode::sql("reading replacement effect idempotency", &err))?;
-            if let Some(trial) = existing {
-                return Ok(ReplacementOutcome::AlreadyCreated(TrialReservation::new(
-                    TrialId::new(encode::to_u64(trial)),
-                )));
-            }
-            let source = super::trial_state_row(tx, effect_key.outbox().trial_id())?;
-            let next_scope =
-                super::replacement_scope(source.study, TrialId::new(super::next_trial_id(tx)?));
-            let states = super::lifecycle_states(tx, [next_scope])?;
-            let targets = super::lifecycle_effect_targets(tx, &record.intent.effects)?;
-            let seen = super::lifecycle_seen(tx, source.study, &[])?;
-            let plan = {
-                let facts = super::lifecycle_facts(
-                    tx,
-                    effect_key.outbox().trial_id(),
-                    &seen,
-                    &states,
-                    Some(&record),
-                    &targets,
-                )?;
-                super::plan_lifecycle(&facts, LifecycleRequest::CreateReplacement(effect_key))?
-            };
-            let (planned_trial, planned_number, planned_metadata) = match plan {
-                LifecyclePlan::ReplacementExhausted => return Ok(ReplacementOutcome::Exhausted),
-                LifecyclePlan::CreateReplacement {
-                    trial,
-                    number,
-                    metadata,
-                } => (trial, number, metadata),
-                _ => {
-                    return Err(Error::Storage(
-                        "replacement planner returned wrong plan".into(),
-                    ));
-                }
-            };
-            let OutboxEffect::CreateReplacement(replacement) = effect.effect else {
-                return Err(Error::Storage(
-                    "replacement planner accepted a non-replacement effect".into(),
-                ));
-            };
-            let replacement_state = planned_metadata;
-            if super::study_row(tx, source.study)?.next_number != planned_number {
-                return Err(Error::Storage(
-                    "sqlite: replacement number disagrees with lifecycle plan".into(),
-                ));
-            }
-            let outcome = super::reserve_lifecycle_trial_tx(
-                tx,
-                source.study,
-                replacement.max_trials,
-                Some(&replacement.template),
-                replacement.attempt,
-                now,
-            )?;
-            let ReservationOutcome::Created(reservation) = outcome else {
-                return Ok(ReplacementOutcome::Exhausted);
-            };
-            if reservation.trial_id() != planned_trial {
-                return Err(Error::Storage(
-                    "sqlite: replacement identity disagrees with lifecycle plan".into(),
-                ));
-            }
-            let replacement_scope = super::replacement_scope(source.study, reservation.trial_id());
-            let data = encode::to_json("replacement metadata", &replacement_state.data)?;
-            super::put_state_row(tx, &replacement_scope, &replacement_state, &data)?;
-            tx.execute(
-                "INSERT INTO outbox_replacement
-                    (trial, worker, epoch, effect, replacement_trial)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![
-                    encode::to_i64(effect_key.outbox().trial_id().get()),
-                    encode::to_i64(effect_key.outbox().worker().get()),
-                    encode::to_i64(effect_key.outbox().epoch()),
-                    i64::from(effect_key.effect_id()),
-                    encode::to_i64(reservation.trial_id().get()),
-                ],
-            )
-            .map_err(|err| encode::sql("recording replacement effect idempotency", &err))?;
-            if !record.completed_effects.contains(&effect_key) {
-                record.completed_effects.push(effect_key);
-                outbox::update_outbox(tx, &record)?;
-            }
-            Ok(ReplacementOutcome::Created(reservation))
-        })
+        self.write(|tx| create_replacement_tx(tx, effect_key, now))
     }
 
     fn put_finalized_state(&self, request: FinalizedStateRequest) -> Result<()> {
@@ -929,6 +300,453 @@ impl TrialLifecycleStorage for SqliteStorage {
             super::put_state_row(tx, &request.scope, &request.blob, &data)
         })
     }
+}
+
+type RawOutboxRecord = (OutboxKey, String, String, String, String);
+
+/// One ordered scan of whole rows, not a key scan plus one read per key.
+fn list_outbox_tx<C: Deref<Target = Connection>>(tx: &C) -> Result<Vec<OutboxRecord>> {
+    read_outbox_rows(tx)?
+        .into_iter()
+        .map(|(key, phase, terminal, intent, completed_effects)| {
+            outbox::decode_outbox_record(key, &phase, &terminal, &intent, &completed_effects)
+        })
+        .collect()
+}
+
+fn read_outbox_rows<C: Deref<Target = Connection>>(tx: &C) -> Result<Vec<RawOutboxRecord>> {
+    let mut statement = tx
+        .prepare(
+            "SELECT trial, worker, epoch, phase, terminal, intent, completed_effects
+             FROM outbox ORDER BY trial ASC, worker ASC, epoch ASC",
+        )
+        .map_err(|err| encode::sql("listing finalization outboxes", &err))?;
+    statement
+        .query_map([], raw_outbox_record_from_row)
+        .map_err(|err| encode::sql("listing finalization outbox rows", &err))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|err| encode::sql("reading finalization outbox rows", &err))
+}
+
+fn raw_outbox_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawOutboxRecord> {
+    let key = OutboxKey::new(
+        TrialId::new(encode::to_u64(row.get::<_, i64>(0)?)),
+        WorkerId::new(encode::to_u64(row.get::<_, i64>(1)?)),
+        encode::to_u64(row.get::<_, i64>(2)?),
+    );
+    Ok((
+        key,
+        row.get::<_, String>(3)?,
+        row.get::<_, String>(4)?,
+        row.get::<_, String>(5)?,
+        row.get::<_, String>(6)?,
+    ))
+}
+
+struct PlannedReplacement {
+    record: OutboxRecord,
+    study: StudyId,
+    trial: TrialId,
+    metadata: StateBlob,
+    replacement: ReplacementSpec,
+}
+
+fn existing_replacement<C: Deref<Target = Connection>>(
+    tx: &C,
+    effect_key: OutboxEffectKey,
+) -> Result<Option<TrialReservation>> {
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT replacement_trial FROM outbox_replacement
+             WHERE trial = ?1 AND worker = ?2 AND epoch = ?3 AND effect = ?4",
+            rusqlite::params![
+                encode::to_i64(effect_key.outbox().trial_id().get()),
+                encode::to_i64(effect_key.outbox().worker().get()),
+                encode::to_i64(effect_key.outbox().epoch()),
+                i64::from(effect_key.effect_id()),
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| encode::sql("reading replacement effect idempotency", &err))?;
+    Ok(existing.map(|trial| TrialReservation::new(TrialId::new(encode::to_u64(trial)))))
+}
+
+struct ReplacementContext {
+    record: OutboxRecord,
+    study: StudyId,
+    states: BTreeMap<Scope, StateBlob>,
+    targets: Vec<LifecycleEffectTarget>,
+    seen: BTreeMap<String, Distribution>,
+    effect: OutboxEffect,
+}
+
+fn replacement_record_and_effect<C: Deref<Target = Connection>>(
+    tx: &C,
+    effect_key: OutboxEffectKey,
+) -> Result<(OutboxRecord, OutboxEffect)> {
+    let Some(record) = outbox::outbox_record(tx, effect_key.outbox())? else {
+        return Err(outbox::missing_outbox(tx, effect_key.outbox())?);
+    };
+    let effect = super::find_effect(&record, effect_key)?.clone().effect;
+    Ok((record, effect))
+}
+
+fn replacement_context<C: Deref<Target = Connection>>(
+    tx: &C,
+    effect_key: OutboxEffectKey,
+    record: OutboxRecord,
+    effect: OutboxEffect,
+) -> Result<ReplacementContext> {
+    let source = super::trial_state_row(tx, effect_key.outbox().trial_id())?;
+    let next_trial = TrialId::new(super::next_trial_id(tx)?);
+    let next_scope = super::replacement_scope(source.study, next_trial);
+    Ok(ReplacementContext {
+        states: super::lifecycle_states(tx, [next_scope])?,
+        targets: super::lifecycle_effect_targets(tx, &record.intent.effects)?,
+        seen: super::lifecycle_seen(tx, source.study, &[])?,
+        record,
+        study: source.study,
+        effect,
+    })
+}
+
+fn validate_replacement_number<C: Deref<Target = Connection>>(
+    tx: &C,
+    study: StudyId,
+    number: u64,
+) -> Result<()> {
+    if super::study_row(tx, study)?.next_number != number {
+        return Err(Error::Storage(
+            "sqlite: replacement number disagrees with lifecycle plan".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn plan_replacement<C: Deref<Target = Connection>>(
+    tx: &C,
+    effect_key: OutboxEffectKey,
+    record: OutboxRecord,
+    effect: OutboxEffect,
+) -> Result<Option<PlannedReplacement>> {
+    let context = replacement_context(tx, effect_key, record, effect)?;
+    let facts = super::lifecycle_facts(
+        tx,
+        effect_key.outbox().trial_id(),
+        &context.seen,
+        &context.states,
+        Some(&context.record),
+        &context.targets,
+    )?;
+    let plan = super::plan_lifecycle(&facts, LifecycleRequest::CreateReplacement(effect_key))?;
+    match plan {
+        LifecyclePlan::ReplacementExhausted => Ok(None),
+        LifecyclePlan::CreateReplacement {
+            trial,
+            number,
+            metadata,
+        } => {
+            let OutboxEffect::CreateReplacement(replacement) = context.effect else {
+                return Err(Error::Storage(
+                    "replacement planner accepted a non-replacement effect".into(),
+                ));
+            };
+            validate_replacement_number(tx, context.study, number)?;
+            Ok(Some(PlannedReplacement {
+                record: context.record,
+                study: context.study,
+                trial,
+                metadata,
+                replacement,
+            }))
+        }
+        _ => Err(Error::Storage(
+            "replacement planner returned wrong plan".into(),
+        )),
+    }
+}
+
+fn persist_replacement<C: Deref<Target = Connection>>(
+    tx: &C,
+    effect_key: OutboxEffectKey,
+    mut planned: PlannedReplacement,
+    now: u64,
+) -> Result<ReplacementOutcome> {
+    let outcome = super::reserve_lifecycle_trial_tx(
+        tx,
+        planned.study,
+        planned.replacement.max_trials,
+        Some(&planned.replacement.template),
+        planned.replacement.attempt,
+        now,
+    )?;
+    let ReservationOutcome::Created(reservation) = outcome else {
+        return Ok(ReplacementOutcome::Exhausted);
+    };
+    if reservation.trial_id() != planned.trial {
+        return Err(Error::Storage(
+            "sqlite: replacement identity disagrees with lifecycle plan".into(),
+        ));
+    }
+    store_replacement(
+        tx,
+        effect_key,
+        &mut planned.record,
+        planned.study,
+        &planned.metadata,
+        reservation,
+    )?;
+    Ok(ReplacementOutcome::Created(reservation))
+}
+
+fn store_replacement<C: Deref<Target = Connection>>(
+    tx: &C,
+    effect_key: OutboxEffectKey,
+    record: &mut OutboxRecord,
+    study: StudyId,
+    metadata: &StateBlob,
+    reservation: TrialReservation,
+) -> Result<()> {
+    let scope = super::replacement_scope(study, reservation.trial_id());
+    let data = encode::to_json("replacement metadata", &metadata.data)?;
+    super::put_state_row(tx, &scope, metadata, &data)?;
+    record_replacement_id(tx, effect_key, reservation)?;
+    if !record.completed_effects.contains(&effect_key) {
+        record.completed_effects.push(effect_key);
+        outbox::update_outbox(tx, record)?;
+    }
+    Ok(())
+}
+
+fn record_replacement_id<C: Deref<Target = Connection>>(
+    tx: &C,
+    effect_key: OutboxEffectKey,
+    reservation: TrialReservation,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO outbox_replacement
+            (trial, worker, epoch, effect, replacement_trial)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            encode::to_i64(effect_key.outbox().trial_id().get()),
+            encode::to_i64(effect_key.outbox().worker().get()),
+            encode::to_i64(effect_key.outbox().epoch()),
+            i64::from(effect_key.effect_id()),
+            encode::to_i64(reservation.trial_id().get()),
+        ],
+    )
+    .map_err(|err| encode::sql("recording replacement effect idempotency", &err))?;
+    Ok(())
+}
+
+fn create_replacement_tx<C: Deref<Target = Connection>>(
+    tx: &C,
+    effect_key: OutboxEffectKey,
+    now: u64,
+) -> Result<ReplacementOutcome> {
+    let (record, effect) = replacement_record_and_effect(tx, effect_key)?;
+    if let Some(reservation) = existing_replacement(tx, effect_key)? {
+        return Ok(ReplacementOutcome::AlreadyCreated(reservation));
+    }
+    let Some(planned) = plan_replacement(tx, effect_key, record, effect)? else {
+        return Ok(ReplacementOutcome::Exhausted);
+    };
+    persist_replacement(tx, effect_key, planned, now)
+}
+
+type StaleContext = (
+    TrialStateRow,
+    Vec<LifecycleEffectTarget>,
+    BTreeMap<Scope, StateBlob>,
+    BTreeMap<String, Distribution>,
+    Option<OutboxRecord>,
+);
+
+fn stale_context<C: Deref<Target = Connection>>(
+    tx: &C,
+    observation: LeaseObservation,
+    intent: &FinalizationIntent,
+) -> Result<StaleContext> {
+    let trial = observation.trial_id();
+    let current = super::trial_state_row(tx, trial)?;
+    let targets = super::lifecycle_effect_targets(tx, &intent.effects)?;
+    let states = super::lifecycle_states(
+        tx,
+        state_scopes(
+            current.study,
+            intent.sampler_state.as_ref(),
+            intent.scheduler_state.as_ref(),
+        ),
+    )?;
+    let seen = super::lifecycle_seen(tx, current.study, &[])?;
+    let existing_outbox = observation
+        .owner()
+        .map(|owner| OutboxKey::new(trial, owner, observation.epoch()))
+        .map(|key| outbox::outbox_record(tx, key))
+        .transpose()?
+        .flatten();
+    Ok((current, targets, states, seen, existing_outbox))
+}
+
+fn resolve_stale_plan<C: Deref<Target = Connection>>(
+    tx: &C,
+    study: StudyId,
+    intent: &FinalizationIntent,
+    plan: &LifecyclePlan,
+) -> Result<Option<OutboxKey>> {
+    match plan {
+        // A stale observation that lost its race is a successful
+        // no-op, even after finalization ownership activates.
+        // Check the canonical-state fence only for the winner,
+        // before any terminal/outbox mutation can publish.
+        LifecyclePlan::StaleRaceLost => Ok(None),
+        LifecyclePlan::StaleWon { key } => {
+            if intent.sampler_state.is_some() || intent.scheduler_state.is_some() {
+                super::validate_finalization_write(
+                    tx,
+                    study,
+                    None,
+                    FinalizationWriteKind::CanonicalState,
+                )?;
+            }
+            Ok(Some(*key))
+        }
+        _ => Err(Error::Storage("stale planner returned wrong plan".into())),
+    }
+}
+
+fn plan_stale_failure<C: Deref<Target = Connection>>(
+    tx: &C,
+    observation: LeaseObservation,
+    reason: &str,
+    intent: &FinalizationIntent,
+    now_millis: u64,
+    grace_millis: u64,
+) -> Result<Option<(TrialStateRow, OutboxKey)>> {
+    let (current, targets, states, seen, existing_outbox) = stale_context(tx, observation, intent)?;
+    let request = FailStaleRequest::new(observation, now_millis, grace_millis, reason.to_owned())
+        .with_intent(intent.clone());
+    let facts = super::lifecycle_facts(
+        tx,
+        observation.trial_id(),
+        &seen,
+        &states,
+        existing_outbox.as_ref(),
+        &targets,
+    )?;
+    let plan = super::plan_lifecycle(&facts, LifecycleRequest::FailStale(&request))?;
+    Ok(resolve_stale_plan(tx, current.study, intent, &plan)?.map(|key| (current, key)))
+}
+
+fn mark_stale_trial<C: Deref<Target = Connection>>(
+    tx: &C,
+    observation: LeaseObservation,
+    reason: &str,
+    finished_at: u64,
+) -> Result<bool> {
+    let heartbeat = observation
+        .heartbeat_millis()
+        .ok_or_else(|| Error::Storage("sqlite: stale failure has no heartbeat".into()))?;
+    let changed = tx
+        .execute(
+            "UPDATE trial SET state = 'failed', error = ?1,
+                    finished_at_millis = ?2
+             WHERE id = ?3 AND state = ?4 AND heartbeat_millis = ?5",
+            rusqlite::params![
+                reason,
+                encode::to_i64(finished_at),
+                encode::to_i64(observation.trial_id().get()),
+                observation.state().as_str(),
+                encode::to_i64(heartbeat),
+            ],
+        )
+        .map_err(|err| encode::sql("failing a stale lifecycle trial", &err))?;
+    Ok(changed != 0)
+}
+
+fn publish_stale_failure<C: Deref<Target = Connection>>(
+    tx: &C,
+    observation: LeaseObservation,
+    study: StudyId,
+    key: OutboxKey,
+    reason: String,
+    intent: FinalizationIntent,
+) -> Result<()> {
+    put_stale_state(tx, study, intent.sampler_state.as_ref(), true)?;
+    put_stale_state(tx, study, intent.scheduler_state.as_ref(), false)?;
+    let trial = observation.trial_id();
+    let lock = TrialLock {
+        study,
+        row: super::study_row(tx, study)?,
+    };
+    super::touch(tx, trial, &lock)?;
+    outbox::insert_outbox(
+        tx,
+        &OutboxRecord {
+            key,
+            terminal: TerminalOutcome::Failed(reason),
+            phase: OutboxPhase::Initial,
+            intent,
+            completed_effects: Vec::new(),
+        },
+    )
+}
+
+fn put_stale_state<C: Deref<Target = Connection>>(
+    tx: &C,
+    study: StudyId,
+    state: Option<&StateBlob>,
+    sampler: bool,
+) -> Result<()> {
+    if let Some(state) = state {
+        let (description, scope) = if sampler {
+            ("a stale-failure sampler state", Scope::Sampler(study))
+        } else {
+            ("a stale-failure scheduler state", Scope::Scheduler(study))
+        };
+        let data = encode::to_json(description, &state.data)?;
+        super::put_state_row(tx, &scope, state, &data)?;
+    }
+    Ok(())
+}
+
+fn fail_stale_tx<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: FailStaleRequest,
+    finished_at: u64,
+) -> Result<bool> {
+    // `now_millis` and `grace_millis` are caller proof metadata. The
+    // canonical sweeper proves that this complete observation stayed
+    // unchanged over its local interval; SQLite must not compare that
+    // clock with the owner's heartbeat clock. Its own clock is used only
+    // for the durable terminal timestamp below.
+    let FailStaleRequest {
+        observation,
+        reason,
+        intent,
+        now_millis,
+        grace_millis,
+        ..
+    } = request;
+    let Some((current, key)) =
+        plan_stale_failure(tx, observation, &reason, &intent, now_millis, grace_millis)?
+    else {
+        return Ok(false);
+    };
+    if !mark_stale_trial(tx, observation, &reason, finished_at)? {
+        return Ok(false);
+    }
+    lifecycle::clear_lifecycle_owner(
+        tx,
+        observation.trial_id(),
+        key.worker(),
+        observation.epoch(),
+        Some(observation.heartbeat_seq()),
+        "clearing a stale lifecycle owner",
+    )?;
+    publish_stale_failure(tx, observation, current.study, key, reason, intent)?;
+    Ok(true)
 }
 
 /// One owner's heartbeat renewal inside the caller's write transaction.

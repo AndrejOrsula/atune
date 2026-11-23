@@ -133,63 +133,17 @@ impl Selection {
         map: &BTreeMap<String, Vec<String>>,
         studies: &[StudyData],
     ) -> Result<Option<Self>, SelectionError> {
-        let present = ["view", "study", "trial", "param"]
-            .into_iter()
-            .any(|key| map.contains_key(key));
-        if !present {
+        if !has_route_input(map) {
             return Ok(None);
         }
-
-        let view = match one(map, "view")? {
-            Some(slug) => ViewKind::from_slug(slug)
-                .ok_or_else(|| SelectionError(format!("unknown view slug `{slug}`")))?,
-            None => ViewKind::History,
-        };
-        let study = parse_unsigned(one(map, "study")?, "study")?.unwrap_or(0);
-        if study >= studies.len() {
-            return Err(SelectionError(format!(
-                "study index {study} is out of range ({} bundled/loaded studies)",
-                studies.len()
-            )));
-        }
-
+        let view = selected_view(map)?;
+        let study = selected_study(map, studies)?;
         let trial = parse_unsigned(one(map, "trial")?, "trial")?;
         let parameter = one(map, "param")?.map(str::to_owned);
         let fanned = studies[study].fanned_trials();
         let parameters = studies[study].parameter_names();
-
-        let band_trial = match (view, trial) {
-            (ViewKind::Bands, Some(number)) => {
-                if !fanned.contains(&number) {
-                    return Err(SelectionError(format!(
-                        "trial {number} has no replicate fan in study {study}"
-                    )));
-                }
-                number
-            }
-            (ViewKind::Bands, None) => fanned.first().copied().ok_or_else(|| {
-                SelectionError(format!("study {study} has no replicate-fan trial"))
-            })?,
-            (_, Some(_)) => {
-                return Err(SelectionError(
-                    "`trial` is only valid for the bands view".to_owned(),
-                ));
-            }
-            (_, None) => 0,
-        };
-
-        let parameter = match (view, parameter) {
-            (ViewKind::Slice | ViewKind::Growth, Some(name)) => name,
-            (ViewKind::Slice | ViewKind::Growth, None) => {
-                parameters.first().cloned().unwrap_or_default()
-            }
-            (_, Some(_)) => {
-                return Err(SelectionError(
-                    "`param` is only valid for the slice or growth view".to_owned(),
-                ));
-            }
-            (_, None) => String::new(),
-        };
+        let band_trial = selected_band_trial(view, trial, study, &fanned)?;
+        let parameter = selected_parameter(view, parameter, &parameters)?;
 
         Ok(Some(Self {
             study,
@@ -214,6 +168,73 @@ impl Selection {
             }
         }
         Self::from_map(&map, studies)
+    }
+}
+
+fn has_route_input(map: &BTreeMap<String, Vec<String>>) -> bool {
+    ["view", "study", "trial", "param"]
+        .into_iter()
+        .any(|key| map.contains_key(key))
+}
+
+fn selected_view(map: &BTreeMap<String, Vec<String>>) -> Result<ViewKind, SelectionError> {
+    match one(map, "view")? {
+        Some(slug) => ViewKind::from_slug(slug)
+            .ok_or_else(|| SelectionError(format!("unknown view slug `{slug}`"))),
+        None => Ok(ViewKind::History),
+    }
+}
+
+fn selected_study(
+    map: &BTreeMap<String, Vec<String>>,
+    studies: &[StudyData],
+) -> Result<usize, SelectionError> {
+    let study = parse_unsigned(one(map, "study")?, "study")?.unwrap_or(0);
+    if study >= studies.len() {
+        return Err(SelectionError(format!(
+            "study index {study} is out of range ({} bundled/loaded studies)",
+            studies.len()
+        )));
+    }
+    Ok(study)
+}
+
+fn selected_band_trial(
+    view: ViewKind,
+    trial: Option<u64>,
+    study: usize,
+    fanned: &[u64],
+) -> Result<u64, SelectionError> {
+    match (view, trial) {
+        (ViewKind::Bands, Some(number)) if fanned.contains(&number) => Ok(number),
+        (ViewKind::Bands, Some(number)) => Err(SelectionError(format!(
+            "trial {number} has no replicate fan in study {study}"
+        ))),
+        (ViewKind::Bands, None) => fanned
+            .first()
+            .copied()
+            .ok_or_else(|| SelectionError(format!("study {study} has no replicate-fan trial"))),
+        (_, Some(_)) => Err(SelectionError(
+            "`trial` is only valid for the bands view".to_owned(),
+        )),
+        (_, None) => Ok(0),
+    }
+}
+
+fn selected_parameter(
+    view: ViewKind,
+    parameter: Option<String>,
+    parameters: &[String],
+) -> Result<String, SelectionError> {
+    match (view, parameter) {
+        (ViewKind::Slice | ViewKind::Growth, Some(name)) => Ok(name),
+        (ViewKind::Slice | ViewKind::Growth, None) => {
+            Ok(parameters.first().cloned().unwrap_or_default())
+        }
+        (_, Some(_)) => Err(SelectionError(
+            "`param` is only valid for the slice or growth view".to_owned(),
+        )),
+        (_, None) => Ok(String::new()),
     }
 }
 

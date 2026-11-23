@@ -254,6 +254,25 @@ fn pure_job_refuses_missing_or_mismatched_pairs() {
 }
 
 #[test]
+fn inline_refresh_keeps_a_partial_job_when_the_slice_ends() {
+    let ctx = egui::Context::default();
+    let mut session = session(20);
+    let calls = Cell::new(0);
+    let clock = || {
+        let count: u32 = calls.get() + 1;
+        calls.set(count);
+        if count == 1 { 0.0 } else { 1.0 }
+    };
+    assert!(session.refresh_model(&ctx, &clock));
+    let job = session
+        .model
+        .job
+        .as_ref()
+        .expect("the caller retains the unfinished job");
+    assert_eq!(job.1.values.len(), job.1.size, "one row remains sampled");
+}
+
+#[test]
 fn worker_failure_is_observed_while_the_map_is_off() {
     let ctx = egui::Context::default();
     let mut session = session(10);

@@ -130,7 +130,6 @@ mod conformance {
     //! boolean true across processes. An in-memory database would quietly test
     //! a mutex instead.
 
-    use super::conformance_root;
     use atune::storage::SqliteStorage;
     use atune_core::storage::Storage;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -144,7 +143,7 @@ mod conformance {
     fn fresh() -> Box<dyn Storage> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = conformance_root().join(format!("study-{n}.db"));
+        let path = super::conformance_root().join(format!("study-{n}.db"));
         Box::new(SqliteStorage::try_new(path).expect("open a fresh database")) as Box<dyn Storage>
     }
 
@@ -154,7 +153,6 @@ mod conformance {
 mod lifecycle_conformance {
     //! The atomic trial-lifecycle suite against a fresh `SQLite` file per check.
 
-    use super::conformance_root;
     use atune::storage::SqliteStorage;
     use atune_core::storage::Storage;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -163,7 +161,7 @@ mod lifecycle_conformance {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         Box::new(
-            SqliteStorage::try_new(conformance_root().join(format!("lifecycle-{n}.db")))
+            SqliteStorage::try_new(super::conformance_root().join(format!("lifecycle-{n}.db")))
                 .expect("open a fresh lifecycle database"),
         ) as Box<dyn Storage>
     }
@@ -178,7 +176,6 @@ mod location_conformance {
     //! every call of its opener opens one more connection-owning handle on it,
     //! the stand-in for a restarted or a second process.
 
-    use super::conformance_root;
     use atune::storage::SqliteStorage;
     use atune_core::storage::Storage;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -186,7 +183,7 @@ mod location_conformance {
     fn fresh_location() -> Box<dyn Fn() -> Box<dyn Storage>> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = conformance_root().join(format!("location-{n}.db"));
+        let path = super::conformance_root().join(format!("location-{n}.db"));
         Box::new(move || {
             Box::new(SqliteStorage::try_new(&path).expect("open a database handle"))
                 as Box<dyn Storage>

@@ -352,7 +352,7 @@ A trial may report `NaN` or `±inf` — a diverging run is a real observation
 (`Storage::report` stores values verbatim, non-finite ones included). JSON
 has no such literals, and `serde_json` silently writes `null` for them,
 which then fails to deserialize back into an `f64`. Every float this module
-writes therefore goes through `JsonF64`, which encodes the three
+writes therefore goes through `SafeF64`, which encodes the three
 non-finite values as the strings `"NaN"`, `"Infinity"` and `"-Infinity"`
 and everything else as a plain JSON number.
 

@@ -503,6 +503,98 @@ impl Cmaes {
     }
 }
 
+impl Cmaes {
+    fn sample_startup(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        space: &SpaceSchema,
+    ) -> Result<Option<Assignment>> {
+        // Optuna's startup threshold counts successfully completed trials.
+        // Keep this before CMA-ES initialization so the startup sample does
+        // not enter its first population.
+        if !(self.config.settings.optuna_init
+            && study.completed().next().is_none()
+            && !self.lock_state()?.initialised)
+        {
+            return Ok(None);
+        }
+        let mut assignment = Assignment::new();
+        for spec in space {
+            assignment.insert(
+                spec.name(),
+                Random::new().draw(trial.sampler_seed, spec.name(), spec.distribution())?,
+            );
+        }
+        Ok(Some(assignment))
+    }
+
+    fn sample_offspring(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        space: &SpaceSchema,
+        driven: &[String],
+    ) -> Result<super::state::Offspring> {
+        let mut state = self.lock_state()?;
+        if !state.initialised {
+            let warm = self.warm_start(study, space, driven)?;
+            state.initialise(&self.config, driven, warm);
+        }
+        state.check_shape(driven)?;
+        state.refresh_axes(space);
+        let mut rng = seed::rng_from_seed(seed::seed_for_name(trial.sampler_seed, STATE_KIND));
+        let offspring = state.draw_offspring(&mut rng);
+        state.record_pending(trial.number.get(), offspring.clone())?;
+        Ok(offspring)
+    }
+
+    fn warm_start(
+        &self,
+        study: &StudyView,
+        space: &SpaceSchema,
+        driven: &[String],
+    ) -> Result<Option<warm_start::Estimate>> {
+        let Some(sources) = &self.config.warm_start else {
+            return Ok(None);
+        };
+        let [direction] = study.directions() else {
+            return Err(Error::Sampler(
+                "cma-es warm start needs a single-objective study".into(),
+            ));
+        };
+        Ok(Some(warm_start::estimate(
+            sources,
+            space,
+            driven,
+            *direction,
+            WARM_START_GAMMA,
+            WARM_START_ALPHA,
+        )?))
+    }
+
+    fn assignment_from_offspring(
+        &self,
+        trial: &TrialMeta,
+        space: &SpaceSchema,
+        offspring: &super::state::Offspring,
+    ) -> Result<Assignment> {
+        let mut assignment = Assignment::new();
+        let mut next = 0usize;
+        for spec in space {
+            let value = if self.drives(spec.distribution()) {
+                let coord = offspring.x.get(next).copied().unwrap_or(0.5);
+                next += 1;
+                spec.distribution().from_unit(coord)?
+            } else {
+                Random::new().draw(trial.sampler_seed, spec.name(), spec.distribution())?
+            };
+            assignment.insert(spec.name(), value);
+        }
+        Ok(assignment)
+    }
+}
+
 impl Sampler for Cmaes {
     /// The study's declared space, verbatim.
     ///
@@ -545,71 +637,15 @@ impl Sampler for Cmaes {
         trial: &TrialMeta,
         space: &SpaceSchema,
     ) -> Result<Assignment> {
-        let mut assignment = Assignment::new();
         if space.is_empty() {
-            return Ok(assignment);
+            return Ok(Assignment::new());
         }
         let driven = self.driven_names(space)?;
-
-        // Optuna's startup threshold counts successfully completed trials.
-        // Keep this before CMA-ES initialization so the startup sample does
-        // not enter its first population.
-        if self.config.settings.optuna_init
-            && study.completed().next().is_none()
-            && !self.lock_state()?.initialised
-        {
-            for spec in space {
-                assignment.insert(
-                    spec.name(),
-                    Random::new().draw(trial.sampler_seed, spec.name(), spec.distribution())?,
-                );
-            }
+        if let Some(assignment) = self.sample_startup(study, trial, space)? {
             return Ok(assignment);
         }
-
-        let offspring = {
-            let mut state = self.lock_state()?;
-            if !state.initialised {
-                let warm = match &self.config.warm_start {
-                    Some(sources) => {
-                        let [direction] = study.directions() else {
-                            return Err(Error::Sampler(
-                                "cma-es warm start needs a single-objective study".into(),
-                            ));
-                        };
-                        Some(warm_start::estimate(
-                            sources,
-                            space,
-                            &driven,
-                            *direction,
-                            WARM_START_GAMMA,
-                            WARM_START_ALPHA,
-                        )?)
-                    }
-                    None => None,
-                };
-                state.initialise(&self.config, &driven, warm);
-            }
-            state.check_shape(&driven)?;
-            state.refresh_axes(space);
-            let mut rng = seed::rng_from_seed(seed::seed_for_name(trial.sampler_seed, STATE_KIND));
-            let offspring = state.draw_offspring(&mut rng);
-            state.record_pending(trial.number.get(), offspring.clone())?;
-            offspring
-        };
-
-        let mut next = 0usize;
-        for spec in space {
-            let value = if self.drives(spec.distribution()) {
-                let coord = offspring.x.get(next).copied().unwrap_or(0.5);
-                next += 1;
-                spec.distribution().from_unit(coord)?
-            } else {
-                Random::new().draw(trial.sampler_seed, spec.name(), spec.distribution())?
-            };
-            assignment.insert(spec.name(), value);
-        }
-        Ok(assignment)
+        let offspring = self.sample_offspring(study, trial, space, &driven)?;
+        self.assignment_from_offspring(trial, space, &offspring)
     }
 
     /// The uniform draw for a parameter the relative space did not cover, and
@@ -774,27 +810,7 @@ impl Sampler for Cmaes {
         } else {
             STATE_VERSION
         };
-        // The two known versions are the two initializations, whose update
-        // equations differ: adopting one under the other would silently
-        // continue a different search, so the refusal names the builder that
-        // restores it. That is a configuration mismatch, not foreign data, so
-        // it stays a sampler error; anything else is incompatible state.
-        if blob.kind == STATE_KIND && blob.version != version {
-            let builder = match blob.version {
-                STATE_VERSION => Some("Cmaes::new().with_optuna_init(false)"),
-                OPTUNA_STATE_VERSION => Some("Cmaes::new().with_optuna_init(true)"),
-                _ => None,
-            };
-            if let Some(builder) = builder {
-                return Err(Error::Sampler(format!(
-                    "cma-es cannot restore a {STATE_KIND}/v{} state blob into a sampler expecting \
-                     {STATE_KIND}/v{version}: v{STATE_VERSION} is the legacy initialization and \
-                     v{OPTUNA_STATE_VERSION} Optuna initialization (the default); restore it with \
-                     {builder}",
-                    blob.version
-                )));
-            }
-        }
+        validate_blob_version(blob, version)?;
         blob.ensure_schema(STATE_KIND, version, "sampler state")?;
         let mut restored: CmaesState = blob.decode()?;
         restored.validate(&self.config)?;
@@ -811,6 +827,31 @@ impl Sampler for Cmaes {
     /// and the study seed, so there is no auxiliary stream for a reseed to move —
     /// the same argument [`Tpe`](crate::Tpe) and [`Dehb`](crate::Dehb) document.
     fn reseed(&self, _seed: u64) {}
+}
+
+fn validate_blob_version(blob: &SamplerState, version: u32) -> Result<()> {
+    // The two known versions are the two initializations, whose update
+    // equations differ: adopting one under the other would silently
+    // continue a different search, so the refusal names the builder that
+    // restores it. That is a configuration mismatch, not foreign data, so
+    // it stays a sampler error; anything else is incompatible state.
+    if blob.kind == STATE_KIND && blob.version != version {
+        let builder = match blob.version {
+            STATE_VERSION => Some("Cmaes::new().with_optuna_init(false)"),
+            OPTUNA_STATE_VERSION => Some("Cmaes::new().with_optuna_init(true)"),
+            _ => None,
+        };
+        if let Some(builder) = builder {
+            return Err(Error::Sampler(format!(
+                "cma-es cannot restore a {STATE_KIND}/v{} state blob into a sampler expecting \
+                     {STATE_KIND}/v{version}: v{STATE_VERSION} is the legacy initialization and \
+                     v{OPTUNA_STATE_VERSION} Optuna initialization (the default); restore it with \
+                     {builder}",
+                blob.version
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The typed refusal of a setting combination Optuna does not support either.

@@ -390,96 +390,120 @@ pub(super) fn widened(dist: &Distribution, side: Side) -> Option<Distribution> {
             high,
             log: false,
             step,
-        } => {
-            let span = high - low;
-            let delta = match step {
-                None => span,
-                // Whole grid steps, rounded away from the range, at least one.
-                Some(grid) => (span / grid).ceil().max(1.0) * grid,
-            };
-            if !delta.is_finite() || delta <= 0.0 {
-                return None;
-            }
-            let (new_low, new_high) = match side {
-                Side::Low => (low - delta, high),
-                Side::High => (low, high + delta),
-            };
-            Distribution::try_new_with_float_options(new_low, new_high, Scale::Linear, step).ok()
-        }
+        } => widened_linear_float(low, high, step, side),
         Distribution::Float {
             low,
             high,
             log: true,
             ..
-        } => {
-            let ratio = high / low;
-            if !ratio.is_finite() || ratio <= 1.0 {
-                return None;
-            }
-            let (new_low, new_high) = match side {
-                Side::Low => (low / ratio, high),
-                Side::High => (low, high * ratio),
-            };
-            Distribution::try_new_with_float_options(new_low, new_high, Scale::Log, None).ok()
-        }
+        } => widened_log_float(low, high, side),
         Distribution::Int {
             low,
             high,
             log: false,
             step,
-        } => {
-            let span = i128::from(high) - i128::from(low);
-            let grid = i128::from(step);
-            // Ceil-divide so a partial step still moves a whole one; at
-            // least one step even for a minimal span.
-            let steps = (span + grid - 1).div_euclid(grid).max(1);
-            let delta = steps.checked_mul(grid)?;
-            let (new_low, new_high) = match side {
-                Side::Low => (i128::from(low).checked_sub(delta)?, i128::from(high)),
-                Side::High => (i128::from(low), i128::from(high).checked_add(delta)?),
-            };
-            Distribution::try_new_with_int_options(
-                i64::try_from(new_low).ok()?,
-                i64::try_from(new_high).ok()?,
-                Scale::Linear,
-                step,
-            )
-            .ok()
-        }
+        } => widened_linear_int(low, high, step, side),
         Distribution::Int {
             low,
             high,
             log: true,
             ..
-        } => {
-            // A log int always has step 1. The ratio math runs in `f64`, so
-            // both endpoints must sit inside the exactly-representable
-            // integer window; outside it, decline rather than round blindly.
-            let low_f = exact_f64(low)?;
-            let high_f = exact_f64(high)?;
-            let ratio = high_f / low_f;
-            if !ratio.is_finite() || ratio <= 1.0 {
-                return None;
-            }
-            match side {
-                Side::High => {
-                    let new_high = exact_i64((high_f * ratio).ceil())?.max(high.checked_add(1)?);
-                    Distribution::try_new_with_int_options(low, new_high, Scale::Log, 1).ok()
-                }
-                Side::Low => {
-                    let target = (low_f / ratio).floor();
-                    if target < 1.0 {
-                        return None;
-                    }
-                    let new_low = exact_i64(target)?.min(low.checked_sub(1)?);
-                    Distribution::try_new_with_int_options(new_low, high, Scale::Log, 1).ok()
-                }
-            }
-        }
+        } => widened_log_int(low, high, side),
         // Categoricals and booleans cannot grow, and `band`/`pressure`
         // refuse them long before this point.
         Distribution::Cat { .. } | Distribution::Bool => None,
     }
+}
+
+/// [`widened`] for a linear float range, on its `step` grid when it has one.
+fn widened_linear_float(
+    low: f64,
+    high: f64,
+    step: Option<f64>,
+    side: Side,
+) -> Option<Distribution> {
+    let span = high - low;
+    let delta = match step {
+        None => span,
+        // Whole grid steps, rounded away from the range, at least one.
+        Some(grid) => (span / grid).ceil().max(1.0) * grid,
+    };
+    if !delta.is_finite() || delta <= 0.0 {
+        return None;
+    }
+    let (new_low, new_high) = match side {
+        Side::Low => (low - delta, high),
+        Side::High => (low, high + delta),
+    };
+    Distribution::try_new_with_float_options(new_low, new_high, Scale::Linear, step).ok()
+}
+
+/// The ratio a logarithmic range spans, when widening by it moves a bound.
+fn log_ratio(low: f64, high: f64) -> Option<f64> {
+    let ratio = high / low;
+    (ratio.is_finite() && ratio > 1.0).then_some(ratio)
+}
+
+/// [`widened`] for a logarithmic float range: the ratio doubles in log space.
+fn widened_log_float(low: f64, high: f64, side: Side) -> Option<Distribution> {
+    let ratio = log_ratio(low, high)?;
+    let (new_low, new_high) = match side {
+        Side::Low => (low / ratio, high),
+        Side::High => (low, high * ratio),
+    };
+    Distribution::try_new_with_float_options(new_low, new_high, Scale::Log, None).ok()
+}
+
+/// [`widened`] for a linear integer range, in whole `step`s.
+fn widened_linear_int(low: i64, high: i64, step: i64, side: Side) -> Option<Distribution> {
+    let span = i128::from(high) - i128::from(low);
+    let grid = i128::from(step);
+    // Ceil-divide so a partial step still moves a whole one; at
+    // least one step even for a minimal span.
+    let steps = (span + grid - 1).div_euclid(grid).max(1);
+    let delta = steps.checked_mul(grid)?;
+    let (new_low, new_high) = match side {
+        Side::Low => (i128::from(low).checked_sub(delta)?, i128::from(high)),
+        Side::High => (i128::from(low), i128::from(high).checked_add(delta)?),
+    };
+    Distribution::try_new_with_int_options(
+        i64::try_from(new_low).ok()?,
+        i64::try_from(new_high).ok()?,
+        Scale::Linear,
+        step,
+    )
+    .ok()
+}
+
+/// [`widened`] for a logarithmic integer range.
+fn widened_log_int(low: i64, high: i64, side: Side) -> Option<Distribution> {
+    // A log int always has step 1. The ratio math runs in `f64`, so
+    // both endpoints must sit inside the exactly-representable
+    // integer window; outside it, decline rather than round blindly.
+    let low_f = exact_f64(low)?;
+    let high_f = exact_f64(high)?;
+    let ratio = log_ratio(low_f, high_f)?;
+    let (new_low, new_high) = match side {
+        Side::High => (low, raised_log_int(high, high_f * ratio)?),
+        Side::Low => (lowered_log_int(low, low_f / ratio)?, high),
+    };
+    Distribution::try_new_with_int_options(new_low, new_high, Scale::Log, 1).ok()
+}
+
+/// A logarithmic integer range's raised bound: `target` rounded up, at
+/// least one above `high`.
+fn raised_log_int(high: i64, target: f64) -> Option<i64> {
+    Some(exact_i64(target.ceil())?.max(high.checked_add(1)?))
+}
+
+/// A logarithmic integer range's lowered bound: `target` rounded down, at
+/// least one below `low`, and `None` once it would leave the positive range.
+fn lowered_log_int(low: i64, target: f64) -> Option<i64> {
+    let target = target.floor();
+    if target < 1.0 {
+        return None;
+    }
+    Some(exact_i64(target)?.min(low.checked_sub(1)?))
 }
 
 /// `2^53`, the edge of the window where every integer has an exact `f64`.
@@ -688,8 +712,20 @@ fn scale_mismatch_for(
         // Both directions need a strictly positive top set.
         return None;
     }
+    let to_log = if linear_spans_decades(dist, low.1, high.1) {
+        true
+    } else if log_fits_narrow_window(dist, values) {
+        false
+    } else {
+        return None;
+    };
+    Some(scale_mismatch_finding(name, dist, to_log, low.1, high.1))
+}
 
-    let linear_to_log = match dist {
+/// Whether a linear `dist` holds a top set from `low` to `high` that spans
+/// two decades, so a logarithmic scale would suit it. `low` must be positive.
+pub(super) fn linear_spans_decades(dist: &Distribution, low: f64, high: f64) -> bool {
+    match dist {
         // The stepped-support guard: a logarithmic float cannot be
         // stepped (`validate` rejects it), and a logarithmic int is forced to
         // step 1, silently discarding a real one — both are suppressed.
@@ -698,20 +734,21 @@ fn scale_mismatch_for(
             low: declared_low,
             step,
             ..
-        } => step.is_none() && *declared_low > 0.0 && high.1 / low.1 >= 100.0,
+        } => step.is_none() && *declared_low > 0.0 && high / low >= 100.0,
         Distribution::Int {
             log: false,
             low: declared_low,
             step,
             ..
-        } => *step == 1 && *declared_low > 0 && high.1 / low.1 >= 100.0,
+        } => *step == 1 && *declared_low > 0 && high / low >= 100.0,
         _ => false,
-    };
-    if linear_to_log {
-        return Some(scale_mismatch_finding(name, dist, true, low.1, high.1));
     }
+}
 
-    let log_to_linear = match dist {
+/// Whether a logarithmic `dist` declared over three decades holds a top set
+/// inside a factor-of-two window, so a linear scale would suit it.
+pub(super) fn log_fits_narrow_window(dist: &Distribution, values: &[(ParamValue, f64)]) -> bool {
+    match dist {
         Distribution::Float {
             log: true,
             low: declared_low,
@@ -733,8 +770,7 @@ fn scale_mismatch_for(
             lo > 0.0 && hi / lo >= 1000.0 && fits_factor_of_two_window(values)
         }
         _ => false,
-    };
-    log_to_linear.then(|| scale_mismatch_finding(name, dist, false, low.1, high.1))
+    }
 }
 
 /// An `i64` bound's `f64` projection, for the decade-span ratio test.
@@ -841,10 +877,24 @@ fn inert(
             }),
         );
     }
-    let directions = view.directions();
+    let (per_objective, unchecked) = importances_per_objective(view);
+    let findings = variable_params(space)
+        .filter_map(|spec| {
+            let worst = inert_on_every_objective(&per_objective, spec.name())?;
+            Some(inert_finding(spec.name(), spec.distribution(), worst, top))
+        })
+        .collect();
+    (findings, unchecked)
+}
+
+/// Each objective's importances by parameter name, empty for an objective
+/// whose importances could not be computed, and the [`Unchecked`] entry that
+/// names those objectives.
+fn importances_per_objective(view: &StudyView) -> (Vec<BTreeMap<String, f64>>, Option<Unchecked>) {
+    let objectives = view.directions().len();
     let mut failed = Vec::new();
-    let mut per_objective: Vec<BTreeMap<String, f64>> = Vec::with_capacity(directions.len());
-    for objective in 0..directions.len() {
+    let mut per_objective: Vec<BTreeMap<String, f64>> = Vec::with_capacity(objectives);
+    for objective in 0..objectives {
         if let Ok(importances) = importance::param_importances(view, objective) {
             per_objective.push(
                 importances
@@ -864,27 +914,25 @@ fn inert(
             failed.join(", ")
         ),
     });
+    (per_objective, unchecked)
+}
 
-    let mut findings = Vec::new();
-    for spec in variable_params(space) {
-        let name = spec.name();
-        let dist = spec.distribution();
-        let mut worst: f64 = 0.0;
-        let mut inert_everywhere = !per_objective.is_empty();
-        for map in &per_objective {
-            match map.get(name) {
-                Some(&value) if value < INERT_THRESHOLD => worst = worst.max(value),
-                _ => {
-                    inert_everywhere = false;
-                    break;
-                }
-            }
-        }
-        if inert_everywhere {
-            findings.push(inert_finding(name, dist, worst, top));
-        }
+/// The largest importance of `name` when it is below [`INERT_THRESHOLD`] on
+/// every objective; `None` when there are no objectives, or some objective
+/// lacks the parameter or scores it at or above the threshold.
+pub(super) fn inert_on_every_objective(
+    per_objective: &[BTreeMap<String, f64>],
+    name: &str,
+) -> Option<f64> {
+    if per_objective.is_empty() {
+        return None;
     }
-    (findings, unchecked)
+    per_objective
+        .iter()
+        .try_fold(0.0_f64, |worst, map| match map.get(name) {
+            Some(&value) if value < INERT_THRESHOLD => Some(worst.max(value)),
+            _ => None,
+        })
 }
 
 fn inert_finding(

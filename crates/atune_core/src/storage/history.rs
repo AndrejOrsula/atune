@@ -88,7 +88,16 @@ fn append_owned(
     trial: &FrozenTrial,
     clock: &dyn Clock,
 ) -> Result<()> {
-    let params: Vec<_> = trial
+    let params = history_params(trial)?;
+    let token = claim_history_trial(lifecycle, study, params, clock)?;
+    if let Err(error) = write_history(lifecycle, owner, token, study, trial) {
+        return cleanup_failed_history(storage, lifecycle, owner, token, error);
+    }
+    Ok(())
+}
+
+fn history_params(trial: &FrozenTrial) -> Result<Vec<ParamWrite>> {
+    trial
         .params
         .iter()
         .map(|(name, value)| {
@@ -101,7 +110,15 @@ fn append_owned(
                 value: *value,
             })
         })
-        .collect::<Result<_>>()?;
+        .collect()
+}
+
+fn claim_history_trial(
+    lifecycle: &dyn TrialLifecycleStorage,
+    study: StudyId,
+    params: Vec<ParamWrite>,
+    clock: &dyn Clock,
+) -> Result<TrialOwnerToken> {
     let reservation =
         match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))? {
             ReservationOutcome::Created(reservation) => reservation,
@@ -111,7 +128,7 @@ fn append_owned(
                 ));
             }
         };
-    let token = match lifecycle.claim(
+    match lifecycle.claim(
         ClaimRequest::new(
             ClaimTarget::Reservation(reservation),
             WorkerId::new(0),
@@ -119,45 +136,70 @@ fn append_owned(
         )
         .with_params(params),
     ) {
-        Ok(token) => token,
+        Ok(token) => Ok(token),
         Err(error) => {
             let cleanup = lifecycle.abandon(AbandonRequest::new(
                 reservation,
                 format!("add_trial claim failed: {error}"),
             ));
-            return match cleanup {
+            match cleanup {
                 Ok(true) => Err(error),
                 Ok(false) => Err(Error::LostRace),
                 Err(cleanup) => Err(cleanup_error(&error, &cleanup)),
-            };
-        }
-    };
-    if let Err(error) = write_history(lifecycle, owner, token, study, trial) {
-        // A terminal operation can have committed before outbox advancement
-        // fails. Never overwrite a committed complete/pruned record with Failed.
-        let cleanup = || -> Result<()> {
-            if storage.get_trial(token.trial_id())?.state == TrialState::Running {
-                let key = lifecycle.terminal_with_intent_owned(
-                    owner,
-                    TerminalRequest::new(
-                        token,
-                        TerminalOutcome::Failed(format!("add_trial aborted: {error}")),
-                    ),
-                    FinalizationIntent::default(),
-                )?;
-                finish_empty_outbox(lifecycle, owner, key)?;
             }
-            Ok(())
-        };
-        return match cleanup() {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(cleanup_error(&error, &cleanup)),
-        };
+        }
     }
-    Ok(())
+}
+
+fn cleanup_failed_history(
+    storage: &dyn Storage,
+    lifecycle: &dyn TrialLifecycleStorage,
+    owner: FinalizationToken,
+    token: TrialOwnerToken,
+    error: Error,
+) -> Result<()> {
+    // A terminal operation can have committed before outbox advancement
+    // fails. Never overwrite a committed complete/pruned record with Failed.
+    let cleanup = || -> Result<()> {
+        if storage.get_trial(token.trial_id())?.state == TrialState::Running {
+            let key = lifecycle.terminal_with_intent_owned(
+                owner,
+                TerminalRequest::new(
+                    token,
+                    TerminalOutcome::Failed(format!("add_trial aborted: {error}")),
+                ),
+                FinalizationIntent::default(),
+            )?;
+            finish_empty_outbox(lifecycle, owner, key)?;
+        }
+        Ok(())
+    };
+    match cleanup() {
+        Ok(()) => Err(error),
+        Err(cleanup) => Err(cleanup_error(&error, &cleanup)),
+    }
 }
 
 fn write_history(
+    lifecycle: &dyn TrialLifecycleStorage,
+    owner: FinalizationToken,
+    token: TrialOwnerToken,
+    study: StudyId,
+    trial: &FrozenTrial,
+) -> Result<()> {
+    write_history_constraints(lifecycle, owner, token, study, trial)?;
+    write_history_attrs(lifecycle, owner, token, trial)?;
+    write_history_intermediates(lifecycle, owner, token, trial)?;
+    let outcome = history_outcome(trial)?;
+    let key = lifecycle.terminal_with_intent_owned(
+        owner,
+        TerminalRequest::new(token, outcome),
+        FinalizationIntent::default(),
+    )?;
+    finish_empty_outbox(lifecycle, owner, key)
+}
+
+fn write_history_constraints(
     lifecycle: &dyn TrialLifecycleStorage,
     owner: FinalizationToken,
     token: TrialOwnerToken,
@@ -184,6 +226,15 @@ fn write_history(
             ),
         )?;
     }
+    Ok(())
+}
+
+fn write_history_attrs(
+    lifecycle: &dyn TrialLifecycleStorage,
+    owner: FinalizationToken,
+    token: TrialOwnerToken,
+    trial: &FrozenTrial,
+) -> Result<()> {
     for (key, value) in &trial.user_attrs {
         lifecycle.mutate_owned(
             owner,
@@ -196,6 +247,15 @@ fn write_history(
             ),
         )?;
     }
+    Ok(())
+}
+
+fn write_history_intermediates(
+    lifecycle: &dyn TrialLifecycleStorage,
+    owner: FinalizationToken,
+    token: TrialOwnerToken,
+    trial: &FrozenTrial,
+) -> Result<()> {
     for intermediate in &trial.intermediates {
         lifecycle.mutate_owned(
             owner,
@@ -208,13 +268,7 @@ fn write_history(
             ),
         )?;
     }
-    let outcome = history_outcome(trial)?;
-    let key = lifecycle.terminal_with_intent_owned(
-        owner,
-        TerminalRequest::new(token, outcome),
-        FinalizationIntent::default(),
-    )?;
-    finish_empty_outbox(lifecycle, owner, key)
+    Ok(())
 }
 
 /// The terminal outcome a terminal history record commits; a pruned record
@@ -264,10 +318,80 @@ mod tests {
     use crate::pareto;
     use crate::space::{Distribution, ParamValue};
     use crate::storage::MemStorage;
+    use crate::storage::lifecycle::{
+        AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest, LeaseObservation,
+        RenewRequest, ReservationOutcome, ReserveAndCreateRequest, TerminalRequest,
+        TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
+    };
     use crate::study::StudyConfig;
     #[cfg(feature = "system")]
     use crate::test_support::TempDir;
     use crate::trial::Intermediate;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone, Copy)]
+    enum AbandonBehavior {
+        Return(bool),
+        Fail,
+    }
+
+    struct ClaimLifecycle {
+        reservation: ReservationOutcome,
+        abandon: AbandonBehavior,
+        abandoned: AtomicBool,
+    }
+
+    impl TrialLifecycleStorage for ClaimLifecycle {
+        fn reserve_and_create_if_budget(
+            &self,
+            _request: ReserveAndCreateRequest,
+        ) -> Result<ReservationOutcome> {
+            Ok(self.reservation)
+        }
+
+        fn abandon(&self, _request: AbandonRequest) -> Result<bool> {
+            self.abandoned.store(true, Ordering::SeqCst);
+            match self.abandon {
+                AbandonBehavior::Return(abandoned) => Ok(abandoned),
+                AbandonBehavior::Fail => Err(Error::Unsupported("abandon refused".into())),
+            }
+        }
+
+        fn observe(&self, _trial: TrialId) -> Result<LeaseObservation> {
+            Err(Error::Unsupported("unexpected lease observation".into()))
+        }
+
+        fn claim(&self, _request: ClaimRequest) -> Result<TrialOwnerToken> {
+            Err(Error::Conflict("claim refused".into()))
+        }
+
+        fn renew(&self, _request: RenewRequest) -> Result<LeaseObservation> {
+            Err(Error::Unsupported("unexpected lease renewal".into()))
+        }
+
+        fn fail_stale(&self, _request: FailStaleRequest) -> Result<bool> {
+            Err(Error::Unsupported("unexpected stale lease failure".into()))
+        }
+
+        fn fenced_mutate(&self, _request: FencedMutationRequest) -> Result<()> {
+            Err(Error::Unsupported("unexpected fenced mutation".into()))
+        }
+
+        fn terminal(&self, _request: TerminalRequest) -> Result<()> {
+            Err(Error::Unsupported("unexpected terminal transition".into()))
+        }
+    }
+
+    fn claim_lifecycle(
+        reservation: ReservationOutcome,
+        abandon: AbandonBehavior,
+    ) -> ClaimLifecycle {
+        ClaimLifecycle {
+            reservation,
+            abandon,
+            abandoned: AtomicBool::new(false),
+        }
+    }
 
     fn source(state: TrialState) -> FrozenTrial {
         let mut trial =
@@ -351,6 +475,73 @@ mod tests {
         assert_eq!(stored.values, Some(vec![0.375]));
         let bare = append_and_check(&MemStorage::new(), &source(TrialState::Pruned));
         assert_eq!(bare.values, None);
+    }
+
+    #[test]
+    fn exhausted_history_reservation_is_a_conflict() {
+        let lifecycle =
+            claim_lifecycle(ReservationOutcome::Exhausted, AbandonBehavior::Return(true));
+        let error = claim_history_trial(
+            &lifecycle,
+            StudyId::new(4),
+            Vec::new(),
+            &ManualClock::new(77),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, Error::Conflict(reason) if reason == "unbounded history reservation was exhausted")
+        );
+        assert!(!lifecycle.abandoned.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn failed_history_claim_returns_error_when_reservation_is_abandoned() {
+        let lifecycle = claim_lifecycle(
+            ReservationOutcome::Created(TrialReservation::new(TrialId::new(8))),
+            AbandonBehavior::Return(true),
+        );
+        let error = claim_history_trial(
+            &lifecycle,
+            StudyId::new(4),
+            Vec::new(),
+            &ManualClock::new(77),
+        )
+        .unwrap_err();
+
+        assert!(matches!(&error, Error::Conflict(reason) if reason == "claim refused"));
+        assert!(lifecycle.abandoned.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn failed_history_claim_reports_race_loss_or_cleanup_error() {
+        let lost = claim_lifecycle(
+            ReservationOutcome::Created(TrialReservation::new(TrialId::new(8))),
+            AbandonBehavior::Return(false),
+        );
+        assert!(matches!(
+            claim_history_trial(&lost, StudyId::new(4), Vec::new(), &ManualClock::new(77),),
+            Err(Error::LostRace)
+        ));
+        assert!(lost.abandoned.load(Ordering::SeqCst));
+
+        let cleanup_failed = claim_lifecycle(
+            ReservationOutcome::Created(TrialReservation::new(TrialId::new(9))),
+            AbandonBehavior::Fail,
+        );
+        let error = claim_history_trial(
+            &cleanup_failed,
+            StudyId::new(4),
+            Vec::new(),
+            &ManualClock::new(77),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            &error,
+            Error::Storage(message)
+                if message.contains("claim refused") && message.contains("abandon refused")
+        ));
+        assert!(cleanup_failed.abandoned.load(Ordering::SeqCst));
     }
 
     #[test]

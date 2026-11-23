@@ -3,7 +3,7 @@
 
 #[cfg(doc)]
 use super::{parse, parse_growing};
-use crate::space::{Distribution, Open, Sides};
+use crate::space::{CatChoices, Distribution, Open, Sides};
 use core::fmt::{self, Display, Formatter, Write as _};
 
 // ------------------------------------------------------------------- display
@@ -74,89 +74,81 @@ impl Display for Distribution {
     /// preserves payloads when those must be retained.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            // A degenerate continuous float is a fixed value: render the bare
-            // number, forced to float syntax so it does not re-read as an int.
             Self::Float {
                 low,
                 high,
-                log: false,
-                step: None,
-            } if is_fixed_point(*low, *high) => write_fixed_float(f, *low),
-            Self::Float {
-                low,
-                high,
-                log: false,
-                step: None,
-            } => {
-                f.write_str("uniform(")?;
-                write_arg_float(f, *low)?;
-                f.write_str(", ")?;
-                write_arg_float(f, *high)?;
-                f.write_char(')')
-            }
-            Self::Float {
-                low,
-                high,
-                log: true,
-                ..
-            } => {
-                // A stepped log float is invalid (a valid one never has a step);
-                // the step is dropped in the best-effort rendering.
-                f.write_str("loguniform(")?;
-                write_arg_float(f, *low)?;
-                f.write_str(", ")?;
-                write_arg_float(f, *high)?;
-                f.write_char(')')
-            }
-            Self::Float {
-                low,
-                high,
-                log: false,
-                step: Some(step),
-            } => {
-                f.write_str("uniform(")?;
-                write_arg_float(f, *low)?;
-                f.write_str(", ")?;
-                write_arg_float(f, *high)?;
-                f.write_str(", ")?;
-                write_arg_float(f, *step)?;
-                f.write_char(')')
-            }
-            // A fixed integer renders as the bare integer.
+                log,
+                step,
+            } => fmt_float(*low, *high, *log, *step, f),
             Self::Int {
                 low,
                 high,
-                log: false,
-                step: 1,
-            } if low == high => write!(f, "{low}"),
-            Self::Int {
-                low,
-                high,
-                log: false,
-                step: 1,
-            } => write!(f, "int({low}, {high})"),
-            Self::Int {
-                low,
-                high,
-                log: true,
-                ..
-            } => write!(f, "int({low}, {high}, log)"),
-            Self::Int {
-                low, high, step, ..
-            } => write!(f, "int({low}, {high}, step={step})"),
-            Self::Cat { choices } => {
-                f.write_str("choice(")?;
-                for (i, label) in choices.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    f.write_str(label)?;
-                }
-                f.write_char(')')
-            }
+                log,
+                step,
+            } => fmt_int(*low, *high, *log, *step, f),
+            Self::Cat { choices } => fmt_choices(choices, f),
             Self::Bool => f.write_str("bool"),
         }
     }
+}
+
+fn fmt_float(
+    low: f64,
+    high: f64,
+    log: bool,
+    step: Option<f64>,
+    f: &mut Formatter<'_>,
+) -> fmt::Result {
+    if !log && step.is_none() && is_fixed_point(low, high) {
+        // A degenerate continuous float is a fixed value: render the bare
+        // number, forced to float syntax so it does not re-read as an int.
+        return write_fixed_float(f, low);
+    }
+    fmt_float_range(low, high, log, step, f)
+}
+
+fn fmt_float_range(
+    low: f64,
+    high: f64,
+    log: bool,
+    step: Option<f64>,
+    f: &mut Formatter<'_>,
+) -> fmt::Result {
+    // A stepped log float is invalid (a valid one never has a step);
+    // the step is dropped in the best-effort rendering.
+    f.write_str(if log { "loguniform(" } else { "uniform(" })?;
+    write_arg_float(f, low)?;
+    f.write_str(", ")?;
+    write_arg_float(f, high)?;
+    if !log && let Some(step) = step {
+        f.write_str(", ")?;
+        write_arg_float(f, step)?;
+    }
+    f.write_char(')')
+}
+
+fn fmt_int(low: i64, high: i64, log: bool, step: i64, f: &mut Formatter<'_>) -> fmt::Result {
+    if !log && step == 1 && low == high {
+        // A fixed integer renders as the bare integer.
+        write!(f, "{low}")
+    } else if log {
+        write!(f, "int({low}, {high}, log)")
+    } else if step == 1 {
+        write!(f, "int({low}, {high})")
+    } else {
+        write!(f, "int({low}, {high}, step={step})")
+    }
+}
+
+fn fmt_choices(choices: &CatChoices, f: &mut Formatter<'_>) -> fmt::Result {
+    f.write_str("choice(")?;
+    for (index, label) in choices.iter().enumerate() {
+        if index > 0 {
+            f.write_str(", ")?;
+        }
+        f.write_str(label)?;
+    }
+    f.write_char(')')
 }
 
 /// `true` if a numeric range has collapsed to a single point (a fixed value).

@@ -21,6 +21,7 @@
 use assert_cmd::{Command, cargo};
 use atune::atune_core::id::StudyId;
 use atune::atune_core::scheduler::{Decision, Scheduler, ScriptedSchedulerCapability};
+use atune::atune_core::seed_protocol::SeedProtocol;
 use atune::atune_core::storage::{JournalStorage, Storage};
 use atune::atune_core::study::{Study, StudyConfig, StudyView};
 use atune::atune_core::trial::TrialMeta;
@@ -2020,4 +2021,178 @@ fn a_pointer_naming_cmaes_is_refused_by_ask_and_tell() {
         .assert()
         .success();
     assert_eq!(trials_json(&study)[0]["state"], "complete");
+}
+
+#[test]
+fn run_reports_held_out_values_and_test_ranked_best() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "held-out.atj");
+    let output = atune()
+        .args([
+            "run",
+            "--study",
+            &study,
+            "--trials",
+            "1",
+            "--seeds",
+            "2",
+            "--test-seeds",
+            "2",
+            "--test-top-k",
+            "1",
+            "--param",
+            "x=uniform(0,1)",
+            "--",
+            &child(),
+            "--x={x}",
+        ])
+        .output()
+        .expect("run the held-out stage");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI output is UTF-8");
+    assert!(
+        stdout.contains("atune run: test-seed re-evaluation of 1 config(s):\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("overfit gap "), "{stdout}");
+    assert!(
+        stdout.contains("atune run: test-seed best is trial #0\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("tuning overfit its seeds"), "{stdout}");
+}
+
+#[test]
+fn run_reports_when_no_configuration_survives_test_seeds() {
+    let dir = TempDir::new().unwrap();
+    let study = journal(&dir, "no-held-out.atj");
+    let output = atune()
+        .env("CHILD_EXIT", "1")
+        .args([
+            "run",
+            "--study",
+            &study,
+            "--trials",
+            "1",
+            "--seeds",
+            "2",
+            "--test-seeds",
+            "2",
+            "--param",
+            "x=uniform(0,1)",
+            "--",
+            &child(),
+            "--x={x}",
+        ])
+        .output()
+        .expect("run with failed test candidates");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI output is UTF-8");
+    assert!(
+        stdout.contains("atune run: test-seed re-evaluation of 0 config(s):\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("atune run: no configuration survived its test seeds\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn run_marks_a_test_ranked_winner_that_differs_from_tune_rank() {
+    let dir = TempDir::new().unwrap();
+    let source = dir.path().join("seed-sensitive-child.rs");
+    let child = dir
+        .path()
+        .join(format!("seed-sensitive-child{}", consts::EXE_SUFFIX));
+    fs::write(
+        &source,
+        r#"
+use std::env;
+
+fn main() {
+    let arguments = env::args().skip(1).collect::<Vec<_>>();
+    let x = arguments
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--x=").map(str::to_owned))
+        .expect("x argument")
+        .parse::<u32>()
+        .expect("integer x");
+    let seed = env::var("ATUNE_SEED").expect("objective seed");
+    let test_seeds = arguments
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--held-out-seeds="))
+        .expect("test seed set");
+    let is_test = test_seeds.split(',').any(|candidate| candidate == seed);
+    let value = match (is_test, x) {
+        (false, 0) | (true, 1) => 0,
+        (false, 1) | (true, 0) => 100,
+        _ => panic!("unexpected x value"),
+    };
+    println!("{value}");
+}
+"#,
+    )
+    .expect("write seed-sensitive child source");
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let status = process::Command::new(rustc)
+        .arg("--edition=2021")
+        .arg(&source)
+        .arg("-o")
+        .arg(&child)
+        .status()
+        .expect("compile seed-sensitive child");
+    assert!(status.success(), "seed-sensitive child compilation failed");
+
+    let protocol = SeedProtocol::new().with_tune_seeds(2).with_test_seeds(2);
+    let test_seeds = (0..2)
+        .map(|replicate| protocol.test_seed(0, 0, replicate).to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let held_out_seeds = format!("--held-out-seeds={test_seeds}");
+    let study = journal(&dir, "reordered-best.atj");
+    let output = atune()
+        .args([
+            "run",
+            "--study",
+            &study,
+            "--trials",
+            "2",
+            "--seeds",
+            "2",
+            "--test-seeds",
+            "2",
+            "--test-top-k",
+            "2",
+            "--sampler",
+            "grid",
+            "--param",
+            "x=int(0,1)",
+            "--",
+            child.to_str().expect("child path is UTF-8"),
+            &held_out_seeds,
+            "--x={x}",
+        ])
+        .output()
+        .expect("run tune and test ranking");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("CLI output is UTF-8");
+    assert!(
+        stdout.contains(
+            "atune run: test-seed best is trial #1 (differs from the tune-ranked best — tuning overfit its seeds)\n"
+        ),
+        "{stdout}"
+    );
 }

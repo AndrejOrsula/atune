@@ -402,6 +402,114 @@ fn require_legacy_replacement_row(
     Ok(())
 }
 
+fn legacy_nested_object(
+    key: OutboxKey,
+    index: usize,
+    entry: &Value,
+) -> Result<&serde_json::Map<String, Value>> {
+    let object = entry.as_object().ok_or_else(|| {
+        legacy_completed_effect_error(key, format!("entry {index} is not an object"))
+    })?;
+    if object.len() != 2 || !object.contains_key("outbox") || !object.contains_key("effect") {
+        return Err(legacy_completed_effect_error(
+            key,
+            format!("entry {index} must contain exactly outbox and effect"),
+        ));
+    }
+    object["outbox"].as_object().ok_or_else(|| {
+        legacy_completed_effect_error(key, format!("entry {index} outbox is not an object"))
+    })
+}
+
+fn validate_legacy_entry_shape(key: OutboxKey, index: usize, entry: &Value) -> Result<bool> {
+    let nested = legacy_nested_object(key, index, entry)?;
+    let has_worker = nested.contains_key("worker");
+    let expected_fields = if has_worker { 3 } else { 2 };
+    if nested.len() != expected_fields
+        || !nested.contains_key("trial")
+        || !nested.contains_key("epoch")
+    {
+        return Err(legacy_completed_effect_error(
+            key,
+            format!("entry {index} outbox must contain exactly trial, epoch, and optional worker"),
+        ));
+    }
+    Ok(has_worker)
+}
+
+fn decode_legacy_effect_key(
+    key: OutboxKey,
+    index: usize,
+    entry: &Value,
+    has_worker: bool,
+) -> Result<OutboxEffectKey> {
+    let legacy: OutboxEffectKey = serde_json::from_value(entry.clone())
+        .map_err(|err| legacy_completed_effect_error(key, format!("entry {index}: {err}")))?;
+    let nested = legacy.outbox();
+    if nested.trial_id() != key.trial_id() || nested.epoch() != key.epoch() {
+        return Err(legacy_completed_effect_error(
+            key,
+            format!(
+                "entry {index} identifies {}:{} instead of {}:{}",
+                nested.trial_id(),
+                nested.epoch(),
+                key.trial_id(),
+                key.epoch()
+            ),
+        ));
+    }
+    if has_worker && nested.worker() != key.worker() {
+        return Err(legacy_completed_effect_error(
+            key,
+            format!(
+                "entry {index} identifies worker {} instead of {}",
+                nested.worker(),
+                key.worker()
+            ),
+        ));
+    }
+    Ok(legacy)
+}
+
+fn validate_legacy_intent_effect(
+    tx: &Transaction<'_>,
+    key: OutboxKey,
+    intent: &FinalizationIntent,
+    index: usize,
+    effect_key: OutboxEffectKey,
+) -> Result<()> {
+    let intent_effect = intent
+        .effects
+        .iter()
+        .find(|effect| effect.id() == effect_key.effect_id())
+        .ok_or_else(|| {
+            legacy_completed_effect_error(
+                key,
+                format!(
+                    "entry {index} effect {} is absent from the finalization intent",
+                    effect_key.effect_id()
+                ),
+            )
+        })?;
+    if matches!(&intent_effect.effect, OutboxEffect::CreateReplacement(_)) {
+        require_legacy_replacement_row(tx, key, index, effect_key.effect_id())?;
+    }
+    Ok(())
+}
+
+fn normalize_completed_entry(
+    tx: &Transaction<'_>,
+    key: OutboxKey,
+    intent: &FinalizationIntent,
+    index: usize,
+    entry: &Value,
+) -> Result<OutboxEffectKey> {
+    let has_worker = validate_legacy_entry_shape(key, index, entry)?;
+    let effect_key = decode_legacy_effect_key(key, index, entry, has_worker)?;
+    validate_legacy_intent_effect(tx, key, intent, index, effect_key)?;
+    Ok(OutboxEffectKey::new(key, effect_key.effect_id()))
+}
+
 fn normalize_completed_effects(
     tx: &Transaction<'_>,
     key: OutboxKey,
@@ -416,78 +524,9 @@ fn normalize_completed_effects(
         legacy_completed_effect_error(key, "expected a JSON array of effect keys")
     })?;
     let mut normalized = Vec::with_capacity(entries.len());
-
     for (index, entry) in entries.iter().enumerate() {
-        let object = entry.as_object().ok_or_else(|| {
-            legacy_completed_effect_error(key, format!("entry {index} is not an object"))
-        })?;
-        if object.len() != 2 || !object.contains_key("outbox") || !object.contains_key("effect") {
-            return Err(legacy_completed_effect_error(
-                key,
-                format!("entry {index} must contain exactly outbox and effect"),
-            ));
-        }
-        let nested_object = object["outbox"].as_object().ok_or_else(|| {
-            legacy_completed_effect_error(key, format!("entry {index} outbox is not an object"))
-        })?;
-        let has_worker = nested_object.contains_key("worker");
-        let expected_fields = if has_worker { 3 } else { 2 };
-        if nested_object.len() != expected_fields
-            || !nested_object.contains_key("trial")
-            || !nested_object.contains_key("epoch")
-        {
-            return Err(legacy_completed_effect_error(
-                key,
-                format!(
-                    "entry {index} outbox must contain exactly trial, epoch, and optional worker"
-                ),
-            ));
-        }
-
-        let legacy: OutboxEffectKey = serde_json::from_value(entry.clone())
-            .map_err(|err| legacy_completed_effect_error(key, format!("entry {index}: {err}")))?;
-        let nested = legacy.outbox();
-        if nested.trial_id() != key.trial_id() || nested.epoch() != key.epoch() {
-            return Err(legacy_completed_effect_error(
-                key,
-                format!(
-                    "entry {index} identifies {}:{} instead of {}:{}",
-                    nested.trial_id(),
-                    nested.epoch(),
-                    key.trial_id(),
-                    key.epoch()
-                ),
-            ));
-        }
-        if has_worker && nested.worker() != key.worker() {
-            return Err(legacy_completed_effect_error(
-                key,
-                format!(
-                    "entry {index} identifies worker {} instead of {}",
-                    nested.worker(),
-                    key.worker()
-                ),
-            ));
-        }
-        let intent_effect = intent
-            .effects
-            .iter()
-            .find(|effect| effect.id() == legacy.effect_id())
-            .ok_or_else(|| {
-                legacy_completed_effect_error(
-                    key,
-                    format!(
-                        "entry {index} effect {} is absent from the finalization intent",
-                        legacy.effect_id()
-                    ),
-                )
-            })?;
-        if matches!(&intent_effect.effect, OutboxEffect::CreateReplacement(_)) {
-            require_legacy_replacement_row(tx, key, index, legacy.effect_id())?;
-        }
-        normalized.push(OutboxEffectKey::new(key, legacy.effect_id()));
+        normalized.push(normalize_completed_entry(tx, key, &intent, index, entry)?);
     }
-
     serde_json::to_string(&normalized)
         .map_err(|err| legacy_completed_effect_error(key, format!("normalizing keys: {err}")))
 }
@@ -497,40 +536,52 @@ fn normalize_completed_effects(
 /// are left for V6's named ownership check to reject, never inferred from the
 /// mutable trial row.
 fn normalize_v5_completed_effects(tx: &Transaction<'_>) -> Result<()> {
-    let rows = {
-        let mut statement = tx
-            .prepare(
-                "SELECT trial, worker, epoch, intent, completed_effects
-                 FROM outbox ORDER BY trial, worker, epoch",
-            )
-            .map_err(|err| {
-                Error::Storage(format!(
-                    "sqlite: reading V5 outbox rows for completed-effect normalization: {err}"
-                ))
-            })?;
-        statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Option<i64>>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })
-            .map_err(|err| {
-                Error::Storage(format!(
-                    "sqlite: selecting V5 outbox rows for completed-effect normalization: {err}"
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|err| {
-                Error::Storage(format!(
-                    "sqlite: decoding V5 outbox rows for completed-effect normalization: {err}"
-                ))
-            })?
-    };
+    let rows = read_v5_outbox_rows(tx)?;
+    let updates = normalized_v5_outbox_updates(tx, rows)?;
+    write_v5_outbox_updates(tx, updates)
+}
 
+type V5OutboxRow = (i64, Option<i64>, i64, String, String);
+type V5OutboxUpdate = (i64, i64, i64, String);
+
+fn read_v5_outbox_rows(tx: &Transaction<'_>) -> Result<Vec<V5OutboxRow>> {
+    let mut statement = tx
+        .prepare(
+            "SELECT trial, worker, epoch, intent, completed_effects
+             FROM outbox ORDER BY trial, worker, epoch",
+        )
+        .map_err(|err| {
+            Error::Storage(format!(
+                "sqlite: reading V5 outbox rows for completed-effect normalization: {err}"
+            ))
+        })?;
+    statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|err| {
+            Error::Storage(format!(
+                "sqlite: selecting V5 outbox rows for completed-effect normalization: {err}"
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|err| {
+            Error::Storage(format!(
+                "sqlite: decoding V5 outbox rows for completed-effect normalization: {err}"
+            ))
+        })
+}
+
+fn normalized_v5_outbox_updates(
+    tx: &Transaction<'_>,
+    rows: Vec<V5OutboxRow>,
+) -> Result<Vec<V5OutboxUpdate>> {
     let mut updates = Vec::with_capacity(rows.len());
     for (trial, worker, epoch, intent, completed) in rows {
         let Some(worker) = worker else {
@@ -548,7 +599,10 @@ fn normalize_v5_completed_effects(tx: &Transaction<'_>) -> Result<()> {
             normalize_completed_effects(tx, key, &intent, &completed)?,
         ));
     }
+    Ok(updates)
+}
 
+fn write_v5_outbox_updates(tx: &Transaction<'_>, updates: Vec<V5OutboxUpdate>) -> Result<()> {
     for (trial, worker, epoch, completed) in updates {
         let changed = tx
             .execute(
@@ -813,4 +867,90 @@ pub(super) fn check_readable(conn: &Connection) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_v5_outbox_rows;
+    use rusqlite::Connection;
+
+    #[test]
+    fn reads_v5_outbox_rows_in_key_order() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE outbox (
+                 trial INTEGER,
+                 worker INTEGER,
+                 epoch INTEGER,
+                 intent TEXT,
+                 completed_effects TEXT
+             );
+             INSERT INTO outbox VALUES
+                 (2, NULL, 1, 'intent-2', 'completed-2'),
+                 (1, 9, 2, 'intent-1b', 'completed-1b'),
+                 (1, 3, 4, 'intent-1a', 'completed-1a');",
+        )
+        .unwrap();
+
+        let rows = read_v5_outbox_rows(&conn.transaction().unwrap()).unwrap();
+
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    1,
+                    Some(3),
+                    4,
+                    "intent-1a".to_owned(),
+                    "completed-1a".to_owned()
+                ),
+                (
+                    1,
+                    Some(9),
+                    2,
+                    "intent-1b".to_owned(),
+                    "completed-1b".to_owned()
+                ),
+                (2, None, 1, "intent-2".to_owned(), "completed-2".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_v5_outbox_prepare_failure() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let error = read_v5_outbox_rows(&conn.transaction().unwrap()).unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            message.contains("sqlite: reading V5 outbox rows for completed-effect normalization"),
+            "unexpected preparation error: {message}"
+        );
+        assert!(message.contains("no such table: outbox"), "{message}");
+    }
+
+    #[test]
+    fn reports_v5_outbox_row_decode_failure() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE outbox (
+                 trial,
+                 worker,
+                 epoch,
+                 intent,
+                 completed_effects
+             );
+             INSERT INTO outbox VALUES ('not-an-integer', NULL, 1, 'intent', '[]');",
+        )
+        .unwrap();
+
+        let error = read_v5_outbox_rows(&conn.transaction().unwrap()).unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            message.contains("sqlite: decoding V5 outbox rows for completed-effect normalization"),
+            "unexpected row decoding error: {message}"
+        );
+        assert!(message.contains("Invalid column type"), "{message}");
+    }
 }

@@ -34,6 +34,7 @@ mod history;
 mod import_batch;
 #[cfg(feature = "system")]
 mod journal;
+pub(crate) mod json_float;
 pub mod lifecycle;
 #[cfg(any(feature = "conformance", test))]
 pub mod lifecycle_conformance;
@@ -53,6 +54,8 @@ pub use import_batch::{
 };
 #[cfg(feature = "system")]
 pub use journal::{Durability, JournalOptions, JournalStorage};
+#[doc(hidden)]
+pub use json_float::SafeF64;
 pub use lifecycle::{
     AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
     FencedMutationRequest, FinalizedStateRequest, LeaseObservation, ParamWrite, RenewRequest,

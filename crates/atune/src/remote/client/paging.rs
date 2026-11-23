@@ -5,7 +5,8 @@
 use super::RemoteStorage;
 use crate::remote::server::DEFAULT_MAX_PAGE_SESSION_BYTES;
 use crate::remote::wire::{
-    self, PageLimit, PageToken, Payload, Request, SnapshotRequestRepr, TrialChunkRepr, WireF64,
+    self, FrozenTrialRepr, PageLimit, PageToken, Payload, Request, SnapshotRequestRepr,
+    TrialChunkRepr, WireF64,
 };
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId};
@@ -34,6 +35,8 @@ pub(super) const MAX_WALK_PAGES: usize = 1 << 16;
 /// The resource a reassembled trial's intermediate reports are admitted
 /// against; see [`admit_reports`].
 pub(super) const TRIAL_REPORT_BYTES_RESOURCE: &str = "remote trial intermediate bytes";
+
+type TrialWindow = Vec<(u64, Vec<WireF64>)>;
 
 /// Full identity of one public paged sync walk.
 ///
@@ -300,16 +303,7 @@ impl RemoteStorage {
         else {
             return Err(super::unexpected("read_snapshot"));
         };
-        if page.more && page.session.is_none() {
-            return Err(Error::Storage(
-                "remote: snapshot page was incomplete without a page token".to_owned(),
-            ));
-        }
-        if !page.more && page.session.is_some() {
-            return Err(Error::Storage(
-                "remote: complete snapshot page carried an unexpected page token".to_owned(),
-            ));
-        }
+        validate_snapshot_session(page.more, page.session)?;
         let mut deltas = Vec::with_capacity(page.deltas.len());
         for delta in page.deltas {
             deltas.push(TrialDelta::new(
@@ -351,13 +345,61 @@ impl RemoteStorage {
         limit: PageLimit,
     ) -> Result<FrozenTrial> {
         if chunk.is_complete() {
-            if chunk.session.is_some() {
-                return Err(Error::Storage(
-                    "remote: complete trial chunk carried an unexpected page token".to_owned(),
-                ));
-            }
-            return Ok(chunk.trial.into());
+            return complete_unpaged_trial(chunk);
         }
+        let walk = TrialWalk::start(chunk)?;
+        self.continue_trial(walk, limit)
+    }
+
+    fn continue_trial(&self, mut walk: TrialWalk, limit: PageLimit) -> Result<FrozenTrial> {
+        loop {
+            let from = walk.intermediates.len() as u64;
+            let Payload::Trial(next) = self.call(&Request::GetTrial {
+                trial: walk.trial,
+                from,
+                limit,
+                session: Some(walk.token),
+            })?
+            else {
+                return Err(super::unexpected("get_trial"));
+            };
+            let (complete, window) = validate_trial_chunk(
+                walk.trial,
+                &walk.expected_head,
+                next,
+                from,
+                walk.total,
+                walk.token,
+            )?;
+            walk.retained = admit_reports(walk.retained, &window, DEFAULT_MAX_PAGE_SESSION_BYTES)?;
+            walk.intermediates.extend(window);
+            if complete {
+                return Ok(walk.finish());
+            }
+        }
+    }
+}
+
+fn complete_unpaged_trial(chunk: TrialChunkRepr) -> Result<FrozenTrial> {
+    if chunk.session.is_some() {
+        return Err(Error::Storage(
+            "remote: complete trial chunk carried an unexpected page token".to_owned(),
+        ));
+    }
+    Ok(chunk.trial.into())
+}
+
+struct TrialWalk {
+    trial: TrialId,
+    token: PageToken,
+    total: u64,
+    expected_head: FrozenTrialRepr,
+    intermediates: Vec<(u64, Vec<WireF64>)>,
+    retained: usize,
+}
+
+impl TrialWalk {
+    fn start(chunk: TrialChunkRepr) -> Result<Self> {
         let trial = chunk.trial_id();
         if chunk.from != 0 {
             return Err(Error::Storage(format!(
@@ -377,75 +419,117 @@ impl RemoteStorage {
                 limit: DEFAULT_MAX_PAGE_SESSION_BYTES,
             });
         }
-        let (head, mut intermediates) = chunk.split();
-        let mut retained = admit_reports(0, &intermediates, DEFAULT_MAX_PAGE_SESSION_BYTES)?;
+        let (head, intermediates) = chunk.split();
+        let retained = admit_reports(0, &intermediates, DEFAULT_MAX_PAGE_SESSION_BYTES)?;
         // `head` has no intermediates after `split`; retain the immutable
         // metadata separately so every follow-up chunk is checked against the
         // same server-materialized revision.
         let expected_head = head;
-
-        loop {
-            let from = intermediates.len() as u64;
-            let Payload::Trial(next) = self.call(&Request::GetTrial {
-                trial,
-                from,
-                limit,
-                session: Some(token),
-            })?
-            else {
-                return Err(super::unexpected("get_trial"));
-            };
-            if next.from != from {
-                return Err(Error::Storage(format!(
-                    "remote: trial {trial} chunk resumed at {} instead of {from}",
-                    next.from
-                )));
-            }
-            if next.total != total {
-                return Err(Error::Storage(format!(
-                    "remote: trial {trial} immutable length changed from {total} to {}",
-                    next.total
-                )));
-            }
-            if !next.trial.same_head(&expected_head) {
-                return Err(Error::Storage(format!(
-                    "remote: trial {trial} page chunks belong to different revisions"
-                )));
-            }
-            if next.is_empty() && !next.is_complete() {
-                // Refuse to spin: a server that cannot advance must say so.
-                return Err(Error::Storage(format!(
-                    "remote: trial {trial} stalled at intermediate {from} of {}",
-                    next.total
-                )));
-            }
-            let complete = next.is_complete();
-            if !complete && next.session != Some(token) {
-                return Err(Error::Storage(format!(
-                    "remote: trial {trial} continuation changed page session"
-                )));
-            }
-            if next.next_from() > next.total {
-                return Err(Error::Storage(format!(
-                    "remote: trial {trial} chunk advanced past immutable length"
-                )));
-            }
-            let (_head, window) = next.split();
-            retained = admit_reports(retained, &window, DEFAULT_MAX_PAGE_SESSION_BYTES)?;
-            intermediates.extend(window);
-            if complete {
-                let mut whole = FrozenTrial::from(expected_head);
-                whole.intermediates = intermediates
-                    .into_iter()
-                    .map(|(step, values)| Intermediate {
-                        step,
-                        values: WireF64::unwrap_all(&values),
-                    })
-                    .collect();
-                return Ok(whole);
-            }
-        }
+        Ok(Self {
+            trial,
+            token,
+            total,
+            expected_head,
+            intermediates,
+            retained,
+        })
     }
+
+    fn finish(self) -> FrozenTrial {
+        let mut whole = FrozenTrial::from(self.expected_head);
+        whole.intermediates = self
+            .intermediates
+            .into_iter()
+            .map(|(step, values)| Intermediate {
+                step,
+                values: WireF64::unwrap_all(&values),
+            })
+            .collect();
+        whole
+    }
+}
+
+fn validate_trial_chunk(
+    trial: TrialId,
+    expected_head: &FrozenTrialRepr,
+    next: TrialChunkRepr,
+    from: u64,
+    total: u64,
+    token: PageToken,
+) -> Result<(bool, TrialWindow)> {
+    validate_trial_identity(trial, expected_head, &next, from, total)?;
+    let complete = next.is_complete();
+    validate_trial_progress(trial, &next, from, token, complete)?;
+    let (_head, window) = next.split();
+    Ok((complete, window))
+}
+
+fn validate_trial_identity(
+    trial: TrialId,
+    expected_head: &FrozenTrialRepr,
+    next: &TrialChunkRepr,
+    from: u64,
+    total: u64,
+) -> Result<()> {
+    if next.from != from {
+        return Err(Error::Storage(format!(
+            "remote: trial {trial} chunk resumed at {} instead of {from}",
+            next.from
+        )));
+    }
+    if next.total != total {
+        return Err(Error::Storage(format!(
+            "remote: trial {trial} immutable length changed from {total} to {}",
+            next.total
+        )));
+    }
+    if !next.trial.same_head(expected_head) {
+        return Err(Error::Storage(format!(
+            "remote: trial {trial} page chunks belong to different revisions"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_trial_progress(
+    trial: TrialId,
+    next: &TrialChunkRepr,
+    from: u64,
+    token: PageToken,
+    complete: bool,
+) -> Result<()> {
+    if next.is_empty() && !complete {
+        // Refuse to spin: a server that cannot advance must say so.
+        return Err(Error::Storage(format!(
+            "remote: trial {trial} stalled at intermediate {from} of {}",
+            next.total
+        )));
+    }
+    if !complete && next.session != Some(token) {
+        return Err(Error::Storage(format!(
+            "remote: trial {trial} continuation changed page session"
+        )));
+    }
+    if next.next_from() > next.total {
+        return Err(Error::Storage(format!(
+            "remote: trial {trial} chunk advanced past immutable length"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_snapshot_session(more: bool, session: Option<PageToken>) -> Result<()> {
+    if more && session.is_none() {
+        return Err(Error::Storage(
+            "remote: snapshot page was incomplete without a page token".to_owned(),
+        ));
+    }
+    if !more && session.is_some() {
+        return Err(Error::Storage(
+            "remote: complete snapshot page carried an unexpected page token".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 impl RemoteStorage {
@@ -520,7 +604,6 @@ impl RemoteStorage {
 
 #[cfg(test)]
 mod tests {
-    use super::keep_latest_per_trial;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::trial::{FrozenTrial, TrialDelta};
 
@@ -552,7 +635,7 @@ mod tests {
             delta(4, 3),
             delta(3, 2),
         ];
-        keep_latest_per_trial(&mut deltas);
+        super::keep_latest_per_trial(&mut deltas);
         assert_eq!(
             seq_and_trial(&deltas),
             vec![(3, 2), (4, 3), (5, 1)],
@@ -563,7 +646,7 @@ mod tests {
     #[test]
     fn keep_latest_per_trial_keeps_distinct_trials_and_sorts_them() {
         let mut deltas = vec![delta(9, 7), delta(3, 8)];
-        keep_latest_per_trial(&mut deltas);
+        super::keep_latest_per_trial(&mut deltas);
         assert_eq!(
             seq_and_trial(&deltas),
             vec![(3, 8), (9, 7)],

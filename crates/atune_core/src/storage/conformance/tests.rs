@@ -497,21 +497,7 @@ impl Storage for BrokenStorage {
 
     fn sync_limited(&self, study: StudyId, cursor: Cursor, max_trials: usize) -> Result<SyncPage> {
         if self.defect == Defect::LosesDeltasWhenPaging {
-            let SyncPage {
-                mut deltas,
-                cursor: next,
-                ..
-            } = self.inner.sync(study, cursor)?;
-            let more = max_trials != 0 && deltas.len() > max_trials;
-            if more {
-                deltas.truncate(max_trials);
-            }
-            // The defect: the cursor covers changes this page never handed out.
-            return Ok(SyncPage {
-                deltas,
-                cursor: next,
-                more,
-            });
+            return sync_limited_loses_deltas(self.inner.as_ref(), study, cursor, max_trials);
         }
         let mut page = self.inner.sync_limited(study, cursor, max_trials)?;
         if self.defect == Defect::ClaimsMoreOnAFullPage
@@ -531,4 +517,27 @@ impl Storage for BrokenStorage {
     fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
         self.inner.get_trial(trial)
     }
+}
+
+fn sync_limited_loses_deltas(
+    inner: &dyn Storage,
+    study: StudyId,
+    cursor: Cursor,
+    max_trials: usize,
+) -> Result<SyncPage> {
+    let SyncPage {
+        mut deltas,
+        cursor: next,
+        ..
+    } = inner.sync(study, cursor)?;
+    let more = max_trials != 0 && deltas.len() > max_trials;
+    if more {
+        deltas.truncate(max_trials);
+    }
+    // The defect: the cursor covers changes this page never handed out.
+    Ok(SyncPage {
+        deltas,
+        cursor: next,
+        more,
+    })
 }

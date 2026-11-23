@@ -583,23 +583,7 @@ impl Scheduler for CrossThreadJoinScheduler {
         }
         let owner = Arc::clone(self.join.owner.get().expect("callback owner handle"));
         let (done, received) = mpsc::sync_channel(1);
-        let child = thread::spawn(move || {
-            let result = match owner.ask() {
-                Ok(Some(mut ctx)) => {
-                    ctx.report(0, &[0.0])?;
-                    owner.tell(ctx, Outcome::from(0.0))
-                }
-                Ok(None) => Ok(()),
-                Err(error) => Err(error),
-            };
-            let outcome = match &result {
-                Ok(()) => ChildOutcome::Finished,
-                Err(Error::Backpressure(_)) => ChildOutcome::Backpressure,
-                Err(error) => ChildOutcome::Failed(error.to_string()),
-            };
-            let _ = done.send(outcome);
-            result
-        });
+        let child = thread::spawn(move || callback_child(&owner, &done));
         *self.join.child.lock().expect("child handle lock") = Some(child);
 
         let outcome = match received.recv_timeout(GATE_TIMEOUT) {
@@ -623,19 +607,7 @@ impl Scheduler for CrossThreadJoinScheduler {
             .expect("child handle lock")
             .take()
             .expect("callback child handle");
-        let result = child.join().expect("callback child thread");
-        match (outcome, result) {
-            (ChildOutcome::Backpressure, Err(Error::Backpressure(_))) => Ok(Vec::new()),
-            (ChildOutcome::Finished, Ok(())) => Err(Error::Scheduler(
-                "cross-thread callback child unexpectedly completed the ask/report seam".into(),
-            )),
-            (ChildOutcome::Failed(message), Err(error)) => Err(Error::Scheduler(format!(
-                "cross-thread callback child failed: {message}; join: {error}"
-            ))),
-            (outcome, result) => Err(Error::Scheduler(format!(
-                "cross-thread callback child outcome mismatch: {outcome:?}, {result:?}"
-            ))),
-        }
+        finish_callback_child(outcome, child)
     }
 
     fn state(&self) -> Result<Option<StateBlob>> {
@@ -644,6 +616,43 @@ impl Scheduler for CrossThreadJoinScheduler {
 
     fn restore_state(&self, _blob: &StateBlob) -> Result<()> {
         Ok(())
+    }
+}
+
+fn callback_child(owner: &Study, done: &SyncSender<ChildOutcome>) -> Result<()> {
+    let result = match owner.ask() {
+        Ok(Some(mut ctx)) => {
+            ctx.report(0, &[0.0])?;
+            owner.tell(ctx, Outcome::from(0.0))
+        }
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
+    let outcome = match &result {
+        Ok(()) => ChildOutcome::Finished,
+        Err(Error::Backpressure(_)) => ChildOutcome::Backpressure,
+        Err(error) => ChildOutcome::Failed(error.to_string()),
+    };
+    let _ = done.send(outcome);
+    result
+}
+
+fn finish_callback_child(
+    outcome: ChildOutcome,
+    child: JoinHandle<Result<()>>,
+) -> Result<Vec<Command>> {
+    let result = child.join().expect("callback child thread");
+    match (outcome, result) {
+        (ChildOutcome::Backpressure, Err(Error::Backpressure(_))) => Ok(Vec::new()),
+        (ChildOutcome::Finished, Ok(())) => Err(Error::Scheduler(
+            "cross-thread callback child unexpectedly completed the ask/report seam".into(),
+        )),
+        (ChildOutcome::Failed(message), Err(error)) => Err(Error::Scheduler(format!(
+            "cross-thread callback child failed: {message}; join: {error}"
+        ))),
+        (outcome, result) => Err(Error::Scheduler(format!(
+            "cross-thread callback child outcome mismatch: {outcome:?}, {result:?}"
+        ))),
     }
 }
 
@@ -1278,20 +1287,7 @@ impl TrialLifecycleStorage for ScopedLifecycle {
             .page_spy
             .as_ref()
             .map(|spy| spy.pages.fetch_add(1, Ordering::SeqCst) + 1);
-        if let Some(failure) = self.page_failure {
-            match failure {
-                PageFailure::Unsupported => {
-                    return Err(Error::Unsupported("bounded outbox page capability".into()));
-                }
-                PageFailure::ResourceLimitAtCall(failed_call) if call == Some(failed_call) => {
-                    return Err(Error::ResourceLimit {
-                        resource: "injected later outbox page".into(),
-                        limit: 1,
-                    });
-                }
-                PageFailure::ResourceLimitAtCall(_) => {}
-            }
-        }
+        check_page_failure(self.page_failure, call)?;
 
         let mut request = request;
         loop {
@@ -1299,11 +1295,7 @@ impl TrialLifecycleStorage for ScopedLifecycle {
             if self.all_outboxes {
                 return Ok(page);
             }
-            if let Some(index) = page
-                .items
-                .iter()
-                .position(|item| item.record.key == self.key)
-            {
+            if let Some(index) = outbox_page_item_index(&page, self.key) {
                 let cursor = page.items[index].cursor;
                 let has_later_items = index + 1 < page.items.len();
                 let more = has_later_items || page.more;
@@ -1342,6 +1334,28 @@ impl TrialLifecycleStorage for ScopedLifecycle {
     fn put_finalized_state(&self, request: FinalizedStateRequest) -> Result<()> {
         self.delegate().put_finalized_state(request)
     }
+}
+
+fn outbox_page_item_index(page: &OutboxPage, key: OutboxKey) -> Option<usize> {
+    page.items.iter().position(|item| item.record.key == key)
+}
+
+fn check_page_failure(failure: Option<PageFailure>, call: Option<usize>) -> Result<()> {
+    if let Some(failure) = failure {
+        match failure {
+            PageFailure::Unsupported => {
+                return Err(Error::Unsupported("bounded outbox page capability".into()));
+            }
+            PageFailure::ResourceLimitAtCall(failed_call) if call == Some(failed_call) => {
+                return Err(Error::ResourceLimit {
+                    resource: "injected later outbox page".into(),
+                    limit: 1,
+                });
+            }
+            PageFailure::ResourceLimitAtCall(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn initial_state(kind: &str) -> StateBlob {

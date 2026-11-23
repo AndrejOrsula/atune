@@ -15,11 +15,12 @@ use atune_facade::id::TrialNumber;
 use atune_facade::study;
 use atune_facade::study::{FinalReport, LineageEntry};
 use atune_facade::trial::TrialState;
-use pyo3::prelude::{Bound, Py, PyAny, PyListMethods, PyResult, Python, pyclass, pymethods};
+use pyo3::prelude;
+use pyo3::prelude::{Bound, Py, PyAny, PyListMethods, PyResult, Python, pymethods};
 use pyo3::types::PyList;
 
 /// One configuration's tune-vs-test comparison, an entry of a [`ReevalReport`].
-#[pyclass(name = "ReevalEntry", frozen, module = "atune")]
+#[prelude::pyclass(name = "ReevalEntry", frozen, module = "atune")]
 pub(crate) struct ReevalEntry {
     /// The trial's per-study number.
     #[pyo3(get)]
@@ -60,7 +61,7 @@ impl ReevalEntry {
 }
 
 /// The held-out-seed re-evaluation report ([`Study.reevaluate`](crate::study)).
-#[pyclass(name = "ReevalReport", frozen, module = "atune")]
+#[prelude::pyclass(name = "ReevalReport", frozen, module = "atune")]
 pub(crate) struct ReevalReport {
     /// The study's single objective direction, `"minimize"` or `"maximize"`.
     #[pyo3(get)]
@@ -114,7 +115,7 @@ impl ReevalReport {
 }
 
 /// One trial's place in the fork genealogy, an entry of [`Study.lineage`].
-#[pyclass(name = "LineageNode", frozen, module = "atune")]
+#[prelude::pyclass(name = "LineageNode", frozen, module = "atune")]
 pub(crate) struct LineageNode {
     /// The trial's per-study number.
     #[pyo3(get)]
@@ -176,7 +177,7 @@ impl LineageNode {
 
 /// One trial's line of a [`ResourceLedger`], an entry of
 /// [`Study.resource_ledger`](crate::study).
-#[pyclass(name = "LedgerEntry", frozen, module = "atune")]
+#[prelude::pyclass(name = "LedgerEntry", frozen, module = "atune")]
 pub(crate) struct LedgerEntry {
     /// The trial's per-study number.
     #[pyo3(get)]
@@ -218,7 +219,7 @@ impl LedgerEntry {
 }
 
 /// The study's resource ledger ([`Study.resource_ledger`](crate::study)).
-#[pyclass(name = "ResourceLedger", frozen, module = "atune")]
+#[prelude::pyclass(name = "ResourceLedger", frozen, module = "atune")]
 pub(crate) struct ResourceLedger {
     /// The resource unit every amount is in (`"steps"`, `"episodes"`,
     /// `"walltime_ms"`, or a custom name).

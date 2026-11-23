@@ -1,4 +1,4 @@
-use atune::space::{GrowthReason, GrowthReplay, Side, SpacePolicy};
+use atune::space::{Distribution, GrowthDecision, GrowthReason, GrowthReplay, Side, SpacePolicy};
 #[cfg(test)]
 use atune::study::Study;
 use atune::study::{StudyConfig, StudySnapshot, StudyView};
@@ -30,30 +30,7 @@ pub(in crate::summary) fn growth_lines(
     }
     let mut replay = GrowthReplay::new(&policy, study.config().directions());
     replay.advance(view);
-    Ok(replay
-        .decisions()
-        .iter()
-        .map(|decision| {
-            let side = match decision.side {
-                Side::Low => "lower",
-                Side::High => "upper",
-            };
-            let verdict = match decision.reason {
-                GrowthReason::Crowding => format!("grew to {}", decision.live),
-                GrowthReason::VetoRolledBack => format!("rolled back to {}", decision.live),
-                GrowthReason::VetoFrozen => "froze (failures in the added region)".to_owned(),
-                GrowthReason::LimitReached => format!("stopped at the limit, {}", decision.live),
-                GrowthReason::CapReached => "stopped (expansion cap)".to_owned(),
-                GrowthReason::SignBarrier => "stopped at zero".to_owned(),
-                GrowthReason::NotRepresentable => "stopped (not representable)".to_owned(),
-                _ => "stopped (unknown growth reason)".to_owned(),
-            };
-            format!(
-                "after {} trial(s): `{}` {side} bound {verdict}",
-                decision.completed, decision.name,
-            )
-        })
-        .collect())
+    Ok(render_growth_lines(&replay))
 }
 
 /// The observer equivalent of [`growth_lines`]. Policy reads are immutable;
@@ -74,30 +51,44 @@ pub(in crate::summary) fn growth_lines_snapshot(
     }
     let mut replay = GrowthReplay::new(&policy, view.directions());
     replay.advance(view);
-    Ok(replay
+    Ok(render_growth_lines(&replay))
+}
+
+fn render_growth_lines(replay: &GrowthReplay) -> Vec<String> {
+    replay
         .decisions()
         .iter()
-        .map(|decision| {
-            let side = match decision.side {
-                Side::Low => "lower",
-                Side::High => "upper",
-            };
-            let verdict = match decision.reason {
-                GrowthReason::Crowding => format!("grew to {}", decision.live),
-                GrowthReason::VetoRolledBack => format!("rolled back to {}", decision.live),
-                GrowthReason::VetoFrozen => "froze (failures in the added region)".to_owned(),
-                GrowthReason::LimitReached => format!("stopped at the limit, {}", decision.live),
-                GrowthReason::CapReached => "stopped (expansion cap)".to_owned(),
-                GrowthReason::SignBarrier => "stopped at zero".to_owned(),
-                GrowthReason::NotRepresentable => "stopped (not representable)".to_owned(),
-                _ => "stopped (unknown growth reason)".to_owned(),
-            };
-            format!(
-                "after {} trial(s): `{}` {side} bound {verdict}",
-                decision.completed, decision.name,
-            )
-        })
-        .collect())
+        .map(render_growth_decision)
+        .collect()
+}
+
+fn render_growth_decision(decision: &GrowthDecision) -> String {
+    let side = growth_side(decision.side);
+    let verdict = growth_verdict(decision.reason, &decision.live);
+    format!(
+        "after {} trial(s): `{}` {side} bound {verdict}",
+        decision.completed, decision.name,
+    )
+}
+
+fn growth_side(side: Side) -> &'static str {
+    match side {
+        Side::Low => "lower",
+        Side::High => "upper",
+    }
+}
+
+fn growth_verdict(reason: GrowthReason, live: &Distribution) -> String {
+    match reason {
+        GrowthReason::Crowding => format!("grew to {live}"),
+        GrowthReason::VetoRolledBack => format!("rolled back to {live}"),
+        GrowthReason::VetoFrozen => "froze (failures in the added region)".to_owned(),
+        GrowthReason::LimitReached => format!("stopped at the limit, {live}"),
+        GrowthReason::CapReached => "stopped (expansion cap)".to_owned(),
+        GrowthReason::SignBarrier => "stopped at zero".to_owned(),
+        GrowthReason::NotRepresentable => "stopped (not representable)".to_owned(),
+        _ => "stopped (unknown growth reason)".to_owned(),
+    }
 }
 
 /// The parameter names to show, in a stable order: the declared space's
@@ -132,4 +123,41 @@ pub(in crate::summary) fn param_order_with_policy(
         }
     }
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::growth_verdict;
+    use atune::space::{Distribution, GrowthReason};
+
+    #[test]
+    fn growth_verdict_reports_each_constructible_stop_or_veto() {
+        let live = Distribution::Float {
+            low: 0.0,
+            high: 1.0,
+            log: false,
+            step: None,
+        };
+
+        assert_eq!(
+            growth_verdict(GrowthReason::VetoRolledBack, &live),
+            "rolled back to uniform(0, 1)"
+        );
+        assert_eq!(
+            growth_verdict(GrowthReason::VetoFrozen, &live),
+            "froze (failures in the added region)"
+        );
+        assert_eq!(
+            growth_verdict(GrowthReason::CapReached, &live),
+            "stopped (expansion cap)"
+        );
+        assert_eq!(
+            growth_verdict(GrowthReason::SignBarrier, &live),
+            "stopped at zero"
+        );
+        assert_eq!(
+            growth_verdict(GrowthReason::NotRepresentable, &live),
+            "stopped (not representable)"
+        );
+    }
 }

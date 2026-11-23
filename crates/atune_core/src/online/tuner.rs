@@ -413,81 +413,9 @@ impl OnlineTunerBuilder {
     /// [`crate::online::PbtLite`] period is `0`, or a perturbation factor is not finite and
     /// positive.
     pub fn build(self) -> Result<OnlineTuner> {
-        if self.names.is_empty() {
-            return Err(Error::InvalidSpace(
-                "online tuner needs at least one cluster".into(),
-            ));
-        }
-        for (index, name) in self.names.iter().enumerate() {
-            if self.names[..index].contains(name) {
-                return Err(Error::InvalidSpace(format!(
-                    "online tuner: duplicate cluster name `{name}`"
-                )));
-            }
-        }
-        for (name, values) in self.names.iter().zip(&self.values) {
-            if values.is_empty() {
-                return Err(Error::InvalidSpace(format!(
-                    "online tuner: cluster `{name}` needs at least one value"
-                )));
-            }
-            if values.iter().any(|v| !v.is_finite()) {
-                return Err(Error::InvalidSpace(format!(
-                    "online tuner: cluster `{name}` has a non-finite value"
-                )));
-            }
-        }
-
+        validate_builder_clusters(&self.names, &self.values)?;
         let policy = self.policy.unwrap_or_else(|| Policy::Mabc(Mabc::new()));
-        let engine = match policy {
-            Policy::Mabc(mabc) => {
-                if mabc.window == 0 || mabc.window > MAX_WINDOW {
-                    return Err(Error::InvalidSpace(format!(
-                        "online tuner: Mabc window must be in 1..={MAX_WINDOW}, got {}",
-                        mabc.window
-                    )));
-                }
-                if !mabc.exploration.is_finite() || mabc.exploration < 0.0 {
-                    return Err(Error::InvalidSpace(
-                        "online tuner: Mabc exploration constant must be finite and non-negative"
-                            .into(),
-                    ));
-                }
-                Engine::Mabc(MabcEngine::new(&self.values, mabc.window, mabc.exploration))
-            }
-            Policy::PbtLite(pbt) => {
-                if pbt.period == 0 {
-                    return Err(Error::InvalidSpace(
-                        "online tuner: PbtLite period must be at least 1".into(),
-                    ));
-                }
-                if !pbt.up.is_finite() || pbt.up <= 0.0 || !pbt.down.is_finite() || pbt.down <= 0.0
-                {
-                    return Err(Error::InvalidSpace(
-                        "online tuner: PbtLite factors must be finite and positive".into(),
-                    ));
-                }
-                // Multiplicative perturbation (`knob *= factor`) is a no-op at
-                // zero: a knob seeded at exactly 0.0 (the first value) stays 0.0
-                // forever and tunes nothing. The natural ascending ordering of
-                // an entropy/weight-decay/noise knob (`[0.0, …]`) hits this, so
-                // reject it loudly rather than shipping a silently dead knob. A
-                // non-zero start on a range that *includes* 0 is fine (it drifts
-                // within one sign); a range that must START at 0 belongs to the
-                // `Mabc` policy (discrete arms).
-                for (name, values) in self.names.iter().zip(&self.values) {
-                    if values.first().copied() == Some(0.0) {
-                        return Err(Error::InvalidSpace(format!(
-                            "online tuner: PbtLite cluster `{name}` starts at exactly 0.0; \
-                             multiplicative perturbation cannot move a zero knob, so it would be \
-                             frozen — start at a non-zero value (order the values so a non-zero \
-                             one is first), or use the `Mabc` policy for a range that includes 0"
-                        )));
-                    }
-                }
-                Engine::PbtLite(PbtEngine::new(&self.values, pbt.period, pbt.up, pbt.down))
-            }
-        };
+        let engine = build_engine(policy, &self.names, &self.values)?;
 
         let choice_values = vec![0.0; self.names.len()];
         Ok(OnlineTuner {
@@ -500,4 +428,111 @@ impl OnlineTunerBuilder {
             flush_interval: self.flush_interval,
         })
     }
+}
+
+fn validate_builder_clusters(names: &[String], values: &[Vec<f64>]) -> Result<()> {
+    if names.is_empty() {
+        return Err(Error::InvalidSpace(
+            "online tuner needs at least one cluster".into(),
+        ));
+    }
+    validate_unique_cluster_names(names)?;
+    validate_cluster_values(names, values)
+}
+
+fn validate_unique_cluster_names(names: &[String]) -> Result<()> {
+    for (index, name) in names.iter().enumerate() {
+        if names[..index].contains(name) {
+            return Err(Error::InvalidSpace(format!(
+                "online tuner: duplicate cluster name `{name}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_cluster_values(names: &[String], values: &[Vec<f64>]) -> Result<()> {
+    for (name, values) in names.iter().zip(values) {
+        if values.is_empty() {
+            return Err(Error::InvalidSpace(format!(
+                "online tuner: cluster `{name}` needs at least one value"
+            )));
+        }
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(Error::InvalidSpace(format!(
+                "online tuner: cluster `{name}` has a non-finite value"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn build_engine(policy: Policy, names: &[String], values: &[Vec<f64>]) -> Result<Engine> {
+    match policy {
+        Policy::Mabc(mabc) => build_mabc_engine(mabc, values),
+        Policy::PbtLite(pbt) => build_pbt_engine(pbt, names, values),
+    }
+}
+
+fn build_mabc_engine(mabc: Mabc, values: &[Vec<f64>]) -> Result<Engine> {
+    if mabc.window == 0 || mabc.window > MAX_WINDOW {
+        return Err(Error::InvalidSpace(format!(
+            "online tuner: Mabc window must be in 1..={MAX_WINDOW}, got {}",
+            mabc.window
+        )));
+    }
+    if !mabc.exploration.is_finite() || mabc.exploration < 0.0 {
+        return Err(Error::InvalidSpace(
+            "online tuner: Mabc exploration constant must be finite and non-negative".into(),
+        ));
+    }
+    Ok(Engine::Mabc(MabcEngine::new(
+        values,
+        mabc.window,
+        mabc.exploration,
+    )))
+}
+
+fn build_pbt_engine(pbt: super::PbtLite, names: &[String], values: &[Vec<f64>]) -> Result<Engine> {
+    validate_pbt_policy(pbt)?;
+    validate_pbt_starts(names, values)?;
+    Ok(Engine::PbtLite(PbtEngine::new(
+        values, pbt.period, pbt.up, pbt.down,
+    )))
+}
+
+fn validate_pbt_policy(pbt: super::PbtLite) -> Result<()> {
+    if pbt.period == 0 {
+        return Err(Error::InvalidSpace(
+            "online tuner: PbtLite period must be at least 1".into(),
+        ));
+    }
+    if !pbt.up.is_finite() || pbt.up <= 0.0 || !pbt.down.is_finite() || pbt.down <= 0.0 {
+        return Err(Error::InvalidSpace(
+            "online tuner: PbtLite factors must be finite and positive".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pbt_starts(names: &[String], values: &[Vec<f64>]) -> Result<()> {
+    // Multiplicative perturbation (`knob *= factor`) is a no-op at
+    // zero: a knob seeded at exactly 0.0 (the first value) stays 0.0
+    // forever and tunes nothing. The natural ascending ordering of
+    // an entropy/weight-decay/noise knob (`[0.0, …]`) hits this, so
+    // reject it loudly rather than shipping a silently dead knob. A
+    // non-zero start on a range that *includes* 0 is fine (it drifts
+    // within one sign); a range that must START at 0 belongs to the
+    // `Mabc` policy (discrete arms).
+    for (name, values) in names.iter().zip(values) {
+        if values.first().copied() == Some(0.0) {
+            return Err(Error::InvalidSpace(format!(
+                "online tuner: PbtLite cluster `{name}` starts at exactly 0.0; \
+                 multiplicative perturbation cannot move a zero knob, so it would be \
+                 frozen — start at a non-zero value (order the values so a non-zero \
+                 one is first), or use the `Mabc` policy for a range that includes 0"
+            )));
+        }
+    }
+    Ok(())
 }

@@ -711,6 +711,13 @@ pub fn layout(rect: Rect, model: bool, policy: bool) -> Panels {
     } else {
         (rect, None)
     };
+    if let Some(panels) = wide_layout(rect, model, policy) {
+        return panels;
+    }
+    stacked_layout(rect, model, policy)
+}
+
+fn wide_layout(rect: Rect, model: bool, policy: Option<Rect>) -> Option<Panels> {
     let maps = if model { 2.0 } else { 1.0 };
     let extra_width = MAP_LEFT + MAP_RIGHT;
     let extra_height = TITLE_HEIGHT + MAP_BOTTOM;
@@ -726,13 +733,19 @@ pub fn layout(rect: Rect, model: bool, policy: bool) -> Panels {
             )
         });
         let left = model.unwrap_or(function).right() + GAP;
-        return Panels {
+        return Some(Panels {
             function,
             model,
             chart: Rect::from_min_max(egui::pos2(left, rect.top()), rect.max),
             policy,
-        };
+        });
     }
+    None
+}
+
+fn stacked_layout(rect: Rect, model: bool, policy: Option<Rect>) -> Panels {
+    let extra_width = MAP_LEFT + MAP_RIGHT;
+    let extra_height = TITLE_HEIGHT + MAP_BOTTOM;
     let side_by_side = model && (rect.width() - GAP) / 2.0 >= 260.0;
     let (per_row, rows) = match (model, side_by_side) {
         (true, true) => (2.0, 1.0),
@@ -820,7 +833,7 @@ mod tests {
 
     use egui::{Context, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
 
-    use super::{Pace, Session, View, compact, layout, tick};
+    use super::{Pace, Session, View};
     use crate::belief::ModelMap;
     use crate::cartpole;
     use crate::chart::ChartKind;
@@ -954,7 +967,7 @@ mod tests {
     fn layouts_fit_the_canvas() {
         // A desktop canvas: two full-height maps and the chart in one row.
         let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1232.0, 424.0));
-        let panels = layout(rect, true, false);
+        let panels = super::layout(rect, true, false);
         let model = panels.model.unwrap();
         assert!(panels.function.right() < model.left() && model.right() < panels.chart.left());
         assert!((panels.function.height() - 424.0).abs() < 1e-3);
@@ -965,7 +978,7 @@ mod tests {
         // their size.
         let below = super::POLICY_HEIGHT + super::GAP;
         let taller = Rect::from_min_size(rect.min, rect.size() + egui::vec2(0.0, below));
-        let learner = layout(taller, true, true);
+        let learner = super::layout(taller, true, true);
         let policy = learner.policy.unwrap();
         assert_eq!(
             (learner.function, learner.model, learner.chart),
@@ -975,18 +988,18 @@ mod tests {
         assert!((policy.height() - super::POLICY_HEIGHT).abs() < 1e-3);
         assert!((policy.width() - taller.width()).abs() < 1e-3 && taller.contains_rect(policy));
         // Without the model, the chart takes the rest of the row.
-        let single = layout(rect, false, false);
+        let single = super::layout(rect, false, false);
         assert!(single.model.is_none() && single.chart.width() > 700.0);
         // A tablet: two maps side by side above the chart.
         let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(700.0, 590.0));
-        let panels = layout(rect, true, false);
+        let panels = super::layout(rect, true, false);
         let model = panels.model.unwrap();
         assert!(panels.function.right() < model.left());
         assert!(model.bottom() < panels.chart.top() && panels.chart.height() >= 200.0);
         // Phones: everything stacked, nothing outside the canvas.
         for (width, height) in [(270.0, 720.0), (340.0, 860.0)] {
             let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, height));
-            let panels = layout(rect, true, false);
+            let panels = super::layout(rect, true, false);
             let model = panels.model.unwrap();
             assert!(panels.function.bottom() < model.top(), "{width}");
             assert!(model.bottom() < panels.chart.top(), "{width}");
@@ -998,7 +1011,7 @@ mod tests {
             // The page gives CartPole's canvas room for the policy strip,
             // so the maps keep their size.
             let taller = Rect::from_min_size(rect.min, rect.size() + egui::vec2(0.0, below));
-            let learner = layout(taller, true, true);
+            let learner = super::layout(taller, true, true);
             let policy = learner.policy.unwrap();
             assert_eq!(learner.function, panels.function, "{width}");
             assert!(learner.chart.bottom() < policy.top(), "{width}");
@@ -1382,20 +1395,20 @@ mod tests {
 
     #[test]
     fn midpoint_ticks_follow_the_bounds() {
-        assert_eq!(tick(-5.12, 5.12), "0");
-        assert_eq!(tick(-1.0, 3.0), "1");
-        assert_eq!(tick(-2.0, 2.0), "0");
+        assert_eq!(super::tick(-5.12, 5.12), "0");
+        assert_eq!(super::tick(-1.0, 3.0), "1");
+        assert_eq!(super::tick(-2.0, 2.0), "0");
     }
 
     #[test]
     fn compact_numbers_keep_three_significant_digits() {
-        assert_eq!(compact(0.0), "0");
-        assert_eq!(compact(80.706), "80.7");
-        assert_eq!(compact(2.5), "2.5");
-        assert_eq!(compact(-0.012_345), "-0.0123");
-        assert_eq!(compact(1234.6), "1235");
-        assert_eq!(compact(2.0e-6), "2.00e-6");
-        assert_eq!(compact(3.5e7), "3.50e7");
+        assert_eq!(super::compact(0.0), "0");
+        assert_eq!(super::compact(80.706), "80.7");
+        assert_eq!(super::compact(2.5), "2.5");
+        assert_eq!(super::compact(-0.012_345), "-0.0123");
+        assert_eq!(super::compact(1234.6), "1235");
+        assert_eq!(super::compact(2.0e-6), "2.00e-6");
+        assert_eq!(super::compact(3.5e7), "3.50e7");
     }
 
     /// Renders `s` once with a clock that jumps a second per reading, so the

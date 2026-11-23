@@ -293,7 +293,7 @@ pub fn ellipse(distribution: &SearchDistribution, sigmas: f64, segments: usize) 
 
 #[cfg(test)]
 mod tests {
-    use super::{Belief, ModelMap, ellipse, tpe_good};
+    use super::{Belief, ModelMap};
     use crate::controller::{
         Controller, RunConfig, SamplerChoice, SchedulerChoice, SearchDistribution, TrialOutcome,
     };
@@ -378,16 +378,16 @@ mod tests {
     #[test]
     fn tpe_good_follows_the_split_rule() {
         assert_eq!(
-            tpe_good(&run(SamplerChoice::Tpe, SchedulerChoice::None, 9)),
+            super::tpe_good(&run(SamplerChoice::Tpe, SchedulerChoice::None, 9)),
             None,
             "still in startup"
         );
         assert_eq!(
-            tpe_good(&run(SamplerChoice::Random, SchedulerChoice::None, 20)),
+            super::tpe_good(&run(SamplerChoice::Random, SchedulerChoice::None, 20)),
             None
         );
         assert_eq!(
-            tpe_good(&run(SamplerChoice::Tpe, SchedulerChoice::Median, 20)),
+            super::tpe_good(&run(SamplerChoice::Tpe, SchedulerChoice::Median, 20)),
             None
         );
         // min(⌈0.1·n⌉, 25): 1 at 10 trials, 2 from 11 to 20, 3 at 21, and
@@ -403,7 +403,7 @@ mod tests {
             let mut controller = Controller::try_new(config).unwrap();
             controller.start();
             while controller.records().len() < trials && controller.tick() {}
-            let good = tpe_good(&controller).unwrap();
+            let good = super::tpe_good(&controller).unwrap();
             assert_eq!(good.len(), expected, "{trials} trials");
             let mut values: Vec<f64> = controller.records().iter().map(|r| r.value).collect();
             values.sort_by(f64::total_cmp);
@@ -428,7 +428,7 @@ mod tests {
         assert!(distribution.generation >= 1);
         let [[a, b], [c, d]] = distribution.covariance;
         assert!((b - c).abs() < 1e-12 && a > 0.0 && d > 0.0 && a * d - b * c > 0.0);
-        let points = ellipse(&distribution, 1.0, 32);
+        let points = super::ellipse(&distribution, 1.0, 32);
         assert_eq!(points.len(), 33);
         assert_eq!(points.first(), points.last());
     }
@@ -440,7 +440,7 @@ mod tests {
             covariance: [[0.04, 0.0], [0.0, 0.01]],
             generation: 1,
         };
-        let points = ellipse(&distribution, 2.0, 4);
+        let points = super::ellipse(&distribution, 2.0, 4);
         let close = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).abs() + (p[1] - q[1]).abs() < 1e-12;
         assert!(close(points[0], [0.9, 0.25]), "{points:?}");
         assert!(close(points[1], [0.5, 0.45]), "{points:?}");

@@ -109,7 +109,6 @@ pub(crate) fn history_geometry(points: &[HistoryPoint]) -> HistoryGeometry {
     reason = "geometry maps exact hand-computed constants"
 )]
 mod tests {
-    use super::history_geometry;
     use crate::demo;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::study::{Direction, StudyView};
@@ -146,7 +145,7 @@ mod tests {
         for (n, v) in [(0, 10.0), (1, 20.0), (2, 30.0)] {
             view.upsert(completed(n, v));
         }
-        let geo = history_geometry(&super::history(&view));
+        let geo = super::history_geometry(&super::history(&view));
         assert_eq!(geo.y_range, (10.0, 30.0));
         // Worst value at the bottom, best at the top of the normalized box.
         assert_eq!(geo.markers.first().map(|p| p.y), Some(0.0));

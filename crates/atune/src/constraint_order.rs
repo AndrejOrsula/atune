@@ -35,7 +35,6 @@ pub fn compare_keys(a: &str, b: &str) -> Ordering {
 
 #[cfg(test)]
 mod tests {
-    use super::compare_keys;
 
     #[test]
     fn decimal_keys_sort_by_value_then_lexically_before_other_keys() {
@@ -50,7 +49,7 @@ mod tests {
             "",
             "0",
         ];
-        keys.sort_by(|a, b| compare_keys(a, b));
+        keys.sort_by(|a, b| super::compare_keys(a, b));
         assert_eq!(
             keys,
             [

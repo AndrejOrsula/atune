@@ -75,6 +75,8 @@
 //! solution is non-dominated. It carries the same promises as [`Nsga2`].
 
 use crate::error::{Error, Result};
+use crate::space::{Assignment, SpaceSchema};
+use crate::trial::TrialMeta;
 
 mod api;
 
@@ -99,6 +101,16 @@ pub use nsga3::{DEFAULT_DIVIDING_PARAMETER, MAX_REFERENCE_POINTS, Nsga3};
 pub use qmc::{HALTON_DIMENSIONS, Qmc, QmcSequence, SOBOL_DIMENSIONS, SOBOL_POINTS};
 pub use random::Random;
 pub use tpe::Tpe;
+
+/// Draws each parameter uniformly, keyed by the trial seed and parameter name.
+pub(crate) fn sample_uniform_space(trial: &TrialMeta, space: &SpaceSchema) -> Result<Assignment> {
+    let mut assignment = Assignment::new();
+    for spec in space {
+        let value = Random::new().draw(trial.sampler_seed, spec.name(), spec.distribution())?;
+        assignment.insert(spec.name(), value);
+    }
+    Ok(assignment)
+}
 
 /// Clamps a finite probability into `[0.0, 1.0]`, returning
 /// `non_finite_fallback` when `value` is `NaN` or infinite.

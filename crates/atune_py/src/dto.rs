@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use atune_facade::objective::TrialCtx;
-use atune_facade::space::{Distribution, ParamValue, ValueKind};
+use atune_facade::space::{CatChoices, Distribution, ParamValue, ValueKind};
 use numpy::PyArray1;
 use pyo3::prelude::{
     Bound, PyAnyMethods, PyDictMethods, PyErr, PyListMethods, PyResult, PyTupleMethods,
@@ -24,27 +24,54 @@ pub(crate) fn params_dict<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     for (name, value) in ctx.params() {
-        match value {
-            ParamValue::F64(v) => dict.set_item(name, *v)?,
-            ParamValue::I64(v) => dict.set_item(name, *v)?,
-            ParamValue::Bool(v) => dict.set_item(name, *v)?,
-            ParamValue::Cat(index) => {
-                let choices = ctx.distribution(name).and_then(|dist| match dist {
-                    Distribution::Cat { choices } => Some(choices),
-                    _ => None,
-                });
-                let resolved = match choices {
-                    Some(choices) => convert::categorical_value(py, choices, *index)?,
-                    None => None,
-                };
-                match resolved {
-                    Some(value) => dict.set_item(name, value)?,
-                    None => dict.set_item(name, *index)?,
-                }
-            }
-        }
+        dict.set_item(name, param_value_to_py(py, ctx, name, value)?)?;
     }
     Ok(dict)
+}
+
+fn param_value_to_py<'py>(
+    py: Python<'py>,
+    ctx: &TrialCtx<'_>,
+    name: &str,
+    value: &ParamValue,
+) -> PyResult<Bound<'py, PyAny>> {
+    use pyo3::IntoPyObjectExt;
+
+    match value {
+        ParamValue::F64(value) => value.into_bound_py_any(py),
+        ParamValue::I64(value) => value.into_bound_py_any(py),
+        ParamValue::Bool(value) => value.into_bound_py_any(py),
+        ParamValue::Cat(index) => {
+            let choices = ctx.distribution(name).and_then(categorical_choices);
+            categorical_value_or_index(py, choices, *index)
+        }
+    }
+}
+
+fn categorical_choices(distribution: &Distribution) -> Option<&CatChoices> {
+    match distribution {
+        Distribution::Cat { choices } => Some(choices),
+        _ => None,
+    }
+}
+
+fn categorical_value_or_index<'py>(
+    py: Python<'py>,
+    choices: Option<&CatChoices>,
+    index: u32,
+) -> PyResult<Bound<'py, PyAny>> {
+    use pyo3::IntoPyObjectExt;
+
+    match choices {
+        Some(choices) => Ok(match convert::categorical_value(py, choices, index)? {
+            Some(value) => value,
+            // Unreachable while `index` walks the choice set's own
+            // length; written as a fallback rather than an `unwrap` so a
+            // future change degrades to the index instead of panicking.
+            None => index.into_bound_py_any(py)?,
+        }),
+        None => index.into_bound_py_any(py),
+    }
 }
 
 /// Converts one categorical parameter into the object column used by
@@ -58,18 +85,11 @@ pub(crate) fn categorical_column<'py>(
     for trial in trials {
         match trial.params.get(name) {
             Some(ParamValue::Cat(index)) => {
-                let choices = trial.distributions.get(name).and_then(|dist| match dist {
-                    Distribution::Cat { choices } => Some(choices),
-                    _ => None,
-                });
-                let resolved = match choices {
-                    Some(choices) => convert::categorical_value(py, choices, *index)?,
-                    None => None,
-                };
-                match resolved {
-                    Some(value) => column.append(value)?,
-                    None => column.append(*index)?,
-                }
+                column.append(categorical_value_or_index(
+                    py,
+                    trial.distributions.get(name).and_then(categorical_choices),
+                    *index,
+                )?)?;
             }
             _ => column.append(py.None())?,
         }
@@ -132,20 +152,49 @@ fn json_from_py_at(value: &Bound<'_, PyAny>, path: &str, depth: usize) -> PyResu
     if value.is_none() {
         return Ok(Value::Null);
     }
+    if let Ok(list) = value.cast::<PyList>() {
+        return json_from_sequence(list.iter(), path, depth);
+    }
+    if let Ok(tuple) = value.cast::<PyTuple>() {
+        return json_from_sequence(tuple.iter(), path, depth);
+    }
+    if let Ok(dict) = value.cast::<PyDict>() {
+        return json_from_object(dict, path, depth);
+    }
+    json_from_scalar(value, path)
+}
+
+fn json_from_sequence<'py>(
+    values: impl Iterator<Item = Bound<'py, PyAny>>,
+    path: &str,
+    depth: usize,
+) -> PyResult<Value> {
+    values
+        .enumerate()
+        .map(|(index, item)| json_from_py_at(&item, &format!("{path}[{index}]"), depth + 1))
+        .collect::<PyResult<Vec<_>>>()
+        .map(Value::Array)
+}
+
+fn json_from_object(dict: &Bound<'_, PyDict>, path: &str, depth: usize) -> PyResult<Value> {
+    let mut object = Map::with_capacity(dict.len());
+    for (key, item) in dict {
+        let key = key
+            .cast::<PyString>()
+            .map_err(|_| invalid_json_value(path, "object keys must be strings"))?;
+        let key: String = key.extract()?;
+        let item_path = format!("{path}.{key}");
+        object.insert(key, json_from_py_at(&item, &item_path, depth + 1)?);
+    }
+    Ok(Value::Object(object))
+}
+
+fn json_from_scalar(value: &Bound<'_, PyAny>, path: &str) -> PyResult<Value> {
     if value.is_instance_of::<PyBool>() {
         return Ok(Value::Bool(value.extract()?));
     }
     if let Ok(integer) = value.cast::<PyInt>() {
-        if let Ok(integer) = integer.extract::<i64>() {
-            return Ok(Value::Number(integer.into()));
-        }
-        if let Ok(integer) = integer.extract::<u64>() {
-            return Ok(Value::Number(integer.into()));
-        }
-        return Err(invalid_json_value(
-            path,
-            "integer is outside JSON's 64-bit range",
-        ));
+        return json_integer(integer, path);
     }
     if let Ok(float) = value.cast::<PyFloat>() {
         let float: f64 = float.extract()?;
@@ -157,37 +206,22 @@ fn json_from_py_at(value: &Bound<'_, PyAny>, path: &str, depth: usize) -> PyResu
     if let Ok(string) = value.cast::<PyString>() {
         return Ok(Value::String(string.extract()?));
     }
-    if let Ok(list) = value.cast::<PyList>() {
-        let values: Vec<_> = list
-            .iter()
-            .enumerate()
-            .map(|(index, item)| json_from_py_at(&item, &format!("{path}[{index}]"), depth + 1))
-            .collect::<PyResult<_>>()?;
-        return Ok(Value::Array(values));
-    }
-    if let Ok(tuple) = value.cast::<PyTuple>() {
-        let values: Vec<_> = tuple
-            .iter()
-            .enumerate()
-            .map(|(index, item)| json_from_py_at(&item, &format!("{path}[{index}]"), depth + 1))
-            .collect::<PyResult<_>>()?;
-        return Ok(Value::Array(values));
-    }
-    if let Ok(dict) = value.cast::<PyDict>() {
-        let mut object = Map::with_capacity(dict.len());
-        for (key, item) in dict {
-            let key = key
-                .cast::<PyString>()
-                .map_err(|_| invalid_json_value(path, "object keys must be strings"))?;
-            let key: String = key.extract()?;
-            let item_path = format!("{path}.{key}");
-            object.insert(key, json_from_py_at(&item, &item_path, depth + 1)?);
-        }
-        return Ok(Value::Object(object));
-    }
     Err(invalid_json_value(
         path,
         &format!("unsupported Python type {}", type_name(value)?),
+    ))
+}
+
+fn json_integer(integer: &Bound<'_, PyInt>, path: &str) -> PyResult<Value> {
+    if let Ok(integer) = integer.extract::<i64>() {
+        return Ok(Value::Number(integer.into()));
+    }
+    if let Ok(integer) = integer.extract::<u64>() {
+        return Ok(Value::Number(integer.into()));
+    }
+    Err(invalid_json_value(
+        path,
+        "integer is outside JSON's 64-bit range",
     ))
 }
 
@@ -206,11 +240,7 @@ pub(crate) fn user_attrs_dict<'py>(
     py: Python<'py>,
     attrs: &BTreeMap<String, Value>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let dict = PyDict::new(py);
-    for (key, value) in attrs {
-        dict.set_item(key, json_to_py(py, value)?)?;
-    }
-    Ok(dict)
+    json_entries_dict(py, attrs.iter())
 }
 
 fn json_to_py<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>> {
@@ -219,33 +249,54 @@ fn json_to_py<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny>
     match value {
         Value::Null => Ok(py.None().into_bound(py)),
         Value::Bool(value) => value.into_bound_py_any(py),
-        Value::Number(value) => {
-            if let Some(value) = value.as_i64() {
-                value.into_bound_py_any(py)
-            } else if let Some(value) = value.as_u64() {
-                value.into_bound_py_any(py)
-            } else if let Some(value) = value.as_f64() {
-                value.into_bound_py_any(py)
-            } else {
-                Err(AtuneError::new_err(
-                    "stored user attribute contains an invalid JSON number",
-                ))
-            }
-        }
+        Value::Number(value) => json_number_to_py(py, value),
         Value::String(value) => value.into_bound_py_any(py),
-        Value::Array(values) => {
-            let list = PyList::empty(py);
-            for value in values {
-                list.append(json_to_py(py, value)?)?;
-            }
-            Ok(list.into_any())
-        }
-        Value::Object(values) => {
-            let dict = PyDict::new(py);
-            for (key, value) in values {
-                dict.set_item(key, json_to_py(py, value)?)?;
-            }
-            Ok(dict.into_any())
-        }
+        Value::Array(values) => json_array_to_py(py, values),
+        Value::Object(values) => json_object_to_py(py, values),
     }
+}
+
+fn json_number_to_py<'py>(
+    py: Python<'py>,
+    number: &serde_json::Number,
+) -> PyResult<Bound<'py, PyAny>> {
+    use pyo3::IntoPyObjectExt;
+
+    if let Some(value) = number.as_i64() {
+        value.into_bound_py_any(py)
+    } else if let Some(value) = number.as_u64() {
+        value.into_bound_py_any(py)
+    } else if let Some(value) = number.as_f64() {
+        value.into_bound_py_any(py)
+    } else {
+        Err(AtuneError::new_err(
+            "stored user attribute contains an invalid JSON number",
+        ))
+    }
+}
+
+fn json_array_to_py<'py>(py: Python<'py>, values: &[Value]) -> PyResult<Bound<'py, PyAny>> {
+    let list = PyList::empty(py);
+    for value in values {
+        list.append(json_to_py(py, value)?)?;
+    }
+    Ok(list.into_any())
+}
+
+fn json_object_to_py<'py>(
+    py: Python<'py>,
+    values: &Map<String, Value>,
+) -> PyResult<Bound<'py, PyAny>> {
+    Ok(json_entries_dict(py, values.iter())?.into_any())
+}
+
+fn json_entries_dict<'py, 'a>(
+    py: Python<'py>,
+    values: impl Iterator<Item = (&'a String, &'a Value)>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    for (key, value) in values {
+        dict.set_item(key, json_to_py(py, value)?)?;
+    }
+    Ok(dict)
 }

@@ -144,12 +144,29 @@ impl Tpe {
             );
         }
 
+        self.model_marginals(
+            params,
+            (&good, &good_weights),
+            (&bad, &bad_weights),
+            bandwidth,
+            meta,
+        )
+    }
+
+    fn model_marginals<T: Borrow<Observation>>(
+        &self,
+        params: &[Param<'_>],
+        good: (&[T], &[f64]),
+        bad: (&[T], &[f64]),
+        bandwidth: Bandwidth,
+        meta: &TrialMeta,
+    ) -> Result<Vec<(String, ParamValue)>> {
         // One estimator pair per parameter, sharing the joint split.
         let mut estimators: Vec<(&str, &Distribution, ParamEstimator)> =
             Vec::with_capacity(params.len());
         for &(name, dist) in params {
-            let good_draws = draws_for(name, &good, &good_weights);
-            let bad_draws = draws_for(name, &bad, &bad_weights);
+            let good_draws = draws_for(name, good.0, good.1);
+            let bad_draws = draws_for(name, bad.0, bad.1);
             let estimator = ParamEstimator::new_with_bandwidth_and_discrete_kernels(
                 dist,
                 &good_draws,
@@ -223,16 +240,16 @@ impl Tpe {
         );
 
         let mut rng = candidate_rng(params, meta);
-        let mut best: Option<(f64, Vec<Draw>)> = None;
         // Sharpening refines around the observed optimum, so it stands aside
         // once the space has moved: an open range that grew holds its optimum
         // outside the region observed so far, and narrow kernels would creep
         // toward it instead of jumping.
         let moved = good.0.iter().chain(bad.0).any(|obs| obs.borrow().moved);
-        if self.sharpening && !moved {
+        let sharpen = self.sharpening && !moved;
+        let sharpened = if sharpen {
             // Sharpened twins once the group has the evidence; before that
             // the twins are `l` and `g` themselves.
-            let sharpened = (good.0.len() + bad.0.len() >= SHARPEN_AFTER).then(|| {
+            (good.0.len() + bad.0.len() >= SHARPEN_AFTER).then(|| {
                 let bandwidth = Bandwidth::Sharpened(specs.len());
                 (
                     JointParzen::new(
@@ -248,36 +265,11 @@ impl Tpe {
                         bandwidth,
                     ),
                 )
-            });
-            let (sharp_l, sharp_g) = sharpened.as_ref().map_or((&l, &g), |(l, g)| (l, g));
-            for i in 0..self.ei_candidates.saturating_mul(2) {
-                let draws = if i % 2 == 0 {
-                    l.sample(&mut rng)
-                } else {
-                    sharp_l.sample(&mut rng)
-                };
-                let score = sharp_l.log_density(&draws, self.log_scoring)
-                    - sharp_g.log_density(&draws, self.log_scoring);
-                if best
-                    .as_ref()
-                    .is_none_or(|(best_score, _)| score > *best_score)
-                {
-                    best = Some((score, draws));
-                }
-            }
+            })
         } else {
-            for _ in 0..self.ei_candidates {
-                let draws = l.sample(&mut rng);
-                let score = l.log_density(&draws, self.log_scoring)
-                    - g.log_density(&draws, self.log_scoring);
-                if best
-                    .as_ref()
-                    .is_none_or(|(best_score, _)| score > *best_score)
-                {
-                    best = Some((score, draws));
-                }
-            }
-        }
+            None
+        };
+        let best = self.joint_candidates(&l, &g, sharpen, sharpened.as_ref(), &mut rng);
 
         let chosen = best.map_or_else(Vec::new, |(_, draws)| draws);
         let mut values = Vec::with_capacity(params.len());
@@ -285,6 +277,40 @@ impl Tpe {
             values.push((name.to_owned(), draw_to_value(dist, draw)?));
         }
         Ok(values)
+    }
+
+    fn joint_candidates(
+        &self,
+        l: &JointParzen,
+        g: &JointParzen,
+        sharpen: bool,
+        sharpened: Option<&(JointParzen, JointParzen)>,
+        rng: &mut ChaCha8Rng,
+    ) -> Option<(f64, Vec<Draw>)> {
+        let (sharp_l, sharp_g) = sharpened.map_or((l, g), |(l, g)| (l, g));
+        let count = if sharpen {
+            self.ei_candidates.saturating_mul(2)
+        } else {
+            self.ei_candidates
+        };
+        let mut best: Option<(f64, Vec<Draw>)> = None;
+        for i in 0..count {
+            let draws = if sharpen && i % 2 != 0 {
+                sharp_l.sample(rng)
+            } else {
+                l.sample(rng)
+            };
+            let (score_l, score_g) = if sharpen { (sharp_l, sharp_g) } else { (l, g) };
+            let score = score_l.log_density(&draws, self.log_scoring)
+                - score_g.log_density(&draws, self.log_scoring);
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score > *best_score)
+            {
+                best = Some((score, draws));
+            }
+        }
+        best
     }
 
     /// The uniform draw for a parameter still in its startup phase — exactly
@@ -547,53 +573,17 @@ impl Sampler for Tpe {
             .map(|spec| (spec.name(), spec.distribution()))
             .collect();
 
-        if !self.multivariate
-            && let [(name, dist)] = params.as_slice()
-            && let Some(direction) = Self::single_direction(study)
-        {
-            assignment.insert(
-                *name,
-                self.sample_single(study, direction, trial, name, dist)?,
-            );
+        if let Some(value) = sample_single_relative(self, study, trial, &params)? {
+            return Ok(value);
+        }
+
+        let Some(observations) = gather_relative(self, study, &params) else {
+            for &(name, dist) in &params {
+                assignment.insert(name, Self::uniform(trial, name, dist)?);
+            }
             return Ok(assignment);
-        }
-
-        let observations = match Self::single_direction(study) {
-            Some(direction) => self.gather(study, direction, &params),
-            None if self.hssp && study.directions().len() > 1 => self.gather_multi(study, &params),
-            None => {
-                for &(name, dist) in &params {
-                    assignment.insert(name, Self::uniform(trial, name, dist)?);
-                }
-                return Ok(assignment);
-            }
         };
-        let groups = decompose(&params, study);
-
-        for group in groups {
-            let group_params: Vec<Param<'_>> = group
-                .iter()
-                .filter_map(|name| space.distribution(name).map(|dist| (name.as_str(), dist)))
-                .collect();
-
-            let group_obs: Vec<&Observation> = observations
-                .iter()
-                .filter(|obs| group.iter().all(|name| obs.coords.contains_key(name)))
-                .collect();
-            let completed = group_obs.iter().filter(|obs| !obs.pending).count();
-
-            if completed < self.startup_trials {
-                for &(name, dist) in &group_params {
-                    assignment.insert(name, Self::uniform(trial, name, dist)?);
-                }
-            } else {
-                for (name, value) in self.model_group(&group_params, group_obs, trial)? {
-                    assignment.insert(name, value);
-                }
-            }
-        }
-
-        Ok(assignment)
+        sample_groups(self, study, trial, space, &params, &observations)
     }
 
     /// Samples one parameter with univariate TPE — the fallback for a parameter
@@ -617,42 +607,14 @@ impl Sampler for Tpe {
     ) -> Result<ParamValue> {
         self.validate()?;
         let Some(direction) = Self::single_direction(study) else {
-            if !self.hssp || study.directions().len() <= 1 {
-                return Self::uniform(trial, name, dist);
-            }
-            let params = [(name, dist)];
-            let observations = self.gather_multi(study, &params);
-            let completed = observations.iter().filter(|obs| !obs.pending).count();
-            if completed < self.startup_trials {
-                return Self::uniform(trial, name, dist);
-            }
-            let mut values = self.model_group(&params, observations, trial)?;
-            return values
-                .pop()
-                .map_or_else(|| Self::uniform(trial, name, dist), |(_, value)| Ok(value));
+            return sample_multi_independent(self, study, trial, name, dist);
         };
 
         if !self.multivariate {
             return self.sample_single(study, direction, trial, name, dist);
         }
 
-        let params = [(name, dist)];
-        let observations = self.gather(study, direction, &params);
-        let group_obs: Vec<Observation> = observations
-            .into_iter()
-            .filter(|obs| obs.coords.contains_key(name))
-            .collect();
-        let completed = group_obs.iter().filter(|obs| !obs.pending).count();
-
-        if completed < self.startup_trials {
-            return Self::uniform(trial, name, dist);
-        }
-        let mut values = self.model_group(&params, group_obs, trial)?;
-        // Exactly one parameter was modelled.
-        match values.pop() {
-            Some((_, value)) => Ok(value),
-            None => Self::uniform(trial, name, dist),
-        }
+        sample_joint_independent(self, study, direction, trial, name, dist)
     }
 
     /// A no-op, and deliberately so: TPE holds no persistable state.
@@ -677,6 +639,121 @@ impl Sampler for Tpe {
     /// [`Random::reseed`](crate::sampler::Random) documents. Change the study
     /// seed to change what a study samples.
     fn reseed(&self, _seed: u64) {}
+}
+
+fn sample_single_relative(
+    sampler: &Tpe,
+    study: &StudyView,
+    trial: &TrialMeta,
+    params: &[Param<'_>],
+) -> Result<Option<Assignment>> {
+    if !sampler.multivariate
+        && let [(name, dist)] = params
+        && let Some(direction) = Tpe::single_direction(study)
+    {
+        let mut assignment = Assignment::new();
+        assignment.insert(
+            *name,
+            sampler.sample_single(study, direction, trial, name, dist)?,
+        );
+        return Ok(Some(assignment));
+    }
+    Ok(None)
+}
+
+fn gather_relative(
+    sampler: &Tpe,
+    study: &StudyView,
+    params: &[Param<'_>],
+) -> Option<Vec<Observation>> {
+    match Tpe::single_direction(study) {
+        Some(direction) => Some(sampler.gather(study, direction, params)),
+        None if sampler.hssp && study.directions().len() > 1 => {
+            Some(sampler.gather_multi(study, params))
+        }
+        None => None,
+    }
+}
+
+fn sample_groups(
+    sampler: &Tpe,
+    study: &StudyView,
+    trial: &TrialMeta,
+    space: &SpaceSchema,
+    params: &[Param<'_>],
+    observations: &[Observation],
+) -> Result<Assignment> {
+    let mut assignment = Assignment::new();
+    let groups = decompose(params, study);
+    for group in groups {
+        let group_params: Vec<Param<'_>> = group
+            .iter()
+            .filter_map(|name| space.distribution(name).map(|dist| (name.as_str(), dist)))
+            .collect();
+        let group_obs: Vec<&Observation> = observations
+            .iter()
+            .filter(|obs| group.iter().all(|name| obs.coords.contains_key(name)))
+            .collect();
+        let completed = group_obs.iter().filter(|obs| !obs.pending).count();
+        if completed < sampler.startup_trials {
+            for &(name, dist) in &group_params {
+                assignment.insert(name, Tpe::uniform(trial, name, dist)?);
+            }
+        } else {
+            for (name, value) in sampler.model_group(&group_params, group_obs, trial)? {
+                assignment.insert(name, value);
+            }
+        }
+    }
+    Ok(assignment)
+}
+
+fn sample_multi_independent(
+    sampler: &Tpe,
+    study: &StudyView,
+    trial: &TrialMeta,
+    name: &str,
+    dist: &Distribution,
+) -> Result<ParamValue> {
+    if !sampler.hssp || study.directions().len() <= 1 {
+        return Tpe::uniform(trial, name, dist);
+    }
+    let params = [(name, dist)];
+    let observations = sampler.gather_multi(study, &params);
+    let completed = observations.iter().filter(|obs| !obs.pending).count();
+    if completed < sampler.startup_trials {
+        return Tpe::uniform(trial, name, dist);
+    }
+    let mut values = sampler.model_group(&params, observations, trial)?;
+    values
+        .pop()
+        .map_or_else(|| Tpe::uniform(trial, name, dist), |(_, value)| Ok(value))
+}
+
+fn sample_joint_independent(
+    sampler: &Tpe,
+    study: &StudyView,
+    direction: Direction,
+    trial: &TrialMeta,
+    name: &str,
+    dist: &Distribution,
+) -> Result<ParamValue> {
+    let params = [(name, dist)];
+    let observations = sampler.gather(study, direction, &params);
+    let group_obs: Vec<Observation> = observations
+        .into_iter()
+        .filter(|obs| obs.coords.contains_key(name))
+        .collect();
+    let completed = group_obs.iter().filter(|obs| !obs.pending).count();
+    if completed < sampler.startup_trials {
+        return Tpe::uniform(trial, name, dist);
+    }
+    let mut values = sampler.model_group(&params, group_obs, trial)?;
+    // Exactly one parameter was modelled.
+    match values.pop() {
+        Some((_, value)) => Ok(value),
+        None => Tpe::uniform(trial, name, dist),
+    }
 }
 
 /// Maps an objective to a loss where **smaller is better**, per direction.

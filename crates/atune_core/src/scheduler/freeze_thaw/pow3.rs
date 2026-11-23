@@ -100,107 +100,145 @@ impl Pow3Fit {
 /// rising trial's inflated projection from freezing a genuinely-better plateaued
 /// one. `a` and `α` are kept strictly positive throughout.
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "the point count is tiny (a partial learning curve), far inside f64's exact-integer range"
-)]
 pub fn fit_pow3(points: &[(f64, f64)]) -> Option<Pow3Fit> {
-    let n = points.len();
-    if n < 3 {
-        return None;
-    }
-    if points
-        .iter()
-        .any(|&(t, y)| !t.is_finite() || !y.is_finite() || t < 1.0)
+    let (max_y, span) = validate_fit_points(points)?;
+    let best = optimize_fit(points, max_y, span);
+    finish_fit(best, points.len(), max_y, span)
+}
+
+fn validate_fit_points(points: &[(f64, f64)]) -> Option<(f64, f64)> {
+    if points.len() < 3
+        || points
+            .iter()
+            .any(|&(t, y)| !t.is_finite() || !y.is_finite() || t < 1.0)
     {
         return None;
     }
-
-    // Initial guess in the rising frame: the asymptote sits above the data, the
-    // decay is unit, and `a` is set so the model passes through the first point.
     let (max_y, min_y) = points
         .iter()
         .fold((f64::MIN, f64::MAX), |(hi, lo), &(_, y)| {
             (hi.max(y), lo.min(y))
         });
-    let span = (max_y - min_y).abs();
-    let (mut a, mut alpha, mut c) = {
-        let c0 = max_y + 0.1 * span + 1e-3;
-        let (t0, y0) = points[0];
-        let a0 = ((c0 - y0) * t0.powf(1.0)).max(1e-6);
-        (a0, 1.0_f64, c0)
+    Some((max_y, (max_y - min_y).abs()))
+}
+
+#[derive(Clone, Copy)]
+struct FitState {
+    a: f64,
+    alpha: f64,
+    c: f64,
+    sse: f64,
+    best: (f64, f64, f64, f64),
+    lambda: f64,
+}
+
+fn optimize_fit(points: &[(f64, f64)], max_y: f64, span: f64) -> (f64, f64, f64, f64) {
+    // Initial guess in the rising frame: the asymptote sits above the data, the
+    // decay is unit, and `a` is set so the model passes through the first point.
+    let c = max_y + 0.1 * span + 1e-3;
+    let (t0, y0) = points[0];
+    let a = ((c - y0) * t0).max(1e-6);
+    let sse = sum_of_squares(points, a, 1.0, c);
+    let mut state = FitState {
+        a,
+        alpha: 1.0,
+        c,
+        sse,
+        best: (a, 1.0, c, sse),
+        lambda: 1e-3,
     };
-
-    let mut lambda = 1e-3_f64;
-    let mut sse = sum_of_squares(points, a, alpha, c);
-    let mut best = (a, alpha, c, sse);
-
     for _ in 0..MAX_LM_ITERS {
-        // Accumulate the 3×3 normal matrix H = JᵀJ and gradient g = Jᵀr over the
-        // points, with the parameter order θ = [a, α, c].
-        let mut hess = [[0.0_f64; 3]; 3];
-        let mut grad = [0.0_f64; 3];
-        for &(t, y) in points {
-            let ln_t = t.ln();
-            let p = (-alpha * ln_t).exp();
-            let residual = y - (c - a * p);
-            let jac = [p, -a * p * ln_t, -1.0];
-            for row in 0..3 {
-                grad[row] += jac[row] * residual;
-                for col in 0..3 {
-                    hess[row][col] += jac[row] * jac[col];
-                }
-            }
+        if !lm_iteration(points, &mut state) {
+            break;
         }
+    }
+    state.best
+}
 
-        // Levenberg–Marquardt damping on the diagonal.
-        let mut damped = hess;
-        for i in 0..3 {
-            damped[i][i] += lambda * hess[i][i].max(1e-12);
-        }
-        let Some(delta) = solve3(damped, [-grad[0], -grad[1], -grad[2]]) else {
-            lambda = (lambda * 10.0).min(MAX_LM_DAMPING);
-            if lambda >= MAX_LM_DAMPING {
-                break;
-            }
-            continue;
-        };
+fn lm_iteration(points: &[(f64, f64)], state: &mut FitState) -> bool {
+    let (hess, grad) = normal_equations(points, state.a, state.alpha, state.c);
+    // Levenberg–Marquardt damping on the diagonal.
+    let mut damped = hess;
+    for i in 0..3 {
+        damped[i][i] += state.lambda * hess[i][i].max(1e-12);
+    }
+    let Some(delta) = solve3(damped, [-grad[0], -grad[1], -grad[2]]) else {
+        return increase_damping(state);
+    };
+    let a = (state.a + delta[0]).max(1e-9);
+    let alpha = (state.alpha + delta[1]).max(1e-9);
+    let c = state.c + delta[2];
+    if !a.is_finite() || !alpha.is_finite() || !c.is_finite() {
+        state.lambda = (state.lambda * 10.0).min(MAX_LM_DAMPING);
+        return true;
+    }
+    update_fit(points, state, a, alpha, c)
+}
 
-        let a_new = (a + delta[0]).max(1e-9);
-        let alpha_new = (alpha + delta[1]).max(1e-9);
-        let c_new = c + delta[2];
-        if !a_new.is_finite() || !alpha_new.is_finite() || !c_new.is_finite() {
-            lambda = (lambda * 10.0).min(MAX_LM_DAMPING);
-            continue;
-        }
-        let sse_new = sum_of_squares(points, a_new, alpha_new, c_new);
-
-        if sse_new.is_finite() && sse_new < sse {
-            let improved = (sse - sse_new) / sse.max(1e-300);
-            a = a_new;
-            alpha = alpha_new;
-            c = c_new;
-            sse = sse_new;
-            if sse_new < best.3 {
-                best = (a, alpha, c, sse);
-            }
-            lambda = (lambda * 0.3).max(1e-12);
-            if improved < 1e-12 {
-                break;
-            }
-        } else {
-            lambda = (lambda * 10.0).min(MAX_LM_DAMPING);
-            if lambda >= MAX_LM_DAMPING {
-                break;
+fn normal_equations(
+    points: &[(f64, f64)],
+    a: f64,
+    alpha: f64,
+    c: f64,
+) -> ([[f64; 3]; 3], [f64; 3]) {
+    // Accumulate the 3×3 normal matrix H = JᵀJ and gradient g = Jᵀr over the
+    // points, with the parameter order θ = [a, α, c].
+    let mut hess = [[0.0_f64; 3]; 3];
+    let mut grad = [0.0_f64; 3];
+    for &(t, y) in points {
+        let ln_t = t.ln();
+        let p = (-alpha * ln_t).exp();
+        let residual = y - (c - a * p);
+        let jac = [p, -a * p * ln_t, -1.0];
+        for row in 0..3 {
+            grad[row] += jac[row] * residual;
+            for col in 0..3 {
+                hess[row][col] += jac[row] * jac[col];
             }
         }
     }
+    (hess, grad)
+}
 
-    let (a, alpha, c, best_sse) = best;
-    if !a.is_finite() || !alpha.is_finite() || !c.is_finite() || !best_sse.is_finite() {
+fn update_fit(points: &[(f64, f64)], state: &mut FitState, a: f64, alpha: f64, c: f64) -> bool {
+    let sse = sum_of_squares(points, a, alpha, c);
+    if sse.is_finite() && sse < state.sse {
+        let improved = (state.sse - sse) / state.sse.max(1e-300);
+        state.a = a;
+        state.alpha = alpha;
+        state.c = c;
+        state.sse = sse;
+        if sse < state.best.3 {
+            state.best = (a, alpha, c, sse);
+        }
+        state.lambda = (state.lambda * 0.3).max(1e-12);
+        // Preserve the base loop's comparison: NaN is not evidence of
+        // convergence, so continue iterating when the initial SSE overflowed.
+        let converged = improved < 1e-12;
+        !converged
+    } else {
+        increase_damping(state)
+    }
+}
+
+fn increase_damping(state: &mut FitState) -> bool {
+    state.lambda = (state.lambda * 10.0).min(MAX_LM_DAMPING);
+    state.lambda < MAX_LM_DAMPING
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "partial learning curves are tiny, far inside f64's exact-integer range"
+)]
+fn finish_fit(
+    (a, alpha, c, sse): (f64, f64, f64, f64),
+    point_count: usize,
+    max_y: f64,
+    span: f64,
+) -> Option<Pow3Fit> {
+    if !a.is_finite() || !alpha.is_finite() || !c.is_finite() || !sse.is_finite() {
         return None;
     }
-
     // The extrapolation fail-safe: a fit that converged is not automatically
     // evidence. Reject an **unsupported extrapolation** — a mirage asymptote on
     // a still-rising curve — so the scheduler never freezes a genuinely-good
@@ -220,10 +258,13 @@ pub fn fit_pow3(points: &[(f64, f64)]) -> Option<Pow3Fit> {
     if c - max_y > REMAINING_FACTOR * span.max(1e-9) {
         return None;
     }
-
-    let dof = n.saturating_sub(3).max(1) as f64;
-    let sigma = (best_sse / dof).max(0.0).sqrt();
-    Some(Pow3Fit { a, alpha, c, sigma })
+    let dof = point_count.saturating_sub(3).max(1) as f64;
+    Some(Pow3Fit {
+        a,
+        alpha,
+        c,
+        sigma: (sse / dof).max(0.0).sqrt(),
+    })
 }
 
 /// The sum of squared residuals of the pow-3 model with parameters `(a, α, c)`.
@@ -265,4 +306,20 @@ fn det3(m: [[f64; 3]; 3]) -> f64 {
     m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
         - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::fit_pow3;
+
+    /// The initial SSE of this curve overflows to infinity, so the first
+    /// improving step's relative improvement is NaN. The loop treats NaN as
+    /// not converged and keeps iterating to the fit near `c = 1.95e155`; a
+    /// loop that stopped on NaN would return the first step's fit instead.
+    #[test]
+    fn overflowing_initial_sse_keeps_lm_iterations_running_on_nan_improvement() {
+        let points = [(1.0, 0.0), (1e300, 2e155), (1e308, 1.9e155)];
+        let fit = fit_pow3(&points).expect("the curve fits");
+        assert!((fit.c - 1.95e155).abs() < 1e151, "c = {:e}", fit.c);
+    }
 }

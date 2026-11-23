@@ -127,20 +127,34 @@ pub(super) fn cell_limits(dist: &Distribution, u: f64) -> Option<(f64, f64)> {
     }
     let u = u.clamp(0.0, 1.0);
     let here = dist.from_unit(u).ok()?;
-    let lower = if dist.from_unit(0.0).ok()? == here {
-        None
-    } else {
-        Some(boundary(dist, u, 0.0, &here)?)
-    };
-    let upper = if dist.from_unit(1.0).ok()? == here {
-        None
-    } else {
-        Some(boundary(dist, u, 1.0, &here)?)
-    };
+    let lower = cell_edge(dist, u, &here, 0.0)?.coordinate();
+    let upper = cell_edge(dist, u, &here, 1.0)?.coordinate();
     match (lower, upper) {
         (Some(low), Some(up)) => Some((low, up)),
         (None, Some(edge)) | (Some(edge), None) => Some((edge, edge)),
         (None, None) => None,
+    }
+}
+
+enum CellEdge {
+    Endpoint,
+    Boundary(f64),
+}
+
+impl CellEdge {
+    fn coordinate(self) -> Option<f64> {
+        match self {
+            Self::Endpoint => None,
+            Self::Boundary(value) => Some(value),
+        }
+    }
+}
+
+fn cell_edge(dist: &Distribution, u: f64, here: &ParamValue, endpoint: f64) -> Option<CellEdge> {
+    if dist.from_unit(endpoint).ok()? == *here {
+        Some(CellEdge::Endpoint)
+    } else {
+        Some(CellEdge::Boundary(boundary(dist, u, endpoint, here)?))
     }
 }
 
@@ -176,21 +190,64 @@ pub(super) fn correct(
     }
     let low = norm_cdf((low_limit - mean) / sd);
     let up = norm_cdf((mean - up_limit) / sd);
-
     if low.max(up) > 0.5 {
-        // Edge cell: one threshold, the mean on the far side of it from the
-        // rest of the support. Move the mean so the probability of crossing is
-        // exactly alpha, if it is below that now.
-        if low.min(up) < alpha {
-            let sign = if mean < up_limit { -1.0 } else { 1.0 };
-            let moved = (sign * sd).mul_add(norm_upper_quantile(alpha), up_limit);
-            if moved.is_finite() {
-                return Corrected { mean: moved, scale };
-            }
-        }
-        return unchanged;
+        return correct_edge(
+            EdgeCorrection {
+                mean,
+                sd,
+                scale,
+                alpha,
+                low,
+                up,
+                up_limit,
+            },
+            unchanged,
+        );
     }
+    correct_interior(base_sd, alpha, low_limit, up_limit, low, up, unchanged)
+}
 
+#[derive(Clone, Copy)]
+struct EdgeCorrection {
+    mean: f64,
+    sd: f64,
+    scale: f64,
+    alpha: f64,
+    low: f64,
+    up: f64,
+    up_limit: f64,
+}
+
+fn correct_edge(input: EdgeCorrection, unchanged: Corrected) -> Corrected {
+    // Edge cell: one threshold, the mean on the far side of it from the
+    // rest of the support. Move the mean so the probability of crossing is
+    // exactly alpha, if it is below that now.
+    if input.low.min(input.up) < input.alpha {
+        let sign = if input.mean < input.up_limit {
+            -1.0
+        } else {
+            1.0
+        };
+        let moved = (sign * input.sd).mul_add(norm_upper_quantile(input.alpha), input.up_limit);
+        if moved.is_finite() {
+            return Corrected {
+                mean: moved,
+                scale: input.scale,
+            };
+        }
+    }
+    unchanged
+}
+
+fn correct_interior(
+    base_sd: f64,
+    alpha: f64,
+    low_limit: f64,
+    up_limit: f64,
+    low: f64,
+    up: f64,
+    unchanged: Corrected,
+) -> Corrected {
     // Interior cell.
     let width = up_limit - low_limit;
     if !(width > 0.0 && base_sd > 0.0) {
@@ -205,18 +262,21 @@ pub(super) fn correct(
         // skipped rather than run through the approximate `Φ`/`Φ⁻¹` round trip.
         return unchanged;
     }
-    // CMAwM floors only the two tails. Its correction uses the original
-    // middle probability, even when one or both tails needed flooring.
-    let (low_f, up_f) = (low.max(floor), up.max(floor));
-    let excess = 1.0 - low_f - up_f - mid;
-    let denominator = low_f + mid + up_f - 3.0 * floor;
-    if !(denominator.is_finite() && denominator > 0.0) {
+    let Some((low_c, up_c)) = corrected_tails(low, up, mid, floor) else {
         return unchanged;
-    }
-    let low_c = low_f + excess * (low_f - floor) / denominator;
-    let up_c = up_f + excess * (up_f - floor) / denominator;
-    let low_c = low_c.clamp(CLIP, 0.5 - CLIP);
-    let up_c = up_c.clamp(CLIP, 0.5 - CLIP);
+    };
+    corrected_from_tails(width, low_limit, up_limit, base_sd, low_c, up_c, unchanged)
+}
+
+fn corrected_from_tails(
+    width: f64,
+    low_limit: f64,
+    up_limit: f64,
+    base_sd: f64,
+    low_c: f64,
+    up_c: f64,
+    unchanged: Corrected,
+) -> Corrected {
     let chi_low = norm_upper_quantile(low_c);
     let chi_up = norm_upper_quantile(up_c);
     let total = chi_low + chi_up;
@@ -233,6 +293,20 @@ pub(super) fn correct(
     } else {
         unchanged
     }
+}
+
+fn corrected_tails(low: f64, up: f64, mid: f64, floor: f64) -> Option<(f64, f64)> {
+    // CMAwM floors only the two tails. Its correction uses the original
+    // middle probability, even when one or both tails needed flooring.
+    let (low_f, up_f) = (low.max(floor), up.max(floor));
+    let excess = 1.0 - low_f - up_f - mid;
+    let denominator = low_f + mid + up_f - 3.0 * floor;
+    if !(denominator.is_finite() && denominator > 0.0) {
+        return None;
+    }
+    let low_c = low_f + excess * (low_f - floor) / denominator;
+    let up_c = up_f + excess * (up_f - floor) / denominator;
+    Some((low_c.clamp(CLIP, 0.5 - CLIP), up_c.clamp(CLIP, 0.5 - CLIP)))
 }
 
 /// The upper-tail standard-normal quantile `Φ⁻¹(1 − p) = −Φ⁻¹(p)`, through the

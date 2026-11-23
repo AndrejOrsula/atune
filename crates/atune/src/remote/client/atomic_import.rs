@@ -106,21 +106,7 @@ fn unknown_atomic_import_commit(method: &str) -> Error {
 
 impl AtomicImportStorage for RemoteStorage {
     fn import_batch(&self, batch: &ImportBatch) -> Result<ImportBatchResult> {
-        require_pruned_import_version(&batch.trials, self.atomic_import_version)?;
-        let studies = u64::try_from(batch.studies.len()).map_err(|_| Error::ResourceLimit {
-            resource: "atomic import study count".to_owned(),
-            limit: usize::MAX,
-        })?;
-        let trials = u64::try_from(batch.trials.len()).map_err(|_| Error::ResourceLimit {
-            resource: "atomic import trial count".to_owned(),
-            limit: usize::MAX,
-        })?;
-        let AtomicImportV1Response::Session(session) =
-            self.atomic_import_call(AtomicImportV1Request::Begin { studies, trials })?
-        else {
-            return Err(super::unexpected("atomic_import.begin"));
-        };
-
+        let session = begin_import(self, batch)?;
         // Plan every chunk before sending one, so a single source item larger
         // than the budget fails before any chunk request is sent.
         let chunks = match plan_import_chunks(
@@ -135,18 +121,49 @@ impl AtomicImportStorage for RemoteStorage {
                 return Err(error);
             }
         };
-        for chunk in &chunks {
-            if let Err(error) = self.atomic_import_call(chunk.request(session, batch)) {
-                self.abort_import_session(session);
-                return Err(error);
-            }
+        if let Err(error) = send_import_chunks(self, session, batch, &chunks) {
+            self.abort_import_session(session);
+            return Err(error);
         }
-
-        match self.atomic_import_call(AtomicImportV1Request::Commit { session })? {
-            AtomicImportV1Response::Result(result) => Ok(result),
-            _ => Err(unknown_atomic_import_commit("atomic_import.commit")),
-        }
+        finish_import(self, session)
     }
+}
+
+fn begin_import(storage: &RemoteStorage, batch: &ImportBatch) -> Result<AtomicImportToken> {
+    require_pruned_import_version(&batch.trials, storage.atomic_import_version)?;
+    let studies = u64::try_from(batch.studies.len()).map_err(|_| Error::ResourceLimit {
+        resource: "atomic import study count".to_owned(),
+        limit: usize::MAX,
+    })?;
+    let trials = u64::try_from(batch.trials.len()).map_err(|_| Error::ResourceLimit {
+        resource: "atomic import trial count".to_owned(),
+        limit: usize::MAX,
+    })?;
+    let AtomicImportV1Response::Session(session) =
+        storage.atomic_import_call(AtomicImportV1Request::Begin { studies, trials })?
+    else {
+        return Err(super::unexpected("atomic_import.begin"));
+    };
+    Ok(session)
+}
+
+fn finish_import(storage: &RemoteStorage, session: AtomicImportToken) -> Result<ImportBatchResult> {
+    match storage.atomic_import_call(AtomicImportV1Request::Commit { session })? {
+        AtomicImportV1Response::Result(result) => Ok(result),
+        _ => Err(unknown_atomic_import_commit("atomic_import.commit")),
+    }
+}
+
+fn send_import_chunks(
+    storage: &RemoteStorage,
+    session: AtomicImportToken,
+    batch: &ImportBatch,
+    chunks: &[ImportChunkPlan],
+) -> Result<()> {
+    for chunk in chunks {
+        storage.atomic_import_call(chunk.request(session, batch))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

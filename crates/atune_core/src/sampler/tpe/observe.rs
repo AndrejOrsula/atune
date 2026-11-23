@@ -95,14 +95,9 @@ impl Tpe {
             let Some(values) = trial.values.as_deref() else {
                 continue;
             };
-            if values.len() != directions.len() || values.iter().any(|value| !value.is_finite()) {
+            let Some(losses) = multi_losses(values, directions) else {
                 continue;
-            }
-            let losses: Vec<f64> = values
-                .iter()
-                .zip(directions)
-                .map(|(&value, &direction)| model::normalize_loss(value, direction))
-                .collect();
+            };
             for (worst, &loss) in worst_losses.iter_mut().zip(&losses) {
                 *worst = worst.max(loss);
             }
@@ -126,17 +121,13 @@ impl Tpe {
         }
 
         if self.constant_liar && worst_losses.iter().all(|loss| loss.is_finite()) {
-            for trial in study.running() {
-                observations.push(Observation {
-                    number: trial.number.get(),
-                    loss: worst_losses.first().copied().unwrap_or(0.0),
-                    losses: worst_losses.clone(),
-                    violation: worst_violation.clone(),
-                    coords: model::coords_of(trial, params),
-                    pending: true,
-                    moved: model::moved(trial, params),
-                });
-            }
+            append_multi_liars(
+                &mut observations,
+                study,
+                params,
+                &worst_losses,
+                &worst_violation,
+            );
         }
         observations
     }
@@ -305,6 +296,39 @@ impl Tpe {
             Some((_, draw)) => model::draw_to_value(dist, draw),
             None => Self::uniform(meta, name, dist),
         }
+    }
+}
+
+fn multi_losses(values: &[f64], directions: &[Direction]) -> Option<Vec<f64>> {
+    if values.len() != directions.len() || values.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    Some(
+        values
+            .iter()
+            .zip(directions)
+            .map(|(&value, &direction)| model::normalize_loss(value, direction))
+            .collect(),
+    )
+}
+
+fn append_multi_liars(
+    observations: &mut Vec<Observation>,
+    study: &StudyView,
+    params: &[Param<'_>],
+    worst_losses: &[f64],
+    worst_violation: &ViolationRank,
+) {
+    for trial in study.running() {
+        observations.push(Observation {
+            number: trial.number.get(),
+            loss: worst_losses.first().copied().unwrap_or(0.0),
+            losses: worst_losses.to_vec(),
+            violation: worst_violation.clone(),
+            coords: model::coords_of(trial, params),
+            pending: true,
+            moved: model::moved(trial, params),
+        });
     }
 }
 

@@ -143,6 +143,236 @@ pub(super) struct FileLock {
     renewer: Option<JoinHandle<()>>,
 }
 
+enum CandidateAttempt {
+    RetryNonce,
+    Contended,
+    Acquired(FileLock),
+}
+
+struct WaitState {
+    started: Instant,
+    timeout: Duration,
+    timeout_millis: u64,
+    grace: Duration,
+    backoff: Duration,
+    observation: Option<LeaseObservation>,
+    contended: bool,
+}
+
+enum ReclaimResult {
+    Broken,
+    Kept,
+    Blocked(PathBuf),
+}
+
+fn try_acquire_candidate(
+    path: &Path,
+    worker: WorkerId,
+    clock: &Arc<dyn Clock>,
+    grace_millis: u64,
+    started: Instant,
+    contended: bool,
+) -> Result<CandidateAttempt> {
+    let now_millis = clock.now_millis();
+    let owner = Owner {
+        worker,
+        nonce: next_nonce(),
+        epoch: 1,
+        at_millis: now_millis,
+    };
+    let candidate = candidate_path(path, owner.nonce);
+    let heartbeat = heartbeat_path(path, owner.nonce);
+    let ticket = append_ticket_path(path, owner.nonce);
+    if !prepare_lock_candidate(path, &candidate, &heartbeat, &ticket, &owner, started)? {
+        return Ok(CandidateAttempt::RetryNonce);
+    }
+    match publish_candidate(&candidate, path) {
+        Ok(false) => {
+            discard_candidate(&candidate, &heartbeat);
+            let _ = fs::remove_file(&ticket);
+            Ok(CandidateAttempt::Contended)
+        }
+        Err(error) => {
+            discard_candidate(&candidate, &heartbeat);
+            let _ = fs::remove_file(&ticket);
+            record_lock_acquisition(started, acquisition_outcome(contended, Outcome::Failed));
+            Err(lock_io_error(path, &error))
+        }
+        Ok(true) => {
+            let lease = Arc::new(LeaseState::new(
+                path.to_path_buf(),
+                claim_path(path, owner.nonce),
+                heartbeat,
+                ticket,
+                owner,
+                Arc::clone(clock),
+            ));
+            start_candidate_renewer(lease, grace_millis, started, contended)
+        }
+    }
+}
+
+fn prepare_lock_candidate(
+    path: &Path,
+    candidate: &Path,
+    heartbeat: &Path,
+    ticket: &Path,
+    owner: &Owner,
+    started: Instant,
+) -> Result<bool> {
+    match create_append_ticket(ticket) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            // A stale ticket with the same process/generation nonce is
+            // a local collision. Generate another nonce rather than
+            // ever reusing a source path.
+            return Ok(false);
+        }
+        Err(error) => {
+            record_lock_acquisition(started, Outcome::Failed);
+            return Err(lock_io_error(path, &error));
+        }
+    }
+    match prepare_candidate(candidate, heartbeat, owner) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            // A stale sidecar/candidate with the same nonce is a
+            // local collision. Generate another nonce rather than
+            // treating it as a held published lease.
+            let _ = fs::remove_file(ticket);
+            return Ok(false);
+        }
+        Err(error) => {
+            let _ = fs::remove_file(ticket);
+            record_lock_acquisition(started, Outcome::Failed);
+            return Err(lock_io_error(path, &error));
+        }
+    }
+    Ok(true)
+}
+
+fn start_candidate_renewer(
+    lease: Arc<LeaseState>,
+    grace_millis: u64,
+    started: Instant,
+    contended: bool,
+) -> Result<CandidateAttempt> {
+    let (stop, renewer) = match start_renewer(Arc::clone(&lease), grace_millis) {
+        Ok(parts) => parts,
+        Err(error) => {
+            lease.release();
+            record_lock_acquisition(started, acquisition_outcome(contended, Outcome::Failed));
+            return Err(Error::Storage(format!(
+                "journal lock {}: cannot start renewal: {error}",
+                lease.path.display()
+            )));
+        }
+    };
+    let acquired = FileLock {
+        lease,
+        stop: Some(stop),
+        renewer: Some(renewer),
+    };
+    record_lock_acquisition(started, acquisition_outcome(contended, Outcome::Ok));
+    Ok(CandidateAttempt::Acquired(acquired))
+}
+
+fn wait_for_owner(path: &Path, state: &mut WaitState) -> Result<()> {
+    let Some(held) = read_owner(path) else {
+        state.contended = true;
+        state.observation = None;
+        if remove_empty_lease_directory(path) {
+            state.backoff = MIN_BACKOFF;
+            return Ok(());
+        }
+        if state.started.elapsed() >= state.timeout {
+            record_lock_acquisition(
+                state.started,
+                acquisition_outcome(state.contended, Outcome::Failed),
+            );
+            return Err(Error::Storage(format!(
+                "journal lock {} is unreadable: timed out after {timeout_millis} ms",
+                path.display(),
+                timeout_millis = state.timeout_millis,
+            )));
+        }
+        sleep_with_backoff(&mut state.backoff);
+        return Ok(());
+    };
+    // Somebody holds it. New leases are reclaimed only after the same
+    // identity and epoch have been observed for a local monotonic
+    // grace period. Their wall-clock timestamp is diagnostic only: it
+    // cannot be used to steal a healthy owner whose clock is skewed.
+    // Legacy locks have no renewable epoch. They are intentionally
+    // never auto-broken: their wall-clock timestamp cannot prove that
+    // the old writer is abandoned under clock skew or long work.
+    state.contended = true;
+    let blocked_by = match reclaim_unchanged_owner(path, held, state.grace, &mut state.observation)
+    {
+        ReclaimResult::Broken => return Ok(()),
+        ReclaimResult::Kept => None,
+        ReclaimResult::Blocked(marker) => Some(marker),
+    };
+    if state.started.elapsed() >= state.timeout {
+        return Err(lock_timeout(
+            path,
+            state.timeout_millis,
+            blocked_by,
+            state.started,
+            state.contended,
+        ));
+    }
+    sleep_with_backoff(&mut state.backoff);
+    Ok(())
+}
+
+fn reclaim_unchanged_owner(
+    path: &Path,
+    held: Owner,
+    grace: Duration,
+    observation: &mut Option<LeaseObservation>,
+) -> ReclaimResult {
+    if !is_lease_directory(path) {
+        *observation = None;
+        return ReclaimResult::Kept;
+    }
+    if !unchanged_for_grace(observation, held, grace) {
+        return ReclaimResult::Kept;
+    }
+    match break_stale(path, &held) {
+        StaleBreak::Broken => ReclaimResult::Broken,
+        StaleBreak::Kept => ReclaimResult::Kept,
+        StaleBreak::Blocked(marker) => ReclaimResult::Blocked(marker),
+    }
+}
+
+fn lock_timeout(
+    path: &Path,
+    timeout_millis: u64,
+    blocked_by: Option<PathBuf>,
+    started: Instant,
+    contended: bool,
+) -> Error {
+    let held = read_owner(path).map_or_else(|| "an unreadable owner".to_owned(), Owner::describe);
+    let blocked = blocked_by.map_or_else(String::new, |marker| {
+        format!(
+            "; reclaim is blocked by revoke marker {}, which is not a complete \
+             marker for that owner: remove it once no worker is still breaking this lock",
+            marker.display()
+        )
+    });
+    record_lock_acquisition(started, acquisition_outcome(contended, Outcome::Failed));
+    Error::Storage(format!(
+        "journal lock {} is held by {held}: timed out after {timeout_millis} ms{blocked}",
+        path.display()
+    ))
+}
+
+fn sleep_with_backoff(backoff: &mut Duration) {
+    thread::sleep(*backoff);
+    *backoff = (*backoff * 2).min(MAX_BACKOFF);
+}
+
 impl Drop for FileLock {
     fn drop(&mut self) {
         self.stop_renewal();
@@ -182,10 +412,6 @@ impl FileLock {
     /// break stopped at an incomplete revoke marker names that marker. A lost
     /// lease is reported as [`Error::LeaseLost`] by
     /// [`assert_current`](Self::assert_current).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "candidate preparation, atomic publication, and stale-break ordering form one lease acquisition protocol"
-    )]
     pub(super) fn acquire(
         path: &Path,
         worker: WorkerId,
@@ -193,170 +419,33 @@ impl FileLock {
         grace_millis: u64,
         timeout_millis: u64,
     ) -> Result<Self> {
-        let started = Instant::now();
-        let timeout = Duration::from_millis(timeout_millis);
-        let grace = Duration::from_millis(grace_millis);
-        let mut backoff = MIN_BACKOFF;
-        let mut observation = None;
-        let mut contended = false;
+        let mut wait = WaitState {
+            started: Instant::now(),
+            timeout: Duration::from_millis(timeout_millis),
+            timeout_millis,
+            grace: Duration::from_millis(grace_millis),
+            backoff: MIN_BACKOFF,
+            observation: None,
+            contended: false,
+        };
 
         loop {
-            let now_millis = clock.now_millis();
-            let owner = Owner {
+            match try_acquire_candidate(
+                path,
                 worker,
-                nonce: next_nonce(),
-                epoch: 1,
-                at_millis: now_millis,
-            };
-            let candidate = candidate_path(path, owner.nonce);
-            let heartbeat_path = heartbeat_path(path, owner.nonce);
-            let append_ticket = append_ticket_path(path, owner.nonce);
-
-            match create_append_ticket(&append_ticket) {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                    // A stale ticket with the same process/generation nonce is
-                    // a local collision. Generate another nonce rather than
-                    // ever reusing a source path.
-                    continue;
-                }
-                Err(err) => {
-                    record_lock_acquisition(started, Outcome::Failed);
-                    return Err(lock_io_error(path, &err));
-                }
+                clock,
+                grace_millis,
+                wait.started,
+                wait.contended,
+            )? {
+                CandidateAttempt::Acquired(lock) => return Ok(lock),
+                CandidateAttempt::RetryNonce => continue,
+                CandidateAttempt::Contended => {}
             }
-
-            match prepare_candidate(&candidate, &heartbeat_path, &owner) {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                    // A stale sidecar/candidate with the same nonce is a
-                    // local collision. Generate another nonce rather than
-                    // treating it as a held published lease.
-                    let _ = fs::remove_file(&append_ticket);
-                    continue;
-                }
-                Err(err) => {
-                    let _ = fs::remove_file(&append_ticket);
-                    record_lock_acquisition(started, Outcome::Failed);
-                    return Err(lock_io_error(path, &err));
-                }
-            }
-
-            match publish_candidate(&candidate, path) {
-                Ok(true) => {
-                    let lease = Arc::new(LeaseState::new(
-                        path.to_path_buf(),
-                        claim_path(path, owner.nonce),
-                        heartbeat_path,
-                        append_ticket,
-                        owner,
-                        Arc::clone(clock),
-                    ));
-                    let (stop, renewer) = match start_renewer(Arc::clone(&lease), grace_millis) {
-                        Ok(parts) => parts,
-                        Err(err) => {
-                            lease.release();
-                            record_lock_acquisition(
-                                started,
-                                acquisition_outcome(contended, Outcome::Failed),
-                            );
-                            return Err(Error::Storage(format!(
-                                "journal lock {}: cannot start renewal: {err}",
-                                path.display()
-                            )));
-                        }
-                    };
-                    let acquired = Self {
-                        lease,
-                        stop: Some(stop),
-                        renewer: Some(renewer),
-                    };
-                    record_lock_acquisition(started, acquisition_outcome(contended, Outcome::Ok));
-                    return Ok(acquired);
-                }
-                Ok(false) => {
-                    discard_candidate(&candidate, &heartbeat_path);
-                    let _ = fs::remove_file(&append_ticket);
-                }
-                Err(err) => {
-                    discard_candidate(&candidate, &heartbeat_path);
-                    let _ = fs::remove_file(&append_ticket);
-                    record_lock_acquisition(
-                        started,
-                        acquisition_outcome(contended, Outcome::Failed),
-                    );
-                    return Err(lock_io_error(path, &err));
-                }
-            }
-
-            // Somebody holds it. New leases are reclaimed only after the same
-            // identity and epoch have been observed for a local monotonic
-            // grace period. Their wall-clock timestamp is diagnostic only: it
-            // cannot be used to steal a healthy owner whose clock is skewed.
-            // Legacy locks have no renewable epoch. They are intentionally
-            // never auto-broken: their wall-clock timestamp cannot prove that
-            // the old writer is abandoned under clock skew or long work.
-            let Some(held) = read_owner(path) else {
-                contended = true;
-                observation = None;
-                if remove_empty_lease_directory(path) {
-                    backoff = MIN_BACKOFF;
-                    continue;
-                }
-                if started.elapsed() >= timeout {
-                    record_lock_acquisition(
-                        started,
-                        acquisition_outcome(contended, Outcome::Failed),
-                    );
-                    return Err(Error::Storage(format!(
-                        "journal lock {} is unreadable: timed out after {timeout_millis} ms",
-                        path.display()
-                    )));
-                }
-                thread::sleep(backoff);
-                backoff = (backoff * 2).min(MAX_BACKOFF);
-                continue;
-            };
-            contended = true;
-            let may_break = if is_lease_directory(path) {
-                unchanged_for_grace(&mut observation, held, grace)
-            } else {
-                observation = None;
-                false
-            };
             // Only a completed break retries publication at once. Every other
             // attempt waits out the ordinary backoff and timeout, so a break
             // that cannot progress never turns the wait into a busy loop.
-            let blocked_by = if may_break {
-                match break_stale(path, &held) {
-                    StaleBreak::Broken => continue,
-                    StaleBreak::Kept => None,
-                    StaleBreak::Blocked(marker) => Some(marker),
-                }
-            } else {
-                None
-            };
-
-            if started.elapsed() >= timeout {
-                let held = read_owner(path)
-                    .map_or_else(|| "an unreadable owner".to_owned(), Owner::describe);
-                let blocked = blocked_by.map_or_else(String::new, |marker| {
-                    format!(
-                        "; reclaim is blocked by revoke marker {}, which is not a complete \
-                         marker for that owner: remove it once no worker is still breaking \
-                         this lock",
-                        marker.display()
-                    )
-                });
-                record_lock_acquisition(started, acquisition_outcome(contended, Outcome::Failed));
-                return Err(Error::Storage(format!(
-                    "journal lock {} is held by {held}: timed out after {timeout_millis} ms{blocked}",
-                    path.display()
-                )));
-            }
-
-            thread::sleep(backoff);
-            backoff = (backoff * 2).min(MAX_BACKOFF);
+            wait_for_owner(path, &mut wait)?;
         }
     }
 
@@ -662,32 +751,7 @@ impl Owner {
     /// an already-planted legacy lock can still be diagnosed and timed out;
     /// all new leases include nonce and epoch.
     fn decode(text: &str) -> Option<Self> {
-        let mut worker = None;
-        let mut nonce = None;
-        let mut epoch = None;
-        let mut at_millis = None;
-        for field in text.split_whitespace() {
-            if let Some(value) = field.strip_prefix("worker=") {
-                worker = value.parse().ok();
-            } else if let Some(value) = field.strip_prefix("nonce=") {
-                nonce = value.parse().ok();
-            } else if let Some(value) = field.strip_prefix("epoch=") {
-                epoch = value.parse().ok();
-            } else if let Some(value) = field.strip_prefix("at=") {
-                at_millis = value.parse().ok();
-            }
-        }
-        let (nonce, epoch) = match (nonce, epoch) {
-            (Some(nonce), Some(epoch)) => (nonce, epoch),
-            (None, None) => (0, 0),
-            _ => return None,
-        };
-        Some(Self {
-            worker: WorkerId::new(worker?),
-            nonce,
-            epoch,
-            at_millis: at_millis?,
-        })
+        OwnerFields::parse(text).owner()
     }
 
     /// Whether the identity portion matches another lease identity.
@@ -701,6 +765,50 @@ impl Owner {
             "{} nonce={} epoch={} since {} ms",
             self.worker, self.nonce, self.epoch, self.at_millis
         )
+    }
+}
+
+struct OwnerFields {
+    worker: Option<u64>,
+    nonce: Option<u64>,
+    epoch: Option<u64>,
+    at_millis: Option<u64>,
+}
+
+impl OwnerFields {
+    fn parse(text: &str) -> Self {
+        let mut fields = Self {
+            worker: None,
+            nonce: None,
+            epoch: None,
+            at_millis: None,
+        };
+        for field in text.split_whitespace() {
+            if let Some(value) = field.strip_prefix("worker=") {
+                fields.worker = value.parse().ok();
+            } else if let Some(value) = field.strip_prefix("nonce=") {
+                fields.nonce = value.parse().ok();
+            } else if let Some(value) = field.strip_prefix("epoch=") {
+                fields.epoch = value.parse().ok();
+            } else if let Some(value) = field.strip_prefix("at=") {
+                fields.at_millis = value.parse().ok();
+            }
+        }
+        fields
+    }
+
+    fn owner(self) -> Option<Owner> {
+        let (nonce, epoch) = match (self.nonce, self.epoch) {
+            (Some(nonce), Some(epoch)) => (nonce, epoch),
+            (None, None) => (0, 0),
+            _ => return None,
+        };
+        Some(Owner {
+            worker: WorkerId::new(self.worker?),
+            nonce,
+            epoch,
+            at_millis: self.at_millis?,
+        })
     }
 }
 
@@ -1149,110 +1257,104 @@ enum StaleBreak {
 /// Only [`StaleBreak::Broken`] means the old generation is gone. The caller
 /// must not retry immediately after any other result.
 fn break_stale(path: &Path, held: &Owner) -> StaleBreak {
-    if is_lease_directory(path) {
-        let revoke = revoke_path(path, held.nonce, held.epoch);
-        if !ensure_revoke_marker(&revoke, held) {
-            // `symlink_metadata` sees a dangling symlink too: any present
-            // non-matching path blocks this epoch's reclaim until removed.
-            return if revoke.symlink_metadata().is_ok() {
-                StaleBreak::Blocked(revoke)
-            } else {
-                StaleBreak::Kept
-            };
-        }
-
-        // A renewal increments the epoch. Re-reading after the revoke means a
-        // successful renewal wins over the stale snapshot; a renewal racing
-        // after this point sees the revoke marker and loses the lease.
-        let Some(current) = read_owner(path) else {
-            return StaleBreak::Kept;
-        };
-        if current != *held
-            || !matches!(
-                revoke_marker_state(
-                    &revoke,
-                    LeaseIdentity {
-                        worker: held.worker,
-                        nonce: held.nonce,
-                    },
-                    held.epoch,
-                ),
-                Ok(RevokeMarkerState::Matching)
-            )
-        {
-            return StaleBreak::Kept;
-        }
-
-        // This is the hard append fence. A stale writer may still have an
-        // already-open file descriptor, but its ticket pathname is gone and
-        // append never recreates it; the later rename can therefore only fail.
-        if !remove_append_ticket(path, held.nonce) {
-            return StaleBreak::Kept;
-        }
-
-        // A renewal may have been in flight while the ticket was fenced. Do
-        // not remove the claim unless the observed epoch is still unchanged.
-        let Some(current) = read_owner(path) else {
-            return StaleBreak::Kept;
-        };
-        if current != *held
-            || !matches!(
-                revoke_marker_state(
-                    &revoke,
-                    LeaseIdentity {
-                        worker: held.worker,
-                        nonce: held.nonce,
-                    },
-                    held.epoch,
-                ),
-                Ok(RevokeMarkerState::Matching)
-            )
-        {
-            return StaleBreak::Kept;
-        }
-
-        let _ = fs::remove_file(claim_path(path, held.nonce));
-        let removed_dir = fs::remove_dir(path).is_ok();
-        let old_generation_gone = if removed_dir {
-            true
-        } else {
-            match path.symlink_metadata() {
-                Err(err) if err.kind() == ErrorKind::NotFound => true,
-                Ok(metadata) if metadata.file_type().is_dir() => {
-                    read_owner(path).is_some_and(|current| {
-                        !current.matches(LeaseIdentity {
-                            worker: held.worker,
-                            nonce: held.nonce,
-                        })
-                    })
-                }
-                Ok(_) | Err(_) => false,
-            }
-        };
-        if old_generation_gone {
-            let _ = fs::remove_file(heartbeat_path(path, held.nonce));
-            if matches!(
-                revoke_marker_state(
-                    &revoke,
-                    LeaseIdentity {
-                        worker: held.worker,
-                        nonce: held.nonce,
-                    },
-                    held.epoch,
-                ),
-                Ok(RevokeMarkerState::Matching)
-            ) {
-                let _ = fs::remove_file(&revoke);
-            }
-            return StaleBreak::Broken;
-        }
+    if !is_lease_directory(path) {
+        return StaleBreak::Kept;
     }
-    StaleBreak::Kept
+    break_stale_directory(path, held)
+}
+
+fn break_stale_directory(path: &Path, held: &Owner) -> StaleBreak {
+    let revoke = revoke_path(path, held.nonce, held.epoch);
+    if !ensure_revoke_marker(&revoke, held) {
+        return blocked_revoke(&revoke);
+    }
+    if !stale_revoke_matches(path, held, &revoke) {
+        return StaleBreak::Kept;
+    }
+    // This is the hard append fence. A stale writer may still have an
+    // already-open file descriptor, but its ticket pathname is gone and
+    // append never recreates it; the later rename can therefore only fail.
+    if !remove_append_ticket(path, held.nonce) || !stale_revoke_matches(path, held, &revoke) {
+        return StaleBreak::Kept;
+    }
+    reclaim_stale_generation(path, held, &revoke)
+}
+
+fn blocked_revoke(revoke: &Path) -> StaleBreak {
+    // `symlink_metadata` sees a dangling symlink too: any present
+    // non-matching path blocks this epoch's reclaim until removed.
+    if revoke.symlink_metadata().is_ok() {
+        StaleBreak::Blocked(revoke.to_path_buf())
+    } else {
+        StaleBreak::Kept
+    }
+}
+
+fn stale_revoke_matches(path: &Path, held: &Owner, revoke: &Path) -> bool {
+    // A renewal increments the epoch. Re-reading after the revoke means a
+    // successful renewal wins over the stale snapshot; a renewal racing
+    // after this point sees the revoke marker and loses the lease.
+    read_owner(path).is_some_and(|current| current == *held)
+        && matches!(
+            revoke_marker_state(
+                revoke,
+                LeaseIdentity {
+                    worker: held.worker,
+                    nonce: held.nonce,
+                },
+                held.epoch,
+            ),
+            Ok(RevokeMarkerState::Matching)
+        )
+}
+
+fn reclaim_stale_generation(path: &Path, held: &Owner, revoke: &Path) -> StaleBreak {
+    // A renewal may have been in flight while the ticket was fenced. Do
+    // not remove the claim unless the observed epoch is still unchanged.
+    let _ = fs::remove_file(claim_path(path, held.nonce));
+    if !old_generation_gone(path, held) {
+        return StaleBreak::Kept;
+    }
+    let _ = fs::remove_file(heartbeat_path(path, held.nonce));
+    if stale_revoke_matches_marker(held, revoke) {
+        let _ = fs::remove_file(revoke);
+    }
+    StaleBreak::Broken
+}
+
+fn old_generation_gone(path: &Path, held: &Owner) -> bool {
+    if fs::remove_dir(path).is_ok() {
+        return true;
+    }
+    match path.symlink_metadata() {
+        Err(err) if err.kind() == ErrorKind::NotFound => true,
+        Ok(metadata) if metadata.file_type().is_dir() => read_owner(path).is_some_and(|current| {
+            !current.matches(LeaseIdentity {
+                worker: held.worker,
+                nonce: held.nonce,
+            })
+        }),
+        Ok(_) | Err(_) => false,
+    }
+}
+
+fn stale_revoke_matches_marker(held: &Owner, revoke: &Path) -> bool {
+    matches!(
+        revoke_marker_state(
+            revoke,
+            LeaseIdentity {
+                worker: held.worker,
+                nonce: held.nonce,
+            },
+            held.epoch,
+        ),
+        Ok(RevokeMarkerState::Matching)
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FileLock, Owner, StaleBreak, break_stale};
+    use super::{FileLock, Owner, StaleBreak};
     use crate::clock::{Clock, ManualClock};
     use crate::error;
     use crate::id::WorkerId;
@@ -1371,6 +1473,180 @@ mod tests {
         }
     }
 
+    fn candidate_owner() -> Owner {
+        Owner {
+            worker: WorkerId::new(7),
+            nonce: 41,
+            epoch: 1,
+            at_millis: 1_000,
+        }
+    }
+
+    #[test]
+    fn prepare_lock_candidate_creates_all_generation_files() {
+        let dir = super::super::tests::temp_dir("lock-prepare-candidate");
+        let path = dir.path().join("study.jsonl.lock");
+        let candidate = super::candidate_path(&path, 41);
+        let heartbeat = super::heartbeat_path(&path, 41);
+        let ticket = super::append_ticket_path(&path, 41);
+
+        assert!(
+            super::prepare_lock_candidate(
+                &path,
+                &candidate,
+                &heartbeat,
+                &ticket,
+                &candidate_owner(),
+                Instant::now(),
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            super::read_owner(&candidate).unwrap().worker,
+            WorkerId::new(7)
+        );
+        assert!(super::read_owner(&path).is_none());
+        assert!(heartbeat.is_file());
+        assert!(ticket.is_file());
+    }
+
+    #[test]
+    fn prepare_lock_candidate_ticket_collision_retries_without_touching_it() {
+        let dir = super::super::tests::temp_dir("lock-prepare-ticket-collision");
+        let path = dir.path().join("study.jsonl.lock");
+        let candidate = super::candidate_path(&path, 41);
+        let heartbeat = super::heartbeat_path(&path, 41);
+        let ticket = super::append_ticket_path(&path, 41);
+        fs::write(&ticket, b"old ticket").unwrap();
+
+        assert!(
+            !super::prepare_lock_candidate(
+                &path,
+                &candidate,
+                &heartbeat,
+                &ticket,
+                &candidate_owner(),
+                Instant::now(),
+            )
+            .unwrap()
+        );
+        assert_eq!(fs::read(&ticket).unwrap(), b"old ticket");
+        assert!(!candidate.exists());
+        assert!(!heartbeat.exists());
+    }
+
+    #[test]
+    fn prepare_lock_candidate_sidecar_collisions_preserve_existing_state() {
+        let dir = super::super::tests::temp_dir("lock-prepare-sidecar-collision");
+        let path = dir.path().join("study.jsonl.lock");
+        let owner = candidate_owner();
+        let candidate = super::candidate_path(&path, owner.nonce);
+        let heartbeat = super::heartbeat_path(&path, owner.nonce);
+        let ticket = super::append_ticket_path(&path, owner.nonce);
+
+        fs::write(&heartbeat, b"existing heartbeat").unwrap();
+        assert!(
+            !super::prepare_lock_candidate(
+                &path,
+                &candidate,
+                &heartbeat,
+                &ticket,
+                &owner,
+                Instant::now(),
+            )
+            .unwrap()
+        );
+        assert_eq!(fs::read(&heartbeat).unwrap(), b"existing heartbeat");
+        assert!(!ticket.exists());
+        assert!(!candidate.exists());
+
+        fs::remove_file(&heartbeat).unwrap();
+        fs::create_dir(&candidate).unwrap();
+        fs::write(candidate.join("sentinel"), b"keep").unwrap();
+        assert!(
+            !super::prepare_lock_candidate(
+                &path,
+                &candidate,
+                &heartbeat,
+                &ticket,
+                &owner,
+                Instant::now(),
+            )
+            .unwrap()
+        );
+        assert_eq!(fs::read(candidate.join("sentinel")).unwrap(), b"keep");
+        assert!(!heartbeat.exists());
+        assert!(!ticket.exists());
+    }
+
+    #[test]
+    fn prepare_lock_candidate_setup_errors_are_reported_and_cleaned_up() {
+        let dir = super::super::tests::temp_dir("lock-prepare-errors");
+        let path = dir.path().join("study.jsonl.lock");
+        let owner = candidate_owner();
+        let ticket = dir.path().join("missing-parent/ticket");
+        let error = super::prepare_lock_candidate(
+            &path,
+            &super::candidate_path(&path, owner.nonce),
+            &super::heartbeat_path(&path, owner.nonce),
+            &ticket,
+            &owner,
+            Instant::now(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+
+        let blocker = dir.path().join("not-a-directory");
+        fs::write(&blocker, b"file").unwrap();
+        let ticket = dir.path().join("candidate-error.append");
+        let heartbeat = blocker.join("heartbeat");
+        let candidate = blocker.join("candidate");
+        let error = super::prepare_lock_candidate(
+            &path,
+            &candidate,
+            &heartbeat,
+            &ticket,
+            &owner,
+            Instant::now(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(!ticket.exists());
+        assert!(!candidate.exists());
+    }
+
+    #[test]
+    fn old_generation_gone_removes_only_the_observed_generation() {
+        let dir = super::super::tests::temp_dir("lock-old-generation-gone");
+        let path = dir.path().join("study.jsonl.lock");
+        let held = candidate_owner();
+
+        fs::create_dir(&path).unwrap();
+        assert!(super::old_generation_gone(&path, &held));
+        assert!(!path.exists());
+        assert!(super::old_generation_gone(&path, &held));
+
+        fs::create_dir(&path).unwrap();
+        super::create_owner_file(&super::claim_path(&path, held.nonce), &held).unwrap();
+        assert!(!super::old_generation_gone(&path, &held));
+        assert!(path.is_dir());
+
+        fs::remove_file(super::claim_path(&path, held.nonce)).unwrap();
+        let successor = Owner {
+            worker: WorkerId::new(8),
+            nonce: held.nonce + 1,
+            ..held
+        };
+        super::create_owner_file(&super::claim_path(&path, successor.nonce), &successor).unwrap();
+        assert!(super::old_generation_gone(&path, &held));
+        assert_eq!(super::read_owner(&path).unwrap().worker, successor.worker);
+
+        fs::remove_dir_all(&path).unwrap();
+        fs::write(&path, b"legacy lock").unwrap();
+        assert!(!super::old_generation_gone(&path, &held));
+        assert_eq!(fs::read(&path).unwrap(), b"legacy lock");
+    }
+
     #[test]
     fn subscriber_panic_after_lock_acquisition_releases_the_lease() {
         tests::open_global_gates();
@@ -1446,6 +1722,31 @@ mod tests {
             "a partial owner is not one"
         );
         assert!(owner.describe().contains("worker#7"));
+    }
+
+    #[test]
+    fn versioned_owner_requires_nonce_and_epoch() {
+        let owner = Owner {
+            worker: WorkerId::new(7),
+            nonce: 42,
+            epoch: 9,
+            at_millis: 1_234,
+        };
+        assert_eq!(
+            Owner::decode("atune-journal-lock worker=7 nonce=42 epoch=9 at=1234"),
+            Some(owner),
+            "a complete versioned owner decodes with all fields"
+        );
+        assert_eq!(
+            Owner::decode("worker=7 nonce=42 at=1234"),
+            None,
+            "a versioned owner needs both nonce and epoch"
+        );
+        assert_eq!(
+            Owner::decode("worker=7 epoch=9 at=1234"),
+            None,
+            "an epoch without a nonce is incomplete"
+        );
     }
 
     #[test]
@@ -1630,7 +1931,7 @@ mod tests {
         // This is a stale breaker that retained an old observation and runs
         // after the successor has been published. The identity/epoch recheck
         // must make it a no-op.
-        assert_eq!(break_stale(&path, &observed), StaleBreak::Kept);
+        assert_eq!(super::break_stale(&path, &observed), StaleBreak::Kept);
         assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(2));
         assert_ne!(super::read_owner(&path).unwrap().nonce, observed.nonce);
         drop(old);
@@ -1712,7 +2013,7 @@ mod tests {
         .unwrap();
         clock.set(5_011);
         assert_eq!(
-            break_stale(&path, &held),
+            super::break_stale(&path, &held),
             StaleBreak::Blocked(super::revoke_path(&path, held.nonce, held.epoch))
         );
 
@@ -1766,7 +2067,7 @@ mod tests {
             .renew()
             .expect_err("an expired lease cannot renew");
         assert_eq!(
-            break_stale(&path, &held),
+            super::break_stale(&path, &held),
             StaleBreak::Blocked(super::revoke_path(&path, held.nonce, held.epoch))
         );
         assert_eq!(super::read_owner(&path).unwrap().worker, WorkerId::new(1));

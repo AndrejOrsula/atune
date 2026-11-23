@@ -78,8 +78,8 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::Value;
 
-    use super::super::writer::write_rdb;
-    use super::{ExportTrial, export_study_rdb};
+    use super::super::writer;
+    use super::ExportTrial;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::space::CatChoices;
     use std::ffi::OsString;
@@ -238,7 +238,7 @@ mod tests {
         let (_dir, path) = temp_db("step_i64_max");
         let study = study_with_intermediate_steps("step-i64-max", &[i64::MAX as u64]);
 
-        export_study_rdb(&study, &path).unwrap();
+        super::export_study_rdb(&study, &path).unwrap();
         let conn = Connection::open(&path).unwrap();
         let step: i64 = conn
             .query_row("SELECT step FROM trial_intermediate_values", [], |row| {
@@ -259,7 +259,7 @@ mod tests {
             let study = study_with_intermediate_steps(tag, &[step]);
 
             let (_new_dir, new_path) = temp_db(&format!("{tag}_new"));
-            let error = export_study_rdb(&study, &new_path).unwrap_err();
+            let error = super::export_study_rdb(&study, &new_path).unwrap_err();
             assert!(
                 matches!(&error, atune_core::Error::Storage(reason)
                     if reason.contains("intermediate step")
@@ -274,7 +274,7 @@ mod tests {
             let (_existing_dir, existing_path) = temp_db(&format!("{tag}_existing"));
             let original = b"preserve existing RDB output";
             fs::write(&existing_path, original).unwrap();
-            let error = export_study_rdb(&study, &existing_path).unwrap_err();
+            let error = super::export_study_rdb(&study, &existing_path).unwrap_err();
             assert_eq!(
                 fs::read(&existing_path).unwrap(),
                 original,
@@ -293,7 +293,7 @@ mod tests {
             &[i64::MAX as u64, i64::MAX as u64 + 1],
         );
 
-        let error = export_study_rdb(&study, &path).unwrap_err();
+        let error = super::export_study_rdb(&study, &path).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -306,7 +306,7 @@ mod tests {
     #[test]
     fn schema_and_version_stamps_match_optuna() {
         let (_dir, path) = temp_db("schema");
-        export_study_rdb(&single_objective(), &path).unwrap();
+        super::export_study_rdb(&single_objective(), &path).unwrap();
         let conn = Connection::open(&path).unwrap();
 
         // Every table Optuna 5.0.0 writes is present.
@@ -452,7 +452,7 @@ mod tests {
         s.tell(ctx, 1.0.into()).unwrap();
 
         let (_dir, path) = temp_db("attrs");
-        export_study_rdb(&s, &path).unwrap();
+        super::export_study_rdb(&s, &path).unwrap();
         let conn = Connection::open(&path).unwrap();
         let study_json: String = conn
             .query_row(
@@ -484,7 +484,7 @@ mod tests {
             .insert("atune:error".into(), serde_json::json!("spoofed"));
         let (_dir, path) = temp_db("attrs-collision");
         let config = StudyConfig::new("collision");
-        let error = write_rdb(
+        let error = writer::write_rdb(
             &path,
             &config,
             &UserAttrs::new(),
@@ -509,7 +509,7 @@ mod tests {
             .user_attrs
             .insert("atune:invalid".into(), serde_json::json!(true));
         let config = StudyConfig::new("collision-existing");
-        let error = write_rdb(
+        let error = writer::write_rdb(
             &path,
             &config,
             &UserAttrs::new(),
@@ -523,7 +523,7 @@ mod tests {
     #[test]
     fn value_and_enum_encoding() {
         let (_dir, path) = temp_db("encoding");
-        export_study_rdb(&multi_objective(), &path).unwrap();
+        super::export_study_rdb(&multi_objective(), &path).unwrap();
         let conn = Connection::open(&path).unwrap();
 
         // Directions are stored as names, one row per objective.
@@ -606,7 +606,7 @@ mod tests {
         ctx.record_constraints(&[-1.5, 0.25]).unwrap();
         study.tell(ctx, 0.1.into()).unwrap();
         let (_dir, path) = temp_db("constraints");
-        export_study_rdb(&study, &path).unwrap();
+        super::export_study_rdb(&study, &path).unwrap();
         let conn = Connection::open(&path).unwrap();
         let rows: Vec<(String, String)> = conn
             .prepare("SELECT key, value_json FROM trial_system_attributes ORDER BY trial_id")
@@ -651,7 +651,7 @@ mod tests {
     fn real_optuna_loads_the_export() {
         let (_dir, path) = temp_db("optuna");
         let study = single_objective();
-        export_study_rdb(&study, &path).unwrap();
+        super::export_study_rdb(&study, &path).unwrap();
 
         // The atune-side truth for trial #0, to spot-check Optuna against.
         let view = study.view().unwrap();
@@ -711,7 +711,7 @@ print(json.dumps({
     fn nan_objective_degrades_to_fail_and_nan_intermediate_uses_native_variant() {
         // FIX A + FIX B regression guard, read off the emitted rows.
         let (_dir, path) = temp_db("nan");
-        export_study_rdb(&nan_study(), &path).unwrap();
+        super::export_study_rdb(&nan_study(), &path).unwrap();
         let conn = Connection::open(&path).unwrap();
 
         // FIX A: the NaN-objective trial (#0) is FAIL with no `trial_values` row.
@@ -783,7 +783,7 @@ print(json.dumps({
         // either NaN export raised `AssertionError` and the whole study was
         // unloadable. Now it must succeed, reading the NaN intermediate as `nan`.
         let (_dir, path) = temp_db("optuna_nan");
-        export_study_rdb(&nan_study(), &path).unwrap();
+        super::export_study_rdb(&nan_study(), &path).unwrap();
 
         let script = r#"
 import optuna, json, sys, os, math
@@ -833,9 +833,9 @@ print(json.dumps({
         // export to the same path must fully replace the first study, not merge
         // with or fail against it.
         let (_dir, path) = temp_db("reexport");
-        export_study_rdb(&single_objective(), &path).unwrap(); // "rdb-single", 3 trials
+        super::export_study_rdb(&single_objective(), &path).unwrap(); // "rdb-single", 3 trials
         assert!(path.exists());
-        export_study_rdb(&multi_objective(), &path).unwrap(); // "rdb-multi", 2 trials
+        super::export_study_rdb(&multi_objective(), &path).unwrap(); // "rdb-multi", 2 trials
 
         let conn = Connection::open(&path).unwrap();
         // Still a valid Optuna store: the version stamps are present.
@@ -870,7 +870,7 @@ print(json.dumps({
         let (config, trials) = super::super::super::tests::conversion_fixture(multi);
         let exports: Vec<_> = trials.iter().map(|t| ExportTrial::new(t, None)).collect();
         let (_dir, path) = temp_db(if multi { "pin_multi" } else { "pin_single" });
-        write_rdb(&path, &config, &UserAttrs::new(), &exports).unwrap();
+        writer::write_rdb(&path, &config, &UserAttrs::new(), &exports).unwrap();
         let conn = Connection::open(&path).unwrap();
         let mut out = String::new();
         for table in [

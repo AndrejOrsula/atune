@@ -319,16 +319,11 @@ impl MoProblem {
         {
             return distance;
         }
+        self.sampled_front_distance(values)
+    }
 
-        let mut best = f64::INFINITY;
-        let mut nearest = 0;
-        for (index, target) in self.front.samples.iter().enumerate() {
-            let distance = euclid(values, target);
-            if distance < best {
-                best = distance;
-                nearest = index;
-            }
-        }
+    fn sampled_front_distance(&self, values: &[f64]) -> f64 {
+        let (nearest, mut best) = self.nearest_sample(values);
         if let Some((surface, steps)) = self.front.surface {
             return suite::refine_on_surface(values, surface, steps, nearest, best);
         }
@@ -352,6 +347,19 @@ impl MoProblem {
             }
         }
         best
+    }
+
+    fn nearest_sample(&self, values: &[f64]) -> (usize, f64) {
+        let mut best = f64::INFINITY;
+        let mut nearest = 0;
+        for (index, target) in self.front.samples.iter().enumerate() {
+            let distance = euclid(values, target);
+            if distance < best {
+                best = distance;
+                nearest = index;
+            }
+        }
+        (nearest, best)
     }
 
     /// Reads the decision variables out of an assignment, in declaration order.

@@ -1,4 +1,4 @@
-use super::{EXPORT_WORKER_ID, ExportTrial, write_journal, write_journal_with_attrs};
+use super::{EXPORT_WORKER_ID, ExportTrial};
 use atune_core::UserAttrs;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::seed_protocol::{ReplicateFan, ReplicateResult};
@@ -20,7 +20,7 @@ fn trial(number: u64, id: u64) -> FrozenTrial {
 
 fn lines(config: &StudyConfig, exports: &[ExportTrial<'_>]) -> Vec<Value> {
     let mut buf = Vec::new();
-    write_journal(&mut buf, config, exports).unwrap();
+    super::write_journal(&mut buf, config, exports).unwrap();
     let text = String::from_utf8(buf).unwrap();
     text.lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -274,7 +274,7 @@ fn user_attrs_round_trip_through_journal_json_without_colliding_with_provenance(
     );
 
     let mut buf = Vec::new();
-    write_journal_with_attrs(
+    super::write_journal_with_attrs(
         &mut buf,
         &config,
         &study_attrs,
@@ -305,13 +305,14 @@ fn export_rejects_user_attrs_in_the_reserved_atune_namespace() {
     let mut study_attrs = UserAttrs::new();
     study_attrs.insert("atune:seed".into(), serde_json::json!("spoofed"));
 
-    let error = write_journal_with_attrs(Vec::new(), &config, &study_attrs, &[]).unwrap_err();
+    let error =
+        super::write_journal_with_attrs(Vec::new(), &config, &study_attrs, &[]).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 
     let mut t = trial(0, 1);
     t.user_attrs
         .insert("atune:error".into(), serde_json::json!("spoofed"));
-    let error = write_journal_with_attrs(
+    let error = super::write_journal_with_attrs(
         Vec::new(),
         &config,
         &UserAttrs::new(),
@@ -467,7 +468,7 @@ fn conversion_journal(multi: bool) -> String {
     let (config, trials) = conversion_fixture(multi);
     let exports: Vec<_> = trials.iter().map(|t| ExportTrial::new(t, None)).collect();
     let mut buf = Vec::new();
-    write_journal(&mut buf, &config, &exports).unwrap();
+    super::write_journal(&mut buf, &config, &exports).unwrap();
     String::from_utf8(buf).unwrap()
 }
 

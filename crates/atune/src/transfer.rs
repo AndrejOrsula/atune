@@ -351,29 +351,37 @@ pub fn seed_study_detailed(
     // the seeded study is replayable.
     for trial in view.completed() {
         report.parsed += 1;
-        let staged = match stage_trial(trial, into_arity) {
-            Ok(staged) => staged,
-            Err(error) if is_incompatible(&error) => {
-                report.incompatible += 1;
-                continue;
-            }
-            Err(error) => {
-                report.failed += 1;
-                return Err(TransferError { error, report });
-            }
-        };
-
-        report.attempted += 1;
-        match seed_one(lifecycle, into_study, staged) {
-            Ok(SeedOutcome::Committed) => report.committed += 1,
-            Ok(SeedOutcome::Incompatible) => report.incompatible += 1,
-            Err(error) => {
-                report.failed += 1;
-                return Err(TransferError { error, report });
-            }
+        if let Err(error) =
+            process_transfer_trial(trial, into_arity, lifecycle, into_study, &mut report)
+        {
+            report.failed += 1;
+            return Err(TransferError { error, report });
         }
     }
     Ok(report)
+}
+
+fn process_transfer_trial(
+    trial: &FrozenTrial,
+    into_arity: usize,
+    lifecycle: &dyn TrialLifecycleStorage,
+    into_study: StudyId,
+    report: &mut TransferReport,
+) -> Result<()> {
+    let staged = match stage_trial(trial, into_arity) {
+        Ok(staged) => staged,
+        Err(error) if is_incompatible(&error) => {
+            report.incompatible += 1;
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    report.attempted += 1;
+    match seed_one(lifecycle, into_study, staged)? {
+        SeedOutcome::Committed => report.committed += 1,
+        SeedOutcome::Incompatible => report.incompatible += 1,
+    }
+    Ok(())
 }
 
 /// Alias for callers that prefer the noun before the operation.
@@ -531,31 +539,13 @@ fn seed_one(
     into_study: StudyId,
     staged: StagedTrial,
 ) -> Result<SeedOutcome> {
-    let reservation = match lifecycle
-        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(into_study, None))
-    {
-        Ok(ReservationOutcome::Created(reservation)) => reservation,
-        Ok(ReservationOutcome::Exhausted) => {
-            return Err(Error::Storage(
-                "warm-start destination lifecycle budget is exhausted".into(),
-            ));
-        }
-        Err(error) if is_incompatible(&error) => return Ok(SeedOutcome::Incompatible),
-        Err(error) => return Err(error),
+    let Some(reservation) = reserve_transfer_trial(lifecycle, into_study)? else {
+        return Ok(SeedOutcome::Incompatible);
     };
-
-    let token = match lifecycle.claim(
-        ClaimRequest::new(
-            ClaimTarget::Reservation(reservation),
-            TRANSFER_WORKER,
-            TRANSFER_HEARTBEAT_MILLIS,
-        )
-        .with_params(staged.params),
-    ) {
+    let token = match claim_transfer_trial(lifecycle, reservation, staged.params) {
         Ok(token) => token,
         Err(error) => return abort_reservation(lifecycle, reservation, error),
     };
-
     for Intermediate { step, values } in staged.intermediates {
         if let Err(error) = lifecycle.fenced_mutate(FencedMutationRequest::new(
             token,
@@ -564,9 +554,45 @@ fn seed_one(
             return abort_claim(lifecycle, token, error);
         }
     }
+    commit_transfer_trial(lifecycle, token, staged.values)
+}
 
+fn reserve_transfer_trial(
+    lifecycle: &dyn TrialLifecycleStorage,
+    into_study: StudyId,
+) -> Result<Option<TrialReservation>> {
+    match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(into_study, None)) {
+        Ok(ReservationOutcome::Created(reservation)) => Ok(Some(reservation)),
+        Ok(ReservationOutcome::Exhausted) => Err(Error::Storage(
+            "warm-start destination lifecycle budget is exhausted".into(),
+        )),
+        Err(error) if is_incompatible(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn claim_transfer_trial(
+    lifecycle: &dyn TrialLifecycleStorage,
+    reservation: TrialReservation,
+    params: Vec<ParamWrite>,
+) -> Result<TrialOwnerToken> {
+    lifecycle.claim(
+        ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            TRANSFER_WORKER,
+            TRANSFER_HEARTBEAT_MILLIS,
+        )
+        .with_params(params),
+    )
+}
+
+fn commit_transfer_trial(
+    lifecycle: &dyn TrialLifecycleStorage,
+    token: TrialOwnerToken,
+    values: Vec<f64>,
+) -> Result<SeedOutcome> {
     match lifecycle.terminal_with_intent(
-        TerminalRequest::new(token, TerminalOutcome::Complete(staged.values)),
+        TerminalRequest::new(token, TerminalOutcome::Complete(values)),
         FinalizationIntent::default(),
     ) {
         Ok(_) => Ok(SeedOutcome::Committed),
@@ -623,7 +649,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-    use super::{TransferReport, seed_study, seed_study_detailed, seed_study_with_report};
+    use super::TransferReport;
     use atune_core::error::{Error, Result};
     use atune_core::id::{StudyId, TrialId, WorkerId};
     use atune_core::space::{Distribution, ParamValue, Scale};
@@ -968,7 +994,7 @@ mod tests {
         let prior = prior_with(&prior_storage, "prior", &points);
 
         let (dest_storage, dest) = fresh_dest();
-        let seeded = seed_study(&prior_storage, prior, &dest_storage, dest).unwrap();
+        let seeded = super::seed_study(&prior_storage, prior, &dest_storage, dest).unwrap();
         assert_eq!(seeded, 3, "every completed prior trial is seeded");
 
         // The destination now holds the same completed trials, in the same
@@ -1003,7 +1029,7 @@ mod tests {
         // prior's minimum — all before the loop runs a single new trial.
         let dest_storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
         let dest = dest_storage.create_study(StudyConfig::new("warm")).unwrap();
-        let seeded = seed_study(&prior_storage, prior, dest_storage.as_ref(), dest).unwrap();
+        let seeded = super::seed_study(&prior_storage, prior, dest_storage.as_ref(), dest).unwrap();
         assert_eq!(seeded, 3);
 
         let study = Study::builder()
@@ -1030,7 +1056,7 @@ mod tests {
 
         let seed_into_fresh = || {
             let (dest_storage, dest) = fresh_dest();
-            seed_study(&prior_storage, prior, &dest_storage, dest).unwrap();
+            super::seed_study(&prior_storage, prior, &dest_storage, dest).unwrap();
             // Serialize the resulting completed trials as the observable state.
             let view = view_of(&dest_storage, dest);
             serde_json::to_string(&view).unwrap()
@@ -1059,7 +1085,8 @@ mod tests {
             )
             .unwrap();
 
-        let report = seed_study_with_report(&prior_storage, prior, &dest_storage, dest).unwrap();
+        let report =
+            super::seed_study_with_report(&prior_storage, prior, &dest_storage, dest).unwrap();
         assert_eq!(
             report,
             TransferReport {
@@ -1089,7 +1116,8 @@ mod tests {
             .create_study(StudyConfig::new("destination"))
             .unwrap();
 
-        let report = seed_study_with_report(&prior_storage, prior, &destination, study).unwrap();
+        let report =
+            super::seed_study_with_report(&prior_storage, prior, &destination, study).unwrap();
         assert_eq!(
             report,
             TransferReport {
@@ -1102,7 +1130,8 @@ mod tests {
         );
         assert_eq!(states_of(&destination, study), [] as [TrialState; 0]);
 
-        let retry = seed_study_with_report(&prior_storage, prior, &destination, study).unwrap();
+        let retry =
+            super::seed_study_with_report(&prior_storage, prior, &destination, study).unwrap();
         assert_eq!(retry.committed, 1, "the one-shot skip did not poison retry");
     }
 
@@ -1111,7 +1140,7 @@ mod tests {
         let prior_storage = MemStorage::new();
         let (dest_storage, dest) = fresh_dest();
         // Nothing was ever created in the prior storage.
-        let result = seed_study(&prior_storage, StudyId::new(0), &dest_storage, dest);
+        let result = super::seed_study(&prior_storage, StudyId::new(0), &dest_storage, dest);
         let _ = result.expect_err("a missing prior study is a typed error");
     }
 
@@ -1126,7 +1155,7 @@ mod tests {
         let base_storage = MemStorage::new();
         let base = prior_with(&base_storage, "base", &[(0.2, 1.0)]);
         assert_eq!(
-            seed_study(&base_storage, base, &dest_storage, dest).unwrap(),
+            super::seed_study(&base_storage, base, &dest_storage, dest).unwrap(),
             1
         );
 
@@ -1155,7 +1184,8 @@ mod tests {
             .try_transition(clash_trial, TrialState::Running, TrialState::Complete)
             .unwrap();
 
-        let report = seed_study_with_report(&clash_storage, clash, &dest_storage, dest).unwrap();
+        let report =
+            super::seed_study_with_report(&clash_storage, clash, &dest_storage, dest).unwrap();
         assert_eq!(
             report,
             TransferReport {
@@ -1211,7 +1241,7 @@ mod tests {
 
         let (dest_storage, dest) = fresh_dest();
         assert_eq!(
-            seed_study(&prior_storage, prior, &dest_storage, dest).unwrap(),
+            super::seed_study(&prior_storage, prior, &dest_storage, dest).unwrap(),
             1
         );
 
@@ -1250,7 +1280,7 @@ mod tests {
                 .create_study(StudyConfig::new("fault-destination"))
                 .unwrap();
 
-            let first = seed_study(&prior_storage, prior, &destination, study);
+            let first = super::seed_study(&prior_storage, prior, &destination, study);
             first
                 .as_ref()
                 .expect_err(&format!("fault point {fault} must abort"));
@@ -1274,7 +1304,8 @@ mod tests {
             // The injected fault is one-shot. A retry must reconstruct the
             // source trial and must not mistake the failed provisional record
             // for a committed warm-start.
-            let retry = seed_study_with_report(&prior_storage, prior, &destination, study).unwrap();
+            let retry =
+                super::seed_study_with_report(&prior_storage, prior, &destination, study).unwrap();
             assert_eq!(
                 retry,
                 TransferReport {
@@ -1306,7 +1337,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            seed_study(&prior_storage, prior, &destination, study),
+            super::seed_study(&prior_storage, prior, &destination, study),
             Err(Error::LostRace)
         ));
         assert!(
@@ -1316,7 +1347,8 @@ mod tests {
             "a losing cleanup race must not leave an active ghost"
         );
 
-        let retry = seed_study_with_report(&prior_storage, prior, &destination, study).unwrap();
+        let retry =
+            super::seed_study_with_report(&prior_storage, prior, &destination, study).unwrap();
         assert_eq!(retry.committed, 1);
         assert_eq!(retry.failed, 0);
     }
@@ -1332,7 +1364,7 @@ mod tests {
             .create_study(StudyConfig::new("race-destination"))
             .unwrap();
 
-        let aborted = seed_study_detailed(&prior_storage, prior, &destination, study)
+        let aborted = super::seed_study_detailed(&prior_storage, prior, &destination, study)
             .expect_err("the second trial loses its race");
         assert!(matches!(aborted.error, Error::LostRace), "{aborted:?}");
         assert!(aborted.is_retryable());
@@ -1367,7 +1399,7 @@ mod tests {
         // The race stays retryable. A retry reconstructs every source trial
         // again (the transfer is not incremental), so the first attempt's
         // `committed` is what tells the caller what is already history.
-        let retry = seed_study_detailed(&prior_storage, prior, &destination, study).unwrap();
+        let retry = super::seed_study_detailed(&prior_storage, prior, &destination, study).unwrap();
         assert_eq!(
             retry,
             TransferReport {
@@ -1389,7 +1421,7 @@ mod tests {
             .create_study(StudyConfig::new("fault-destination"))
             .unwrap();
 
-        let aborted = seed_study_detailed(&prior_storage, prior, &destination, study)
+        let aborted = super::seed_study_detailed(&prior_storage, prior, &destination, study)
             .expect_err("the injected reserve fault aborts");
         assert!(
             matches!(&aborted.error, Error::Storage(message) if message == "injected reserve fault"),
@@ -1409,8 +1441,9 @@ mod tests {
 
         // An error before the first trial carries zero counters and folds to
         // itself.
-        let missing = seed_study_detailed(&prior_storage, StudyId::new(999), &destination, study)
-            .expect_err("a missing prior study is an error");
+        let missing =
+            super::seed_study_detailed(&prior_storage, StudyId::new(999), &destination, study)
+                .expect_err("a missing prior study is an error");
         assert_eq!(missing.report, TransferReport::default());
         assert!(matches!(Error::from(missing), Error::NotFound(_)));
     }

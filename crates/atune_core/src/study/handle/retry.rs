@@ -11,8 +11,11 @@ const RETRY_BLOB_KIND: &str = "atune.retry";
 /// The schema version of [`RETRY_BLOB_KIND`].
 const RETRY_BLOB_VERSION: u32 = 1;
 
-pub(super) const RETRY_STATE: TrialStateSpec =
-    TrialStateSpec::new(RETRY_BLOB_KIND, RETRY_BLOB_VERSION, true);
+pub(super) const RETRY_STATE: TrialStateSpec = TrialStateSpec::new(
+    RETRY_BLOB_KIND,
+    RETRY_BLOB_VERSION,
+    /* legacy_shared_scope */ true,
+);
 
 impl Study {
     /// What a trial records about being a retry, if it is one.

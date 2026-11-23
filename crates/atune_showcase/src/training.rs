@@ -57,7 +57,7 @@ pub fn unit_noise(seed: u64, step: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{NOISE, STEPS, loss, reported, unit_noise};
+    use super::{NOISE, STEPS};
 
     #[test]
     fn a_full_run_descends_to_the_value_and_never_reports_below_it() {
@@ -65,19 +65,19 @@ mod tests {
         for seed in [0, 1, 42, u64::MAX] {
             let mut previous = ceiling;
             for step in 1..=STEPS {
-                let clean = loss(value, ceiling, 0, STEPS, step);
+                let clean = super::loss(value, ceiling, 0, STEPS, step);
                 assert!(clean < previous && clean >= value, "{seed} {step}");
                 previous = clean;
-                let report = reported(value, clean, seed, step);
+                let report = super::reported(value, clean, seed, step);
                 assert!(report >= value, "{seed} {step}: {report}");
                 assert!(report <= value + (clean - value) * (1.0 + NOISE));
             }
             assert_eq!(
-                loss(value, ceiling, 0, STEPS, STEPS).to_bits(),
+                super::loss(value, ceiling, 0, STEPS, STEPS).to_bits(),
                 value.to_bits()
             );
             assert_eq!(
-                reported(value, value, seed, STEPS).to_bits(),
+                super::reported(value, value, seed, STEPS).to_bits(),
                 value.to_bits()
             );
         }
@@ -87,10 +87,10 @@ mod tests {
     fn resuming_a_segment_continues_the_same_curve() {
         let (value, ceiling) = (1.25, 40.0);
         for paused_at in 1..STEPS {
-            let checkpoint = loss(value, ceiling, 0, STEPS, paused_at);
+            let checkpoint = super::loss(value, ceiling, 0, STEPS, paused_at);
             for step in paused_at + 1..=STEPS {
-                let whole = loss(value, ceiling, 0, STEPS, step);
-                let resumed = loss(value, checkpoint, paused_at, STEPS, step);
+                let whole = super::loss(value, ceiling, 0, STEPS, step);
+                let resumed = super::loss(value, checkpoint, paused_at, STEPS, step);
                 assert!(
                     (whole - resumed).abs() <= 1e-12 * ceiling,
                     "{paused_at} {step}"
@@ -101,10 +101,16 @@ mod tests {
 
     #[test]
     fn noise_is_in_range_and_varies() {
-        let draws: Vec<f64> = (0..256).map(|step| unit_noise(42, step)).collect();
+        let draws: Vec<f64> = (0..256).map(|step| super::unit_noise(42, step)).collect();
         assert!(draws.iter().all(|u| (-1.0..1.0).contains(u)));
         assert!(draws.iter().any(|u| *u > 0.5) && draws.iter().any(|u| *u < -0.5));
-        assert_eq!(unit_noise(7, 3).to_bits(), unit_noise(7, 3).to_bits());
-        assert_ne!(unit_noise(7, 3).to_bits(), unit_noise(8, 3).to_bits());
+        assert_eq!(
+            super::unit_noise(7, 3).to_bits(),
+            super::unit_noise(7, 3).to_bits()
+        );
+        assert_ne!(
+            super::unit_noise(7, 3).to_bits(),
+            super::unit_noise(8, 3).to_bits()
+        );
     }
 }

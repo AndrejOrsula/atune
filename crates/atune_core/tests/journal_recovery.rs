@@ -1454,3 +1454,411 @@ fn snapshot_reconstruction_rejects_a_replacement_whose_effect_is_incomplete() {
     let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
     assert_replay_corruption(error, "not marked complete");
 }
+
+/// Opens the default outbox fixture after `edit` forges the state its
+/// snapshot carries, and checks the open is refused as replay corruption
+/// naming `detail`.
+fn assert_forged_state_refused(tag: &str, edit: impl FnOnce(&mut Value), detail: &str) {
+    let (_dir, clock, path, snapshot_path) = forged_outbox_case(tag);
+    rewrite_snapshot(&snapshot_path, |snapshot| edit(&mut snapshot["state"]));
+    let error = JournalStorage::try_new_with_options(&path, options(&clock)).unwrap_err();
+    assert_replay_corruption(error, detail);
+}
+
+/// The default fixture's one outbox key, as its snapshot spells it.
+fn fixture_outbox(epoch: u64) -> Value {
+    serde_json::json!({ "trial": 0, "worker": 3, "epoch": epoch })
+}
+
+/// A completion or replacement key naming effect `effect` of the fixture's
+/// outbox at `epoch`.
+fn fixture_effect(epoch: u64, effect: u32) -> Value {
+    serde_json::json!({ "outbox": fixture_outbox(epoch), "effect": effect })
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_study_identity_out_of_order() {
+    assert_forged_state_refused(
+        "semantic-study-identity",
+        |state| state["studies"][0]["id"] = serde_json::json!(5),
+        "replay-derived study#0",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_reserved_study_attribute_key() {
+    assert_forged_state_refused(
+        "semantic-study-attr",
+        |state| state["studies"][0]["user_attrs"] = serde_json::json!({ "atune:forged": 1 }),
+        "study user attribute key",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_study_next_number_its_trials_do_not_derive() {
+    assert_forged_state_refused(
+        "semantic-study-next-number",
+        |state| state["studies"][0]["next_number"] = serde_json::json!(5),
+        "derives next trial number 1, recorded 5",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_next_study_identity_the_studies_do_not_derive() {
+    assert_forged_state_refused(
+        "semantic-next-study",
+        |state| state["next_study"] = serde_json::json!(3),
+        "next study identity 3 does not match 1",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_trial_identity_out_of_order() {
+    assert_forged_state_refused(
+        "semantic-trial-identity",
+        |state| state["trials"][0]["id"] = serde_json::json!(4),
+        "replay-derived trial#0",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_trial_entry_holding_another_record() {
+    assert_forged_state_refused(
+        "semantic-trial-record-identity",
+        |state| state["trials"][0]["trial"]["id"] = serde_json::json!(4),
+        "contains record identity",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_trial_entry_and_record_naming_different_owners() {
+    assert_forged_state_refused(
+        "semantic-trial-record-owner",
+        |state| state["trials"][0]["trial"]["study"] = serde_json::json!(4),
+        "but record owner",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_trial_of_an_unknown_study() {
+    assert_forged_state_refused(
+        "semantic-trial-unknown-study",
+        |state| {
+            state["trials"][0]["study"] = serde_json::json!(9);
+            state["trials"][0]["trial"]["study"] = serde_json::json!(9);
+        },
+        "belongs to unknown study",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_reserved_trial_attribute_key() {
+    assert_forged_state_refused(
+        "semantic-trial-attr",
+        |state| {
+            state["trials"][0]["trial"]["user_attrs"] = serde_json::json!({ "atune:forged": 1 });
+        },
+        "trial user attribute key",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_trial_sequence_beyond_its_study() {
+    assert_forged_state_refused(
+        "semantic-trial-seq",
+        |state| state["trials"][0]["seq"] = serde_json::json!(1_000_000),
+        "beyond study sequence",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_next_trial_identity_the_trials_do_not_derive() {
+    assert_forged_state_refused(
+        "semantic-next-trial",
+        |state| state["next_trial"] = serde_json::json!(3),
+        "next trial identity 3 does not match 1",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_study_listing_a_trial_twice() {
+    assert_forged_state_refused(
+        "semantic-listing-repeat",
+        |state| {
+            state["studies"][0]["trials"] = serde_json::json!([0, 0]);
+            state["studies"][0]["next_number"] = serde_json::json!(2);
+        },
+        "repeats trial",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_study_listing_a_missing_trial() {
+    assert_forged_state_refused(
+        "semantic-listing-missing",
+        |state| {
+            state["studies"][0]["trials"] = serde_json::json!([0, 7]);
+            state["studies"][0]["next_number"] = serde_json::json!(2);
+        },
+        "references missing trial",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_misnumbered_trial() {
+    assert_forged_state_refused(
+        "semantic-listing-number",
+        |state| state["trials"][0]["trial"]["number"] = serde_json::json!(3),
+        "foreign or misnumbered trial",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_trial_its_study_does_not_list() {
+    assert_forged_state_refused(
+        "semantic-listing-absent",
+        |state| {
+            state["studies"][0]["trials"] = serde_json::json!([]);
+            state["studies"][0]["next_number"] = serde_json::json!(0);
+        },
+        "is not listed by owning study",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_state_for_an_unknown_trial() {
+    assert_forged_state_refused(
+        "semantic-state-trial",
+        |state| {
+            let blob = serde_json::json!({ "kind": "forged", "version": 1, "data": {} });
+            state["states"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!([{ "Trial": 9 }, blob]));
+        },
+        "references unknown trial",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_an_unreadable_finalization_claim() {
+    assert_forged_state_refused(
+        "semantic-state-finalization",
+        |state| {
+            let blob = serde_json::json!({ "kind": "forged", "version": 1, "data": {} });
+            state["states"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!([{ "Named": [0, "atune.finalization"] }, blob]));
+        },
+        "finalization claim state",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_lifecycle_entry_without_its_marker() {
+    assert_forged_state_refused(
+        "semantic-lifecycle-marker",
+        |state| state["lifecycle"][0]["managed"] = serde_json::json!(false),
+        "missing its managed marker",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_lifecycle_entry_for_an_unknown_trial() {
+    assert_forged_state_refused(
+        "semantic-lifecycle-trial",
+        |state| state["lifecycle"][0]["trial"] = serde_json::json!(9),
+        "lifecycle entry references unknown trial",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_lifecycle_owner_the_trial_never_recorded() {
+    assert_forged_state_refused(
+        "semantic-lifecycle-owner",
+        |state| state["lifecycle"][0]["owner"] = serde_json::json!(8),
+        "disagrees with trial worker provenance",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_repeated_lifecycle_entry() {
+    assert_forged_state_refused(
+        "semantic-lifecycle-repeat",
+        |state| {
+            let first = state["lifecycle"][0].clone();
+            state["lifecycle"].as_array_mut().unwrap().push(first);
+        },
+        "repeats lifecycle entry",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_an_outbox_for_an_unmanaged_trial() {
+    assert_forged_state_refused(
+        "semantic-outbox-unmanaged",
+        |state| state["lifecycle"] = serde_json::json!([]),
+        "carries no lifecycle entry",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_an_outbox_repeating_an_effect_id() {
+    assert_forged_state_refused(
+        "semantic-outbox-effect-id",
+        |state| {
+            let effects = state["outboxes"][0]["intent"]["effects"]
+                .as_array_mut()
+                .unwrap();
+            let first = effects[0].clone();
+            effects.push(first);
+        },
+        "repeats effect id 1",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_resume_of_an_unknown_trial() {
+    assert_forged_state_refused(
+        "semantic-outbox-resume-unknown",
+        |state| {
+            state["outboxes"][0]["intent"]["effects"][0]["effect"] =
+                serde_json::json!({ "Resume": { "trial": 9 } });
+        },
+        "resumes unknown trial",
+    );
+}
+
+/// A second study with one trial is forged beside the fixture's, so the
+/// fixture's outbox can name a trial of another study.
+#[test]
+fn snapshot_reconstruction_rejects_a_resume_of_another_studys_trial() {
+    assert_forged_state_refused(
+        "semantic-outbox-resume-foreign",
+        |state| {
+            let mut study = state["studies"][0].clone();
+            study["id"] = serde_json::json!(1);
+            study["trials"] = serde_json::json!([1]);
+            state["studies"].as_array_mut().unwrap().push(study);
+            let mut trial = state["trials"][0].clone();
+            trial["id"] = serde_json::json!(1);
+            trial["study"] = serde_json::json!(1);
+            trial["trial"]["id"] = serde_json::json!(1);
+            trial["trial"]["study"] = serde_json::json!(1);
+            state["trials"].as_array_mut().unwrap().push(trial);
+            state["next_study"] = serde_json::json!(2);
+            state["next_trial"] = serde_json::json!(2);
+            state["outboxes"][0]["intent"]["effects"][0]["effect"] =
+                serde_json::json!({ "Resume": { "trial": 1 } });
+        },
+        "which is in another study",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_replacement_retrying_another_trial() {
+    assert_forged_state_refused(
+        "semantic-outbox-retry-source",
+        |state| {
+            state["outboxes"][0]["intent"]["effects"][0]["effect"]["CreateReplacement"]["retry_of"] =
+                serde_json::json!(9);
+        },
+        "retries a trial other than its source",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_completion_of_another_outboxs_effect() {
+    assert_forged_state_refused(
+        "semantic-outbox-foreign-completion",
+        |state| {
+            state["outboxes"][0]["completed_effects"] = serde_json::json!([fixture_effect(2, 1)]);
+        },
+        "completes an effect belonging to another outbox",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_an_effect_completed_twice() {
+    assert_forged_state_refused(
+        "semantic-outbox-completed-twice",
+        |state| {
+            state["outboxes"][0]["completed_effects"] =
+                serde_json::json!([fixture_effect(1, 1), fixture_effect(1, 1)]);
+        },
+        "completes effect 1 twice",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_replacement_reserving_an_unknown_trial() {
+    assert_forged_state_refused(
+        "semantic-replacement-trial",
+        |state| {
+            state["replacement_effects"] =
+                serde_json::json!([{ "effect": fixture_effect(1, 1), "trial": 9 }]);
+        },
+        "reserves unknown trial",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_repeated_replacement() {
+    assert_forged_state_refused(
+        "semantic-replacement-repeat",
+        |state| {
+            state["outboxes"][0]["completed_effects"] = serde_json::json!([fixture_effect(1, 1)]);
+            let entry = serde_json::json!({ "effect": fixture_effect(1, 1), "trial": 0 });
+            state["replacement_effects"] = serde_json::json!([entry.clone(), entry]);
+        },
+        "repeats replacement effect 1",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_replacement_for_an_unknown_effect() {
+    assert_forged_state_refused(
+        "semantic-replacement-effect",
+        |state| {
+            state["replacement_effects"] =
+                serde_json::json!([{ "effect": fixture_effect(1, 5), "trial": 0 }]);
+        },
+        "references unknown effect 5",
+    );
+}
+
+#[test]
+fn snapshot_reconstruction_rejects_a_replacement_recorded_for_a_resume() {
+    assert_forged_state_refused(
+        "semantic-replacement-kind",
+        |state| {
+            state["outboxes"][0]["intent"]["effects"][0]["effect"] =
+                serde_json::json!({ "Resume": { "trial": 0 } });
+            state["replacement_effects"] =
+                serde_json::json!([{ "effect": fixture_effect(1, 1), "trial": 0 }]);
+        },
+        "is not a replacement",
+    );
+}
+
+/// Another effect of the same outbox being complete does not complete this
+/// one.
+#[test]
+fn snapshot_reconstruction_rejects_a_replacement_whose_sibling_effect_is_the_complete_one() {
+    assert_forged_state_refused(
+        "semantic-replacement-sibling",
+        |state| {
+            let effects = state["outboxes"][0]["intent"]["effects"]
+                .as_array_mut()
+                .unwrap();
+            let mut sibling = effects[0].clone();
+            sibling["id"] = serde_json::json!(2);
+            effects.push(sibling);
+            state["outboxes"][0]["completed_effects"] = serde_json::json!([fixture_effect(1, 2)]);
+            state["replacement_effects"] =
+                serde_json::json!([{ "effect": fixture_effect(1, 1), "trial": 0 }]);
+        },
+        "is not marked complete",
+    );
+}

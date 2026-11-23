@@ -3,14 +3,13 @@
 use super::{
     AbandonRequest, BTreeMap, ClaimRequest, ClaimTarget, Error, FailStaleRequest, FencedMutation,
     FencedMutationOp, FencedMutationRequest, FinalizationIntent, FinalizationToken,
-    FinalizationWriteKind, JournalState, JsonF64, LeaseObservation, LifecycleEffectTarget,
-    LifecycleEntry, LifecycleFacts, LifecyclePlan, LifecycleRequest, LifecycleStateWrite,
-    LifecycleTrialFacts, Op, OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion,
-    OutboxEffectIntent, OutboxEffectKey, OutboxEffectKeyRepr, OutboxKey, OutboxKeyRepr,
-    OutboxPhase, OutboxRecord, ParamEntry, ParamValue, ParamValueRepr, RenewRequest,
-    ReplacementOutcome, ReservationOutcome, Result, Scope, StateBlob, StudyId, TerminalOutcomeOp,
-    TerminalRequest, TrialId, TrialNumber, TrialOwnerToken, TrialReservation, TrialState,
-    TrialTemplateRepr, WorkerId,
+    FinalizationWriteKind, JournalState, LeaseObservation, LifecycleEffectTarget, LifecycleEntry,
+    LifecycleFacts, LifecyclePlan, LifecycleRequest, LifecycleStateWrite, LifecycleTrialFacts, Op,
+    OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent,
+    OutboxEffectKey, OutboxEffectKeyRepr, OutboxKey, OutboxKeyRepr, OutboxPhase, OutboxRecord,
+    ParamEntry, ParamValue, ParamValueRepr, RenewRequest, ReplacementOutcome, ReservationOutcome,
+    Result, SafeF64, Scope, StateBlob, StudyId, TerminalOutcomeOp, TerminalRequest, TrialId,
+    TrialNumber, TrialOwnerToken, TrialReservation, TrialState, TrialTemplateRepr, WorkerId,
 };
 use crate::storage;
 use crate::storage::lifecycle::{ParamWrite, ReserveAndCreateRequest};
@@ -188,20 +187,14 @@ impl JournalState {
         &self,
         effects: &[OutboxEffectIntent],
     ) -> Vec<LifecycleEffectTarget> {
-        effects
-            .iter()
-            .filter_map(|effect| {
-                let OutboxEffect::Resume { trial } = &effect.effect else {
-                    return None;
-                };
-                let entry = self.trials.get(trial)?;
-                Some(LifecycleEffectTarget::new(
-                    *trial,
-                    entry.study,
-                    entry.trial.state,
-                ))
-            })
-            .collect()
+        lifecycle::resume_targets(effects, |trial| {
+            let entry = self.trials.get(&trial)?;
+            Some(LifecycleEffectTarget::new(
+                trial,
+                entry.study,
+                entry.trial.state,
+            ))
+        })
     }
 
     // ------------------------------------------------------ lifecycle plans
@@ -379,14 +372,11 @@ impl JournalState {
             })
             .cloned();
         let targets = self.lifecycle_effect_targets(&request.intent.effects);
-        let mut scopes = Vec::new();
-        if request.intent.sampler_state.is_some() {
-            scopes.push(Scope::Sampler(current.study));
-        }
-        if request.intent.scheduler_state.is_some() {
-            scopes.push(Scope::Scheduler(current.study));
-        }
-        let states = self.lifecycle_states(scopes);
+        let states = self.lifecycle_states(lifecycle::state_scopes(
+            current.study,
+            request.intent.sampler_state.as_ref(),
+            request.intent.scheduler_state.as_ref(),
+        ));
         let plan = {
             let facts = self.lifecycle_facts(trial, &states, existing_outbox.as_ref(), &targets)?;
             lifecycle::plan_lifecycle(&facts, LifecycleRequest::FailStale(request))?
@@ -438,76 +428,13 @@ impl JournalState {
             .trials
             .get(&trial)
             .ok_or_else(|| super::no_trial(trial))?;
-        if finalization_owner.is_some() {
-            super::validate_finalization_access(
-                self,
-                current.study,
-                finalization_owner,
-                FinalizationWriteKind::Owned,
-            )?;
-        } else if super::mutation_replaces_canonical_state(&request.mutation) {
-            super::validate_finalization_access(
-                self,
-                current.study,
-                None,
-                FinalizationWriteKind::CanonicalStateReplacement,
-            )?;
-        }
-        let scopes = match &request.mutation {
-            FencedMutation::PutState { scope, .. }
-            | FencedMutation::PutConstraints { scope, .. } => vec![scope.clone()],
-            FencedMutation::PauseWithState {
-                sampler_state,
-                scheduler_state,
-            } => {
-                let mut scopes = Vec::new();
-                if sampler_state.is_some() {
-                    scopes.push(Scope::Sampler(current.study));
-                }
-                if scheduler_state.is_some() {
-                    scopes.push(Scope::Scheduler(current.study));
-                }
-                scopes
-            }
-            FencedMutation::WriteParams(_)
-            | FencedMutation::Report { .. }
-            | FencedMutation::SetUserAttr { .. }
-            | FencedMutation::Pause => Vec::new(),
-        };
-        let states = self.lifecycle_states(scopes);
-        {
-            let facts = self.lifecycle_facts(trial, &states, None, &[])?;
-            let _ = lifecycle::plan_lifecycle(&facts, LifecycleRequest::Fenced(&request))?;
-        }
-        let mutation = match request.mutation {
-            FencedMutation::WriteParams(params) => FencedMutationOp::WriteParams {
-                params: Self::params_to_repr(&params),
-            },
-            FencedMutation::Report { step, values } => FencedMutationOp::Report {
-                step,
-                values: JsonF64::wrap_all(&values),
-            },
-            FencedMutation::SetUserAttr { key, value } => {
-                FencedMutationOp::SetUserAttr { key, value }
-            }
-            FencedMutation::PutState { scope, blob } => FencedMutationOp::PutState {
-                state: LifecycleStateWrite { scope, blob },
-            },
-            FencedMutation::PutConstraints { scope, blob, arity } => {
-                FencedMutationOp::PutConstraints {
-                    state: LifecycleStateWrite { scope, blob },
-                    arity,
-                }
-            }
-            FencedMutation::Pause => FencedMutationOp::Pause,
-            FencedMutation::PauseWithState {
-                sampler_state,
-                scheduler_state,
-            } => FencedMutationOp::PauseWithState {
-                sampler_state,
-                scheduler_state,
-            },
-        };
+        lifecycle::validate_fenced_access(finalization_owner, &request.mutation, |owner, kind| {
+            super::validate_finalization_access(self, current.study, owner, kind)
+        })?;
+        let states = self.lifecycle_states(request.mutation.lifecycle_scopes(current.study));
+        let facts = self.lifecycle_facts(trial, &states, None, &[])?;
+        lifecycle::plan_lifecycle(&facts, LifecycleRequest::Fenced(&request))?;
+        let mutation = fenced_op_mutation(request.mutation);
         Ok(Op::LifecycleFenced {
             trial,
             worker: request.token.worker(),
@@ -547,47 +474,18 @@ impl JournalState {
             .trials
             .get(&trial)
             .ok_or_else(|| super::no_trial(trial))?;
-        if finalization_owner.is_some() {
-            super::validate_finalization_access(
-                self,
-                current.study,
-                finalization_owner,
-                FinalizationWriteKind::Owned,
-            )?;
-        } else if intent.sampler_state.is_some() || intent.scheduler_state.is_some() {
-            super::validate_finalization_access(
-                self,
-                current.study,
-                None,
-                FinalizationWriteKind::CanonicalStateReplacement,
-            )?;
-        }
+        validate_terminal_access(self, current.study, &intent, finalization_owner)?;
         let expected_key = OutboxKey::from_token(request.token);
         let existing_outbox = self.outboxes.get(&expected_key).cloned();
         let targets = self.lifecycle_effect_targets(&intent.effects);
-        let mut scopes = Vec::new();
-        if intent.sampler_state.is_some() {
-            scopes.push(Scope::Sampler(current.study));
-        }
-        if intent.scheduler_state.is_some() {
-            scopes.push(Scope::Scheduler(current.study));
-        }
-        let states = self.lifecycle_states(scopes);
+        let states = self.lifecycle_states(lifecycle::state_scopes(
+            current.study,
+            intent.sampler_state.as_ref(),
+            intent.scheduler_state.as_ref(),
+        ));
         let key = {
             let facts = self.lifecycle_facts(trial, &states, existing_outbox.as_ref(), &targets)?;
-            let plan = lifecycle::plan_lifecycle(
-                &facts,
-                LifecycleRequest::Terminal {
-                    request: &request,
-                    intent: &intent,
-                },
-            )?;
-            let LifecyclePlan::Terminal { key } = plan else {
-                return Err(Error::Storage(
-                    "terminal planner returned wrong plan".into(),
-                ));
-            };
-            key
+            terminal_plan_key(&facts, &request, &intent)?
         };
         let outcome = TerminalOutcomeOp::from(request.outcome);
         Ok((
@@ -636,42 +534,20 @@ impl JournalState {
             .trials
             .get(&request.key.trial_id())
             .ok_or_else(|| super::no_trial(request.key.trial_id()))?;
-        if finalization_owner.is_some() {
-            super::validate_finalization_access(
-                self,
-                trial.study,
-                finalization_owner,
-                FinalizationWriteKind::Owned,
-            )?;
-        }
-        let mut scopes = Vec::new();
-        if request.sampler_state.is_some() {
-            scopes.push(Scope::Sampler(trial.study));
-        }
-        if request.scheduler_state.is_some() {
-            scopes.push(Scope::Scheduler(trial.study));
-        }
-        let states = self.lifecycle_states(scopes);
+        validate_owned_advance_access(self, trial.study, finalization_owner)?;
+        let states = self.lifecycle_states(lifecycle::state_scopes(
+            trial.study,
+            request.sampler_state.as_ref(),
+            request.scheduler_state.as_ref(),
+        ));
         let targets = self.lifecycle_effect_targets(&request.effects);
-        let plan = {
-            let facts =
-                self.lifecycle_facts(request.key.trial_id(), &states, Some(&record), &targets)?;
-            lifecycle::plan_lifecycle(&facts, LifecycleRequest::AdvanceOutbox(&request))?
-        };
-        let LifecyclePlan::AdvanceOutbox { phase, changed } = plan else {
-            return Err(Error::Storage("outbox planner returned wrong plan".into()));
-        };
+        let facts =
+            self.lifecycle_facts(request.key.trial_id(), &states, Some(&record), &targets)?;
+        let (phase, changed) = advance_plan(&facts, &request)?;
         if !changed {
             return Ok((None, phase));
         }
-        if finalization_owner.is_none() {
-            super::validate_finalization_access(
-                self,
-                trial.study,
-                None,
-                super::outbox_write_kind(&request),
-            )?;
-        }
+        validate_advance_write_access(self, trial.study, &request, finalization_owner)?;
         Ok((
             Some(Op::OutboxAdvance {
                 key: request.key.into(),
@@ -735,22 +611,19 @@ impl JournalState {
                 effect_key.outbox().epoch()
             ))
         })?;
-        let effect = record
-            .intent
-            .effects
-            .iter()
-            .find(|effect| effect.id == effect_key.effect_id())
-            .cloned()
-            .ok_or_else(|| {
-                Error::NotFound(format!(
-                    "outbox effect {}:{}",
-                    effect_key.outbox().trial_id(),
-                    effect_key.effect_id()
-                ))
-            })?;
+        let effect = lifecycle::outbox_effect(record, effect_key)?.clone();
         if let Some(reservation) = self.replacement_effects.get(&effect_key) {
             return Ok((None, ReplacementOutcome::AlreadyCreated(*reservation)));
         }
+        self.plan_new_replacement(effect_key, record, &effect)
+    }
+
+    fn plan_new_replacement(
+        &self,
+        effect_key: OutboxEffectKey,
+        record: &OutboxRecord,
+        effect: &OutboxEffectIntent,
+    ) -> Result<(Option<Op>, ReplacementOutcome)> {
         let source = self
             .trials
             .get(&effect_key.outbox().trial_id())
@@ -918,50 +791,15 @@ impl JournalState {
                 Some(worker),
             ),
             Op::Transition { trial, from, to } => {
-                super::validate_replayed_transition(self, *trial, *from, *to)?;
-                let finished_at = to.is_finished().then_some(at);
-                self.edit(*trial, |record| {
-                    record.state = *to;
-                    if let Some(at) = finished_at {
-                        record.finished_at_millis = Some(at);
-                    }
-                    if *to == TrialState::Running {
-                        // Ownership moves with the transition into `Running`:
-                        // whoever started (or restarted, after a fail-over)
-                        // the trial owns it.
-                        record.worker = Some(worker);
-                    }
-                })
+                self.apply_transition(*trial, *from, *to, at, worker)
             }
             Op::ParamsBatch { trial, params } => self.apply_params(*trial, params),
             Op::Report {
                 trial,
                 step,
                 values,
-            } => {
-                let values = JsonF64::unwrap_all(values);
-                self.edit(*trial, |record| {
-                    // A repeated step overwrites in place, so the vector never
-                    // grows twice for one step and an earlier step never moves
-                    // behind a later one.
-                    if let Some(slot) = record
-                        .intermediates
-                        .iter_mut()
-                        .find(|existing| existing.step == *step)
-                    {
-                        slot.values = values;
-                    } else {
-                        record
-                            .intermediates
-                            .push(Intermediate::from((*step, values)));
-                    }
-                })
-            }
-            Op::SetValues { trial, values } => {
-                super::validate_replayed_values(self, *trial, values.len())?;
-                let values = JsonF64::unwrap_all(values);
-                self.edit(*trial, |record| record.values = Some(values))
-            }
+            } => self.apply_report(*trial, *step, values),
+            Op::SetValues { trial, values } => self.apply_values(*trial, values),
             Op::SetError { trial, message } => {
                 self.edit(*trial, |record| record.error = Some(message.clone()))
             }
@@ -974,23 +812,7 @@ impl JournalState {
             Op::SetTrialUserAttr { trial, key, value } => {
                 self.apply_trial_user_attr(*trial, key, value)
             }
-            Op::PutState { scope, blob } => {
-                if let Some(trial) = self.managed_trial_for_scope(scope) {
-                    return Err(super::corrupt(&format!(
-                        "ordinary put-state was recorded for lifecycle-managed {trial}"
-                    )));
-                }
-                super::validate_state_owner(self, scope)?;
-                if let Scope::Named(study, _) = scope
-                    && finalization::is_reserved_finalization_scope(scope, *study)
-                {
-                    finalization::read_finalization_observation(*study, Some(blob)).map_err(
-                        |error| super::corrupt(&format!("finalization claim state: {error}")),
-                    )?;
-                }
-                self.states.insert(scope.clone(), blob.clone());
-                Ok(())
-            }
+            Op::PutState { scope, blob } => self.apply_put_state(scope, blob),
             Op::LifecycleReserve {
                 study,
                 trial,
@@ -1051,16 +873,20 @@ impl JournalState {
                 grace_millis,
                 reason,
                 intent,
-            } => self.apply_lifecycle_fail_stale(
-                *trial,
-                *observed_state,
-                *owner,
-                *epoch,
-                *heartbeat_millis,
-                *heartbeat_seq,
-                *now_millis,
-                *grace_millis,
-                reason,
+            } => self.apply_lifecycle_fail_stale_op(
+                FailStaleRequest::new(
+                    LeaseObservation::new(
+                        *trial,
+                        *observed_state,
+                        *owner,
+                        *epoch,
+                        *heartbeat_millis,
+                        *heartbeat_seq,
+                    ),
+                    *now_millis,
+                    *grace_millis,
+                    reason,
+                ),
                 intent.as_ref(),
                 at,
             ),
@@ -1079,25 +905,24 @@ impl JournalState {
             } => {
                 self.apply_lifecycle_terminal(*trial, *worker, *epoch, outcome, intent.as_ref(), at)
             }
+            Op::LifecycleFinalizedState { trial, scope, blob } => {
+                self.apply_lifecycle_finalized_state(*trial, scope, blob)
+            }
             Op::OutboxAdvance {
                 key,
                 phase,
                 sampler_state,
                 scheduler_state,
                 effects,
-            } => {
-                let key = self.resolve_outbox_key(*key)?;
-                self.apply_outbox_advance(
-                    key,
-                    *phase,
-                    sampler_state.as_ref(),
-                    scheduler_state.as_ref(),
-                    effects,
-                )
-            }
+            } => self.apply_outbox_advance_op(
+                *key,
+                *phase,
+                sampler_state.as_ref(),
+                scheduler_state.as_ref(),
+                effects,
+            ),
             Op::OutboxEffectComplete { key } => {
-                let key = self.resolve_outbox_effect_key(*key)?;
-                self.apply_outbox_effect_complete(key)
+                self.apply_outbox_effect_complete(self.resolve_outbox_effect_key(*key)?)
             }
             Op::OutboxReplacement {
                 effect,
@@ -1107,22 +932,224 @@ impl JournalState {
                 template,
                 attempt,
                 retry_of,
-            } => {
-                let effect = self.resolve_outbox_effect_key(*effect)?;
-                self.apply_outbox_replacement(
-                    effect,
-                    *study,
-                    *trial,
-                    *number,
-                    template.as_ref(),
-                    *attempt,
-                    *retry_of,
-                    at,
-                )
-            }
-            Op::LifecycleFinalizedState { trial, scope, blob } => {
-                self.apply_lifecycle_finalized_state(*trial, scope, blob)
-            }
+            } => self.apply_outbox_replacement(
+                self.resolve_outbox_effect_key(*effect)?,
+                *study,
+                *trial,
+                *number,
+                template.as_ref(),
+                *attempt,
+                *retry_of,
+                at,
+            ),
         }
+    }
+
+    fn apply_lifecycle_fail_stale_op(
+        &mut self,
+        request: FailStaleRequest,
+        intent: Option<&FinalizationIntent>,
+        at: u64,
+    ) -> Result<()> {
+        self.apply_lifecycle_fail_stale(
+            &super::apply::FailStaleReplayRequest::new(request, intent),
+            at,
+        )
+    }
+
+    fn apply_outbox_advance_op(
+        &mut self,
+        key: OutboxKeyRepr,
+        phase: OutboxPhase,
+        sampler_state: Option<&StateBlob>,
+        scheduler_state: Option<&StateBlob>,
+        effects: &[OutboxEffectIntent],
+    ) -> Result<()> {
+        let key = self.resolve_outbox_key(key)?;
+        self.apply_outbox_advance(key, phase, sampler_state, scheduler_state, effects)
+    }
+
+    fn apply_transition(
+        &mut self,
+        trial: TrialId,
+        from: TrialState,
+        to: TrialState,
+        at: u64,
+        worker: WorkerId,
+    ) -> Result<()> {
+        super::validate_replayed_transition(self, trial, from, to)?;
+        let finished_at = to.is_finished().then_some(at);
+        self.edit(trial, |record| {
+            record.state = to;
+            if let Some(at) = finished_at {
+                record.finished_at_millis = Some(at);
+            }
+            if to == TrialState::Running {
+                // Ownership moves with the transition into `Running`:
+                // whoever started (or restarted, after a fail-over)
+                // the trial owns it.
+                record.worker = Some(worker);
+            }
+        })
+    }
+
+    fn apply_report(&mut self, trial: TrialId, step: u64, values: &[SafeF64]) -> Result<()> {
+        let values = SafeF64::unwrap_all(values);
+        self.edit(trial, |record| {
+            // A repeated step overwrites in place, so the vector never
+            // grows twice for one step and an earlier step never moves
+            // behind a later one.
+            if let Some(slot) = record
+                .intermediates
+                .iter_mut()
+                .find(|existing| existing.step == step)
+            {
+                slot.values = values;
+            } else {
+                record
+                    .intermediates
+                    .push(Intermediate::from((step, values)));
+            }
+        })
+    }
+
+    fn apply_values(&mut self, trial: TrialId, values: &[SafeF64]) -> Result<()> {
+        super::validate_replayed_values(self, trial, values.len())?;
+        let values = SafeF64::unwrap_all(values);
+        self.edit(trial, |record| record.values = Some(values))
+    }
+
+    fn apply_put_state(&mut self, scope: &Scope, blob: &StateBlob) -> Result<()> {
+        if let Some(trial) = self.managed_trial_for_scope(scope) {
+            return Err(super::corrupt(&format!(
+                "ordinary put-state was recorded for lifecycle-managed {trial}"
+            )));
+        }
+        super::validate_state_owner(self, scope)?;
+        if let Scope::Named(study, _) = scope
+            && finalization::is_reserved_finalization_scope(scope, *study)
+        {
+            finalization::read_finalization_observation(*study, Some(blob))
+                .map_err(|error| super::corrupt(&format!("finalization claim state: {error}")))?;
+        }
+        self.states.insert(scope.clone(), blob.clone());
+        Ok(())
+    }
+}
+
+fn fenced_op_mutation(mutation: FencedMutation) -> FencedMutationOp {
+    match mutation {
+        FencedMutation::WriteParams(params) => FencedMutationOp::WriteParams {
+            params: JournalState::params_to_repr(&params),
+        },
+        FencedMutation::Report { step, values } => FencedMutationOp::Report {
+            step,
+            values: SafeF64::wrap_all(&values),
+        },
+        FencedMutation::SetUserAttr { key, value } => FencedMutationOp::SetUserAttr { key, value },
+        FencedMutation::PutState { scope, blob } => FencedMutationOp::PutState {
+            state: LifecycleStateWrite { scope, blob },
+        },
+        FencedMutation::PutConstraints { scope, blob, arity } => FencedMutationOp::PutConstraints {
+            state: LifecycleStateWrite { scope, blob },
+            arity,
+        },
+        FencedMutation::Pause => FencedMutationOp::Pause,
+        FencedMutation::PauseWithState {
+            sampler_state,
+            scheduler_state,
+        } => FencedMutationOp::PauseWithState {
+            sampler_state,
+            scheduler_state,
+        },
+    }
+}
+
+fn validate_terminal_access(
+    state: &JournalState,
+    study: StudyId,
+    intent: &FinalizationIntent,
+    owner: Option<FinalizationToken>,
+) -> Result<()> {
+    if owner.is_some() {
+        super::validate_finalization_access(state, study, owner, FinalizationWriteKind::Owned)
+    } else if intent.sampler_state.is_some() || intent.scheduler_state.is_some() {
+        super::validate_finalization_access(
+            state,
+            study,
+            None,
+            FinalizationWriteKind::CanonicalStateReplacement,
+        )
+    } else {
+        Ok(())
+    }
+}
+
+fn terminal_plan_key(
+    facts: &LifecycleFacts<'_>,
+    request: &TerminalRequest,
+    intent: &FinalizationIntent,
+) -> Result<OutboxKey> {
+    let plan = lifecycle::plan_lifecycle(facts, LifecycleRequest::Terminal { request, intent })?;
+    match plan {
+        LifecyclePlan::Terminal { key } => Ok(key),
+        _ => Err(Error::Storage(
+            "terminal planner returned wrong plan".into(),
+        )),
+    }
+}
+
+fn validate_owned_advance_access(
+    state: &JournalState,
+    study: StudyId,
+    owner: Option<FinalizationToken>,
+) -> Result<()> {
+    if owner.is_some() {
+        super::validate_finalization_access(state, study, owner, FinalizationWriteKind::Owned)?;
+    }
+    Ok(())
+}
+
+fn advance_plan(
+    facts: &LifecycleFacts<'_>,
+    request: &OutboxAdvanceRequest,
+) -> Result<(OutboxPhase, bool)> {
+    let plan = lifecycle::plan_lifecycle(facts, LifecycleRequest::AdvanceOutbox(request))?;
+    match plan {
+        LifecyclePlan::AdvanceOutbox { phase, changed } => Ok((phase, changed)),
+        _ => Err(Error::Storage("outbox planner returned wrong plan".into())),
+    }
+}
+
+fn validate_advance_write_access(
+    state: &JournalState,
+    study: StudyId,
+    request: &OutboxAdvanceRequest,
+    owner: Option<FinalizationToken>,
+) -> Result<()> {
+    if owner.is_none() {
+        super::validate_finalization_access(state, study, None, super::outbox_write_kind(request))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, JournalState, Op, WorkerId};
+
+    #[test]
+    fn apply_rejects_base_record_as_change() {
+        let mut state = JournalState::default();
+        let op = Op::Base {
+            state: Box::new(state.to_repr()),
+        };
+
+        let result = state.apply(&op, 0, WorkerId::new(0));
+
+        assert!(matches!(
+            result,
+            Err(Error::Storage(message))
+                if message == "journal: a base record replaces the state; it cannot be applied as a change"
+        ));
     }
 }

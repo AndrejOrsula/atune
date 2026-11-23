@@ -71,22 +71,30 @@ pub(crate) fn encode_request(request: ModelRequest) -> Result<JsValue, JsValue> 
             key,
             inputs,
             targets,
-        } => {
-            let message = object("fit")?;
-            set_key(&message, key)?;
-            let flat: Vec<f64> = inputs.into_iter().flatten().collect();
-            set_array(&message, "inputs", &flat)?;
-            set_array(&message, "targets", &targets)?;
-            message
-        }
-        ModelRequest::Hover { key, unit } => {
-            let message = object("hover")?;
-            set_key(&message, key)?;
-            set_array(&message, "unit", &unit)?;
-            message
-        }
+        } => encode_fit_request(key, inputs, targets)?,
+        ModelRequest::Hover { key, unit } => encode_hover_request(key, unit)?,
     };
     Ok(message.into())
+}
+
+fn encode_fit_request(
+    key: ModelKey,
+    inputs: Vec<Vec<f64>>,
+    targets: Vec<f64>,
+) -> Result<Object, JsValue> {
+    let message = object("fit")?;
+    set_key(&message, key)?;
+    let flat: Vec<f64> = inputs.into_iter().flatten().collect();
+    set_array(&message, "inputs", &flat)?;
+    set_array(&message, "targets", &targets)?;
+    Ok(message)
+}
+
+fn encode_hover_request(key: ModelKey, unit: [f64; 2]) -> Result<Object, JsValue> {
+    let message = object("hover")?;
+    set_key(&message, key)?;
+    set_array(&message, "unit", &unit)?;
+    Ok(message)
 }
 
 fn decode_request(message: &JsValue) -> Result<ModelRequest, JsValue> {
@@ -106,77 +114,89 @@ fn decode_request(message: &JsValue) -> Result<ModelRequest, JsValue> {
 
 fn encode_reply(reply: ModelReply) -> Result<JsValue, JsValue> {
     let message = match reply {
-        ModelReply::Fit { key, raster } => {
-            let message = object("fit")?;
-            set_key(&message, key)?;
-            if let Some(raster) = raster {
-                set(&message, "points", &raster.points.to_string().into())?;
-                set_array(&message, "values", &raster.values)?;
-            }
-            message
-        }
+        ModelReply::Fit { key, raster } => encode_fit_reply(key, raster)?,
         ModelReply::Hover {
             key,
             unit,
             prediction,
-        } => {
-            let message = object("hover")?;
-            set_key(&message, key)?;
-            set_array(&message, "unit", &unit)?;
-            if let Some(prediction) = prediction {
-                set_array(
-                    &message,
-                    "prediction",
-                    &[prediction.mean, prediction.deviation],
-                )?;
-            }
-            message
-        }
+        } => encode_hover_reply(key, unit, prediction)?,
     };
     Ok(message.into())
+}
+
+fn encode_fit_reply(key: ModelKey, raster: Option<ModelRaster>) -> Result<Object, JsValue> {
+    let message = object("fit")?;
+    set_key(&message, key)?;
+    if let Some(raster) = raster {
+        set(&message, "points", &raster.points.to_string().into())?;
+        set_array(&message, "values", &raster.values)?;
+    }
+    Ok(message)
+}
+
+fn encode_hover_reply(
+    key: ModelKey,
+    unit: [f64; 2],
+    prediction: Option<Prediction>,
+) -> Result<Object, JsValue> {
+    let message = object("hover")?;
+    set_key(&message, key)?;
+    set_array(&message, "unit", &unit)?;
+    if let Some(prediction) = prediction {
+        set_array(
+            &message,
+            "prediction",
+            &[prediction.mean, prediction.deviation],
+        )?;
+    }
+    Ok(message)
 }
 
 pub(crate) fn decode_reply(message: &JsValue) -> Result<ModelReply, JsValue> {
     let key = key(message)?;
     match kind(message)?.as_str() {
-        "fit" => {
-            let raster = if get(message, "points")?.is_undefined() {
-                None
-            } else {
-                let points: usize = string(message, "points")?.parse().map_err(|_| invalid())?;
-                let size = model_job::size(points);
-                let values = array(message, "values")?;
-                if values.len() != size * size {
-                    return Err(invalid());
-                }
-                Some(ModelRaster {
-                    points,
-                    size,
-                    values,
-                })
-            };
-            Ok(ModelReply::Fit { key, raster })
-        }
-        "hover" => {
-            let prediction = if get(message, "prediction")?.is_undefined() {
-                None
-            } else {
-                let [mean, sd]: [f64; 2] = array(message, "prediction")?
-                    .try_into()
-                    .map_err(|_| invalid())?;
-                Some(Prediction {
-                    mean,
-                    deviation: sd,
-                })
-            };
-            Ok(ModelReply::Hover {
-                key,
-                unit: unit(message)?,
-                prediction,
-            })
-        }
+        "fit" => decode_fit_reply(message, key),
+        "hover" => decode_hover_reply(message, key),
         _ => Err(invalid()),
     }
+}
+
+fn decode_fit_reply(message: &JsValue, key: ModelKey) -> Result<ModelReply, JsValue> {
+    let raster = if get(message, "points")?.is_undefined() {
+        None
+    } else {
+        let points: usize = string(message, "points")?.parse().map_err(|_| invalid())?;
+        let size = model_job::size(points);
+        let values = array(message, "values")?;
+        if values.len() != size * size {
+            return Err(invalid());
+        }
+        Some(ModelRaster {
+            points,
+            size,
+            values,
+        })
+    };
+    Ok(ModelReply::Fit { key, raster })
+}
+
+fn decode_hover_reply(message: &JsValue, key: ModelKey) -> Result<ModelReply, JsValue> {
+    let prediction = if get(message, "prediction")?.is_undefined() {
+        None
+    } else {
+        let [mean, sd]: [f64; 2] = array(message, "prediction")?
+            .try_into()
+            .map_err(|_| invalid())?;
+        Some(Prediction {
+            mean,
+            deviation: sd,
+        })
+    };
+    Ok(ModelReply::Hover {
+        key,
+        unit: unit(message)?,
+        prediction,
+    })
 }
 
 fn execute(request: ModelRequest, latest: &mut Option<(ModelKey, Belief)>) -> ModelReply {

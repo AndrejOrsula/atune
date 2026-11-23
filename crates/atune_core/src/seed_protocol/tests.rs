@@ -3,12 +3,27 @@
 use super::{
     Aggregate, Pairing, ReplicateFan, ReplicateResult, SeedProtocol, TEST_REPLICATE_OFFSET,
 };
+use crate::error::Error;
 use crate::seed;
 use crate::seed::Stream;
 use crate::storage::StateBlob;
 use crate::study::Direction;
+use crate::trial::Intermediate;
 
 // ---- aggregates on hand-computed values --------------------------------
+
+#[test]
+fn a_finite_row_has_the_arity_and_only_finite_values() {
+    assert!(super::is_finite_row(&[1.0, -2.0], 2));
+    assert!(super::is_finite_row(&[], 0));
+    assert!(!super::is_finite_row(&[1.0], 2), "too few values");
+    assert!(
+        !super::is_finite_row(&[1.0, 2.0, 3.0], 2),
+        "too many values"
+    );
+    assert!(!super::is_finite_row(&[1.0, f64::NAN], 2), "NaN");
+    assert!(!super::is_finite_row(&[f64::INFINITY, 1.0], 2), "infinity");
+}
 
 #[test]
 fn mean_is_the_arithmetic_mean() {
@@ -347,6 +362,18 @@ fn aggregate_columns_is_per_objective() {
     // Ragged rows are a clean error.
     let _ = super::aggregate_columns(&[vec![1.0], vec![1.0, 2.0]], Aggregate::Mean)
         .expect_err("ragged rows must be rejected");
+    // A later row may be shorter or longer than the first; neither is trimmed.
+    for ragged in [
+        vec![vec![1.0, 2.0], vec![1.0]],
+        vec![vec![1.0, 2.0], vec![1.0, 2.0, 3.0]],
+    ] {
+        let error = super::aggregate_columns(&ragged, Aggregate::Mean)
+            .expect_err("ragged rows must be rejected");
+        assert!(
+            error.to_string().contains("expected 2"),
+            "the error names the first row's width: {error}"
+        );
+    }
     let _ =
         super::aggregate_columns(&[], Aggregate::Mean).expect_err("empty columns must be rejected");
 }
@@ -359,7 +386,16 @@ fn a_fan_round_trips_through_a_state_blob_with_non_finite_values() {
             replicate: 1,
             seed: 222,
             values: vec![f64::INFINITY, f64::NEG_INFINITY],
-            intermediates: vec![(1, vec![0.9]), (2, vec![f64::NAN])],
+            intermediates: vec![
+                Intermediate {
+                    step: 1,
+                    values: vec![0.9],
+                },
+                Intermediate {
+                    step: 2,
+                    values: vec![f64::NAN],
+                },
+            ],
             constraints: vec![-1.5, 0.25],
         },
     ]);
@@ -371,11 +407,129 @@ fn a_fan_round_trips_through_a_state_blob_with_non_finite_values() {
     assert!(first.values[1].is_nan(), "NaN survived the blob");
     assert_eq!(second.values[0], f64::INFINITY);
     assert_eq!(second.values[1], f64::NEG_INFINITY);
-    assert!(second.intermediates[1].1[0].is_nan());
+    assert!(second.intermediates[1].values[0].is_nan());
     // Per-replicate constraints ride the same blob and are omitted entirely
     // when a replicate recorded none.
     assert_eq!(first.constraints, [] as [f64; 0]);
     assert_eq!(second.constraints, vec![-1.5, 0.25]);
+}
+
+#[test]
+fn replicate_intermediates_keep_the_step_values_tuple_shape() {
+    let mut replicate = ReplicateResult::new(0, 111, vec![0.5]);
+    replicate.intermediates = vec![
+        Intermediate {
+            step: 1,
+            values: vec![0.9, 1.5],
+        },
+        Intermediate {
+            step: 4,
+            values: Vec::new(),
+        },
+    ];
+
+    let encoded = serde_json::to_value(&replicate).unwrap();
+
+    assert_eq!(
+        encoded["intermediates"],
+        serde_json::json!([[1, [0.9, 1.5]], [4, []]])
+    );
+    let decoded: ReplicateResult = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.intermediates, replicate.intermediates);
+}
+
+/// A tune row with one objective, reports at `steps` and constraints.
+fn tune_row(replicate: u32, steps: &[u64], constraints: Vec<f64>) -> ReplicateResult {
+    let mut row = ReplicateResult::new(replicate, 100 + u64::from(replicate), vec![0.5]);
+    row.intermediates = steps
+        .iter()
+        .map(|&step| Intermediate {
+            step,
+            values: vec![0.25],
+        })
+        .collect();
+    row.constraints = constraints;
+    row
+}
+
+/// The conflict message `validate_for_study` returns, or `None` when it passes.
+fn fan_conflict(fan: &ReplicateFan, objective_arity: usize) -> Option<String> {
+    match fan.validate_for_study(objective_arity) {
+        Ok(()) => None,
+        Err(Error::Conflict(message)) => Some(message),
+        Err(other) => panic!("expected a conflict, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_well_formed_fan_validates() {
+    let fan = ReplicateFan::new_with_tune(vec![
+        tune_row(0, &[1, 2], vec![-1.0]),
+        tune_row(1, &[2, 1], vec![0.5]),
+    ]);
+    assert_eq!(fan_conflict(&fan, 1), None);
+}
+
+#[test]
+fn fan_validation_names_each_shape_defect() {
+    let aligned = || {
+        vec![
+            tune_row(0, &[1, 2], vec![-1.0]),
+            tune_row(1, &[1, 2], vec![0.5]),
+        ]
+    };
+    let mut wrong_report_arity = aligned();
+    wrong_report_arity[1].intermediates[0].values = vec![0.25, 0.25];
+    let mut non_finite_report = aligned();
+    non_finite_report[0].intermediates[1].values = vec![f64::NAN];
+    let mut wrong_value_arity = aligned();
+    wrong_value_arity[1].values = vec![0.5, 0.5];
+    let mut misaligned_steps = aligned();
+    misaligned_steps[1].intermediates.pop();
+    let mut wrong_constraint_arity = aligned();
+    wrong_constraint_arity[1].constraints = vec![0.5, 0.5];
+    let mut non_finite_constraint = aligned();
+    non_finite_constraint[1].constraints = vec![f64::INFINITY];
+    let cases = [
+        (
+            wrong_report_arity,
+            "fan tune replicate 1 has an invalid intermediate shape",
+        ),
+        (
+            non_finite_report,
+            "fan tune replicate 0 has an invalid intermediate shape",
+        ),
+        (
+            wrong_value_arity,
+            "fan tune replicate 1 has 2 objective values; expected 1",
+        ),
+        (
+            misaligned_steps,
+            "fan tune replicates must report the same resource steps",
+        ),
+        (
+            wrong_constraint_arity,
+            "fan tune replicates must use the same constraint dimensions",
+        ),
+        (non_finite_constraint, "fan tune constraints must be finite"),
+    ];
+    for (tune, expected) in cases {
+        let fan = ReplicateFan::new_with_tune(tune);
+        assert_eq!(fan_conflict(&fan, 1).as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn fan_validation_refuses_an_objectiveless_study_and_an_empty_fan() {
+    let fan = ReplicateFan::new_with_tune(vec![tune_row(0, &[1], Vec::new())]);
+    assert_eq!(
+        fan_conflict(&fan, 0).as_deref(),
+        Some("a fan cannot attach to a study with no objectives")
+    );
+    assert_eq!(
+        fan_conflict(&ReplicateFan::new_with_tune(Vec::new()), 1).as_deref(),
+        Some("a replicate fan must contain tune or test rows")
+    );
 }
 
 #[test]

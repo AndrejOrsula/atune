@@ -25,8 +25,7 @@
 use super::linalg::{self, MAX_CONDITION};
 use super::{
     Cmaes, CmaesState, Config, Constants, MAX_DIMENSION, MAX_POPULATION, MIN_POPULATION,
-    STATE_KIND, STATE_VERSION, Settings, box_muller, default_population_size, helpers,
-    is_continuous,
+    STATE_KIND, STATE_VERSION, Settings, helpers,
 };
 use crate::cmaes::state::Scored;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -160,15 +159,15 @@ fn as_f64(n: usize) -> f64 {
 /// `λ = 4 + ⌊3 ln d⌋`, clamped into the documented band.
 #[test]
 fn the_default_population_is_the_standard_formula() {
-    assert_eq!(default_population_size(1), 4);
-    assert_eq!(default_population_size(2), 6); // 3 ln 2 = 2.079
-    assert_eq!(default_population_size(3), 7); // 3 ln 3 = 3.296
-    assert_eq!(default_population_size(10), 10); // 3 ln 10 = 6.908
-    assert_eq!(default_population_size(20), 12); // 3 ln 20 = 8.987
-    assert_eq!(default_population_size(64), 16); // 3 ln 64 = 12.476
+    assert_eq!(super::default_population_size(1), 4);
+    assert_eq!(super::default_population_size(2), 6); // 3 ln 2 = 2.079
+    assert_eq!(super::default_population_size(3), 7); // 3 ln 3 = 3.296
+    assert_eq!(super::default_population_size(10), 10); // 3 ln 10 = 6.908
+    assert_eq!(super::default_population_size(20), 12); // 3 ln 20 = 8.987
+    assert_eq!(super::default_population_size(64), 16); // 3 ln 64 = 12.476
     // Degenerate input is clamped, never a panic or a zero population.
-    assert_eq!(default_population_size(0), 4);
-    assert!(default_population_size(usize::MAX) <= MAX_POPULATION);
+    assert_eq!(super::default_population_size(0), 4);
+    assert!(super::default_population_size(usize::MAX) <= MAX_POPULATION);
 }
 
 /// The learning rates are the tabulated ones, recomputed here by hand for
@@ -223,6 +222,122 @@ fn the_smallest_population_is_finite_and_has_no_rank_mu_term() {
     }
 }
 
+/// The separable learning-rate cap prevents negative covariance decay. A
+/// large population makes the cap bind, so omitting the subtraction changes
+/// the observable rate.
+#[test]
+fn separable_learning_rate_keeps_covariance_decay_positive() {
+    let separable = Constants::new_with_settings(
+        20,
+        MAX_POPULATION,
+        Settings {
+            separable: true,
+            ..Settings::default()
+        },
+    );
+    assert!(1.0 - separable.c_1 - separable.c_mu >= 0.0);
+    assert!(separable.c_mu > 0.0);
+}
+
+/// The maximum legal population keeps the normalized weights finite and sums
+/// them to one.
+#[test]
+fn maximum_population_recombination_weights_are_normalized() {
+    let constants = Constants::new(20, MAX_POPULATION);
+    assert_eq!(constants.weights.len(), MAX_POPULATION / 2);
+    assert!(
+        constants
+            .weights
+            .iter()
+            .all(|weight| weight.is_finite() && *weight > 0.0)
+    );
+    assert!((constants.weights.iter().sum::<f64>() - 1.0).abs() < 1e-14);
+}
+
+/// Margin correction uses a strict tail threshold and moves a low-edge mean
+/// toward the support to preserve the lower-tail margin.
+#[test]
+fn margin_edge_correction_observes_strict_threshold_and_edge_side() {
+    let threshold = super::margin::norm_cdf(-1.0);
+    let unchanged = super::margin::correct(1.0, 1.0, 1.0, threshold, (0.0, 0.0));
+    assert_eq!(
+        unchanged,
+        super::margin::Corrected {
+            mean: 1.0,
+            scale: 1.0
+        }
+    );
+
+    // The mean is three standard deviations below the support, so its
+    // probability of crossing into the support is below alpha. Correction
+    // moves it inward to one 90th-percentile standard deviation below zero.
+    let corrected = super::margin::correct(-3.0, 1.0, 1.0, 0.1, (0.0, 0.0));
+    assert!((corrected.mean + 1.281_551_565_544_600_4).abs() < 1e-8);
+    assert_eq!(corrected.scale, 1.0);
+}
+
+/// Margin correction applies the tail redistribution before converting the
+/// corrected probabilities back into an axis mean and scale.
+#[test]
+fn margin_interior_correction_redistributes_tail_probability() {
+    let mean = 0.2;
+    let base_sd = 0.2;
+    let alpha = 0.2;
+    let low_limit = 0.0;
+    let up_limit = 1.0;
+    let got = super::margin::correct(mean, base_sd, 1.0, alpha, (low_limit, up_limit));
+    // Independent hand calculation: the corrected tails are 0.1513253791
+    // and 0.1, whose upper quantiles are 1.0307655901 and 1.2815515655.
+    // Solving the interval endpoints gives these mean and scale values.
+    assert!((got.mean - 0.445_771_717_6).abs() < 1e-8, "{got:?}");
+    assert!((got.scale - 2.162_333_133_2).abs() < 1e-8, "{got:?}");
+    assert_ne!(got, super::margin::Corrected { mean, scale: 1.0 });
+}
+
+/// The upper tail cap keeps an almost-half corrected probability below 0.5,
+/// where the upper quantile remains positive and the solved mean stays above
+/// the lower cell boundary.
+#[test]
+fn margin_interior_correction_caps_a_corrected_tail_below_one_half() {
+    // alpha = 1/(64 dimensions × 64 offspring), the smallest value emitted by
+    // `CmaesState::apply_margin` for legal dimensions and populations. The
+    // interior redistribution floors one tail at alpha/2. Since the original
+    // middle probability is 0.5, its other corrected tail is
+    // 0.5 - alpha/4 = 0.49993896484375. Independent normal quantiles are
+    // q(0.49993896484375) = 0.000152992449 and q(alpha/2) = 3.668329285;
+    // solving the interval endpoints gives the values below.
+    let corrected = super::margin::correct(0.25, 0.05, 1.0, 1.0 / 4096.0, (0.25, 0.75));
+    assert!(
+        (corrected.mean - 0.250_020_852_281_3).abs() < 1e-9,
+        "{corrected:?}"
+    );
+    assert!(
+        (corrected.scale - 2.725_922_941_3).abs() < 1e-8,
+        "{corrected:?}"
+    );
+}
+
+/// Degenerate tail redistribution returns the input unchanged when its
+/// denominator is non-positive; a nearby ordinary correction is a control.
+#[test]
+fn margin_interior_correction_rejects_non_positive_denominator() {
+    let unchanged = super::margin::Corrected {
+        mean: 1.0,
+        scale: 1.0,
+    };
+    let negative = super::margin::correct(1.0, 1.0, 1.0, 0.98, (0.0, 1.0));
+    assert_eq!(negative, unchanged);
+    let corrected = super::margin::correct(0.2, 0.2, 1.0, 0.2, (0.0, 1.0));
+    assert!(
+        (corrected.mean - 0.445_771_717_6).abs() < 1e-8,
+        "{corrected:?}"
+    );
+    assert!(
+        (corrected.scale - 2.162_333_133_2).abs() < 1e-8,
+        "{corrected:?}"
+    );
+}
+
 /// The lazy-update rule is the standard one, and it evaluates to "every
 /// generation" across the whole admissible range at the default `λ`.
 ///
@@ -237,7 +352,7 @@ fn the_smallest_population_is_finite_and_has_no_rank_mu_term() {
 #[test]
 fn the_lazy_eigendecomposition_rule_is_the_standard_one() {
     for dim in [1_usize, 2, 5, 10, 20, MAX_DIMENSION] {
-        let c = Constants::new(dim, default_population_size(dim));
+        let c = Constants::new(dim, super::default_population_size(dim));
         assert_eq!(
             c.eigen_interval, 1,
             "the default population decomposes every generation (d = {dim})"
@@ -271,15 +386,15 @@ fn the_lazy_eigendecomposition_rule_is_the_standard_one() {
 #[test]
 fn box_muller_is_the_hand_computed_transform() {
     // u1 = 1 → r = sqrt(-2 ln 1) = 0 → both deviates exactly zero.
-    assert_eq!(box_muller(1.0, 0.37), (0.0, 0.0));
+    assert_eq!(super::box_muller(1.0, 0.37), (0.0, 0.0));
     // r = 1 at u1 = e^(-1/2). u2 = 0 → (cos 0, sin 0) = (1, 0).
-    let (z0, z1) = box_muller((-0.5_f64).exp(), 0.0);
+    let (z0, z1) = super::box_muller((-0.5_f64).exp(), 0.0);
     assert!((z0 - 1.0).abs() < 1e-12 && z1.abs() < 1e-12);
     // u2 = 1/4 → angle = π/2 → (cos, sin) = (0, 1).
-    let (z0, z1) = box_muller((-0.5_f64).exp(), 0.25);
+    let (z0, z1) = super::box_muller((-0.5_f64).exp(), 0.25);
     assert!(z0.abs() < 1e-12 && (z1 - 1.0).abs() < 1e-12);
     // u2 = 1/2 → angle = π → (−1, 0).
-    let (z0, z1) = box_muller((-0.5_f64).exp(), 0.5);
+    let (z0, z1) = super::box_muller((-0.5_f64).exp(), 0.5);
     assert!((z0 + 1.0).abs() < 1e-12 && z1.abs() < 1e-12);
 }
 
@@ -713,14 +828,20 @@ fn inv_sqrt_analytic(cov: &[Vec<f64>]) -> Vec<Vec<f64>> {
 /// used only to assert that the golden's covariance never gets near the
 /// spectrum floor, so `linalg`'s repair path is provably inert on this fixture.
 fn spectrum(cov: &[Vec<f64>]) -> (f64, f64) {
-    if cov.len() == 1 {
-        return (cov[0][0], cov[0][0]);
+    let rows: Vec<&[f64]> = cov.iter().map(Vec::as_slice).collect();
+    match rows.as_slice() {
+        [[entry]] => (*entry, *entry),
+        [[top_left, off], [_, bottom_right]] => {
+            let trace = top_left + bottom_right;
+            let difference = top_left - bottom_right;
+            let gap = difference.mul_add(difference, 4.0 * off * off).sqrt();
+            (0.5 * (trace - gap), 0.5 * (trace + gap))
+        }
+        other => panic!(
+            "the spectrum covers 1×1 and 2×2 matrices, not {} rows",
+            other.len()
+        ),
     }
-    let (top_left, off, bottom_right) = (cov[0][0], cov[0][1], cov[1][1]);
-    let trace = top_left + bottom_right;
-    let difference = top_left - bottom_right;
-    let gap = difference.mul_add(difference, 4.0 * off * off).sqrt();
-    (0.5 * (trace - gap), 0.5 * (trace + gap))
 }
 
 /// A relative-or-absolute comparison, tight enough that any equation error is a
@@ -1101,7 +1222,7 @@ fn the_update_equations_match_a_hand_computed_multi_generation_golden() {
     let v = view(Some(space.clone()));
     let cmaes = legacy();
 
-    let lambda = default_population_size(2);
+    let lambda = super::default_population_size(2);
     assert_eq!(lambda, 6, "the golden is written for lambda = 6, mu = 3");
     let k = HandConstants::new(2, lambda);
     let mut reference = Reference::new(2, cmaes.initial_sigma());
@@ -1432,6 +1553,182 @@ fn separable_multi_step_h_sigma_matches_hand_equations() {
     }
 }
 
+/// Optuna's extra h-sigma generation applies only to separable CMA-ES. With
+/// identical offspring, toggling Optuna initialization alone must not change
+/// an ordinary full-covariance update.
+#[test]
+fn optuna_h_sigma_offset_is_separable_only() {
+    let mut ordinary = CmaesState::default();
+    let mut optuna = CmaesState::default();
+    for (state, optuna_init) in [(&mut ordinary, false), (&mut optuna, true)] {
+        state.ensure_initialised(
+            &Config {
+                sigma0: super::DEFAULT_INITIAL_SIGMA,
+                sigma0_override: true,
+                lambda: Some(4),
+                settings: Settings {
+                    optuna_init,
+                    ..Settings::default()
+                },
+                ..Config::default()
+            },
+            &["x".to_owned(), "y".to_owned()],
+        );
+    }
+
+    // Pick a weighted step between the exponent-2 and exponent-4 h-sigma
+    // thresholds, so an accidental Optuna offset changes the update.
+    let constants = Constants::new(2, 4);
+    let threshold = (1.4 + 2.0 / 3.0) * constants.chi_n;
+    let correction_2 = (1.0 - (1.0 - constants.c_sigma).powi(2)).sqrt();
+    let correction_4 = (1.0 - (1.0 - constants.c_sigma).powi(4)).sqrt();
+    let sigma_gain = (constants.c_sigma * (2.0 - constants.c_sigma) * constants.mu_eff).sqrt();
+    let weighted_step = threshold * f64::midpoint(correction_2, correction_4) / sigma_gain;
+    let parent = 0.5 + super::DEFAULT_INITIAL_SIGMA * weighted_step;
+    for (rank, point) in [[parent, 0.5], [parent, 0.5], [0.1, 0.9], [0.9, 0.1]]
+        .into_iter()
+        .enumerate()
+    {
+        let loss = f64::from(u32::try_from(rank).unwrap());
+        ordinary.admit(loss, point.to_vec());
+        optuna.admit(loss, point.to_vec());
+    }
+    optuna.settings.optuna_init = false;
+    assert_eq!(ordinary, optuna);
+}
+
+/// One-dimensional `SepCMA` is disabled, so its h-sigma generation offset must
+/// remain off even when both Optuna and separable settings are requested.
+#[test]
+fn one_dimensional_optuna_separable_keeps_the_full_cma_h_sigma_rule() {
+    let mut ordinary = CmaesState::default();
+    let mut one_dimensional_separable = CmaesState::default();
+    for (state, settings) in [
+        (&mut ordinary, Settings::default()),
+        (
+            &mut one_dimensional_separable,
+            Settings {
+                optuna_init: true,
+                separable: true,
+                ..Settings::default()
+            },
+        ),
+    ] {
+        state.ensure_initialised(
+            &Config {
+                sigma0: super::DEFAULT_INITIAL_SIGMA,
+                sigma0_override: true,
+                lambda: Some(4),
+                settings,
+                ..Config::default()
+            },
+            &["x".to_owned()],
+        );
+    }
+
+    let constants = Constants::new(1, 4);
+    let threshold = (1.4 + 2.0 / 2.0) * constants.chi_n;
+    let correction_2 = (1.0 - (1.0 - constants.c_sigma).powi(2)).sqrt();
+    let correction_4 = (1.0 - (1.0 - constants.c_sigma).powi(4)).sqrt();
+    let sigma_gain = (constants.c_sigma * (2.0 - constants.c_sigma) * constants.mu_eff).sqrt();
+    let weighted_step = threshold * f64::midpoint(correction_2, correction_4) / sigma_gain;
+    let parent = 0.5 + super::DEFAULT_INITIAL_SIGMA * weighted_step;
+    for (rank, point) in [parent, parent, 0.1, 0.9].into_iter().enumerate() {
+        let loss = f64::from(u32::try_from(rank).unwrap());
+        ordinary.admit(loss, vec![point]);
+        one_dimensional_separable.admit(loss, vec![point]);
+    }
+    one_dimensional_separable.settings = ordinary.settings;
+    assert_eq!(ordinary, one_dimensional_separable);
+}
+
+/// The ordinary path keeps the historical exponent in dimensions above one,
+/// where the `h_sigma = 0` branch restores lost covariance variance.
+#[test]
+fn ordinary_h_sigma_uses_the_historical_exponent_in_multiple_dimensions() {
+    let mut state = CmaesState::default();
+    state.ensure_initialised(
+        &Config {
+            sigma0: 0.2,
+            lambda: Some(MIN_POPULATION),
+            ..Config::default()
+        },
+        &["x".to_owned(), "y".to_owned()],
+    );
+    state.p_c = vec![0.4, 0.4];
+    let constants = Constants::new(2, MIN_POPULATION);
+    let threshold = (1.4 + 2.0 / 3.0) * constants.chi_n;
+    let correction_2 = (1.0 - (1.0 - constants.c_sigma).powi(2)).sqrt();
+    let correction_4 = (1.0 - (1.0 - constants.c_sigma).powi(4)).sqrt();
+    let sigma_gain = (constants.c_sigma * (2.0 - constants.c_sigma) * constants.mu_eff).sqrt();
+    let step = threshold * f64::midpoint(correction_2, correction_4) / sigma_gain / consts::SQRT_2;
+    let parent = 0.5 + 0.2 * step;
+    for (loss, point) in [(0.0, vec![parent, parent]), (1.0, vec![0.51, 0.51])] {
+        state.admit(loss, point);
+    }
+    let decay_only = (1.0 - constants.c_c) * 0.4;
+    assert!(
+        (state.p_c[0] - decay_only).abs() < 1e-12,
+        "p_c = {:?}",
+        state.p_c
+    );
+    assert!(
+        (state.p_c[1] - decay_only).abs() < 1e-12,
+        "p_c = {:?}",
+        state.p_c
+    );
+}
+
+/// The h-sigma threshold is strict: an exactly boundary-length path takes the
+/// zero branch and restores variance.
+#[test]
+fn ordinary_h_sigma_threshold_is_strict() {
+    let mut base = CmaesState::default();
+    base.ensure_initialised(
+        &Config {
+            sigma0: 0.2,
+            lambda: Some(MIN_POPULATION),
+            ..Config::default()
+        },
+        &["x".to_owned(), "y".to_owned()],
+    );
+    let constants = Constants::new(2, MIN_POPULATION);
+    let correction = (1.0 - (1.0 - constants.c_sigma).powi(2)).sqrt();
+    let threshold = (1.4 + 2.0 / 3.0) * constants.chi_n;
+    let boundary_norm = threshold * correction;
+    let initial_path = boundary_norm / (1.0 - constants.c_sigma);
+    let center = initial_path.to_bits();
+    let mut found_boundary = false;
+
+    for distance in 0..=4096_u64 {
+        for bits in [
+            center.saturating_sub(distance),
+            center.saturating_add(distance),
+        ] {
+            let mut state = base.clone();
+            state.p_sigma[0] = f64::from_bits(bits);
+            state.admit(0.0, vec![0.5, 0.5]);
+            state.admit(1.0, vec![0.5, 0.5]);
+            if state.p_sigma[0] / correction == threshold {
+                let decay_with_restoration = 1.0
+                    + constants.c_1 * constants.c_c * (2.0 - constants.c_c)
+                    - constants.c_1
+                    - constants.c_mu;
+                assert!((state.cov[0] - decay_with_restoration).abs() < 1e-12);
+                found_boundary = true;
+                break;
+            }
+        }
+        if found_boundary {
+            break;
+        }
+    }
+    assert!(
+        found_boundary,
+        "could not construct an exact h-sigma boundary"
+    );
+}
+
 // ---- every sampled configuration is legal --------------------------------
 
 /// Every generated value satisfies `Distribution::contains` for every kind.
@@ -1480,27 +1777,27 @@ fn every_generated_config_is_inside_its_declared_support() {
 /// CMA-ES drives exactly the continuous dimensions and nothing else.
 #[test]
 fn only_the_continuous_dimensions_are_driven() {
-    assert!(is_continuous(
+    assert!(super::is_continuous(
         &Distribution::try_new_with_float(0.0, 1.0).unwrap()
     ));
-    assert!(is_continuous(
+    assert!(super::is_continuous(
         &Distribution::try_new_with_log_float(1e-3, 1.0).unwrap()
     ));
-    assert!(!is_continuous(
+    assert!(!super::is_continuous(
         &Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25).unwrap()
     ));
-    assert!(!is_continuous(
+    assert!(!super::is_continuous(
         &Distribution::try_new_with_int(1, 16).unwrap()
     ));
-    assert!(!is_continuous(
+    assert!(!super::is_continuous(
         &Distribution::try_new_with_log_int(16, 512).unwrap()
     ));
-    assert!(!is_continuous(
+    assert!(!super::is_continuous(
         &Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap()
     ));
-    assert!(!is_continuous(&Distribution::new_with_boolean()));
+    assert!(!super::is_continuous(&Distribution::new_with_boolean()));
     // A degenerate `low == high` float is a fixed value, not a dimension.
-    assert!(!is_continuous(
+    assert!(!super::is_continuous(
         &Distribution::try_new_with_float(1.5, 1.5).unwrap()
     ));
 
@@ -1514,7 +1811,7 @@ fn only_the_continuous_dimensions_are_driven() {
     );
     assert_eq!(
         cmaes.population_size().unwrap(),
-        Some(default_population_size(2))
+        Some(super::default_population_size(2))
     );
     assert_eq!(cmaes.covariance().unwrap().unwrap().len(), 2);
 }
@@ -1530,7 +1827,7 @@ fn the_discrete_parameters_are_the_independent_draw() {
     let m = meta(9, 77);
     let assignment = cmaes.sample_relative(&v, &m, &space).unwrap();
     for spec in &space {
-        if is_continuous(spec.distribution()) {
+        if super::is_continuous(spec.distribution()) {
             continue;
         }
         let independent = cmaes
@@ -1577,12 +1874,12 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
     assert_eq!(huge().from_unit(0.5).unwrap(), ParamValue::F64(0.0));
     assert_eq!(huge().from_unit(0.0).unwrap(), ParamValue::F64(-1e308));
     assert!(
-        !is_continuous(&huge()),
+        !super::is_continuous(&huge()),
         "CMA-ES still requires a representable finite span"
     );
     // A log float can never trip the guard: both bounds are finite and
     // positive, so `high - low < high` is finite by construction.
-    assert!(is_continuous(
+    assert!(super::is_continuous(
         &Distribution::try_new_with_log_float(1e-300, 1e300).unwrap()
     ));
 
@@ -1862,6 +2159,61 @@ fn the_sanitizer_scrubs_a_poisoned_state() {
     assert!(state.resets >= 1, "the covariance reset is counted");
 }
 
+/// The decomposition sanitizer repairs its own cache even when covariance is
+/// healthy, and rebuilds an invalid inverse square root from a valid basis.
+#[test]
+fn the_decomposition_sanitizer_repairs_bad_scales_and_inverse_root() {
+    let mut state = CmaesState::default();
+    state.ensure_initialised(
+        &Config {
+            sigma0: 0.2,
+            lambda: None,
+            ..Config::default()
+        },
+        &["x".to_owned(), "y".to_owned()],
+    );
+    state.scales[0] = 0.0;
+    state.sanitize();
+    assert_eq!(state.basis, linalg::identity(2));
+    assert_eq!(state.scales, vec![1.0, 1.0]);
+    assert_eq!(state.inv_sqrt, linalg::identity(2));
+
+    state.basis.truncate(3);
+    state.sanitize();
+    assert_eq!(state.basis, linalg::identity(2));
+    assert_eq!(state.scales, vec![1.0, 1.0]);
+
+    state.basis[0] = f64::NAN;
+    state.sanitize();
+    assert_eq!(state.basis, linalg::identity(2));
+
+    state.scales.truncate(1);
+    state.sanitize();
+    assert_eq!(state.scales, vec![1.0, 1.0]);
+
+    state.scales[0] = f64::NAN;
+    state.sanitize();
+    assert_eq!(state.scales, vec![1.0, 1.0]);
+
+    state.basis = vec![0.0, -1.0, 1.0, 0.0];
+    state.scales = vec![2.0, 4.0];
+    state.inv_sqrt.truncate(1);
+    state.sanitize();
+    assert_eq!(state.basis, vec![0.0, -1.0, 1.0, 0.0]);
+    assert_eq!(state.scales, vec![2.0, 4.0]);
+    assert_eq!(
+        state.inv_sqrt,
+        linalg::inv_sqrt(&state.basis, &state.scales, 2)
+    );
+
+    state.inv_sqrt[0] = f64::INFINITY;
+    state.sanitize();
+    assert_eq!(
+        state.inv_sqrt,
+        linalg::inv_sqrt(&state.basis, &state.scales, 2)
+    );
+}
+
 // ---- trap 2: a restore validates its shape -------------------------------
 
 /// A blob from another producer, another version, or another *space* is a clean
@@ -1974,7 +2326,7 @@ fn corruptions() -> Vec<Corruption> {
             "parent count",
             Box::new(|s: &mut CmaesState| s.mu = s.lambda),
         ),
-        ("step size", Box::new(|s: &mut CmaesState| s.sigma = -1.0)),
+        ("step size", Box::new(|s: &mut CmaesState| s.sigma = 0.0)),
         ("mean has", Box::new(|s: &mut CmaesState| s.mean.push(0.5))),
         (
             "covariance has",

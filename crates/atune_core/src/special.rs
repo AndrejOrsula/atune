@@ -210,7 +210,7 @@ pub fn erfcx(x: f64) -> f64 {
     reason = "the erfcx goldens pin full-precision mpmath constants"
 )]
 mod tests {
-    use super::{ERFCX_ASYMPTOTIC_THRESHOLD, erfcx, ln_norm_cdf, ln_norm_pdf, norm_cdf, norm_ppf};
+    use super::ERFCX_ASYMPTOTIC_THRESHOLD;
     use core::f64::consts;
 
     /// The rounding allowance for a function of `z` whose argument passes
@@ -261,7 +261,7 @@ mod tests {
             (8.0, 0.999_999_999_999_999_3),
         ];
         for (z, want) in cases {
-            let got = norm_cdf(z);
+            let got = super::norm_cdf(z);
             let relative = ((got - want) / want).abs();
             assert!(
                 relative <= bound(z),
@@ -273,13 +273,13 @@ mod tests {
     /// `Φ` is total: exact limits at `±∞`, NaN in, NaN out, monotone.
     #[test]
     fn norm_cdf_has_exact_limits_and_is_monotone() {
-        assert!(same(norm_cdf(f64::NEG_INFINITY), 0.0));
-        assert!(same(norm_cdf(f64::INFINITY), 1.0));
-        assert!(same(norm_cdf(0.0), 0.5));
-        assert!(norm_cdf(f64::NAN).is_nan());
+        assert!(same(super::norm_cdf(f64::NEG_INFINITY), 0.0));
+        assert!(same(super::norm_cdf(f64::INFINITY), 1.0));
+        assert!(same(super::norm_cdf(0.0), 0.5));
+        assert!(super::norm_cdf(f64::NAN).is_nan());
         let mut previous = 0.0;
         for k in -400..=400 {
-            let c = norm_cdf(f64::from(k) / 40.0);
+            let c = super::norm_cdf(f64::from(k) / 40.0);
             assert!(c >= previous, "Φ must not decrease at {k}/40");
             previous = c;
         }
@@ -309,17 +309,23 @@ mod tests {
             (20.0, -2.753_624_118_606_233_7e-89),
         ];
         for (z, want) in cases {
-            let got = ln_norm_cdf(z);
+            let got = super::ln_norm_cdf(z);
             let relative = ((got - want) / want).abs();
             assert!(
                 relative <= bound(z),
                 "ln Φ({z}) = {got:e}, want {want:e}, relative {relative:e}"
             );
         }
-        assert!(same(norm_cdf(-40.0), 0.0), "the linear CDF underflows here");
-        assert!(same(ln_norm_cdf(f64::NEG_INFINITY), f64::NEG_INFINITY));
-        assert!(ln_norm_cdf(f64::INFINITY).abs() < f64::MIN_POSITIVE);
-        assert!(ln_norm_cdf(f64::NAN).is_nan());
+        assert!(
+            same(super::norm_cdf(-40.0), 0.0),
+            "the linear CDF underflows here"
+        );
+        assert!(same(
+            super::ln_norm_cdf(f64::NEG_INFINITY),
+            f64::NEG_INFINITY
+        ));
+        assert!(super::ln_norm_cdf(f64::INFINITY).abs() < f64::MIN_POSITIVE);
+        assert!(super::ln_norm_cdf(f64::NAN).is_nan());
     }
 
     /// Each `ln Φ` branch is exactly its documented formula on its documented
@@ -331,17 +337,21 @@ mod tests {
         use core::f64::consts::SQRT_2;
         let upper = |z: f64| (-0.5 * libm::erfc(z / SQRT_2)).ln_1p();
         let middle = |z: f64| (0.5 * libm::erfc(-z / SQRT_2)).ln();
-        let lower = |z: f64| (0.5 * erfcx(-z / SQRT_2)).ln() - 0.5 * z * z;
+        let lower = |z: f64| (0.5 * super::erfcx(-z / SQRT_2)).ln() - 0.5 * z * z;
         for k in 1..=64 {
             let step = f64::from(k) / 64.0;
             let z = 0.987_654_321 * step;
-            assert!(same(ln_norm_cdf(z), upper(z)), "upper branch at {z}");
-            assert!(same(ln_norm_cdf(-z), middle(-z)), "middle branch at {}", -z);
+            assert!(same(super::ln_norm_cdf(z), upper(z)), "upper branch at {z}");
+            assert!(
+                same(super::ln_norm_cdf(-z), middle(-z)),
+                "middle branch at {}",
+                -z
+            );
             let z = -1.0 - 3.210_987_654 * step;
-            assert!(same(ln_norm_cdf(z), lower(z)), "lower branch at {z}");
+            assert!(same(super::ln_norm_cdf(z), lower(z)), "lower branch at {z}");
         }
-        assert!(same(ln_norm_cdf(0.0), middle(0.0)));
-        assert!(same(ln_norm_cdf(-1.0), lower(-1.0)));
+        assert!(same(super::ln_norm_cdf(0.0), middle(0.0)));
+        assert!(same(super::ln_norm_cdf(-1.0), lower(-1.0)));
     }
 
     /// `ln φ` is the exact closed form up to rounding.
@@ -355,7 +365,7 @@ mod tests {
             (1e3, -500_000.918_938_533_2),
         ];
         for (z, want) in cases {
-            let got = ln_norm_pdf(z);
+            let got = super::ln_norm_pdf(z);
             assert!(
                 ((got - want) / want).abs() <= 2.0 * f64::EPSILON,
                 "ln φ({z}) = {got}, want {want}"
@@ -382,7 +392,7 @@ mod tests {
             (1.0 - 1e-10, 6.361_340_889_697_422),
         ];
         for (p, want) in cases {
-            let got = norm_ppf(p);
+            let got = super::norm_ppf(p);
             assert!(
                 (got - want).abs() <= 1.2e-9 * want.abs(),
                 "Φ⁻¹({p}) = {got}, want {want}"
@@ -391,15 +401,18 @@ mod tests {
         // Both break points belong to the central branch. The tail formula is
         // just as accurate there (`−1.972_961_053_530_962` against `mpmath`'s
         // `−1.972_961_051_311_885`), so only the bits tell them apart.
-        assert!(same(norm_ppf(0.024_25), -1.972_961_049_084_871_2));
-        assert!(same(norm_ppf(1.0 - 0.024_25), 1.972_961_049_084_871_2));
-        assert!(same(norm_ppf(0.0), norm_ppf(1e-15)));
-        assert!(same(norm_ppf(1.0), norm_ppf(1.0 - 1e-15)));
-        assert!(norm_ppf(1.0).is_finite() && norm_ppf(0.0).is_finite());
+        assert!(same(super::norm_ppf(0.024_25), -1.972_961_049_084_871_2));
+        assert!(same(
+            super::norm_ppf(1.0 - 0.024_25),
+            1.972_961_049_084_871_2
+        ));
+        assert!(same(super::norm_ppf(0.0), super::norm_ppf(1e-15)));
+        assert!(same(super::norm_ppf(1.0), super::norm_ppf(1.0 - 1e-15)));
+        assert!(super::norm_ppf(1.0).is_finite() && super::norm_ppf(0.0).is_finite());
         // Dyadic `p`, so `1 − p` and `1 − (1 − p)` are exact.
         for p in [0.5_f64.powi(40), 0.015_625, 0.125, 0.375] {
             assert!(
-                same(norm_ppf(1.0 - p), -norm_ppf(p)),
+                same(super::norm_ppf(1.0 - p), -super::norm_ppf(p)),
                 "Φ⁻¹ is odd about ½ at {p}"
             );
         }
@@ -429,7 +442,7 @@ mod tests {
             (100.0, 0.005_641_613_782_989_433), // asymptotic branch
         ];
         for &(x, want) in cases {
-            close(erfcx(x), want, 1e-10, &format!("erfcx({x})"));
+            close(super::erfcx(x), want, 1e-10, &format!("erfcx({x})"));
         }
     }
 
@@ -438,8 +451,8 @@ mod tests {
     #[test]
     fn the_two_erfcx_branches_agree_at_the_threshold() {
         let t = ERFCX_ASYMPTOTIC_THRESHOLD;
-        let below = erfcx(t - 1e-6);
-        let above = erfcx(t + 1e-6);
+        let below = super::erfcx(t - 1e-6);
+        let above = super::erfcx(t + 1e-6);
         // The two evaluations straddle the switch; erfcx is smooth there, so
         // they differ only by the derivative times 2e-6 (~1.6e-9), never by a
         // branch discontinuity.
@@ -455,10 +468,15 @@ mod tests {
     fn erfcx_is_finite_where_the_naive_product_overflows() {
         // exp(30²) = exp(900) is +∞ in f64, yet erfcx(30) ≈ 0.0188.
         assert!((30.0_f64 * 30.0).exp().is_infinite());
-        assert!(erfcx(30.0).is_finite());
-        assert!(erfcx(1e3).is_finite() && erfcx(1e3) > 0.0);
+        assert!(super::erfcx(30.0).is_finite());
+        assert!(super::erfcx(1e3).is_finite() && super::erfcx(1e3) > 0.0);
         // The large-x asymptote erfcx(x) ~ 1/(x√π): erfcx(1000) ≈ 5.6419e-4.
-        close(erfcx(1e3), 0.000_564_189_301_453_388, 1e-12, "erfcx(1000)");
+        close(
+            super::erfcx(1e3),
+            0.000_564_189_301_453_388,
+            1e-12,
+            "erfcx(1000)",
+        );
     }
 
     /// The reflection answers negative arguments where the value is
@@ -466,8 +484,8 @@ mod tests {
     #[test]
     fn negative_erfcx_arguments_use_the_reflection() {
         // erfcx(−1) = 2·e − erfcx(1).
-        let want = 2.0 * 1.0_f64.exp() - erfcx(1.0);
-        close(erfcx(-1.0), want, 1e-12, "erfcx(-1)");
+        let want = 2.0 * 1.0_f64.exp() - super::erfcx(1.0);
+        close(super::erfcx(-1.0), want, 1e-12, "erfcx(-1)");
         // 40-digit mpmath `exp(x²)·erfc(x)`, off `x = −1` (where `x²` is also
         // `x / x`) and into the region where `2·exp(x²)` dominates.
         for (x, want) in [
@@ -475,10 +493,10 @@ mod tests {
             (-3.0, 16_205.988_853_999_587),
             (-10.0, 5.376_234_283_632_270_9e43),
         ] {
-            close(erfcx(x), want, 1e-14, "erfcx(x < 0)");
+            close(super::erfcx(x), want, 1e-14, "erfcx(x < 0)");
         }
         assert!(
-            erfcx(-0.5) > erfcx(0.0),
+            super::erfcx(-0.5) > super::erfcx(0.0),
             "erfcx grows as x decreases from 0"
         );
     }

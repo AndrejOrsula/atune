@@ -154,26 +154,63 @@ pub(super) fn resolve_session_identity(path: &Path) -> CliResult<Option<PendingS
             source: SessionSource::Pointer,
         }));
     }
-    let required = |index: usize| -> CliResult<&str> {
-        parsed[index].as_deref().ok_or_else(|| {
-            CliError::usage(format!(
-                "incomplete scripted handoff: `{}` is missing",
-                names[index]
-            ))
-        })
-    };
+    Ok(Some(parse_environment_session(path, &names, &parsed)?))
+}
+
+fn parse_environment_session(
+    path: &Path,
+    names: &[&str],
+    parsed: &[Option<String>],
+) -> CliResult<PendingSession> {
+    let storage = session::canonical_storage_identity(path)?;
+    let (study, trial, worker) = parse_session_ids(names, parsed)?;
     let identity = ScriptSession {
-        storage: session::canonical_storage_identity(path)?,
-        study: StudyId::new(parse_env_u64(ENV_STUDY, required(0)?)?),
-        trial: TrialId::new(parse_env_u64(ENV_TRIAL, required(1)?)?),
-        worker: WorkerId::new(parse_env_u64(ENV_TRIAL_WORKER, required(2)?)?),
-        epoch: parse_env_u64(ENV_TRIAL_EPOCH, required(3)?)?,
-        sampler: session::parse_sampler_kind(required(4)?)?,
+        storage,
+        study,
+        trial,
+        worker,
+        epoch: parse_env_u64(
+            ENV_TRIAL_EPOCH,
+            required_environment_value(names, parsed, 3)?,
+        )?,
+        sampler: session::parse_sampler_kind(required_environment_value(names, parsed, 4)?)?,
     };
-    Ok(Some(PendingSession {
+    Ok(PendingSession {
         identity,
         source: SessionSource::Environment,
-    }))
+    })
+}
+
+fn parse_session_ids(
+    names: &[&str],
+    parsed: &[Option<String>],
+) -> CliResult<(StudyId, TrialId, WorkerId)> {
+    let study = StudyId::new(parse_env_u64(
+        ENV_STUDY,
+        required_environment_value(names, parsed, 0)?,
+    )?);
+    let trial = TrialId::new(parse_env_u64(
+        ENV_TRIAL,
+        required_environment_value(names, parsed, 1)?,
+    )?);
+    let worker = WorkerId::new(parse_env_u64(
+        ENV_TRIAL_WORKER,
+        required_environment_value(names, parsed, 2)?,
+    )?);
+    Ok((study, trial, worker))
+}
+
+fn required_environment_value<'a>(
+    names: &[&str],
+    parsed: &'a [Option<String>],
+    index: usize,
+) -> CliResult<&'a str> {
+    parsed[index].as_deref().ok_or_else(|| {
+        CliError::usage(format!(
+            "incomplete scripted handoff: `{}` is missing",
+            names[index]
+        ))
+    })
 }
 
 fn read_env(name: &str) -> CliResult<Option<String>> {

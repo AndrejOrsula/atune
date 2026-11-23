@@ -141,19 +141,25 @@ fn render_payload(out: &mut String, fields: &Fields) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
 
-    // An undocumented tuple payload adds nothing the message template did not
-    // already show as `{0}`; a named one is still worth listing.
-    if !named && documented.iter().all(|(_, docs)| docs.is_empty()) {
-        render_source(out, fields);
-        return Ok(());
-    }
-    if documented.is_empty() {
+    if omit_payload_docs(named, &documented) {
         render_source(out, fields);
         return Ok(());
     }
 
+    render_documented_fields(out, &documented);
+    render_source(out, fields);
+    Ok(())
+}
+
+fn omit_payload_docs(named: bool, documented: &[(String, Vec<String>)]) -> bool {
+    // An undocumented tuple payload adds nothing the message template did not
+    // already show as `{0}`; a named one is still worth listing.
+    (!named && documented.iter().all(|(_, docs)| docs.is_empty())) || documented.is_empty()
+}
+
+fn render_documented_fields(out: &mut String, documented: &[(String, Vec<String>)]) {
     let _ = writeln!(out, "**Fields**\n");
-    for (name, docs) in &documented {
+    for (name, docs) in documented {
         match docs.first() {
             Some(summary) => {
                 let _ = writeln!(out, "- `{name}` — {summary}");
@@ -167,8 +173,6 @@ fn render_payload(out: &mut String, fields: &Fields) -> Result<()> {
         }
     }
     out.push('\n');
-    render_source(out, fields);
-    Ok(())
 }
 
 /// Notes that the variant keeps the error that caused it.
@@ -295,14 +299,14 @@ fn documentation(attrs: &[Attribute]) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorCatalog, documentation};
+    use super::ErrorCatalog;
     use crate::generated_doc::GeneratedDoc;
     use syn::ItemStruct;
 
     /// One synthetic item's doc comment, as the page would carry it.
     fn docs_of(source: &str) -> Vec<String> {
         let item: ItemStruct = syn::parse_str(source).unwrap();
-        documentation(&item.attrs).unwrap()
+        super::documentation(&item.attrs).unwrap()
     }
 
     #[test]

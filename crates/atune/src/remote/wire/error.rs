@@ -53,6 +53,8 @@ impl WireError {
     /// Colliding literal storage messages carry a private origin marker until
     /// the response is encoded for a negotiated connection. That marker is
     /// removed before any response is serialized.
+    // KEEP flat table: every Error variant has one direct wire mapping, with
+    // storage-prefix cases retained in their existing order.
     pub(crate) fn from_error(err: &Error) -> Self {
         match err {
             Error::NotFound(message) => Self::NotFound(message.clone()),
@@ -103,6 +105,8 @@ impl WireError {
     }
 
     /// Converts this response using the negotiated literal-storage encoding.
+    // KEEP flat table: every WireError variant has one direct Error mapping;
+    // negotiated storage escaping must stay before legacy-prefix decoding.
     pub(crate) fn into_error_with_storage_escaping(self, negotiated: bool) -> Error {
         match self {
             Self::NotFound(message) => Error::NotFound(message),

@@ -36,7 +36,7 @@ use crate::synthetic::LabeledCurve;
 use atune_core::clock::ManualClock;
 use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::scheduler::Scheduler;
-use atune_core::study::{Budget, Direction, Study, StudyConfig};
+use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialState};
 use atune_core::{Error, Result};
 use std::sync::Arc;
@@ -169,20 +169,46 @@ pub fn run(
         .budget(Budget::new_with_trials(count))
         .create(config)?;
 
-    study.optimize(|ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
-        let number = ctx.meta().number.get();
-        let curve = &curve_at(curves, number)?.curve;
-        let trial_seed = synthetic::noise_seed(seed, number);
-        for &step in report_steps {
-            // `?` propagates the scheduler's prune (an `Error::TrialPruned`),
-            // which the loop turns into a pruned trial — the whole mechanism
-            // under test.
-            ctx.report(step, &[curve.value_at(step, trial_seed)])?;
-        }
-        Ok(curve.value_at(final_step, trial_seed).into())
+    study.optimize(|ctx: &mut TrialCtx<'_>| {
+        run_trial(ctx, curves, report_steps, final_step, seed)
     })?;
 
     let view = study.view()?;
+    let (outcomes, total_steps) = collect_outcomes(&view, curves, final_step, seed);
+    let best = study.best_trial()?;
+    Ok(BenchReport {
+        outcomes,
+        total_steps,
+        best_number: best.as_ref().map(|trial| trial.number.get()),
+        best_value: best.as_ref().and_then(FrozenTrial::single_objective_value),
+    })
+}
+
+fn run_trial(
+    ctx: &mut TrialCtx<'_>,
+    curves: &[LabeledCurve],
+    report_steps: &[u64],
+    final_step: u64,
+    seed: u64,
+) -> Result<Outcome> {
+    let number = ctx.meta().number.get();
+    let curve = &curve_at(curves, number)?.curve;
+    let trial_seed = synthetic::noise_seed(seed, number);
+    for &step in report_steps {
+        // `?` propagates the scheduler's prune (an `Error::TrialPruned`),
+        // which the loop turns into a pruned trial — the whole mechanism
+        // under test.
+        ctx.report(step, &[curve.value_at(step, trial_seed)])?;
+    }
+    Ok(curve.value_at(final_step, trial_seed).into())
+}
+
+fn collect_outcomes(
+    view: &StudyView,
+    curves: &[LabeledCurve],
+    final_step: u64,
+    seed: u64,
+) -> (Vec<TrialOutcome>, u64) {
     let mut outcomes = Vec::with_capacity(curves.len());
     let mut total_steps = 0_u64;
     for trial in view.all() {
@@ -223,13 +249,7 @@ pub fn run(
         });
     }
 
-    let best = study.best_trial()?;
-    Ok(BenchReport {
-        outcomes,
-        total_steps,
-        best_number: best.as_ref().map(|trial| trial.number.get()),
-        best_value: best.as_ref().and_then(FrozenTrial::single_objective_value),
-    })
+    (outcomes, total_steps)
 }
 
 /// The scenario entry for a trial number, or a clean error if it is out of range

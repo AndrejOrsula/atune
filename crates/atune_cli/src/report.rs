@@ -370,8 +370,6 @@ mod tests {
     use atune::study::{Direction, Study, StudyConfig};
     use atune::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
 
-    use super::human_output;
-
     #[test]
     fn human_report_appends_best_effort_and_pending_status() {
         let key = OutboxKey::new(TrialId::new(1), WorkerId::new(7), 3);
@@ -383,7 +381,7 @@ mod tests {
             completed_effects: vec![OutboxEffectKey::new(key, 11)],
         };
 
-        let output = human_output(
+        let output = super::human_output(
             "best trial #1: f = 1\n".to_owned(),
             SnapshotConsistency::BestEffort,
             &[pending],
@@ -392,7 +390,7 @@ mod tests {
         assert!(output.contains("phase Effects"));
         assert!(output.contains("completed effects: 11"));
         assert_eq!(
-            human_output(
+            super::human_output(
                 "best trial #1: f = 1\n".to_owned(),
                 SnapshotConsistency::Atomic,
                 &[],

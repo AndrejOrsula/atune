@@ -14,7 +14,7 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::{MAX_EXACT_HYPERVOLUME_DIM, hssp, hypervolume, hypervolume_wfg, wfg};
+use super::{MAX_EXACT_HYPERVOLUME_DIM, hssp, wfg};
 use crate::error::Error;
 use crate::study::Direction::{self, Maximize, Minimize};
 use core::cmp;
@@ -213,16 +213,22 @@ fn wfg_matches_hand_computed_volumes() {
         vec![2.0, 2.0, 1.0, 2.0],
         vec![2.0, 2.0, 2.0, 1.0],
     ];
-    assert_eq!(hypervolume_wfg(&cross, &[3.0; 4], &dirs4).unwrap(), 5.0);
+    assert_eq!(
+        super::hypervolume_wfg(&cross, &[3.0; 4], &dirs4).unwrap(),
+        5.0
+    );
 
     // One point: its box, (4−1)(4−2)(4−3)(4−0.5) = 21.
     let one = vec![vec![1.0, 2.0, 3.0, 0.5]];
-    assert_eq!(hypervolume_wfg(&one, &[4.0; 4], &dirs4).unwrap(), 21.0);
+    assert_eq!(
+        super::hypervolume_wfg(&one, &[4.0; 4], &dirs4).unwrap(),
+        21.0
+    );
 
     // Two points: 2·1·1·1 + 1·2·1·1 − 1·1·1·1 = 3, in five objectives.
     let two = vec![vec![1.0, 2.0, 2.0, 2.0, 2.0], vec![2.0, 1.0, 2.0, 2.0, 2.0]];
     assert_eq!(
-        hypervolume_wfg(&two, &[3.0; 5], &[Minimize; 5]).unwrap(),
+        super::hypervolume_wfg(&two, &[3.0; 5], &[Minimize; 5]).unwrap(),
         3.0
     );
 
@@ -232,7 +238,7 @@ fn wfg_matches_hand_computed_volumes() {
     let mut with_centre = cross;
     with_centre.push(vec![1.5; 4]);
     assert_eq!(
-        hypervolume_wfg(&with_centre, &[3.0; 4], &dirs4).unwrap(),
+        super::hypervolume_wfg(&with_centre, &[3.0; 4], &dirs4).unwrap(),
         7.0625
     );
 }
@@ -249,7 +255,7 @@ fn wfg_preserves_a_finite_extreme_exponent_union() {
     ];
     let reference = [3e-200, 3e-200, 1e308, 2.0];
     let expected = 1e-91;
-    let actual = hypervolume_wfg(&points, &reference, &[Minimize; 4]).unwrap();
+    let actual = super::hypervolume_wfg(&points, &reference, &[Minimize; 4]).unwrap();
     assert!(
         (actual / expected - 1.0).abs() < 1e-12,
         "inclusion–exclusion gives 4e-92 + 8e-92 − 2e-92 = 1e-91: {actual}"
@@ -267,14 +273,14 @@ fn wfg_delegates_bit_for_bit_up_to_three_objectives() {
             let points = random_cloud(&mut rng, n, dim);
             let reference = vec![0.9; dim];
             assert_eq!(
-                hypervolume_wfg(&points, &reference, &dirs).unwrap(),
-                hypervolume(&points, &reference, &dirs).unwrap(),
+                super::hypervolume_wfg(&points, &reference, &dirs).unwrap(),
+                super::hypervolume(&points, &reference, &dirs).unwrap(),
                 "dim {dim}, n {n}"
             );
         }
     }
     assert!(matches!(
-        hypervolume_wfg(&[], &[], &[]),
+        super::hypervolume_wfg(&[], &[], &[]),
         Err(Error::InvalidSpace(_))
     ));
 }
@@ -302,7 +308,7 @@ fn wfg_matches_inclusion_exclusion_in_two_to_five_objectives() {
                 &format!("kernel dim {dim} case {case}"),
             );
             assert_close(
-                hypervolume_wfg(&points, &reference, &dirs).unwrap(),
+                super::hypervolume_wfg(&points, &reference, &dirs).unwrap(),
                 expected,
                 &format!("public dim {dim} case {case}"),
             );
@@ -322,7 +328,7 @@ fn wfg_counts_grid_voxels_exactly_in_four_and_five_objectives() {
                 .map(|_| (0..dim).map(|_| rng.below(5) as f64).collect())
                 .collect();
             assert_eq!(
-                hypervolume_wfg(&points, &vec![5.0; dim], &dirs).unwrap(),
+                super::hypervolume_wfg(&points, &vec![5.0; dim], &dirs).unwrap(),
                 voxel_count(&points, 5, dim),
                 "dim {dim}, n {n}: {points:?}"
             );
@@ -336,12 +342,12 @@ fn wfg_counts_grid_voxels_exactly_in_four_and_five_objectives() {
 fn wfg_respects_directions() {
     let mut rng = SplitMix64(99);
     let points = random_cloud(&mut rng, 8, 4);
-    let min = hypervolume_wfg(&points, &[1.0; 4], &[Minimize; 4]).unwrap();
+    let min = super::hypervolume_wfg(&points, &[1.0; 4], &[Minimize; 4]).unwrap();
     let flipped: Vec<Vec<f64>> = points
         .iter()
         .map(|p| vec![p[0], -p[1], p[2], -p[3]])
         .collect();
-    let mixed = hypervolume_wfg(
+    let mixed = super::hypervolume_wfg(
         &flipped,
         &[1.0, -1.0, 1.0, -1.0],
         &[Minimize, Maximize, Minimize, Maximize],
@@ -356,7 +362,7 @@ fn wfg_respects_directions() {
 fn wfg_edge_cases_are_documented_behaviour() {
     let dirs = [Minimize; 4];
     let reference = [3.0; 4];
-    assert_eq!(hypervolume_wfg(&[], &reference, &dirs).unwrap(), 0.0);
+    assert_eq!(super::hypervolume_wfg(&[], &reference, &dirs).unwrap(), 0.0);
 
     let cross = vec![
         vec![1.0, 2.0, 2.0, 2.0],
@@ -369,9 +375,15 @@ fn wfg_edge_cases_are_documented_behaviour() {
     let mut noisy = cross.clone();
     noisy.extend(cross.iter().cloned());
     noisy.push(vec![2.5; 4]);
-    assert_eq!(hypervolume_wfg(&noisy, &reference, &dirs).unwrap(), 5.0);
+    assert_eq!(
+        super::hypervolume_wfg(&noisy, &reference, &dirs).unwrap(),
+        5.0
+    );
     let zeros = vec![vec![0.0, 2.0, 2.0, 2.0], vec![-0.0, 2.0, 2.0, 2.0]];
-    assert_eq!(hypervolume_wfg(&zeros, &reference, &dirs).unwrap(), 3.0);
+    assert_eq!(
+        super::hypervolume_wfg(&zeros, &reference, &dirs).unwrap(),
+        3.0
+    );
 
     // A tie with the reference, a loss to it, a NaN, an infinity and the wrong
     // arity are all skipped.
@@ -381,9 +393,12 @@ fn wfg_edge_cases_are_documented_behaviour() {
     rubbish.push(vec![f64::NAN, 0.0, 0.0, 0.0]);
     rubbish.push(vec![f64::NEG_INFINITY, 0.0, 0.0, 0.0]);
     rubbish.push(vec![0.0, 0.0, 0.0]);
-    assert_eq!(hypervolume_wfg(&rubbish, &reference, &dirs).unwrap(), 5.0);
     assert_eq!(
-        hypervolume_wfg(&[vec![4.0; 4]], &reference, &dirs).unwrap(),
+        super::hypervolume_wfg(&rubbish, &reference, &dirs).unwrap(),
+        5.0
+    );
+    assert_eq!(
+        super::hypervolume_wfg(&[vec![4.0; 4]], &reference, &dirs).unwrap(),
         0.0
     );
 
@@ -393,20 +408,20 @@ fn wfg_edge_cases_are_documented_behaviour() {
     let mut reversed = cloud.clone();
     reversed.reverse();
     assert_eq!(
-        hypervolume_wfg(&cloud, &[1.0; 5], &[Minimize; 5]).unwrap(),
-        hypervolume_wfg(&reversed, &[1.0; 5], &[Minimize; 5]).unwrap()
+        super::hypervolume_wfg(&cloud, &[1.0; 5], &[Minimize; 5]).unwrap(),
+        super::hypervolume_wfg(&reversed, &[1.0; 5], &[Minimize; 5]).unwrap()
     );
 
     assert!(matches!(
-        hypervolume_wfg(&cross, &[3.0; 3], &dirs),
+        super::hypervolume_wfg(&cross, &[3.0; 3], &dirs),
         Err(Error::InvalidSpace(_))
     ));
     assert!(matches!(
-        hypervolume_wfg(&cross, &[3.0, 3.0, 3.0, f64::INFINITY], &dirs),
+        super::hypervolume_wfg(&cross, &[3.0, 3.0, 3.0, f64::INFINITY], &dirs),
         Err(Error::InvalidSpace(_))
     ));
     assert!(matches!(
-        hypervolume_wfg(&cross, &[3.0, 3.0, f64::NAN, 3.0], &dirs),
+        super::hypervolume_wfg(&cross, &[3.0, 3.0, f64::NAN, 3.0], &dirs),
         Err(Error::InvalidSpace(_))
     ));
 }

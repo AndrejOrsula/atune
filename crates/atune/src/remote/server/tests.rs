@@ -5,8 +5,8 @@ use super::{
     DEFAULT_MAX_REPLAY_ENTRIES, EmbeddedServer, ImportSessionCache, LifecycleRequestEnvelope,
     LifecycleV1Request, LifecycleV1Response, PageSessionCache, PageSessionData, PageToken, Payload,
     REQUEST_ID_UNKNOWN, ReplayCoordinator, ReplayDecision, Request, SEQ_UNKNOWN, ServeConfig,
-    SnapshotRequestRepr, WireError, WireResult, decode_request, dispatch, dispatch_with_replay,
-    execute_lifecycle, handle_connection, page_snapshot, recover_request_id, recover_seq,
+    SnapshotRequestRepr, WireError, WireResult, dispatch_with_replay, execute_lifecycle,
+    handle_connection, page_snapshot,
 };
 use crate::remote::wire::{
     ClientHello, LifecycleAttempt, LifecycleOperationId, LifecycleOutboxPhaseRepr,
@@ -314,7 +314,7 @@ fn newer_categorical_schema_is_incompatible_at_remote_request_decode() {
         let json = serde_json::to_string(&envelope)
             .unwrap()
             .replace(old, newer);
-        let error = decode_request(json.as_bytes()).unwrap_err();
+        let error = super::decode_request(json.as_bytes()).unwrap_err();
         assert!(
             matches!(
                 &error,
@@ -327,24 +327,30 @@ fn newer_categorical_schema_is_incompatible_at_remote_request_decode() {
         // The body is what failed, not the envelope, so the refusal is
         // still answered as *that* call and the connection survives it.
         assert_eq!(
-            recover_seq(json.as_bytes()),
+            super::recover_seq(json.as_bytes()),
             12,
             "a rejected body must not cost the connection its alignment"
         );
         assert_eq!(
-            recover_request_id(json.as_bytes()),
+            super::recover_request_id(json.as_bytes()),
             0x1_0000_0001,
             "a rejected body must preserve its v5 request identity"
         );
     }
 
-    assert!(matches!(decode_request(b"{}"), Err(WireError::Storage(_))));
+    assert!(matches!(
+        super::decode_request(b"{}"),
+        Err(WireError::Storage(_))
+    ));
     assert_eq!(
-        recover_seq(b"not json at all"),
+        super::recover_seq(b"not json at all"),
         SEQ_UNKNOWN,
         "a frame with no readable number is answered as unknown"
     );
-    assert_eq!(recover_request_id(b"not json at all"), REQUEST_ID_UNKNOWN);
+    assert_eq!(
+        super::recover_request_id(b"not json at all"),
+        REQUEST_ID_UNKNOWN
+    );
 }
 
 #[test]
@@ -358,7 +364,7 @@ fn lifecycle_dispatch_without_backend_capability_is_typed_unsupported() {
         }),
     };
     assert!(matches!(
-        dispatch(&NoLifecycleStorage::default(), true, request),
+        super::dispatch(&NoLifecycleStorage::default(), true, request),
         WireResult::Err(WireError::Unsupported(_))
     ));
 }

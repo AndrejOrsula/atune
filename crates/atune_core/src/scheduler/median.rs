@@ -251,11 +251,7 @@ impl MedianPruner {
         // The competitors: values that completed trials reached at this exact
         // step. NaN reports are dropped — a diverged competitor does not set the
         // bar (Optuna's `nanpercentile`).
-        let mut competitors: Vec<f64> = view
-            .completed()
-            .filter_map(|trial| rung::value_at_step(trial, step, self.obj))
-            .filter(|v| !v.is_nan())
-            .collect();
+        let mut competitors = competitors_at_step(view, step, self.obj);
         if competitors.len() < self.min_trials {
             return Decision::Continue;
         }
@@ -276,26 +272,42 @@ impl MedianPruner {
             Direction::Minimize => value - reference,
             Direction::Maximize => reference - value,
         };
-        if worse_by > 0.0 {
-            match self.dispersion {
-                None => Decision::Prune,
-                Some(measure) => {
-                    // Variance-aware: a dispersion estimate needs at least two
-                    // competitors; with fewer, decline to prune so noise cannot.
-                    if competitors.len() < 2 {
-                        return Decision::Continue;
-                    }
-                    let spread = dispersion_sorted(&competitors, measure);
-                    if worse_by > self.kappa * spread {
-                        Decision::Prune
-                    } else {
-                        Decision::Continue
-                    }
+        decision_for_gap(worse_by, &competitors, self.dispersion, self.kappa)
+    }
+}
+
+fn competitors_at_step(view: &StudyView, step: u64, objective: usize) -> Vec<f64> {
+    view.completed()
+        .filter_map(|trial| rung::value_at_step(trial, step, objective))
+        .filter(|value| !value.is_nan())
+        .collect()
+}
+
+fn decision_for_gap(
+    worse_by: f64,
+    competitors: &[f64],
+    dispersion: Option<Dispersion>,
+    kappa: f64,
+) -> Decision {
+    if worse_by > 0.0 {
+        match dispersion {
+            None => Decision::Prune,
+            Some(measure) => {
+                // Variance-aware: a dispersion estimate needs at least two
+                // competitors; with fewer, decline to prune so noise cannot.
+                if competitors.len() < 2 {
+                    return Decision::Continue;
+                }
+                let spread = dispersion_sorted(competitors, measure);
+                if worse_by > kappa * spread {
+                    Decision::Prune
+                } else {
+                    Decision::Continue
                 }
             }
-        } else {
-            Decision::Continue
         }
+    } else {
+        Decision::Continue
     }
 }
 
@@ -397,7 +409,7 @@ fn dispersion_sorted(sorted: &[f64], measure: Dispersion) -> f64 {
 #[cfg(test)]
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::{Decision, Dispersion, MedianPruner, Scheduler, percentile_sorted};
+    use super::{Decision, Dispersion, MedianPruner, Scheduler};
     use crate::direction::Direction;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::trial::{FrozenTrial, Intermediate, TrialState};
@@ -436,11 +448,14 @@ mod tests {
 
     #[test]
     fn percentile_interpolates_like_numpy() {
-        assert_eq!(percentile_sorted(&[1.0, 2.0, 3.0], 50.0), 2.0);
-        assert_eq!(percentile_sorted(&[1.0, 2.0, 3.0, 4.0], 50.0), 2.5);
-        assert_eq!(percentile_sorted(&[10.0], 50.0), 10.0);
+        assert_eq!(super::percentile_sorted(&[1.0, 2.0, 3.0], 50.0), 2.0);
+        assert_eq!(super::percentile_sorted(&[1.0, 2.0, 3.0, 4.0], 50.0), 2.5);
+        assert_eq!(super::percentile_sorted(&[10.0], 50.0), 10.0);
         // 25th percentile of [1,2,3,4,5] is 2.0 (rank = 1.0).
-        assert_eq!(percentile_sorted(&[1.0, 2.0, 3.0, 4.0, 5.0], 25.0), 2.0);
+        assert_eq!(
+            super::percentile_sorted(&[1.0, 2.0, 3.0, 4.0, 5.0], 25.0),
+            2.0
+        );
     }
 
     /// A minimizing and a maximizing study prune *opposite* trials on the same

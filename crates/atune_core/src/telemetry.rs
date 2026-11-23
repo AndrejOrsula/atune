@@ -304,6 +304,8 @@ impl Metric {
     /// dashboards key on these strings, so a change here is a breaking change
     /// to somebody's alert, not a rename.
     #[must_use]
+    // KEEP flat table: this exhaustive closed-enum mapping pairs each metric
+    // variant with its stable label and catches an unmapped new variant.
     pub const fn name(self) -> &'static str {
         match self {
             Self::ClaimLatency => "claim_latency",

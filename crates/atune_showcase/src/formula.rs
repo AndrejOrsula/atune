@@ -140,18 +140,20 @@ impl Unary {
             Self::Abs => v.abs(),
             Self::Floor => v.floor(),
             Self::Ceil => v.ceil(),
-            // `signum` maps 0 to 1; the mathematical sign of 0 is 0. NaN and
-            // a signed zero pass through.
-            Self::Sign => {
-                if v > 0.0 {
-                    1.0
-                } else if v < 0.0 {
-                    -1.0
-                } else {
-                    v
-                }
-            }
+            Self::Sign => sign(v),
         }
+    }
+}
+
+fn sign(v: f64) -> f64 {
+    if v > 0.0 {
+        1.0
+    } else if v < 0.0 {
+        -1.0
+    } else {
+        // `signum` maps 0 to 1; the mathematical sign of 0 is 0. NaN and
+        // a signed zero pass through.
+        v
     }
 }
 
@@ -257,6 +259,75 @@ impl Token {
     }
 }
 
+fn number_token(chars: &[char], start: usize, column: usize) -> Result<(Token, usize), ParseError> {
+    let mut end = start;
+    while chars
+        .get(end)
+        .is_some_and(|c| c.is_ascii_digit() || *c == '.')
+    {
+        end += 1;
+    }
+    // An exponent only when digits follow, so `2e` is `2 * e`.
+    if matches!(chars.get(end), Some('e' | 'E')) {
+        let signed = usize::from(matches!(chars.get(end + 1), Some('+' | '-')));
+        if chars
+            .get(end + 1 + signed)
+            .is_some_and(char::is_ascii_digit)
+        {
+            end += 1 + signed;
+            while chars.get(end).is_some_and(char::is_ascii_digit) {
+                end += 1;
+            }
+        }
+    }
+    let text: String = chars.get(start..end).unwrap_or_default().iter().collect();
+    let value = text.parse::<f64>().map_err(|_| ParseError {
+        column,
+        message: format!("'{text}' is not a number"),
+    })?;
+    Ok((Token::Number(value), end))
+}
+
+fn name_token(chars: &[char], start: usize) -> (Token, usize) {
+    let mut end = start;
+    while chars
+        .get(end)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+    {
+        end += 1;
+    }
+    let name: String = chars.get(start..end).unwrap_or_default().iter().collect();
+    (Token::Name(name.to_ascii_lowercase()), end)
+}
+
+/// The operator or punctuation token `c` starts, with how many characters it
+/// spans: `**` is the two-character spelling of `^`.
+fn symbol_token(c: char, next: Option<&char>) -> Option<(Token, usize)> {
+    let token = match c {
+        '+' => Token::Plus,
+        '-' | '−' => Token::Minus,
+        '*' if next == Some(&'*') => return Some((Token::Caret, 2)),
+        '*' | '×' | '·' | '⋅' => Token::Star,
+        '/' | '÷' => Token::Slash,
+        '^' => Token::Caret,
+        '(' => Token::Open,
+        ')' => Token::Close,
+        ',' => Token::Comma,
+        'π' => Token::Name("pi".to_owned()),
+        _ => return None,
+    };
+    Some((token, 1))
+}
+
+/// The power a superscript digit raises to.
+const fn superscript_power(c: char) -> Option<f64> {
+    match c {
+        '²' => Some(2.0),
+        '³' => Some(3.0),
+        _ => None,
+    }
+}
+
 /// Splits `source` into tokens, each with its 1-based column.
 fn tokenize(source: &str) -> Result<Vec<(Token, usize)>, ParseError> {
     let chars: Vec<char> = source.chars().collect();
@@ -264,32 +335,12 @@ fn tokenize(source: &str) -> Result<Vec<(Token, usize)>, ParseError> {
     let mut i = 0;
     while let Some(&c) = chars.get(i) {
         let column = i + 1;
-        let single = match c {
-            '+' => Some(Token::Plus),
-            '-' | '−' => Some(Token::Minus),
-            '*' if chars.get(i + 1) == Some(&'*') => {
-                i += 1;
-                Some(Token::Caret)
-            }
-            '*' | '×' | '·' | '⋅' => Some(Token::Star),
-            '/' | '÷' => Some(Token::Slash),
-            '^' => Some(Token::Caret),
-            '(' => Some(Token::Open),
-            ')' => Some(Token::Close),
-            ',' => Some(Token::Comma),
-            'π' => Some(Token::Name("pi".to_owned())),
-            _ => None,
-        };
-        if let Some(token) = single {
+        if let Some((token, width)) = symbol_token(c, chars.get(i + 1)) {
             tokens.push((token, column));
-            i += 1;
+            i += width;
             continue;
         }
-        if let Some(power) = match c {
-            '²' => Some(2.0),
-            '³' => Some(3.0),
-            _ => None,
-        } {
+        if let Some(power) = superscript_power(c) {
             tokens.push((Token::Caret, column));
             tokens.push((Token::Number(power), column));
             i += 1;
@@ -300,41 +351,15 @@ fn tokenize(source: &str) -> Result<Vec<(Token, usize)>, ParseError> {
             continue;
         }
         if c.is_ascii_digit() || c == '.' {
-            let start = i;
-            while chars
-                .get(i)
-                .is_some_and(|d| d.is_ascii_digit() || *d == '.')
-            {
-                i += 1;
-            }
-            // An exponent only when digits follow, so `2e` is `2 * e`.
-            if matches!(chars.get(i), Some('e' | 'E')) {
-                let signed = usize::from(matches!(chars.get(i + 1), Some('+' | '-')));
-                if chars.get(i + 1 + signed).is_some_and(char::is_ascii_digit) {
-                    i += 1 + signed;
-                    while chars.get(i).is_some_and(char::is_ascii_digit) {
-                        i += 1;
-                    }
-                }
-            }
-            let text: String = chars.get(start..i).unwrap_or_default().iter().collect();
-            let value = text.parse::<f64>().map_err(|_| ParseError {
-                column,
-                message: format!("'{text}' is not a number"),
-            })?;
-            tokens.push((Token::Number(value), column));
+            let (token, end) = number_token(&chars, i, column)?;
+            tokens.push((token, column));
+            i = end;
             continue;
         }
         if c.is_ascii_alphabetic() {
-            let start = i;
-            while chars
-                .get(i)
-                .is_some_and(|d| d.is_ascii_alphanumeric() || *d == '_')
-            {
-                i += 1;
-            }
-            let name: String = chars.get(start..i).unwrap_or_default().iter().collect();
-            tokens.push((Token::Name(name.to_ascii_lowercase()), column));
+            let (token, end) = name_token(&chars, i);
+            tokens.push((token, column));
+            i = end;
             continue;
         }
         return Err(ParseError {
@@ -515,12 +540,15 @@ impl Parser {
 
     fn name(&mut self, name: &str, column: usize) -> Result<(), ParseError> {
         match name {
-            "x" => return self.emit(Op::X),
-            "y" => return self.emit(Op::Y),
-            "pi" => return self.emit(Op::Const(consts::PI)),
-            "e" => return self.emit(Op::Const(consts::E)),
-            _ => {}
+            "x" => self.emit(Op::X),
+            "y" => self.emit(Op::Y),
+            "pi" => self.emit(Op::Const(consts::PI)),
+            "e" => self.emit(Op::Const(consts::E)),
+            _ => self.function_call(name, column),
         }
+    }
+
+    fn function_call(&mut self, name: &str, column: usize) -> Result<(), ParseError> {
         let Some(function) = function(name) else {
             return Err(ParseError {
                 column,
@@ -534,22 +562,26 @@ impl Parser {
         self.nest()?;
         self.expression()?;
         match function {
-            Function::Unary(unary) => {
-                self.expect_close(&format!("after the argument of {name}"))?;
-                self.emit(Op::Unary(unary))?;
-            }
-            Function::Binary(binary) => {
-                if self.peek() != &Token::Comma {
-                    return self.error(format!("{name} takes two arguments, as in {name}(x, y)"));
-                }
-                self.next();
-                self.expression()?;
-                self.expect_close(&format!("after the arguments of {name}"))?;
-                self.emit(Op::Binary(binary))?;
-            }
+            Function::Unary(unary) => self.unary_call(name, unary)?,
+            Function::Binary(binary) => self.binary_call(name, binary)?,
         }
         self.depth -= 1;
         Ok(())
+    }
+
+    fn unary_call(&mut self, name: &str, unary: Unary) -> Result<(), ParseError> {
+        self.expect_close(&format!("after the argument of {name}"))?;
+        self.emit(Op::Unary(unary))
+    }
+
+    fn binary_call(&mut self, name: &str, binary: Binary) -> Result<(), ParseError> {
+        if self.peek() != &Token::Comma {
+            return self.error(format!("{name} takes two arguments, as in {name}(x, y)"));
+        }
+        self.next();
+        self.expression()?;
+        self.expect_close(&format!("after the arguments of {name}"))?;
+        self.emit(Op::Binary(binary))
     }
 
     fn expect_close(&mut self, context: &str) -> Result<(), ParseError> {
@@ -627,47 +659,52 @@ impl Formula {
     /// Evaluates the formula at `(x, y)`. Domain errors give NaN or an
     /// infinity, as the underlying float operations do.
     #[must_use]
-    #[expect(
-        clippy::many_single_char_names,
-        reason = "x, y and the operands a, b read as the mathematics"
-    )]
     pub fn evaluate(&self, x: f64, y: f64) -> f64 {
-        // Parsing proved the depth stays within 1..=MAX_STACK, so every
-        // access is in bounds; `get` keeps a would-be bug a NaN, not a panic.
-        fn pop(stack: &[f64; MAX_STACK], top: &mut usize) -> f64 {
-            *top = top.saturating_sub(1);
-            stack.get(*top).copied().unwrap_or(f64::NAN)
-        }
         let mut stack = [0.0_f64; MAX_STACK];
         let mut top = 0_usize;
         for op in &self.ops {
-            let value = match *op {
-                Op::Const(value) => value,
-                Op::X => x,
-                Op::Y => y,
-                Op::Neg => -pop(&stack, &mut top),
-                Op::PowInt(n) => pow_int(pop(&stack, &mut top), n),
-                Op::Unary(f) => f.apply(pop(&stack, &mut top)),
-                Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow | Op::Binary(_) => {
-                    let b = pop(&stack, &mut top);
-                    let a = pop(&stack, &mut top);
-                    match *op {
-                        Op::Add => a + b,
-                        Op::Sub => a - b,
-                        Op::Mul => a * b,
-                        Op::Div => a / b,
-                        Op::Pow => a.powf(b),
-                        Op::Binary(f) => f.apply(a, b),
-                        _ => f64::NAN,
-                    }
-                }
-            };
+            let value = evaluate_op(*op, x, y, &stack, &mut top);
             if let Some(slot) = stack.get_mut(top) {
                 *slot = value;
             }
             top += 1;
         }
         stack.first().copied().unwrap_or(f64::NAN)
+    }
+}
+
+// Parsing proved the depth stays within 1..=MAX_STACK, so every
+// access is in bounds; `get` keeps a would-be bug a NaN, not a panic.
+fn pop(stack: &[f64; MAX_STACK], top: &mut usize) -> f64 {
+    *top = top.saturating_sub(1);
+    stack.get(*top).copied().unwrap_or(f64::NAN)
+}
+
+fn evaluate_op(op: Op, x: f64, y: f64, stack: &[f64; MAX_STACK], top: &mut usize) -> f64 {
+    match op {
+        Op::Const(value) => value,
+        Op::X => x,
+        Op::Y => y,
+        Op::Neg => -pop(stack, top),
+        Op::PowInt(n) => pow_int(pop(stack, top), n),
+        Op::Unary(function) => function.apply(pop(stack, top)),
+        Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow | Op::Binary(_) => {
+            let b = pop(stack, top);
+            let a = pop(stack, top);
+            evaluate_binary(op, a, b)
+        }
+    }
+}
+
+fn evaluate_binary(op: Op, a: f64, b: f64) -> f64 {
+    match op {
+        Op::Add => a + b,
+        Op::Sub => a - b,
+        Op::Mul => a * b,
+        Op::Div => a / b,
+        Op::Pow => a.powf(b),
+        Op::Binary(function) => function.apply(a, b),
+        _ => f64::NAN,
     }
 }
 
@@ -683,7 +720,7 @@ impl FromStr for Formula {
 mod tests {
     use core::f64::consts::{E, PI};
 
-    use super::{FUNCTIONS, Formula, MAX_LEN, MAX_NESTING, pow_int};
+    use super::{FUNCTIONS, Formula, MAX_LEN, MAX_NESTING};
 
     fn eval(source: &str, x: f64, y: f64) -> f64 {
         Formula::parse(source)
@@ -734,6 +771,14 @@ mod tests {
             ("+-+x", -3.0),
             ("x^0.5", 3f64.sqrt()),
         ] {
+            let got = eval(source, 3.0, 2.0);
+            assert!(close(got, expected), "{source}: {got} != {expected}");
+        }
+    }
+
+    #[test]
+    fn typographic_symbols_match_their_ascii_spellings() {
+        for (source, expected) in [("2×x", 6.0), ("2⋅x", 6.0), ("2/x", 2.0 / 3.0), ("π", PI)] {
             let got = eval(source, 3.0, 2.0);
             assert!(close(got, expected), "{source}: {got} != {expected}");
         }
@@ -793,7 +838,7 @@ mod tests {
                 if n < 0 {
                     expected = 1.0 / expected;
                 }
-                let got = pow_int(base, n);
+                let got = super::pow_int(base, n);
                 assert!(
                     got.to_bits() == expected.to_bits() || close(got, expected),
                     "{base}^{n}: {got} != {expected}"

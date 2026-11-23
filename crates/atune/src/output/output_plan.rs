@@ -8,7 +8,7 @@ use tempfile::NamedTempFile;
 use crate::error::{Error, Result};
 
 use super::types::{
-    Destination, DestinationState, OutputPlan, PlanState, ProtectedPath, StagedOutput,
+    Destination, DestinationState, FileIdentity, OutputPlan, PlanState, ProtectedPath, StagedOutput,
 };
 use super::{access, path};
 
@@ -34,48 +34,11 @@ impl OutputPlan {
 
         let mut planned = Vec::with_capacity(destinations.len());
         for requested in destinations {
-            let absolute = std_path::absolute(requested)
-                .map_err(|error| Error::Storage(format!("resolving output path: {error}")))?;
-            if protected.as_ref().is_some_and(|sources| {
-                sources
-                    .iter()
-                    .any(|source| source.directory && absolute.starts_with(&source.path))
-            }) {
-                return Err(Error::Conflict(format!(
-                    "output destination `{}` is inside a protected directory",
-                    requested.display()
-                )));
-            }
-            let destination = Destination::capture(requested)?;
-
-            if planned
-                .iter()
-                .any(|other| destinations_alias(other, &destination))
-            {
-                return Err(Error::Conflict(format!(
-                    "output destination `{}` aliases another destination",
-                    requested.display()
-                )));
-            }
-
-            if let Some(protected) = &protected {
-                if protected
-                    .iter()
-                    .any(|source| protected_alias(source, &destination))
-                {
-                    return Err(Error::Conflict(format!(
-                        "output destination `{}` aliases a protected source",
-                        requested.display()
-                    )));
-                }
-            } else if destination.initial.is_existing() {
-                return Err(Error::Conflict(format!(
-                    "cannot replace existing output `{}`: source provenance is unknown",
-                    requested.display()
-                )));
-            }
-
-            planned.push(destination);
+            planned.push(capture_destination(
+                requested,
+                &planned,
+                protected.as_deref(),
+            )?);
         }
 
         Ok(Self {
@@ -145,42 +108,110 @@ impl OutputPlan {
     }
 }
 
+fn capture_destination(
+    requested: &Path,
+    planned: &[Destination],
+    protected: Option<&[ProtectedPath]>,
+) -> Result<Destination> {
+    let absolute = std_path::absolute(requested)
+        .map_err(|error| Error::Storage(format!("resolving output path: {error}")))?;
+    if protected.is_some_and(|sources| {
+        sources
+            .iter()
+            .any(|source| source.directory && absolute.starts_with(&source.path))
+    }) {
+        return Err(Error::Conflict(format!(
+            "output destination `{}` is inside a protected directory",
+            requested.display()
+        )));
+    }
+    let destination = Destination::capture(requested)?;
+    if planned
+        .iter()
+        .any(|other| destinations_alias(other, &destination))
+    {
+        return Err(Error::Conflict(format!(
+            "output destination `{}` aliases another destination",
+            requested.display()
+        )));
+    }
+    validate_source_alias(requested, &destination, protected)?;
+    Ok(destination)
+}
+
+fn validate_source_alias(
+    requested: &Path,
+    destination: &Destination,
+    protected: Option<&[ProtectedPath]>,
+) -> Result<()> {
+    if let Some(protected) = protected {
+        if protected
+            .iter()
+            .any(|source| protected_alias(source, destination))
+        {
+            return Err(Error::Conflict(format!(
+                "output destination `{}` aliases a protected source",
+                requested.display()
+            )));
+        }
+    } else if destination.initial.is_existing() {
+        return Err(Error::Conflict(format!(
+            "cannot replace existing output `{}`: source provenance is unknown",
+            requested.display()
+        )));
+    }
+    Ok(())
+}
+
 fn capture_protected(paths: Vec<PathBuf>) -> Result<Vec<ProtectedPath>> {
     let mut protected = Vec::new();
     for path in paths {
-        let normalized = path::normalize_path(&path)?;
-        let metadata = path::optional_metadata(&normalized)?;
-        let resolved_metadata = metadata
-            .as_ref()
-            .map(|_| fs::metadata(&normalized))
-            .transpose()
-            .map_err(|error| Error::Storage(format!("reading protected source: {error}")))?;
-        let directory = resolved_metadata.as_ref().is_some_and(Metadata::is_dir)
-            || normalized.as_os_str().to_string_lossy().ends_with(".d");
-        if resolved_metadata.as_ref().is_some_and(Metadata::is_dir) {
-            let resolved = normalized.canonicalize().map_err(|error| {
-                Error::Storage(format!("resolving protected directory: {error}"))
-            })?;
-            capture_descendants(&resolved, &mut protected)?;
-            if resolved != normalized {
-                protected.push(ProtectedPath {
-                    identity: Some(path::identity_from_path(&resolved)?),
-                    path: resolved,
-                    directory: true,
-                });
-            }
-        }
-        let identity = metadata
-            .as_ref()
-            .map(|_| path::identity_from_path(&normalized))
-            .transpose()?;
-        protected.push(ProtectedPath {
-            path: normalized,
-            identity,
-            directory,
-        });
+        capture_protected_path(&path, &mut protected)?;
     }
     Ok(protected)
+}
+
+fn capture_protected_path(path: &Path, protected: &mut Vec<ProtectedPath>) -> Result<()> {
+    let normalized = path::normalize_path(path)?;
+    let metadata = path::optional_metadata(&normalized)?;
+    let resolved_metadata = metadata
+        .as_ref()
+        .map(|_| fs::metadata(&normalized))
+        .transpose()
+        .map_err(|error| Error::Storage(format!("reading protected source: {error}")))?;
+    let directory = resolved_metadata.as_ref().is_some_and(Metadata::is_dir)
+        || normalized.as_os_str().to_string_lossy().ends_with(".d");
+    if resolved_metadata.as_ref().is_some_and(Metadata::is_dir) {
+        capture_protected_directory(&normalized, protected)?;
+    }
+    let identity = metadata
+        .as_ref()
+        .map(|_| path::identity_from_path(&normalized))
+        .transpose()?;
+    protected.push(ProtectedPath {
+        path: normalized,
+        identity,
+        directory,
+    });
+    Ok(())
+}
+
+fn capture_protected_directory(
+    normalized: &Path,
+    protected: &mut Vec<ProtectedPath>,
+) -> Result<()> {
+    let resolved = normalized
+        .canonicalize()
+        .map_err(|error| Error::Storage(format!("resolving protected directory: {error}")))?;
+    capture_descendants(&resolved, protected)?;
+    if resolved != normalized {
+        protected.push(ProtectedPath {
+            identity: Some(path::identity_from_path(&resolved)?),
+            path: resolved,
+            directory: true,
+        });
+    }
+    Ok(())
 }
 
 /// Extents are immutable but an output can be a hard-link alias outside the
@@ -363,33 +394,42 @@ pub(super) fn revalidate_destination(destination: &Destination) -> Result<()> {
             destination.path.display()
         ))),
         (DestinationState::Existing { identity, access }, Some(metadata)) => {
-            if metadata.file_type().is_symlink() {
-                return Err(Error::Conflict(format!(
-                    "output destination `{}` became a symlink",
-                    destination.path.display()
-                )));
-            }
-            if !metadata.is_file() {
-                return Err(Error::Conflict(format!(
-                    "output destination `{}` is no longer a regular file",
-                    destination.path.display()
-                )));
-            }
-            let current = path::identity_from_path(&destination.path)?;
-            if identity != &current {
-                return Err(Error::Conflict(format!(
-                    "output destination `{}` changed after preflight",
-                    destination.path.display()
-                )));
-            }
-            let current_access = access::capture(&destination.path, &metadata)?;
-            if access != &current_access {
-                return Err(Error::Conflict(format!(
-                    "output destination `{}` access metadata changed after preflight",
-                    destination.path.display()
-                )));
-            }
-            Ok(())
+            revalidate_existing_destination(destination, identity, access, &metadata)
         }
     }
+}
+
+fn revalidate_existing_destination(
+    destination: &Destination,
+    expected_identity: &FileIdentity,
+    expected_access: &access::AccessMetadata,
+    metadata: &Metadata,
+) -> Result<()> {
+    if metadata.file_type().is_symlink() {
+        return Err(Error::Conflict(format!(
+            "output destination `{}` became a symlink",
+            destination.path.display()
+        )));
+    }
+    if !metadata.is_file() {
+        return Err(Error::Conflict(format!(
+            "output destination `{}` is no longer a regular file",
+            destination.path.display()
+        )));
+    }
+    let current = path::identity_from_path(&destination.path)?;
+    if expected_identity != &current {
+        return Err(Error::Conflict(format!(
+            "output destination `{}` changed after preflight",
+            destination.path.display()
+        )));
+    }
+    let current_access = access::capture(&destination.path, metadata)?;
+    if expected_access != &current_access {
+        return Err(Error::Conflict(format!(
+            "output destination `{}` access metadata changed after preflight",
+            destination.path.display()
+        )));
+    }
+    Ok(())
 }

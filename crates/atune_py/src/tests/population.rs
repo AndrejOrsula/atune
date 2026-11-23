@@ -4,7 +4,7 @@ use pyo3::prelude::{Bound, PyAny, PyAnyMethods, Python};
 
 use super::support;
 use crate::dto;
-use atune_facade::pb2::Best;
+use atune_facade::pb2::{Best, Ipbt, Round};
 use atune_facade::space::{Assignment, SpaceSchema};
 use std::ffi::CStr;
 
@@ -293,8 +293,6 @@ if p.best()['kind'] == 'archived':
 
 #[test]
 fn ipbt_python_loop_applies_actions_matches_rust_and_restores() {
-    use atune_facade::pb2::{Action, Feasibility, Ipbt};
-    use serde_json::json;
     crate::init_python();
     Python::attach(|py| {
         let module = support::run(py, c"ipbt_python_parity", IPBT_PYTHON_LOOP);
@@ -304,59 +302,95 @@ fn ipbt_python_loop_applies_actions_matches_rust_and_restores() {
             .seed(19)
             .build()
             .unwrap();
-        let trace = module.getattr("trace").unwrap();
-        let mut index = 0;
-        while let Some(interval) = rust.round() {
-            let row = trace.get_item(index).unwrap();
-            let actual_interval = dto::json_from_py(&row.get_item(0).unwrap()).unwrap();
-            assert_eq!(
-                actual_interval,
-                json!({"slots": interval.slots, "step": interval.step, "evaluate_start": interval.evaluate_start})
-            );
-            for slot in interval.slots {
-                let fitness = f64::from(u32::try_from(slot).unwrap());
-                if interval.evaluate_start {
-                    rust.report_start(slot, fitness).unwrap();
-                }
-                rust.report(slot, fitness, Feasibility::Feasible).unwrap();
-            }
-            let actions = rust.decide().unwrap();
-            let expected: Vec<_> = actions.into_iter().map(|action| match action {
-                Action::Copy { recipient, donor } => json!({"kind": "copy", "recipient": recipient, "donor": donor}),
-                Action::Reinit { slot, shrink, perturb } => json!({"kind": "reinit", "slot": slot, "shrink": shrink, "perturb": perturb}),
-                Action::Retire { slot } => json!({"kind": "retire", "slot": slot}),
-                Action::Archive { slot, restart } => json!({"kind": "archive", "slot": slot, "restart": restart}),
-                _ => panic!("unsupported IPBT action in parity fixture: {action:?}"),
-            }).collect();
-            assert_eq!(
-                dto::json_from_py(&row.get_item(1).unwrap()).unwrap(),
-                json!(expected)
-            );
-            for slot in 0..rust.slots() {
-                assert_population_params(
-                    &row.get_item(2).unwrap().get_item(slot).unwrap(),
-                    rust.params(slot).unwrap(),
-                );
-            }
-            assert_eq!(
-                row.get_item(3).unwrap().extract::<Vec<u8>>().unwrap(),
-                serde_json::to_vec(&rust.snapshot().unwrap()).unwrap()
-            );
-            let expected_best = match rust.best().unwrap() {
-                Best::Member { slot, fitness } => {
-                    json!({"kind": "member", "slot": slot, "fitness": fitness})
-                }
-                Best::Archived { restart, fitness } => {
-                    json!({"kind": "archived", "restart": restart, "fitness": fitness})
-                }
-                other => panic!("unsupported IPBT best checkpoint in parity fixture: {other:?}"),
-            };
-            assert_eq!(
-                dto::json_from_py(&row.get_item(4).unwrap()).unwrap(),
-                expected_best
-            );
-            index += 1;
-        }
-        assert_eq!(index, trace.len().unwrap());
+        compare_ipbt_trace(&module, &mut rust);
     });
+}
+
+fn compare_ipbt_trace(module: &Bound<'_, PyAny>, rust: &mut Ipbt) {
+    let trace = module.getattr("trace").unwrap();
+    let mut index = 0;
+    while let Some(interval) = rust.round() {
+        let row = trace.get_item(index).unwrap();
+        compare_ipbt_round(&row, &interval, rust);
+        index += 1;
+    }
+    assert_eq!(index, trace.len().unwrap());
+}
+
+fn compare_ipbt_round(row: &Bound<'_, PyAny>, interval: &Round, rust: &mut Ipbt) {
+    use serde_json::json;
+    let actual_interval = dto::json_from_py(&row.get_item(0).unwrap()).unwrap();
+    assert_eq!(
+        actual_interval,
+        json!({"slots": interval.slots, "step": interval.step, "evaluate_start": interval.evaluate_start})
+    );
+    report_ipbt_interval(rust, interval);
+    compare_ipbt_actions(row, rust);
+    compare_ipbt_state(row, rust);
+}
+
+fn report_ipbt_interval(rust: &mut Ipbt, interval: &Round) {
+    use atune_facade::pb2::Feasibility;
+    for slot in interval.slots.iter().copied() {
+        let fitness = f64::from(u32::try_from(slot).unwrap());
+        if interval.evaluate_start {
+            rust.report_start(slot, fitness).unwrap();
+        }
+        rust.report(slot, fitness, Feasibility::Feasible).unwrap();
+    }
+}
+
+fn compare_ipbt_actions(row: &Bound<'_, PyAny>, rust: &mut Ipbt) {
+    use atune_facade::pb2::Action;
+    use serde_json::json;
+    let actions = rust.decide().unwrap();
+    let expected: Vec<_> = actions
+        .into_iter()
+        .map(|action| match action {
+            Action::Copy { recipient, donor } => {
+                json!({"kind": "copy", "recipient": recipient, "donor": donor})
+            }
+            Action::Reinit {
+                slot,
+                shrink,
+                perturb,
+            } => json!({"kind": "reinit", "slot": slot, "shrink": shrink, "perturb": perturb}),
+            Action::Retire { slot } => json!({"kind": "retire", "slot": slot}),
+            Action::Archive { slot, restart } => {
+                json!({"kind": "archive", "slot": slot, "restart": restart})
+            }
+            _ => panic!("unsupported IPBT action in parity fixture: {action:?}"),
+        })
+        .collect();
+    assert_eq!(
+        dto::json_from_py(&row.get_item(1).unwrap()).unwrap(),
+        json!(expected)
+    );
+}
+
+fn compare_ipbt_state(row: &Bound<'_, PyAny>, rust: &Ipbt) {
+    use serde_json::json;
+    for slot in 0..rust.slots() {
+        assert_population_params(
+            &row.get_item(2).unwrap().get_item(slot).unwrap(),
+            rust.params(slot).unwrap(),
+        );
+    }
+    assert_eq!(
+        row.get_item(3).unwrap().extract::<Vec<u8>>().unwrap(),
+        serde_json::to_vec(&rust.snapshot().unwrap()).unwrap()
+    );
+    let expected_best = match rust.best().unwrap() {
+        Best::Member { slot, fitness } => {
+            json!({"kind": "member", "slot": slot, "fitness": fitness})
+        }
+        Best::Archived { restart, fitness } => {
+            json!({"kind": "archived", "restart": restart, "fitness": fitness})
+        }
+        other => panic!("unsupported IPBT best checkpoint in parity fixture: {other:?}"),
+    };
+    assert_eq!(
+        dto::json_from_py(&row.get_item(4).unwrap()).unwrap(),
+        expected_best
+    );
 }

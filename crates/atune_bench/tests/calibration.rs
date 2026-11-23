@@ -28,7 +28,7 @@
 //! decision, not this file's.
 
 use atune::atune_core::id::StudyId;
-use atune::atune_core::space::{ParamValue, Side, SpaceSchema};
+use atune::atune_core::space::{Distribution, ParamSpec, ParamValue, Side, SpaceSchema};
 use atune::atune_core::study::{Direction, StudyView};
 use atune::atune_core::trial::TrialState;
 use atune_bench::harness;
@@ -78,57 +78,120 @@ fn run_trace(problem: &Problem, kind: SamplerKind, seed: u64, pressed: Option<Si
             Some(value),
         );
 
-        let top = space::top_set(&view);
-        if top.is_empty() {
-            continue;
-        }
-        let best_value = view
-            .best()
-            .and_then(|t| t.params.iter().next().map(|(name, v)| (name.clone(), *v)));
-        for spec in &schema {
-            let values: Vec<ParamValue> = top
-                .iter()
-                .filter_map(|t| t.params.get(spec.name()).copied())
-                .collect();
-            if values.is_empty() {
-                continue;
-            }
-            for side in [Side::Low, Side::High] {
-                let Ok(crowding) = space::pressure(spec.distribution(), side, &values, top.len())
-                else {
-                    continue;
-                };
-                trace.max_any = trace.max_any.max(crowding);
-                let is_pressed_side = pressed == Some(side);
-                if is_pressed_side {
-                    trace.max_pressed = trace.max_pressed.max(crowding);
-                    if trace.detect.is_none() && crowding >= THRESHOLD {
-                        // The detector's second conjunct: the best trial
-                        // itself sits in the band — measured through the same
-                        // public surface, as the pressure of a one-value
-                        // slice.
-                        let best_in_band = best_value
-                            .as_ref()
-                            .filter(|(name, _)| name == spec.name())
-                            .map(|(_, v)| {
-                                space::pressure(spec.distribution(), side, slice::from_ref(v), 1)
-                                    .unwrap_or(0.0)
-                            })
-                            .is_some_and(|p| p >= 1.0);
-                        if best_in_band {
-                            trace.detect = Some(number);
-                        }
-                    }
-                }
-            }
-        }
+        observe_trial_pressure(&view, &schema, pressed, number, &mut trace);
     }
     trace
+}
+
+fn observe_trial_pressure(
+    view: &StudyView,
+    schema: &SpaceSchema,
+    pressed: Option<Side>,
+    number: u64,
+    trace: &mut Trace,
+) {
+    let top = space::top_set(view);
+    if top.is_empty() {
+        return;
+    }
+    let best_value = view.best().and_then(|trial| {
+        trial
+            .params
+            .iter()
+            .next()
+            .map(|(name, value)| (name.clone(), *value))
+    });
+    for spec in schema {
+        let values: Vec<ParamValue> = top
+            .iter()
+            .filter_map(|trial| trial.params.get(spec.name()).copied())
+            .collect();
+        if !values.is_empty() {
+            observe_spec_pressure(
+                spec,
+                &values,
+                top.len(),
+                best_value.as_ref(),
+                pressed,
+                number,
+                trace,
+            );
+        }
+    }
+}
+
+fn observe_spec_pressure(
+    spec: &ParamSpec,
+    values: &[ParamValue],
+    top_len: usize,
+    best_value: Option<&(String, ParamValue)>,
+    pressed: Option<Side>,
+    number: u64,
+    trace: &mut Trace,
+) {
+    for side in [Side::Low, Side::High] {
+        let Ok(crowding) = space::pressure(spec.distribution(), side, values, top_len) else {
+            continue;
+        };
+        trace.max_any = trace.max_any.max(crowding);
+        if pressed == Some(side) {
+            trace.max_pressed = trace.max_pressed.max(crowding);
+            detect_pressed_side(spec, side, crowding, best_value, number, trace);
+        }
+    }
+}
+
+fn detect_pressed_side(
+    spec: &ParamSpec,
+    side: Side,
+    crowding: f64,
+    best_value: Option<&(String, ParamValue)>,
+    number: u64,
+    trace: &mut Trace,
+) {
+    if trace.detect.is_none() && crowding >= THRESHOLD {
+        // The detector's second conjunct: the best trial
+        // itself sits in the band — measured through the same
+        // public surface, as the pressure of a one-value
+        // slice.
+        let best_in_band = best_value
+            .filter(|(name, _)| name == spec.name())
+            .map(|(_, value)| {
+                space::pressure(spec.distribution(), side, slice::from_ref(value), 1).unwrap_or(0.0)
+            })
+            .is_some_and(|pressure| pressure >= 1.0);
+        if best_in_band {
+            trace.detect = Some(number);
+        }
+    }
 }
 
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     values[values.len() / 2]
+}
+
+#[test]
+fn a_nan_pressure_does_not_fire_the_detector() {
+    let spec =
+        ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap();
+    let best_value = ("x".to_owned(), ParamValue::F64(1.0));
+    let mut trace = Trace {
+        detect: None,
+        max_pressed: 0.0,
+        max_any: 0.0,
+    };
+
+    detect_pressed_side(
+        &spec,
+        Side::High,
+        f64::NAN,
+        Some(&best_value),
+        0,
+        &mut trace,
+    );
+
+    assert_eq!(trace.detect, None);
 }
 
 #[test]

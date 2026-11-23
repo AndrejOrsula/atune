@@ -50,54 +50,98 @@ pub(super) fn python_symbols() -> Result<BTreeMap<String, String>> {
     for surface in &surfaces {
         let section = sections.get(surface.dotted).copied();
         for member in &surface.members {
-            let dotted = format!("{}.{}", surface.dotted, member.name);
-            // The symbol's own path decides, and the enclosing surface's is only
-            // the fallback: `atune.samplers` is a submodule whether it is met as
-            // `atune`'s member or as a surface in its own right.
-            let anchor = sections.get(dotted.as_str()).copied().or(section);
-            let target = match anchor {
-                Some(anchor) => format!("{PYTHON_PAGE}#{anchor}"),
-                None => format!("{PYTHON_PAGE}#{dotted}"),
-            };
-            symbols.insert(dotted.clone(), target.clone());
-            // Compiled submodule classes have public methods too. Preserve
-            // every dotted lookup even though they share the section anchor.
-            // Top-level class members each have an anchor of their own.
-            if anchor.is_some() {
-                if let MemberKind::Class { members, .. } = &member.kind {
-                    for nested in members {
-                        symbols.insert(format!("{dotted}.{}", nested.name), target.clone());
-                    }
-                }
-                continue;
-            }
-            match &member.kind {
-                MemberKind::Class { members, .. } => {
-                    for nested in members {
-                        let nested_path = format!("{dotted}.{}", nested.name);
-                        // `pystub` synthesizes `__init__` from a `#[new]`
-                        // signature, but the live class has no `__init__` of
-                        // its own, so `mkdocstrings` documents the constructor
-                        // on the class heading and mints no member anchor.
-                        let anchor = if nested.name == "__init__" {
-                            &dotted
-                        } else {
-                            &nested_path
-                        };
-                        symbols.insert(nested_path.clone(), format!("{PYTHON_PAGE}#{anchor}"));
-                    }
-                }
-                // Recorded, not resolved here: the target may live on a surface
-                // this loop has not reached yet.
-                MemberKind::Alias { target } => {
-                    aliases.push((dotted, target.clone()));
-                }
-                _ => {}
-            }
+            add_member_symbols(
+                &mut symbols,
+                &mut aliases,
+                surface.dotted,
+                &member.name,
+                &member.kind,
+                section,
+            );
         }
     }
     resolve_aliases(&mut symbols, &aliases)?;
 
+    check_submodule_sections(&symbols)?;
+    check_submodules_use_their_section(&symbols)?;
+    Ok(symbols)
+}
+
+fn add_member_symbols(
+    symbols: &mut BTreeMap<String, String>,
+    aliases: &mut Vec<(String, String)>,
+    surface: &str,
+    member_name: &str,
+    kind: &MemberKind,
+    section: Option<&str>,
+) {
+    let dotted = format!("{surface}.{member_name}");
+    // The symbol's own path decides, and the enclosing surface's is only
+    // the fallback: `atune.samplers` is a submodule whether it is met as
+    // `atune`'s member or as a surface in its own right.
+    let anchor = SUBMODULE_SECTIONS
+        .iter()
+        .find_map(|(module, anchor)| (dotted == *module).then_some(*anchor))
+        .or(section);
+    let target = match anchor {
+        Some(anchor) => format!("{PYTHON_PAGE}#{anchor}"),
+        None => format!("{PYTHON_PAGE}#{dotted}"),
+    };
+    symbols.insert(dotted.clone(), target.clone());
+    // Compiled submodule classes have public methods too. Preserve
+    // every dotted lookup even though they share the section anchor.
+    // Top-level class members each have an anchor of their own.
+    if anchor.is_some() {
+        if let MemberKind::Class { members, .. } = kind {
+            add_class_member_symbols(
+                symbols,
+                &dotted,
+                members.iter().map(|nested| &nested.name),
+                Some(&target),
+            );
+        }
+        return;
+    }
+    match kind {
+        MemberKind::Class { members, .. } => add_class_member_symbols(
+            symbols,
+            &dotted,
+            members.iter().map(|nested| &nested.name),
+            None,
+        ),
+        // Recorded, not resolved here: the target may live on a surface
+        // this loop has not reached yet.
+        MemberKind::Alias { target } => aliases.push((dotted, target.clone())),
+        _ => {}
+    }
+}
+
+fn add_class_member_symbols<'a>(
+    symbols: &mut BTreeMap<String, String>,
+    dotted: &str,
+    names: impl Iterator<Item = &'a String>,
+    shared_target: Option<&str>,
+) {
+    for name in names {
+        let nested_path = format!("{dotted}.{name}");
+        if let Some(target) = shared_target {
+            symbols.insert(nested_path, target.to_owned());
+            continue;
+        }
+        // `pystub` synthesizes `__init__` from a `#[new]`
+        // signature, but the live class has no `__init__` of
+        // its own, so `mkdocstrings` documents the constructor
+        // on the class heading and mints no member anchor.
+        let anchor = if name == "__init__" {
+            dotted.to_owned()
+        } else {
+            nested_path.clone()
+        };
+        symbols.insert(nested_path, format!("{PYTHON_PAGE}#{anchor}"));
+    }
+}
+
+fn check_submodule_sections(symbols: &BTreeMap<String, String>) -> Result<()> {
     for (dotted, anchor) in SUBMODULE_SECTIONS {
         if !symbols.values().any(|target| target.ends_with(anchor)) {
             return Err(super::unclassifiable(format!(
@@ -107,8 +151,7 @@ pub(super) fn python_symbols() -> Result<BTreeMap<String, String>> {
             )));
         }
     }
-    check_submodules_use_their_section(&symbols)?;
-    Ok(symbols)
+    Ok(())
 }
 
 /// Repoints every alias at the anchor its canonical target resolved to.
@@ -174,7 +217,6 @@ fn check_submodules_use_their_section(symbols: &BTreeMap<String, String>) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::python_symbols;
     use std::collections::BTreeMap;
 
     #[test]
@@ -182,7 +224,7 @@ mod tests {
         // The fail-open bug: a submodule is met twice — as a member of the top-level
         // surface and as a surface of its own — and the first route wrote a
         // `mkdocstrings` anchor that `docs/api/python.md` mints for nothing.
-        let python = python_symbols().unwrap();
+        let python = super::python_symbols().unwrap();
         for (dotted, anchor) in super::SUBMODULE_SECTIONS {
             assert_eq!(
                 python.get(dotted).map(String::as_str),
@@ -231,7 +273,7 @@ mod tests {
         // names. `mkdocstrings` renders it once, so only the canonical name has an
         // `id=` — and the map claimed `#atune.TrialPruned` until `check-api-links`
         // measured the built page and found nothing there.
-        let python = python_symbols().unwrap();
+        let python = super::python_symbols().unwrap();
         let canonical = python
             .get("atune.Pruned")
             .expect("the canonical name is in the map");

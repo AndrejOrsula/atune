@@ -87,13 +87,7 @@ fn unit_points(
     sources
         .iter()
         .filter_map(|source| {
-            if source.params.len() != space.len()
-                || source.distributions.len() != space.len()
-                || space.iter().any(|spec| {
-                    !source.params.contains(spec.name())
-                        || !source.distributions.contains_key(spec.name())
-                })
-            {
+            if !source_matches_space(source, space) {
                 return None;
             }
             let coords: Vec<f64> = driven
@@ -110,6 +104,14 @@ fn unit_points(
             Some((coords, loss))
         })
         .collect()
+}
+
+fn source_matches_space(source: &Source, space: &SpaceSchema) -> bool {
+    source.params.len() == space.len()
+        && source.distributions.len() == space.len()
+        && space.iter().all(|spec| {
+            source.params.contains(spec.name()) && source.distributions.contains_key(spec.name())
+        })
 }
 
 /// `⌊len·γ⌋`, computed without a lossy integer cast reaching the result.
@@ -164,9 +166,29 @@ pub(super) fn estimate(
         )));
     }
     let top = points.get(..k).unwrap_or(&points);
-    let dim = driven.len();
-    let k_f = f64::from(u32::try_from(k).unwrap_or(u32::MAX));
+    estimate_top(top, driven.len(), alpha)
+}
 
+fn estimate_top(top: &[(Vec<f64>, f64)], dim: usize, alpha: f64) -> Result<Estimate> {
+    let k_f = f64::from(u32::try_from(top.len()).unwrap_or(u32::MAX));
+    let (mean, second) = moments(top, dim, k_f);
+    let mut sigma_matrix = regularized_covariance(&mean, &second, dim, k_f, alpha);
+    linalg::symmetrize(&mut sigma_matrix, dim);
+
+    let decomposition = linalg::decompose(&sigma_matrix, dim).ok_or_else(|| {
+        Error::Sampler("cma-es warm start produced a covariance that cannot be decomposed".into())
+    })?;
+    let (sigma, cov) = scale_covariance(&sigma_matrix, &decomposition.scales, dim);
+    if !(sigma.is_finite() && sigma > 0.0 && linalg::all_finite(&cov) && linalg::all_finite(&mean))
+    {
+        return Err(Error::Sampler(
+            "cma-es warm start produced a non-finite distribution".into(),
+        ));
+    }
+    Ok(Estimate { mean, sigma, cov })
+}
+
+fn moments(top: &[(Vec<f64>, f64)], dim: usize, k_f: f64) -> (Vec<f64>, Vec<f64>) {
     let mut mean = vec![0.0; dim];
     let mut second = vec![0.0; dim.saturating_mul(dim)];
     for (x, _) in top {
@@ -185,6 +207,16 @@ pub(super) fn estimate(
     for value in &mut mean {
         *value /= k_f;
     }
+    (mean, second)
+}
+
+fn regularized_covariance(
+    mean: &[f64],
+    second: &[f64],
+    dim: usize,
+    k_f: f64,
+    alpha: f64,
+) -> Vec<f64> {
     let prior = alpha * alpha;
     let mut sigma_matrix = vec![0.0; dim.saturating_mul(dim)];
     for i in 0..dim {
@@ -193,27 +225,20 @@ pub(super) fn estimate(
             let mj = mean.get(j).copied().unwrap_or(0.0);
             let diagonal = if i == j { prior } else { 0.0 };
             if let Some(slot) = sigma_matrix.get_mut(i * dim + j) {
-                *slot = diagonal + linalg::at(&second, dim, i, j) / k_f - mi * mj;
+                *slot = diagonal + linalg::at(second, dim, i, j) / k_f - mi * mj;
             }
         }
     }
-    linalg::symmetrize(&mut sigma_matrix, dim);
+    sigma_matrix
+}
 
-    let decomposition = linalg::decompose(&sigma_matrix, dim).ok_or_else(|| {
-        Error::Sampler("cma-es warm start produced a covariance that cannot be decomposed".into())
-    })?;
+fn scale_covariance(sigma_matrix: &[f64], scales: &[f64], dim: usize) -> (f64, Vec<f64>) {
     // ln det Σ = Σ ln λ_k = 2 Σ ln D_k; the logarithm keeps a 64-dimensional
     // determinant of α²-sized eigenvalues from underflowing.
-    let log_det: f64 = decomposition.scales.iter().map(|s| 2.0 * s.ln()).sum();
+    let log_det: f64 = scales.iter().map(|s| 2.0 * s.ln()).sum();
     let dim_f = f64::from(u32::try_from(dim.max(1)).unwrap_or(u32::MAX));
     let sigma = (log_det / (2.0 * dim_f)).exp();
     let normalizer = (-log_det / dim_f).exp();
     let cov: Vec<f64> = sigma_matrix.iter().map(|v| v * normalizer).collect();
-    if !(sigma.is_finite() && sigma > 0.0 && linalg::all_finite(&cov) && linalg::all_finite(&mean))
-    {
-        return Err(Error::Sampler(
-            "cma-es warm start produced a non-finite distribution".into(),
-        ));
-    }
-    Ok(Estimate { mean, sigma, cov })
+    (sigma, cov)
 }

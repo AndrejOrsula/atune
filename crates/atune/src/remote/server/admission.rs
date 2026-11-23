@@ -171,7 +171,7 @@ impl Drop for RefusalDesk {
 /// The exchange runs under the admitted handshake's bounds: the
 /// handshake frame cap and one absolute [`HANDSHAKE_TIMEOUT`] deadline that a
 /// trickled byte does not refresh. A peer still sending its hello when the
-/// deadline passes is dropped unanswered, and the desk moves on.
+/// deadline passes is dropped unanswered, and the accept loop moves on.
 fn refuse(stream: TcpStream, message: &str) {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut reader = BufReader::new(stream);
@@ -213,7 +213,7 @@ pub(super) fn refuse_off_the_accept_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::{Admission, RefusalDesk, prepare_worker_stream};
+    use super::{Admission, RefusalDesk};
     use crate::remote::wire::{self, HANDSHAKE_TIMEOUT, ServerHello, WireError};
     use std::io::{self, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -250,7 +250,7 @@ mod tests {
         let admission = Arc::new(Admission::new_with_capacity(1));
         let slot = admission.try_acquire().expect("reserved slot");
         let (stream, _peer) = connected_pair();
-        let result = prepare_worker_stream(stream, slot, |_| {
+        let result = super::prepare_worker_stream(stream, slot, |_| {
             Err(io::Error::other("injected clone failure"))
         });
         let Err((_stream, error)) = result else {

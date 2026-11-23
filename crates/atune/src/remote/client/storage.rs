@@ -1,19 +1,23 @@
 //! Storage and catalog capability forwarding over the remote connection.
 
-use super::paging::{ActivePageWalk, MAX_CLIENT_PAGE_SESSIONS, PageWalkKey, WalkProgress};
+use super::paging::{
+    ActivePageWalk, MAX_CLIENT_PAGE_SESSIONS, PageWalkKey, SnapshotPage, WalkProgress,
+};
 use super::{RemoteStorage, paging};
 use crate::remote::server::MAX_PAGE_RESTARTS;
-use crate::remote::wire::{self, PageLimit, Payload, Request, SnapshotRequestRepr, WireF64};
+use crate::remote::wire::{
+    self, PageLimit, PageToken, Payload, Request, SnapshotRequestRepr, WireF64,
+};
 use atune_core::attrs::UserAttrs;
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId};
 use atune_core::storage::{
-    AtomicImportStorage, Cursor, OutboxKey, ParamWrite, Scope, SnapshotConsistency,
+    AtomicImportStorage, Cursor, OutboxKey, OutboxRecord, ParamWrite, Scope, SnapshotConsistency,
     SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome,
     StudyLoadOutcome, StudySummary, SyncPage, TrialLifecycleStorage,
 };
 use atune_core::study::StudyConfig;
-use atune_core::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
+use atune_core::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Unwraps a [`Payload::Unit`] response, reporting any other variant as an
@@ -207,123 +211,22 @@ impl Storage for RemoteStorage {
             ..PageLimit::default()
         };
         let key = PageWalkKey::new(study, cursor, limit);
-        let mut active = self
-            .active_page_walks
-            .lock()
-            .map_err(|_| super::poisoned_lock("active page walks"))?;
-        if !active.insert(key) {
-            return Err(Error::Conflict(
-                "remote sync page walk is already in flight for this study and cursor".to_owned(),
-            ));
-        }
-        if active.len() > MAX_CLIENT_PAGE_SESSIONS {
-            active.remove(&key);
-            return Err(Error::Storage(
-                "remote client page-walk limit reached; finish an existing walk first".to_owned(),
-            ));
-        }
-        drop(active);
-        let _active = ActivePageWalk {
-            active: &self.active_page_walks,
-            key,
-        };
-
+        let _active = begin_page_walk(self, key)?;
         let session = self.page_session_for(key)?;
-        match self.sync_page(study, cursor, limit, session) {
-            Ok((page, next_session)) => {
-                let mut sessions = self
-                    .page_sessions
-                    .lock()
-                    .map_err(|_| super::poisoned_lock("page sessions"))?;
-                // The caller has advanced this walk. Drop the old cursor key
-                // before retaining the continuation so one walk owns one
-                // client-side token even when it spans thousands of pages.
-                sessions.remove(&key);
-                drop(sessions);
-                if page.more
-                    && let Some(token) = next_session
-                {
-                    self.retain_page_session(PageWalkKey::new(study, page.cursor, limit), token)?;
-                }
-                Ok(page)
-            }
-            Err(error) if super::is_page_restart(&error) => {
-                super::record_page_restart();
-                self.page_sessions
-                    .lock()
-                    .map_err(|_| super::poisoned_lock("page sessions"))?
-                    .remove(&key);
-                Err(Error::Storage(format!(
-                    "remote: sync_limited page session restart required; discard partial pages and restart from the original cursor: {error}"
-                )))
-            }
-            Err(error) => Err(error),
-        }
+        finish_sync_page(
+            self,
+            study,
+            limit,
+            key,
+            self.sync_page(study, cursor, limit, session),
+        )
     }
 
     fn read_snapshot(&self, request: &SnapshotRequest) -> Result<StorageSnapshot> {
         let limit = PageLimit::default();
-        let wire_request = SnapshotRequestRepr::from(request);
         for restart in 0..=MAX_PAGE_RESTARTS {
-            let mut session = None;
-            let mut deltas = Vec::new();
-            let mut states = BTreeMap::new();
-            let mut outboxes = Vec::new();
-            let mut seen_state_scopes = BTreeSet::<Scope>::new();
-            let mut seen_outbox_keys = BTreeSet::<OutboxKey>::new();
-            let mut cursor = request.cursor();
-            let mut consistency = None;
-            let mut progress = WalkProgress::new("snapshot", cursor);
-            let result = loop {
-                match self.snapshot_page(wire_request.clone(), limit, session) {
-                    Ok(page) => {
-                        if let Some(expected) = consistency
-                            && expected != page.consistency
-                        {
-                            break Err(Error::Storage(
-                                "remote: snapshot consistency changed between pages".to_owned(),
-                            ));
-                        }
-                        let mut new_side_state = 0;
-                        for scope in page.states.keys() {
-                            if seen_state_scopes.insert(scope.clone()) {
-                                new_side_state += 1;
-                            }
-                        }
-                        for record in &page.outboxes {
-                            if seen_outbox_keys.insert(record.key) {
-                                new_side_state += 1;
-                            }
-                        }
-                        if page.more
-                            && let Err(error) =
-                                progress.admit(page.cursor, page.deltas.len(), new_side_state)
-                        {
-                            break Err(error);
-                        }
-                        consistency = Some(page.consistency);
-                        cursor = page.cursor;
-                        deltas.extend(page.deltas);
-                        states.extend(page.states);
-                        outboxes.extend(page.outboxes);
-                        session = page.session;
-                        if !page.more {
-                            break Ok(());
-                        }
-                    }
-                    Err(error) => break Err(error),
-                }
-            };
-            match result {
-                Ok(()) => {
-                    return Ok(StorageSnapshot::new(
-                        deltas,
-                        cursor,
-                        states,
-                        outboxes,
-                        consistency.unwrap_or(SnapshotConsistency::Atomic),
-                    ));
-                }
+            match collect_snapshot_pages(self, request, limit) {
+                Ok(snapshot) => return Ok(snapshot),
                 Err(error) if super::is_page_restart(&error) && restart < MAX_PAGE_RESTARTS => {
                     super::record_page_restart();
                 }
@@ -338,15 +241,16 @@ impl Storage for RemoteStorage {
     fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
         let limit = PageLimit::default();
         for restart in 0..=MAX_PAGE_RESTARTS {
-            let result = match self.call(&Request::GetTrial {
+            let Payload::Trial(chunk) = self.call(&Request::GetTrial {
                 trial,
                 from: 0,
                 limit,
                 session: None,
-            })? {
-                Payload::Trial(chunk) => self.complete_trial(chunk, limit),
-                _ => Err(super::unexpected("get_trial")),
+            })?
+            else {
+                return Err(super::unexpected("get_trial"));
             };
+            let result = self.complete_trial(chunk, limit);
             match result {
                 Ok(trial) => return Ok(trial),
                 Err(error) if super::is_page_restart(&error) && restart < MAX_PAGE_RESTARTS => {
@@ -358,6 +262,156 @@ impl Storage for RemoteStorage {
         Err(Error::Storage(
             "remote: page session restart budget exhausted".to_owned(),
         ))
+    }
+}
+
+fn collect_snapshot_pages(
+    storage: &RemoteStorage,
+    request: &SnapshotRequest,
+    limit: PageLimit,
+) -> Result<StorageSnapshot> {
+    let wire_request = SnapshotRequestRepr::from(request);
+    let mut accumulator = SnapshotAccumulator::new(request.cursor());
+    let mut session = None;
+    let mut progress = WalkProgress::new("snapshot", request.cursor());
+    loop {
+        let page = storage.snapshot_page(wire_request.clone(), limit, session)?;
+        let more = accumulator.append(page, &mut progress)?;
+        session = accumulator.session;
+        if !more {
+            return Ok(accumulator.finish());
+        }
+    }
+}
+
+fn begin_page_walk(storage: &RemoteStorage, key: PageWalkKey) -> Result<ActivePageWalk<'_>> {
+    let mut active = storage
+        .active_page_walks
+        .lock()
+        .map_err(|_| super::poisoned_lock("active page walks"))?;
+    if !active.insert(key) {
+        return Err(Error::Conflict(
+            "remote sync page walk is already in flight for this study and cursor".to_owned(),
+        ));
+    }
+    if active.len() > MAX_CLIENT_PAGE_SESSIONS {
+        active.remove(&key);
+        return Err(Error::Storage(
+            "remote client page-walk limit reached; finish an existing walk first".to_owned(),
+        ));
+    }
+    drop(active);
+    Ok(ActivePageWalk {
+        active: &storage.active_page_walks,
+        key,
+    })
+}
+
+struct SnapshotAccumulator {
+    cursor: Cursor,
+    consistency: Option<SnapshotConsistency>,
+    deltas: Vec<TrialDelta>,
+    states: BTreeMap<Scope, StateBlob>,
+    outboxes: Vec<OutboxRecord>,
+    seen_state_scopes: BTreeSet<Scope>,
+    seen_outbox_keys: BTreeSet<OutboxKey>,
+    session: Option<PageToken>,
+}
+
+impl SnapshotAccumulator {
+    fn new(cursor: Cursor) -> Self {
+        Self {
+            cursor,
+            consistency: None,
+            deltas: Vec::new(),
+            states: BTreeMap::new(),
+            outboxes: Vec::new(),
+            seen_state_scopes: BTreeSet::new(),
+            seen_outbox_keys: BTreeSet::new(),
+            session: None,
+        }
+    }
+
+    fn append(&mut self, page: SnapshotPage, progress: &mut WalkProgress) -> Result<bool> {
+        if self
+            .consistency
+            .is_some_and(|expected| expected != page.consistency)
+        {
+            return Err(Error::Storage(
+                "remote: snapshot consistency changed between pages".to_owned(),
+            ));
+        }
+        let mut new_side_state = 0;
+        for scope in page.states.keys() {
+            if self.seen_state_scopes.insert(scope.clone()) {
+                new_side_state += 1;
+            }
+        }
+        for record in &page.outboxes {
+            if self.seen_outbox_keys.insert(record.key) {
+                new_side_state += 1;
+            }
+        }
+        if page.more {
+            progress.admit(page.cursor, page.deltas.len(), new_side_state)?;
+        }
+        self.consistency = Some(page.consistency);
+        self.cursor = page.cursor;
+        self.deltas.extend(page.deltas);
+        self.states.extend(page.states);
+        self.outboxes.extend(page.outboxes);
+        self.session = page.session;
+        Ok(page.more)
+    }
+
+    fn finish(self) -> StorageSnapshot {
+        StorageSnapshot::new(
+            self.deltas,
+            self.cursor,
+            self.states,
+            self.outboxes,
+            self.consistency.unwrap_or(SnapshotConsistency::Atomic),
+        )
+    }
+}
+
+fn finish_sync_page(
+    storage: &RemoteStorage,
+    study: StudyId,
+    limit: PageLimit,
+    key: PageWalkKey,
+    result: Result<(SyncPage, Option<PageToken>)>,
+) -> Result<SyncPage> {
+    match result {
+        Ok((page, next_session)) => {
+            let mut sessions = storage
+                .page_sessions
+                .lock()
+                .map_err(|_| super::poisoned_lock("page sessions"))?;
+            // The caller has advanced this walk. Drop the old cursor key
+            // before retaining the continuation so one walk owns one
+            // client-side token even when it spans thousands of pages.
+            sessions.remove(&key);
+            drop(sessions);
+            if page.more
+                && let Some(token) = next_session
+            {
+                storage.retain_page_session(PageWalkKey::new(study, page.cursor, limit), token)?;
+            }
+            Ok(page)
+        }
+        Err(error) if super::is_page_restart(&error) => {
+            super::record_page_restart();
+            storage
+                .page_sessions
+                .lock()
+                .map_err(|_| super::poisoned_lock("page sessions"))?
+                .remove(&key);
+            Err(Error::Storage(format!(
+                "remote: sync_limited page session restart required; discard partial pages and restart from the original cursor: {error}"
+            )))
+        }
+        Err(error) => Err(error),
     }
 }
 

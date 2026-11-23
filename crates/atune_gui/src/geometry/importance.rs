@@ -47,7 +47,6 @@ pub(crate) fn importance_bars(importances: &[(String, f64)]) -> Vec<ImportanceBa
     reason = "geometry maps exact hand-computed constants"
 )]
 mod tests {
-    use super::importance_bars;
     use crate::demo;
     use crate::geometry::importance::ImportanceBar;
 
@@ -58,7 +57,7 @@ mod tests {
             ("momentum".to_owned(), 0.3),
             ("dropout".to_owned(), 0.0),
         ];
-        let bars = importance_bars(&importances);
+        let bars = super::importance_bars(&importances);
         let [first, second, third] = bars.as_slice() else {
             panic!("expected three importance bars");
         };
@@ -69,13 +68,13 @@ mod tests {
 
     #[test]
     fn an_empty_input_yields_no_bars() {
-        assert_eq!(importance_bars(&[]), [] as [ImportanceBar; 0]);
+        assert_eq!(super::importance_bars(&[]), [] as [ImportanceBar; 0]);
     }
 
     #[test]
     fn the_demo_importances_are_ranked_and_lr_dominates() {
         let data = &demo::demo_studies()[0];
-        let bars = importance_bars(&data.importances);
+        let bars = super::importance_bars(&data.importances);
         assert!(
             !bars.is_empty(),
             "the demo computes real PED-ANOVA importances"

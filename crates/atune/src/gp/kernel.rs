@@ -338,7 +338,7 @@ pub fn euclidean_distance(a: &[f64], b: &[f64]) -> f64 {
 #[cfg(test)]
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::{Matern52, euclidean_distance, matern52};
+    use super::Matern52;
 
     fn close(got: f64, want: f64, tol: f64, what: &str) {
         assert!(
@@ -362,7 +362,7 @@ mod tests {
         ];
         for &(r, l, sf2, want) in cases {
             close(
-                matern52(r, l, sf2),
+                super::matern52(r, l, sf2),
                 want,
                 1e-12,
                 &format!("k({r},{l},{sf2})"),
@@ -377,12 +377,12 @@ mod tests {
         let k = Matern52::new(0.7, 1.5);
         close(
             k.covariance(0.3),
-            matern52(0.3, 0.7, 1.5),
+            super::matern52(0.3, 0.7, 1.5),
             1e-15,
             "covariance",
         );
         // A 2-D pair at distance √(0.3² + 0.4²) = 0.5.
-        let d = euclidean_distance(&[0.0, 0.0], &[0.3, 0.4]);
+        let d = super::euclidean_distance(&[0.0, 0.0], &[0.3, 0.4]);
         close(d, 0.5, 1e-15, "distance");
         close(
             k.eval(&[0.0, 0.0], &[0.3, 0.4]),
@@ -400,7 +400,7 @@ mod tests {
         assert!(k.covariance(0.5) > k.covariance(1.0));
         assert!(k.covariance(1.0) > k.covariance(2.0));
         // ℓ ≤ 0: k(0) = σ_f², k(r>0) = 0, no NaN/panic.
-        assert_eq!(matern52(0.0, 0.0, 3.0), 3.0);
-        assert_eq!(matern52(0.5, 0.0, 3.0), 0.0);
+        assert_eq!(super::matern52(0.0, 0.0, 3.0), 3.0);
+        assert_eq!(super::matern52(0.5, 0.0, 3.0), 0.0);
     }
 }

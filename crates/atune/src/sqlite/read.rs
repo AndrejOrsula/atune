@@ -164,38 +164,66 @@ fn fill(
 
 /// Reads a trial row into a snapshot with empty collections, plus its sequence.
 fn base_from_row(row: &Row<'_>) -> rusqlite::Result<Result<(u64, FrozenTrial)>> {
-    let id: i64 = row.get(0)?;
-    let study: i64 = row.get(1)?;
-    let number: i64 = row.get(2)?;
-    let state: String = row.get(3)?;
-    let seq: i64 = row.get(4)?;
-    let created: i64 = row.get(5)?;
-    let finished: Option<i64> = row.get(6)?;
-    let heartbeat: Option<i64> = row.get(7)?;
-    let retries: i64 = row.get(8)?;
-    let error: Option<String> = row.get(9)?;
-    let worker: Option<i64> = row.get(10)?;
-    let parent: Option<i64> = row.get(11)?;
-    let user_attrs: String = row.get(12)?;
+    let identity = base_trial_identity(row)?;
+    let status = base_trial_status(row)?;
 
-    Ok((|| {
-        let mut trial = FrozenTrial::new(
-            TrialId::new(encode::to_u64(id)),
-            TrialNumber::new(encode::to_u64(number)),
-            StudyId::new(encode::to_u64(study)),
-            encode::to_u64(created),
-        );
-        trial.state = encode::state_from_text(&state)?;
-        trial.finished_at_millis = finished.map(encode::to_u64);
-        trial.heartbeat_millis = heartbeat.map(encode::to_u64);
-        trial.retries = u32::try_from(retries)
-            .map_err(|_| Error::Storage(format!("sqlite: trial {id} has {retries} retries")))?;
-        trial.error = error;
-        trial.worker = worker.map(|raw| WorkerId::new(encode::to_u64(raw)));
-        trial.parent = parent.map(|raw| TrialId::new(encode::to_u64(raw)));
-        trial.user_attrs = encode::from_json("trial user attributes", &user_attrs)?;
-        Ok((encode::to_u64(seq), trial))
-    })())
+    Ok(decode_base_trial(identity, status))
+}
+
+type BaseTrialIdentity = (i64, i64, i64, String, i64, i64);
+type BaseTrialStatus = (
+    Option<i64>,
+    Option<i64>,
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    String,
+);
+
+fn base_trial_identity(row: &Row<'_>) -> rusqlite::Result<BaseTrialIdentity> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+fn base_trial_status(row: &Row<'_>) -> rusqlite::Result<BaseTrialStatus> {
+    Ok((
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+    ))
+}
+
+fn decode_base_trial(
+    (id, study, number, state, seq, created): BaseTrialIdentity,
+    (finished, heartbeat, retries, error, worker, parent, user_attrs): BaseTrialStatus,
+) -> Result<(u64, FrozenTrial)> {
+    let mut trial = FrozenTrial::new(
+        TrialId::new(encode::to_u64(id)),
+        TrialNumber::new(encode::to_u64(number)),
+        StudyId::new(encode::to_u64(study)),
+        encode::to_u64(created),
+    );
+    trial.state = encode::state_from_text(&state)?;
+    trial.finished_at_millis = finished.map(encode::to_u64);
+    trial.heartbeat_millis = heartbeat.map(encode::to_u64);
+    trial.retries = u32::try_from(retries)
+        .map_err(|_| Error::Storage(format!("sqlite: trial {id} has {retries} retries")))?;
+    trial.error = error;
+    trial.worker = worker.map(|raw| WorkerId::new(encode::to_u64(raw)));
+    trial.parent = parent.map(|raw| TrialId::new(encode::to_u64(raw)));
+    trial.user_attrs = encode::from_json("trial user attributes", &user_attrs)?;
+    Ok((encode::to_u64(seq), trial))
 }
 
 /// Looks a trial up, treating an unknown identity as a corrupt child row.
@@ -225,31 +253,51 @@ fn load_params(
         .prepare(&query)
         .map_err(|err| encode::sql("preparing the parameter read", &err))?;
     let rows = statement
-        .query_map(args, |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<f64>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-            ))
-        })
+        .query_map(args, raw_param_row_from_sql)
         .map_err(|err| encode::sql("reading parameters", &err))?;
 
     for row in rows {
-        let (raw, name, kind, num, num_tag, int_value, dist) =
-            row.map_err(|err| encode::sql("reading a parameter row", &err))?;
-        let value = encode::param_from_columns(&name, &kind, num, num_tag.as_deref(), int_value)?;
-        let trial = trial_mut(trials, raw, "trial_param")?;
-        if let Some(dist) = dist {
-            let dist: Distribution =
-                encode::from_json(&format!("the distribution of `{name}`"), &dist)?;
-            trial.distributions.insert(name.clone(), dist);
-        }
-        trial.params.insert(name, value);
+        load_param_row(row, trials)?;
     }
+    Ok(())
+}
+
+fn raw_param_row_from_sql(row: &Row<'_>) -> rusqlite::Result<RawParamRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+    ))
+}
+
+type RawParamRow = (
+    i64,
+    String,
+    String,
+    Option<f64>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+);
+
+fn load_param_row(
+    row: rusqlite::Result<RawParamRow>,
+    trials: &mut BTreeMap<TrialId, (u64, FrozenTrial)>,
+) -> Result<()> {
+    let (raw, name, kind, num, num_tag, int_value, dist) =
+        row.map_err(|err| encode::sql("reading a parameter row", &err))?;
+    let value = encode::param_from_columns(&name, &kind, num, num_tag.as_deref(), int_value)?;
+    let trial = trial_mut(trials, raw, "trial_param")?;
+    if let Some(dist) = dist {
+        let dist: Distribution =
+            encode::from_json(&format!("the distribution of `{name}`"), &dist)?;
+        trial.distributions.insert(name.clone(), dist);
+    }
+    trial.params.insert(name, value);
     Ok(())
 }
 
@@ -276,17 +324,35 @@ fn load_values(
         .map_err(|err| encode::sql("reading objective values", &err))?;
 
     for row in rows {
-        let (raw, value, tag) = row.map_err(|err| encode::sql("reading an objective row", &err))?;
-        let value = encode::join_f64("an objective value", value, tag.as_deref())?;
-        trial_mut(trials, raw, "trial_value")?
-            .values
-            .get_or_insert_default()
-            .push(value);
+        load_value_row(row, trials)?;
     }
     Ok(())
 }
 
+fn load_value_row(
+    row: rusqlite::Result<(i64, Option<f64>, Option<String>)>,
+    trials: &mut BTreeMap<TrialId, (u64, FrozenTrial)>,
+) -> Result<()> {
+    let (raw, value, tag) = row.map_err(|err| encode::sql("reading an objective row", &err))?;
+    let value = encode::join_f64("an objective value", value, tag.as_deref())?;
+    trial_mut(trials, raw, "trial_value")?
+        .values
+        .get_or_insert_default()
+        .push(value);
+    Ok(())
+}
+
 fn load_reports(
+    conn: &Connection,
+    trials: &mut BTreeMap<TrialId, (u64, FrozenTrial)>,
+    filter: &str,
+    args: &[&dyn ToSql],
+) -> Result<()> {
+    load_report_rows(conn, trials, filter, args)?;
+    load_report_values(conn, trials, filter, args)
+}
+
+fn load_report_rows(
     conn: &Connection,
     trials: &mut BTreeMap<TrialId, (u64, FrozenTrial)>,
     filter: &str,
@@ -317,7 +383,15 @@ fn load_reports(
                 values: Vec::new(),
             });
     }
+    Ok(())
+}
 
+fn load_report_values(
+    conn: &Connection,
+    trials: &mut BTreeMap<TrialId, (u64, FrozenTrial)>,
+    filter: &str,
+    args: &[&dyn ToSql],
+) -> Result<()> {
     let query = format!(
         "SELECT trial, ord, value, tag FROM trial_report_value WHERE trial IN ({filter}) \
          ORDER BY trial, ord, idx"
@@ -335,23 +409,28 @@ fn load_reports(
             ))
         })
         .map_err(|err| encode::sql("reading report values", &err))?;
-
     for row in rows {
-        let (raw, ord, value, tag) =
-            row.map_err(|err| encode::sql("reading a report-value row", &err))?;
-        let value = encode::join_f64("an intermediate value", value, tag.as_deref())?;
-        // Every trial in the map arrived with an empty `intermediates`, filled
-        // above in `ord` order, so the acceptance ordinal *is* the index.
-        let index = usize::try_from(ord)
-            .map_err(|_| Error::Storage(format!("sqlite: report ordinal {ord} is out of range")))?;
-        trial_mut(trials, raw, "trial_report_value")?
-            .intermediates
-            .get_mut(index)
-            .ok_or_else(|| {
-                Error::Storage(format!("sqlite: report ordinal {ord} has no report row"))
-            })?
-            .values
-            .push(value);
+        append_report_value(trials, row)?;
     }
+    Ok(())
+}
+
+fn append_report_value(
+    trials: &mut BTreeMap<TrialId, (u64, FrozenTrial)>,
+    row: rusqlite::Result<(i64, i64, Option<f64>, Option<String>)>,
+) -> Result<()> {
+    let (raw, ord, value, tag) =
+        row.map_err(|err| encode::sql("reading a report-value row", &err))?;
+    let value = encode::join_f64("an intermediate value", value, tag.as_deref())?;
+    // Every trial in the map arrived with an empty `intermediates`, filled
+    // above in `ord` order, so the acceptance ordinal *is* the index.
+    let index = usize::try_from(ord)
+        .map_err(|_| Error::Storage(format!("sqlite: report ordinal {ord} is out of range")))?;
+    trial_mut(trials, raw, "trial_report_value")?
+        .intermediates
+        .get_mut(index)
+        .ok_or_else(|| Error::Storage(format!("sqlite: report ordinal {ord} has no report row")))?
+        .values
+        .push(value);
     Ok(())
 }

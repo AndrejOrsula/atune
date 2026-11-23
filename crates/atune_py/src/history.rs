@@ -29,7 +29,32 @@ fn required<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, Py
 pub(crate) fn distribution_from_py(value: &Bound<'_, PyAny>) -> PyResult<Distribution> {
     let dict = value.cast::<PyDict>()?;
     let kind: String = required(dict, "kind")?.extract()?;
-    let allowed: &[&str] = match kind.as_str() {
+    let allowed = distribution_fields(&kind)?;
+    validate_distribution_fields(dict, &kind, allowed)?;
+    let log = dict
+        .get_item("log")?
+        .map(|value| value.extract::<bool>())
+        .transpose()?
+        .unwrap_or(false);
+    distribution_from_fields(dict, &kind, log)
+}
+
+fn distribution_from_fields(
+    dict: &Bound<'_, PyDict>,
+    kind: &str,
+    log: bool,
+) -> PyResult<Distribution> {
+    match kind {
+        "float" => float_distribution_from_py(dict, log),
+        "int" => int_distribution_from_py(dict, log),
+        "categorical" => categorical_distribution_from_py(dict),
+        "bool" => Ok(Distribution::Bool),
+        _ => Err(AtuneError::new_err("invalid distribution kind")),
+    }
+}
+
+fn distribution_fields(kind: &str) -> PyResult<&'static [&'static str]> {
+    let fields: &'static [&'static str] = match kind {
         "float" | "int" => &["kind", "low", "high", "log", "step"],
         "categorical" => &["kind", "choices"],
         "bool" => &["kind"],
@@ -39,6 +64,14 @@ pub(crate) fn distribution_from_py(value: &Bound<'_, PyAny>) -> PyResult<Distrib
             )));
         }
     };
+    Ok(fields)
+}
+
+fn validate_distribution_fields(
+    dict: &Bound<'_, PyDict>,
+    kind: &str,
+    allowed: &[&str],
+) -> PyResult<()> {
     for key in dict.keys() {
         let key: String = key.extract()?;
         if !allowed.contains(&key.as_str()) {
@@ -47,42 +80,43 @@ pub(crate) fn distribution_from_py(value: &Bound<'_, PyAny>) -> PyResult<Distrib
             )));
         }
     }
-    let log = dict
-        .get_item("log")?
-        .map(|v| v.extract::<bool>())
-        .transpose()?
-        .unwrap_or(false);
-    let result = match kind.as_str() {
-        "float" => Distribution::try_new_with_float_options(
-            required(dict, "low")?.extract()?,
-            required(dict, "high")?.extract()?,
-            if log { Scale::Log } else { Scale::Linear },
-            dict.get_item("step")?
-                .map(|v| v.extract::<Option<f64>>())
-                .transpose()?
-                .flatten(),
-        ),
-        "int" => Distribution::try_new_with_int_options(
-            required(dict, "low")?.extract()?,
-            required(dict, "high")?.extract()?,
-            if log { Scale::Log } else { Scale::Linear },
-            dict.get_item("step")?
-                .map(|v| v.extract::<i64>())
-                .transpose()?
-                .unwrap_or(1),
-        ),
-        "categorical" => {
-            let choices: Vec<_> = required(dict, "choices")?
-                .try_iter()?
-                .map(|choice| convert::categorical_choice(&choice?))
-                .collect::<PyResult<_>>()?;
-            CatChoices::try_new_with_typed_choices(choices)
-                .map(Distribution::new_with_categorical_choices)
-        }
-        "bool" => Ok(Distribution::Bool),
-        _ => return Err(AtuneError::new_err("invalid distribution kind")),
-    };
-    result.map_err(errors::err_to_py)
+    Ok(())
+}
+
+fn float_distribution_from_py(dict: &Bound<'_, PyDict>, log: bool) -> PyResult<Distribution> {
+    Distribution::try_new_with_float_options(
+        required(dict, "low")?.extract()?,
+        required(dict, "high")?.extract()?,
+        if log { Scale::Log } else { Scale::Linear },
+        dict.get_item("step")?
+            .map(|value| value.extract::<Option<f64>>())
+            .transpose()?
+            .flatten(),
+    )
+    .map_err(errors::err_to_py)
+}
+
+fn int_distribution_from_py(dict: &Bound<'_, PyDict>, log: bool) -> PyResult<Distribution> {
+    Distribution::try_new_with_int_options(
+        required(dict, "low")?.extract()?,
+        required(dict, "high")?.extract()?,
+        if log { Scale::Log } else { Scale::Linear },
+        dict.get_item("step")?
+            .map(|value| value.extract::<i64>())
+            .transpose()?
+            .unwrap_or(1),
+    )
+    .map_err(errors::err_to_py)
+}
+
+fn categorical_distribution_from_py(dict: &Bound<'_, PyDict>) -> PyResult<Distribution> {
+    let choices: Vec<_> = required(dict, "choices")?
+        .try_iter()?
+        .map(|choice| convert::categorical_choice(&choice?))
+        .collect::<PyResult<_>>()?;
+    CatChoices::try_new_with_typed_choices(choices)
+        .map(Distribution::new_with_categorical_choices)
+        .map_err(errors::err_to_py)
 }
 
 /// An insertion-ordered description dict as a fixed core space.
@@ -108,17 +142,30 @@ pub(crate) fn parameter_from_py(
         Distribution::Float { .. } => ParamValue::F64(value.extract()?),
         Distribution::Int { .. } => ParamValue::I64(value.extract()?),
         Distribution::Bool => ParamValue::Bool(value.extract()?),
-        Distribution::Cat { choices } => {
-            let (label, payload) = convert::categorical_choice(value)?;
-            ParamValue::Cat(choices.index_of_typed(&label, &payload).ok_or_else(|| {
-                AtuneError::new_err("parameter is not in its categorical choices")
-            })?)
-        }
+        Distribution::Cat { choices } => categorical_parameter_from_py(value, choices)?,
     };
-    if !distribution.contains(&value) {
-        return Err(AtuneError::new_err("parameter is outside its distribution"));
+    validate_parameter_value(distribution, value)
+}
+
+fn validate_parameter_value(
+    distribution: &Distribution,
+    value: ParamValue,
+) -> PyResult<ParamValue> {
+    if distribution.contains(&value) {
+        return Ok(value);
     }
-    Ok(value)
+    Err(AtuneError::new_err("parameter is outside its distribution"))
+}
+
+fn categorical_parameter_from_py(
+    value: &Bound<'_, PyAny>,
+    choices: &CatChoices,
+) -> PyResult<ParamValue> {
+    let (label, payload) = convert::categorical_choice(value)?;
+    let index = choices
+        .index_of_typed(&label, &payload)
+        .ok_or_else(|| AtuneError::new_err("parameter is not in its categorical choices"))?;
+    Ok(ParamValue::Cat(index))
 }
 
 /// The explicit objective vector a created terminal record may carry.

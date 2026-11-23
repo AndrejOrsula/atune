@@ -924,10 +924,7 @@ fn pending_line(record: &OutboxRecord) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        GuiApp, Selection, ViewKind, axis_title_positions, chart_plot_rect, source_caption,
-        summary_status_lines,
-    };
+    use super::{GuiApp, Selection, ViewKind};
     use crate::data::StudyData;
     use crate::demo;
     use atune_core::id::{StudyId, TrialId, WorkerId};
@@ -979,8 +976,8 @@ mod tests {
     #[test]
     fn chart_axis_titles_fit_the_reserved_margins() {
         let bounds = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
-        let plot = chart_plot_rect(bounds);
-        let (x_title, y_title) = axis_title_positions(plot);
+        let plot = super::chart_plot_rect(bounds);
+        let (x_title, y_title) = super::axis_title_positions(plot);
         assert!(x_title.x > plot.left() && x_title.x < plot.right());
         assert!(x_title.y > plot.bottom() && x_title.y < bounds.bottom());
         assert!(y_title.x > plot.left() && y_title.x < plot.right());
@@ -1006,7 +1003,10 @@ mod tests {
     #[test]
     fn the_demo_status_names_its_source() {
         let data = demo::demo_studies().remove(0);
-        assert_eq!(source_caption(&data), "read-only · bundled demo data");
+        assert_eq!(
+            super::source_caption(&data),
+            "read-only · bundled demo data"
+        );
     }
 
     #[test]
@@ -1014,7 +1014,7 @@ mod tests {
         let mut data = demo::demo_studies().remove(0);
         data.source = "storage `experiment.atj`".to_owned();
         assert_eq!(
-            source_caption(&data),
+            super::source_caption(&data),
             "read-only · storage `experiment.atj`"
         );
     }
@@ -1024,7 +1024,7 @@ mod tests {
         let mut data = demo::demo_studies().remove(0);
         data.consistency = SnapshotConsistency::BestEffort;
         assert_eq!(
-            summary_status_lines(&data),
+            super::summary_status_lines(&data),
             vec!["snapshot: BEST EFFORT (non-atomic observation)"],
         );
         let ctx = Context::default();
@@ -1058,7 +1058,7 @@ mod tests {
                 .with_effect(OutboxEffectIntent::new_with_resume(0, TrialId::new(8))),
             completed_effects: vec![OutboxEffectKey::new(key, 0)],
         });
-        let lines = summary_status_lines(&data);
+        let lines = super::summary_status_lines(&data);
         assert_eq!(lines[1], "pending finalizations: 1");
         assert_eq!(lines[2], "trial 7 · finalization Scheduler · effects 1/1");
 

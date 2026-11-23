@@ -26,93 +26,154 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> ExitCode {
+    native::run()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use super::{ExitCode, controller, env};
     use atune_showcase::controller::{
         Controller, DEFAULT_BUDGET, DEFAULT_SEED, RunConfig, SamplerChoice, SchedulerChoice, Status,
     };
     use atune_showcase::landscape::Landscape;
     use atune_showcase::problem::Problem;
 
-    let mut trials = false;
-    let mut seed = DEFAULT_SEED;
-    let mut budget = DEFAULT_BUDGET;
-    let mut only: Vec<String> = Vec::new();
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
-        let mut number = |name: &str| match args.next().map(|value| value.parse::<u64>()) {
-            Some(Ok(value)) => Ok(value),
-            _ => Err(format!("{name} needs a whole number")),
+    struct Options {
+        trials: bool,
+        seed: u64,
+        budget: u64,
+        only: Vec<String>,
+    }
+
+    pub(super) fn run() -> ExitCode {
+        let options = match parse_args(env::args().skip(1)) {
+            Ok(options) => options,
+            Err(message) => {
+                eprintln!("atune_showcase: {message}");
+                return ExitCode::FAILURE;
+            }
         };
-        let parsed = match arg.as_str() {
+        execute(&options)
+    }
+
+    fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Options, String> {
+        let mut options = Options {
+            trials: false,
+            seed: DEFAULT_SEED,
+            budget: DEFAULT_BUDGET,
+            only: Vec::new(),
+        };
+        let mut arguments = arguments;
+        while let Some(argument) = arguments.next() {
+            parse_argument(&argument, &mut arguments, &mut options)?;
+        }
+        Ok(options)
+    }
+
+    fn parse_argument(
+        argument: &str,
+        arguments: &mut impl Iterator<Item = String>,
+        options: &mut Options,
+    ) -> Result<(), String> {
+        match argument {
             "--trials" => {
-                trials = true;
+                options.trials = true;
                 Ok(())
             }
-            "--seed" => number("--seed").map(|value| seed = value),
-            "--budget" => number("--budget").map(|value| budget = controller::clamp_budget(value)),
-            "--run" => args
+            "--seed" => parse_number(arguments, "--seed").map(|seed| options.seed = seed),
+            "--budget" => parse_number(arguments, "--budget")
+                .map(|budget| options.budget = controller::clamp_budget(budget)),
+            "--run" => arguments
                 .next()
-                .map(|key| only.push(key))
+                .map(|key| options.only.push(key))
                 .ok_or_else(|| "--run needs a function/sampler/scheduler key".to_owned()),
             other => Err(format!("unknown argument {other}")),
-        };
-        if let Err(message) = parsed {
-            eprintln!("atune_showcase: {message}");
-            return ExitCode::FAILURE;
         }
     }
-    let problems = Problem::BUILT_IN
-        .into_iter()
-        .chain([Problem::new_with_custom(Landscape::new())]);
-    for problem in problems {
+
+    fn parse_number(
+        arguments: &mut impl Iterator<Item = String>,
+        name: &str,
+    ) -> Result<u64, String> {
+        match arguments.next().map(|value| value.parse::<u64>()) {
+            Some(Ok(value)) => Ok(value),
+            _ => Err(format!("{name} needs a whole number")),
+        }
+    }
+
+    fn execute(options: &Options) -> ExitCode {
+        let problems = Problem::BUILT_IN
+            .into_iter()
+            .chain([Problem::new_with_custom(Landscape::new())]);
+        for problem in problems {
+            if let Err(message) = execute_problem(&problem, options) {
+                eprintln!("{message}");
+                return ExitCode::FAILURE;
+            }
+        }
+        ExitCode::SUCCESS
+    }
+
+    fn execute_problem(problem: &Problem, options: &Options) -> Result<(), String> {
         for sampler in SamplerChoice::ALL {
             for scheduler in SchedulerChoice::ALL {
                 let config = RunConfig::new_with_demo(problem.clone(), sampler, scheduler)
-                    .with_seed(seed)
-                    .with_budget(budget);
+                    .with_seed(options.seed)
+                    .with_budget(options.budget);
                 let key = config.key();
-                if !only.is_empty() && !only.contains(&key) {
-                    continue;
+                if selected(&options.only, &key) {
+                    execute_run(&config, options.trials)?;
                 }
-                let mut controller = match Controller::try_new(config.clone()) {
-                    Ok(controller) => controller,
-                    Err(error) => {
-                        eprintln!("{key}: {error}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                controller.start();
-                while controller.tick() {}
-                if let Status::Failed(message) = controller.status() {
-                    eprintln!("{key}: {message}");
-                    return ExitCode::FAILURE;
-                }
-                if trials {
-                    for record in controller.records() {
-                        let params: Vec<String> =
-                            record.params.iter().map(|v| format!("{v:.4}")).collect();
-                        let best = record
-                            .best_so_far
-                            .map_or_else(|| "—".to_owned(), |best| format!("{best:.4}"));
-                        println!(
-                            "{key}\t{}\t{}\t{:.4}\t{best}\t{}\t{}",
-                            record.number,
-                            params.join("\t"),
-                            record.value,
-                            record.outcome_text(),
-                            record.sampler_seed
-                        );
-                    }
-                }
-                let best = controller.best().map_or(f64::NAN, |best| best.value);
-                println!(
-                    "run={key} seed={} budget={} trials={} best={best:.6} digest={:016x}",
-                    config.seed,
-                    config.budget,
-                    controller.records().len(),
-                    controller.sequence_digest()
-                );
             }
         }
+        Ok(())
     }
-    ExitCode::SUCCESS
+
+    fn selected(only: &[String], key: &str) -> bool {
+        only.is_empty() || only.contains(&key.to_owned())
+    }
+
+    fn execute_run(config: &RunConfig, trials: bool) -> Result<(), String> {
+        let key = config.key();
+        let mut controller =
+            Controller::try_new(config.clone()).map_err(|error| format!("{key}: {error}"))?;
+        controller.start();
+        while controller.tick() {}
+        if let Status::Failed(message) = controller.status() {
+            return Err(format!("{key}: {message}"));
+        }
+        if trials {
+            print_trials(&controller, &key);
+        }
+        print_summary(&controller, config, &key);
+        Ok(())
+    }
+
+    fn print_trials(controller: &Controller, key: &str) {
+        for record in controller.records() {
+            let params: Vec<String> = record.params.iter().map(|v| format!("{v:.4}")).collect();
+            let best = record
+                .best_so_far
+                .map_or_else(|| "—".to_owned(), |best| format!("{best:.4}"));
+            println!(
+                "{key}\t{}\t{}\t{:.4}\t{best}\t{}\t{}",
+                record.number,
+                params.join("\t"),
+                record.value,
+                record.outcome_text(),
+                record.sampler_seed
+            );
+        }
+    }
+
+    fn print_summary(controller: &Controller, config: &RunConfig, key: &str) {
+        let best = controller.best().map_or(f64::NAN, |best| best.value);
+        println!(
+            "run={key} seed={} budget={} trials={} best={best:.6} digest={:016x}",
+            config.seed,
+            config.budget,
+            controller.records().len(),
+            controller.sequence_digest()
+        );
+    }
 }

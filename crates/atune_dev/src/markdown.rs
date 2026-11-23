@@ -15,6 +15,7 @@
 //! place that resolves it.
 
 use crate::error::{Error, Result};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -157,6 +158,159 @@ pub fn resolve_reference_links(text: &str) -> String {
     lines.join("\n")
 }
 
+/// The destinations of explicit inline and reference-style Markdown links.
+///
+/// Fenced and inline code are not links. Reference definitions are returned
+/// only when a matching shortcut or full reference appears in prose.
+#[must_use]
+pub(crate) fn explicit_link_targets(text: &str) -> Vec<String> {
+    let mut definitions = BTreeMap::new();
+    let mut prose = Vec::new();
+    for (fenced, run) in fence_runs(text) {
+        if fenced {
+            continue;
+        }
+        for line in run.lines() {
+            if let Some((label, target)) = definition(line) {
+                definitions.insert(
+                    normalize_reference_label(&label),
+                    reference_destination(&target),
+                );
+            } else {
+                prose.push(line);
+            }
+        }
+    }
+
+    let mut targets = Vec::new();
+    for line in prose {
+        link_targets_in_line(line, &definitions, &mut targets);
+    }
+    targets
+}
+
+fn normalize_reference_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn reference_destination(target: &str) -> String {
+    let target = target.trim();
+    if let Some(angled) = target.strip_prefix('<') {
+        return angled
+            .find('>')
+            .map_or_else(|| target.to_owned(), |end| angled[..end].to_owned());
+    }
+    target
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn link_targets_in_line(
+    line: &str,
+    definitions: &BTreeMap<String, String>,
+    targets: &mut Vec<String>,
+) {
+    let mut at = 0;
+    while at < line.len() {
+        let tail = &line[at..];
+        let Some(character) = tail.chars().next() else {
+            break;
+        };
+        if character == '`' {
+            let run = tail.chars().take_while(|&ch| ch == '`').count();
+            let marker = "`".repeat(run);
+            if let Some(end) = tail[run..].find(&marker) {
+                at += run + end + run;
+            } else {
+                at += run;
+            }
+            continue;
+        }
+        if character != '[' || (at > 0 && line.as_bytes()[at - 1] == b'\\') {
+            at += character.len_utf8();
+            continue;
+        }
+
+        let label_start = at + 1;
+        let Some(label_end_rel) = line[label_start..].find(']') else {
+            break;
+        };
+        let label_end = label_start + label_end_rel;
+        let label = &line[label_start..label_end];
+        let after_label = label_end + 1;
+        if let Some(after_open) = line[after_label..].strip_prefix('(') {
+            if let Some(target) = inline_destination(after_open) {
+                if !target.is_empty() {
+                    targets.push(target);
+                }
+            }
+            at = after_label + 1;
+            continue;
+        }
+
+        let (reference, after_reference) = if let Some(after_space) = line[after_label..]
+            .strip_prefix(' ')
+            .or_else(|| line[after_label..].strip_prefix('\t'))
+        {
+            let whitespace = line[after_label..].len() - after_space.len();
+            let position = after_label + whitespace;
+            if let Some(after_open) = line[position..].strip_prefix('[') {
+                if let Some(close) = after_open.find(']') {
+                    let reference = &after_open[..close];
+                    let reference = if reference.is_empty() {
+                        label
+                    } else {
+                        reference
+                    };
+                    (Some(reference), position + 1 + close + 1)
+                } else {
+                    (None, after_label)
+                }
+            } else {
+                (None, after_label)
+            }
+        } else if let Some(after_open) = line[after_label..].strip_prefix('[') {
+            if let Some(close) = after_open.find(']') {
+                let reference = &after_open[..close];
+                let reference = if reference.is_empty() {
+                    label
+                } else {
+                    reference
+                };
+                (Some(reference), after_label + 1 + close + 1)
+            } else {
+                (None, after_label)
+            }
+        } else {
+            (Some(label), after_label)
+        };
+        if let Some(reference) = reference
+            && let Some(target) = definitions.get(&normalize_reference_label(reference))
+        {
+            targets.push(target.clone());
+        }
+        at = after_reference.max(after_label);
+    }
+}
+
+fn inline_destination(after_open: &str) -> Option<String> {
+    let destination = after_open.trim_start();
+    if let Some(angled) = destination.strip_prefix('<') {
+        let end = angled.find('>')?;
+        return Some(angled[..end].to_owned());
+    }
+    let end = destination
+        .find(|character: char| character.is_whitespace() || character == ')')
+        .unwrap_or(destination.len());
+    Some(destination[..end].to_owned())
+}
+
 /// Tracks fenced code blocks line by line, so every rewrite in this module
 /// agrees on where a fence is.
 ///
@@ -247,11 +401,14 @@ fn definition(line: &str) -> Option<(String, String)> {
     let trimmed = line.trim();
     let inner = trimmed.strip_prefix('[')?;
     let close = inner.find("]: ")?;
-    let target = inner[close + 3..].trim();
-    if target.is_empty() || target.contains(char::is_whitespace) {
-        return None;
-    }
-    Some((inner[..close].to_owned(), target.to_owned()))
+    let remainder = inner[close + 3..].trim();
+    let target = if let Some(angled) = remainder.strip_prefix('<') {
+        let end = angled.find('>')?;
+        &angled[..end]
+    } else {
+        remainder.split_whitespace().next()?
+    };
+    (!target.is_empty()).then(|| (inner[..close].to_owned(), target.to_owned()))
 }
 
 /// Rewrites rustdoc's intra-doc links into plain text.
@@ -320,34 +477,7 @@ fn strip_run(generator: &'static str, text: &str) -> Result<String> {
         // one may equally be prose that happens to sit in brackets, so it is
         // only ever rewritten when its target proves it is a link.
         let span = label.starts_with('`') && label.ends_with('`') && label.len() > 1;
-        match target {
-            // A real link survives untouched.
-            Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
-                let _ = write!(out, "[{label}]({url})");
-            }
-            Some(path) if is_item_path(path) => {
-                out.push_str(label);
-            }
-            Some(other) if span => {
-                return Err(Error::unclassifiable(
-                    generator,
-                    format!(
-                        "the doc comment links {label} to `{other}`, which is neither a URL nor \
-                         a Rust item path; teach `markdown::strip_intra_doc_links` about it rather \
-                         than publishing it"
-                    ),
-                ));
-            }
-            // An ordinary Markdown link to a page or an anchor.
-            Some(other) => {
-                let _ = write!(out, "[{label}]({other})");
-            }
-            None if span => out.push_str(label),
-            // Prose in brackets, kept exactly as written.
-            None => {
-                let _ = write!(out, "[{label}]");
-            }
-        }
+        append_link(generator, label, target, span, &mut out)?;
     }
     out.push_str(rest);
 
@@ -368,6 +498,42 @@ fn strip_run(generator: &'static str, text: &str) -> Result<String> {
         ));
     }
     Ok(out)
+}
+
+fn append_link(
+    generator: &'static str,
+    label: &str,
+    target: Option<&str>,
+    span: bool,
+    out: &mut String,
+) -> Result<()> {
+    match target {
+        // A real link survives untouched.
+        Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
+            let _ = write!(out, "[{label}]({url})");
+        }
+        Some(path) if is_item_path(path) => out.push_str(label),
+        Some(other) if span => {
+            return Err(Error::unclassifiable(
+                generator,
+                format!(
+                    "the doc comment links {label} to `{other}`, which is neither a URL nor \
+                     a Rust item path; teach `markdown::strip_intra_doc_links` about it rather \
+                     than publishing it"
+                ),
+            ));
+        }
+        // An ordinary Markdown link to a page or an anchor.
+        Some(other) => {
+            let _ = write!(out, "[{label}]({other})");
+        }
+        None if span => out.push_str(label),
+        // Prose in brackets, kept exactly as written.
+        None => {
+            let _ = write!(out, "[{label}]");
+        }
+    }
+    Ok(())
 }
 
 /// The byte offset of a `](…::…)` link target that survived the rewrite.
@@ -464,7 +630,7 @@ pub fn is_markdown(path: &str) -> bool {
 /// - `mkdocs build --strict` cannot check it. `validation.links.not_found` and
 ///   `validation.links.anchors` see a relative Markdown link and never an external
 ///   URL, so an absolute link to a page that has been renamed is correct-looking
-///  and dead. This is sub-decision (3)'s reasoning — Python and CLI links are
+///   and dead. This is the reason Python and CLI links are emitted
 ///   emitted page-relative *specifically* so every one of them is validated on
 ///   every build — applied to the other direction of the same problem.
 ///
@@ -514,8 +680,8 @@ pub fn site_links_page_relative(generator: &'static str, page: &str, text: &str)
                      absolutely because `docs.rs` renders the same text, and `{SITE_VERSION}` is \
                      the one alias that exists in every state of the project — before the first \
                      release it aliases `dev`, and after it follows the newest release. \
-                     Naming any other segment pins prose to a version the release train \
-                     has not chosen, and rewriting it page-relative here would silently retarget \
+                     Naming a different version pins prose to another release, and rewriting it \
+                     page-relative here would silently retarget \
                      it at whichever version this page is published under. Spell the citation \
                      `{SITE_PAGE_PREFIX}…` in the doc comment it comes from",
                     url_slug(after_root)
@@ -630,10 +796,7 @@ fn is_item_path(target: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        SITE_PAGE_PREFIX, code_span, demote_headings, one_line, paragraphs,
-        resolve_reference_links, sections, site_links_page_relative, strip_intra_doc_links,
-    };
+    use super::SITE_PAGE_PREFIX;
     use crate::generators::api_links::yaml;
 
     /// The site's address is written down twice, and this is what keeps the two
@@ -642,7 +805,7 @@ mod tests {
     /// [`SITE_PAGE_PREFIX`] holds it as a literal, because the rewrite and
     /// `check-guide-links` match against it; `docs/api_links.yml`'s
     /// `policy.site_base` holds it as data read from `mkdocs.yml`. Two
-    /// copies of one fact is exactly the drift exists to prevent, so rather
+    /// copies of one fact could drift, so rather
     /// than derive one from the other at every call site — the const is matched
     /// in hot paths — the invariant is asserted once, here. A domain change that
     /// touches `mkdocs.yml` and not this const is a failed test, not a silently
@@ -657,7 +820,7 @@ mod tests {
     fn a_section_heading_is_demoted_but_a_fenced_hash_is_not() {
         let body = "## sub\n\n```toml\n## not a heading\n```\n";
         assert_eq!(
-            demote_headings(body),
+            super::demote_headings(body),
             "#### sub\n\n```toml\n## not a heading\n```"
         );
     }
@@ -668,7 +831,7 @@ mod tests {
             .lines()
             .map(ToOwned::to_owned)
             .collect();
-        let split = sections(&lines);
+        let split = super::sections(&lines);
         let [one, two] = split.as_slice() else {
             panic!("expected two sections, got: {split:?}");
         };
@@ -681,33 +844,33 @@ mod tests {
     fn paragraphs_keep_blank_lines_and_drop_soft_wrapping() {
         let text = "first line\nwrapped on\n\nsecond\nparagraph\n";
         assert_eq!(
-            paragraphs(text),
+            super::paragraphs(text),
             vec!["first line wrapped on", "second paragraph"]
         );
     }
 
     #[test]
     fn one_line_collapses_every_run_of_whitespace() {
-        assert_eq!(one_line("  a \n\t b  "), "a b");
-        assert_eq!(one_line("\n\n"), "");
+        assert_eq!(super::one_line("  a \n\t b  "), "a b");
+        assert_eq!(super::one_line("\n\n"), "");
     }
 
     #[test]
     fn code_span_widens_the_fence_past_the_longest_run_inside() {
-        assert_eq!(code_span("plain"), "`plain`");
+        assert_eq!(super::code_span("plain"), "`plain`");
         assert_eq!(
-            code_span("unknown parameter `{0}`"),
+            super::code_span("unknown parameter `{0}`"),
             "`` unknown parameter `{0}` ``"
         );
-        assert_eq!(code_span("a `b` c"), "``a `b` c``");
-        assert_eq!(code_span("``double``"), "``` ``double`` ```");
+        assert_eq!(super::code_span("a `b` c"), "``a `b` c``");
+        assert_eq!(super::code_span("``double``"), "``` ``double`` ```");
     }
 
     #[test]
     fn intra_doc_links_become_code_spans() {
         let text = "see [`TrialCtx::report`](crate::objective::TrialCtx::report) and [`Result`]";
         assert_eq!(
-            strip_intra_doc_links("test", text).unwrap(),
+            super::strip_intra_doc_links("test", text).unwrap(),
             "see `TrialCtx::report` and `Result`"
         );
     }
@@ -715,25 +878,25 @@ mod tests {
     #[test]
     fn an_ordinary_relative_link_is_not_a_path_link() {
         let text = "see [the guide](tutorial/install.md) and [a section](#anchor)";
-        assert_eq!(strip_intra_doc_links("probe", text).unwrap(), text);
+        assert_eq!(super::strip_intra_doc_links("probe", text).unwrap(), text);
     }
 
     #[test]
     fn a_real_url_survives() {
         let text = "see [`the paper`](https://example.org/a.pdf) for the derivation";
-        assert_eq!(strip_intra_doc_links("test", text).unwrap(), text);
+        assert_eq!(super::strip_intra_doc_links("test", text).unwrap(), text);
     }
 
     #[test]
     fn prose_brackets_are_left_alone() {
         let text = "the value [as recorded] is kept";
-        assert_eq!(strip_intra_doc_links("test", text).unwrap(), text);
+        assert_eq!(super::strip_intra_doc_links("test", text).unwrap(), text);
     }
 
     #[test]
     fn an_unclassifiable_target_fails_closed() {
         let text = "see [`this`](../relative/page.md) instead";
-        let error = strip_intra_doc_links("test", text).unwrap_err();
+        let error = super::strip_intra_doc_links("test", text).unwrap_err();
         assert!(error.to_string().contains("neither a URL nor"), "{error}");
     }
 
@@ -744,7 +907,7 @@ mod tests {
         // nothing on a static site, so the words survive and the target goes.
         let text = "a bare integer is [single-valued](Distribution::is_single_valued) and pinned";
         assert_eq!(
-            strip_intra_doc_links("test", text).unwrap(),
+            super::strip_intra_doc_links("test", text).unwrap(),
             "a bare integer is single-valued and pinned"
         );
     }
@@ -755,14 +918,14 @@ mod tests {
         // `#[space(choices = [A, B])]`: bracketed, unbalanced, and not a link.
         // The rewrite must not touch a byte of it.
         let text = "write `#[space(choices = [Enum::A, Enum::B])]`, never `#[space(foo = 1)]`";
-        assert_eq!(strip_intra_doc_links("test", text).unwrap(), text);
+        assert_eq!(super::strip_intra_doc_links("test", text).unwrap(), text);
     }
 
     #[test]
     fn a_reference_definition_is_inlined_and_removed() {
         let text = "see [`Space`] for the trait\n\n[`Space`]: https://docs.rs/atune";
         assert_eq!(
-            resolve_reference_links(text),
+            super::resolve_reference_links(text),
             "see [`Space`](https://docs.rs/atune) for the trait\n"
         );
     }
@@ -773,18 +936,31 @@ mod tests {
         // turn into a code span, because there is no URL to point it at.
         let text = "replay reads it where [`MemStorage`] would\n\n[`MemStorage`]: \
                     crate::storage::MemStorage";
-        let resolved = resolve_reference_links(text);
+        let resolved = super::resolve_reference_links(text);
         assert_eq!(resolved, "replay reads it where [`MemStorage`] would\n");
         assert_eq!(
-            strip_intra_doc_links("test", &resolved).unwrap(),
+            super::strip_intra_doc_links("test", &resolved).unwrap(),
             "replay reads it where `MemStorage` would\n"
+        );
+    }
+
+    #[test]
+    fn explicit_link_targets_include_markdown_links_but_ignore_code() {
+        let text = "[inline](../docs/guide.md#start)\n\
+                    [reference][guide]\n\n\
+                    [guide]: <../docs/reference.md> \"Guide title\"\n\n\
+                    `[example](../docs/example.md)`\n\
+                    ```text\n[code](../docs/code.md)\n```";
+        assert_eq!(
+            super::explicit_link_targets(text),
+            ["../docs/guide.md#start", "../docs/reference.md"]
         );
     }
 
     #[test]
     fn a_definition_shaped_line_inside_a_fence_is_left_alone() {
         let text = "```toml\n[deps]: not-a-definition\n```";
-        assert_eq!(resolve_reference_links(text), text);
+        assert_eq!(super::resolve_reference_links(text), text);
     }
 
     #[test]
@@ -795,7 +971,7 @@ mod tests {
         let text = "see [`Space`]\n\n```rust\nlet x = [`Space`];\n```\n\n[`Space`]: \
                     https://docs.rs/atune";
         assert_eq!(
-            resolve_reference_links(text),
+            super::resolve_reference_links(text),
             "see [`Space`](https://docs.rs/atune)\n\n```rust\nlet x = [`Space`];\n```\n"
         );
     }
@@ -807,7 +983,7 @@ mod tests {
         let text = "see [`Space`](crate::Space)\n```text\n[`Space`](crate::Space) and [x](a::b)\n```\n\
                     then [`Study`](crate::Study)";
         assert_eq!(
-            strip_intra_doc_links("test", text).unwrap(),
+            super::strip_intra_doc_links("test", text).unwrap(),
             "see `Space`\n```text\n[`Space`](crate::Space) and [x](a::b)\n```\nthen `Study`"
         );
     }
@@ -839,7 +1015,7 @@ mod tests {
             vec![(false, "    ```\nprose\n")]
         );
         assert_eq!(
-            demote_headings("    ```\n## Heading"),
+            super::demote_headings("    ```\n## Heading"),
             "    ```\n#### Heading"
         );
         // Tilde fences, and a longer fence that a shorter run does not close.
@@ -869,16 +1045,16 @@ mod tests {
             "the guide's [PBT run]({SITE_PAGE_PREFIX}howto/population-based-training/) does it"
         );
         assert_eq!(
-            site_links_page_relative("t", "docs/reference/catalog.md", &text).unwrap(),
+            super::site_links_page_relative("t", "docs/reference/catalog.md", &text).unwrap(),
             "the guide's [PBT run](../howto/population-based-training.md) does it"
         );
         // A page one directory deeper, and the landing page, from the same rule.
         assert_eq!(
-            site_links_page_relative("t", "docs/index.md", &text).unwrap(),
+            super::site_links_page_relative("t", "docs/index.md", &text).unwrap(),
             "the guide's [PBT run](howto/population-based-training.md) does it"
         );
         assert_eq!(
-            site_links_page_relative("t", "docs/a/b/c.md", &text).unwrap(),
+            super::site_links_page_relative("t", "docs/a/b/c.md", &text).unwrap(),
             "the guide's [PBT run](../../howto/population-based-training.md) does it"
         );
     }
@@ -889,19 +1065,19 @@ mod tests {
             "[a]({SITE_PAGE_PREFIX}concepts/storage/) and [b]({SITE_PAGE_PREFIX}concepts/determinism/)."
         );
         assert_eq!(
-            site_links_page_relative("t", "docs/reference/errors.md", &text).unwrap(),
+            super::site_links_page_relative("t", "docs/reference/errors.md", &text).unwrap(),
             "[a](../concepts/storage.md) and [b](../concepts/determinism.md)."
         );
     }
 
     #[test]
     fn a_docs_rs_url_is_left_absolute() {
-        // The relative-link rule is about *this site's* pages. `atune_derive`'s `Space::schema`
+        // The link policy covers *this site's* pages. `atune_derive`'s `Space::schema`
         // link reaches `docs/reference/space-dsl.md` through the reference-link
         // resolver, names another host, and must survive untouched.
         let text = "from [`Space::schema`](https://docs.rs/atune/latest/atune/trait.Space.html#tymethod.schema), because";
         assert_eq!(
-            site_links_page_relative("t", "docs/reference/space-dsl.md", text).unwrap(),
+            super::site_links_page_relative("t", "docs/reference/space-dsl.md", text).unwrap(),
             text
         );
     }
@@ -910,7 +1086,7 @@ mod tests {
     fn an_anchor_survives_the_rewrite() {
         let text = format!("see [seeding]({SITE_PAGE_PREFIX}concepts/determinism/#seeding)");
         assert_eq!(
-            site_links_page_relative("t", "docs/reference/cli.md", &text).unwrap(),
+            super::site_links_page_relative("t", "docs/reference/cli.md", &text).unwrap(),
             "see [seeding](../concepts/determinism.md#seeding)"
         );
     }
@@ -919,7 +1095,7 @@ mod tests {
     fn the_version_root_resolves_to_the_landing_page() {
         let text = format!("[atune]({SITE_PAGE_PREFIX})");
         assert_eq!(
-            site_links_page_relative("t", "docs/reference/cli.md", &text).unwrap(),
+            super::site_links_page_relative("t", "docs/reference/cli.md", &text).unwrap(),
             "[atune](../index.md)"
         );
     }
@@ -931,7 +1107,7 @@ mod tests {
         // and they must not fail merely for existing.
         let text = "no links here";
         assert_eq!(
-            site_links_page_relative("t", "crates/atune_py/python/atune/__init__.pyi", text)
+            super::site_links_page_relative("t", "crates/atune_py/python/atune/__init__.pyi", text)
                 .unwrap(),
             text
         );
@@ -943,7 +1119,8 @@ mod tests {
         // not a link at all — it renders as literal angle brackets. The fix belongs
         // in the doc comment, and the message says so.
         let text = format!("See <{SITE_PAGE_PREFIX}howto/resume-and-scale/>");
-        let error = site_links_page_relative("cli", "docs/reference/cli.md", &text).unwrap_err();
+        let error =
+            super::site_links_page_relative("cli", "docs/reference/cli.md", &text).unwrap_err();
         let message = error.to_string();
         assert!(
             message.contains("outside a `[text](url)` link"),
@@ -956,7 +1133,8 @@ mod tests {
     #[test]
     fn a_bare_url_in_prose_fails_closed_too() {
         let text = format!("See {SITE_PAGE_PREFIX}concepts/storage/ for the backends");
-        let error = site_links_page_relative("t", "docs/reference/catalog.md", &text).unwrap_err();
+        let error =
+            super::site_links_page_relative("t", "docs/reference/catalog.md", &text).unwrap_err();
         assert!(
             error.to_string().contains("outside a `[text](url)` link"),
             "{error}"
@@ -966,7 +1144,7 @@ mod tests {
     #[test]
     fn a_site_url_on_a_page_outside_docs_fails_closed() {
         let text = format!("[a]({SITE_PAGE_PREFIX}concepts/storage/)");
-        let error = site_links_page_relative(
+        let error = super::site_links_page_relative(
             "pystub-init",
             "crates/atune_py/python/atune/__init__.pyi",
             &text,
@@ -983,8 +1161,10 @@ mod tests {
     #[test]
     fn the_rewrite_is_idempotent() {
         let text = format!("[a]({SITE_PAGE_PREFIX}concepts/storage/)");
-        let once = site_links_page_relative("t", "docs/reference/catalog.md", &text).unwrap();
-        let twice = site_links_page_relative("t", "docs/reference/catalog.md", &once).unwrap();
+        let once =
+            super::site_links_page_relative("t", "docs/reference/catalog.md", &text).unwrap();
+        let twice =
+            super::site_links_page_relative("t", "docs/reference/catalog.md", &once).unwrap();
         assert_eq!(once, twice);
     }
 
@@ -999,8 +1179,8 @@ mod tests {
         // different sentence from the one the author wrote.
         for segment in ["dev", "0.1.0"] {
             let text = format!("[a]({}{segment}/concepts/storage/)", super::SITE_ROOT);
-            let error =
-                site_links_page_relative("t", "docs/reference/catalog.md", &text).unwrap_err();
+            let error = super::site_links_page_relative("t", "docs/reference/catalog.md", &text)
+                .unwrap_err();
             let message = error.to_string();
             assert!(
                 message.contains(&format!("is `{segment}` and not `latest`")),
@@ -1011,7 +1191,7 @@ mod tests {
         // The site's own address carries no segment and is left alone.
         let bare = format!("the site is at <{}>", super::SITE_ROOT);
         assert_eq!(
-            site_links_page_relative("t", "docs/index.md", &bare).unwrap(),
+            super::site_links_page_relative("t", "docs/index.md", &bare).unwrap(),
             bare
         );
     }
@@ -1071,7 +1251,7 @@ mod tests {
         // item path nor a URL and survives the rewrite for the guard to catch.
         for padding in 20..60 {
             let text = format!("[the item](../crate::a::b){}—tail", "-".repeat(padding));
-            let error = strip_intra_doc_links("test", &text).unwrap_err();
+            let error = super::strip_intra_doc_links("test", &text).unwrap_err();
             assert!(
                 error.to_string().contains("survived the rewrite"),
                 "{error}"

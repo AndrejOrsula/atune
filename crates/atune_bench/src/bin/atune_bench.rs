@@ -144,49 +144,59 @@ fn run() -> Result<(), String> {
 
     let mut single = Vec::new();
     for problem in problems() {
-        println!(
-            "{} (dim {}, optimum {:.6})",
-            problem.name(),
-            problem.dimension(),
-            problem.optimum()
-        );
-        let mut finals = Vec::new();
-        for kind in SamplerKind::ALL {
-            let curve = mean_curve(kind, &problem, budget, seeds)?;
-            let final_best = curve.last().copied().unwrap_or(f64::INFINITY);
-            print_curve(kind.label(), &curve);
-            finals.push((kind, final_best));
-        }
-        // A one-line verdict per sampler: the final gap to optimum, and whether
-        // the learning/quasi-random samplers beat uniform random.
-        let random = finals
-            .iter()
-            .find(|(k, _)| *k == SamplerKind::Random)
-            .map_or(f64::INFINITY, |(_, v)| *v);
-        for (kind, value) in &finals {
-            let gap = value - problem.optimum();
-            let verdict = if *kind == SamplerKind::Random {
-                String::new()
-            } else if *value < random {
-                format!("  (beats random by {:.4e})", random - value)
-            } else {
-                "  (DID NOT beat random)".to_owned()
-            };
-            println!("      {:<7} final gap {gap:.4e}{verdict}", kind.label());
-        }
-        single.push(json!({
-            "problem": problem.name(),
-            "dimension": problem.dimension(),
-            "optimum": problem.optimum(),
-            "final_gap": finals
-                .iter()
-                .map(|(kind, value)| (kind.label().to_owned(), json!(value - problem.optimum())))
-                .collect::<serde_json::Map<_, _>>(),
-        }));
+        single.push(run_problem(&problem, budget, seeds)?);
         println!();
     }
     let multi = multi_fidelity(seeds)?;
     write_json_artifact(budget, seeds, &single, &multi)
+}
+
+fn run_problem(problem: &Problem, budget: usize, seeds: u64) -> Result<serde_json::Value, String> {
+    println!(
+        "{} (dim {}, optimum {:.6})",
+        problem.name(),
+        problem.dimension(),
+        problem.optimum()
+    );
+    let mut finals = Vec::new();
+    for kind in SamplerKind::ALL {
+        let curve = mean_curve(kind, problem, budget, seeds)?;
+        let final_best = curve.last().copied().unwrap_or(f64::INFINITY);
+        print_curve(kind.label(), &curve);
+        finals.push((kind, final_best));
+    }
+    print_verdicts(problem, &finals);
+    let gaps = finals
+        .iter()
+        .map(|(kind, value)| (kind.label().to_owned(), json!(value - problem.optimum())))
+        .collect::<serde_json::Map<_, _>>();
+    let record = json!({
+        "problem": problem.name(),
+        "dimension": problem.dimension(),
+        "optimum": problem.optimum(),
+        "final_gap": gaps,
+    });
+    Ok(record)
+}
+
+fn print_verdicts(problem: &Problem, finals: &[(SamplerKind, f64)]) {
+    // A one-line verdict per sampler: the final gap to optimum, and whether
+    // the learning/quasi-random samplers beat uniform random.
+    let random = finals
+        .iter()
+        .find(|(kind, _)| *kind == SamplerKind::Random)
+        .map_or(f64::INFINITY, |(_, value)| *value);
+    for (kind, value) in finals {
+        let gap = value - problem.optimum();
+        let verdict = if *kind == SamplerKind::Random {
+            String::new()
+        } else if *value < random {
+            format!("  (beats random by {:.4e})", random - value)
+        } else {
+            "  (DID NOT beat random)".to_owned()
+        };
+        println!("      {:<7} final gap {gap:.4e}{verdict}", kind.label());
+    }
 }
 
 /// Writes the machine-readable half when `ATUNE_BENCH_JSON` names a path.
@@ -312,16 +322,20 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_BUDGET, DEFAULT_SEEDS, positional};
+    use super::{DEFAULT_BUDGET, DEFAULT_SEEDS};
+    use atune_bench::{Problem, SamplerKind};
+    use serde_json::json;
+    use std::env;
+    use std::process::Command;
 
     #[test]
     fn a_missing_argument_keeps_its_documented_default() {
         assert_eq!(
-            positional(None, "BUDGET", DEFAULT_BUDGET).unwrap(),
+            super::positional(None, "BUDGET", DEFAULT_BUDGET).unwrap(),
             DEFAULT_BUDGET
         );
         assert_eq!(
-            positional(None, "SEEDS", DEFAULT_SEEDS).unwrap(),
+            super::positional(None, "SEEDS", DEFAULT_SEEDS).unwrap(),
             DEFAULT_SEEDS
         );
     }
@@ -329,11 +343,11 @@ mod tests {
     #[test]
     fn a_valid_argument_parses_to_exactly_that_value() {
         assert_eq!(
-            positional(Some("300".to_owned()), "BUDGET", DEFAULT_BUDGET).unwrap(),
+            super::positional(Some("300".to_owned()), "BUDGET", DEFAULT_BUDGET).unwrap(),
             300
         );
         assert_eq!(
-            positional(Some("1".to_owned()), "SEEDS", DEFAULT_SEEDS).unwrap(),
+            super::positional(Some("1".to_owned()), "SEEDS", DEFAULT_SEEDS).unwrap(),
             1
         );
     }
@@ -344,7 +358,7 @@ mod tests {
     #[test]
     fn a_malformed_argument_is_an_error_naming_the_input_not_the_default() {
         for raw in ["1e4", "abc", "-5", "3.5", "200 ", ""] {
-            let err = positional(Some(raw.to_owned()), "BUDGET", DEFAULT_BUDGET)
+            let err = super::positional(Some(raw.to_owned()), "BUDGET", DEFAULT_BUDGET)
                 .expect_err("a malformed argument must not become the default");
             assert!(
                 err.contains(raw) || raw.is_empty(),
@@ -362,7 +376,91 @@ mod tests {
     /// count of zero averages nothing, so it is rejected rather than obeyed.
     #[test]
     fn zero_is_rejected_rather_than_silently_running_nothing() {
-        let err = positional(Some("0".to_owned()), "SEEDS", DEFAULT_SEEDS).unwrap_err();
+        let err = super::positional(Some("0".to_owned()), "SEEDS", DEFAULT_SEEDS).unwrap_err();
         assert!(err.contains("at least 1"), "{err}");
+    }
+
+    #[test]
+    fn mean_curve_averages_seed_runs_and_keeps_empty_seed_curve_zeroed() {
+        let problem = Problem::new_with_sphere(2);
+        let curve = super::mean_curve(SamplerKind::Random, &problem, 3, 2).unwrap();
+        assert_eq!(
+            curve,
+            vec![
+                30.161_746_960_158_514,
+                17.977_977_915_421_576,
+                13.058_961_620_356_499,
+            ]
+        );
+
+        assert_eq!(
+            super::mean_curve(SamplerKind::Random, &problem, 3, 0).unwrap(),
+            vec![0.0; 3]
+        );
+    }
+
+    #[test]
+    fn run_problem_returns_the_documented_final_gap_record() {
+        let problem = Problem::new_with_sphere(2);
+        let record = super::run_problem(&problem, 1, 1).unwrap();
+        assert_eq!(
+            record,
+            json!({
+                "problem": "sphere2d",
+                "dimension": 2,
+                "optimum": 0.0,
+                "final_gap": {
+                    "random": 20.728_152_872_244_387,
+                    "sobol": 52.4288,
+                    "tpe": 20.728_152_872_244_387
+                }
+            })
+        );
+        assert_eq!(
+            record["final_gap"].as_object().unwrap().len(),
+            SamplerKind::ALL.len()
+        );
+        assert!(SamplerKind::ALL.iter().all(|kind| {
+            record["final_gap"][kind.label()]
+                .as_f64()
+                .is_some_and(f64::is_finite)
+        }));
+    }
+
+    #[test]
+    fn print_verdicts_child() {
+        let problem = Problem::new_with_sphere(2);
+        super::print_verdicts(
+            &problem,
+            &[
+                (SamplerKind::Random, 5.0),
+                (SamplerKind::Sobol, 3.0),
+                (SamplerKind::Tpe, 6.0),
+            ],
+        );
+        super::print_verdicts(&problem, &[(SamplerKind::Sobol, 2.0)]);
+    }
+
+    #[test]
+    fn print_verdicts_reports_gaps_wins_losses_and_missing_random() {
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "tests::print_verdicts_child", "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("random  final gap 5.0000e0\n"), "{stdout}");
+        assert!(
+            stdout.contains("sobol   final gap 3.0000e0  (beats random by 2.0000e0)\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("tpe     final gap 6.0000e0  (DID NOT beat random)\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("sobol   final gap 2.0000e0  (beats random by inf)\n"),
+            "{stdout}"
+        );
     }
 }

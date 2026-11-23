@@ -311,33 +311,44 @@ where
     let mut selected = BTreeMap::new();
     for candidate in candidates {
         let candidate = candidate?;
-        validate_candidate(candidate.terminal_seq, candidate.key, horizon)?;
-        if candidate.record.key != candidate.key {
-            return Err(Error::Conflict(format!(
-                "outbox map key does not match record key for {}:{}",
-                candidate.key.trial_id(),
-                candidate.key.epoch()
-            )));
-        }
-        let position = (candidate.terminal_seq, candidate.key);
-        if after.is_some_and(|after| position <= after) {
-            continue;
-        }
-        match selected.entry(position) {
-            Entry::Occupied(_) => {
-                return Err(Error::Conflict(
-                    "outbox page selector returned a duplicate candidate".into(),
-                ));
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(candidate.record);
-            }
-        }
-        if selected.len() > retained_limit {
-            let _ = selected.pop_last();
-        }
+        retain_candidate(&mut selected, &candidate, horizon, after, retained_limit)?;
     }
     Ok(selected)
+}
+
+fn retain_candidate<'a>(
+    selected: &mut BTreeMap<(u64, OutboxKey), &'a OutboxRecord>,
+    candidate: &BorrowedOutboxRecord<'a>,
+    horizon: u64,
+    after: Option<(u64, OutboxKey)>,
+    retained_limit: usize,
+) -> Result<()> {
+    validate_candidate(candidate.terminal_seq, candidate.key, horizon)?;
+    if candidate.record.key != candidate.key {
+        return Err(Error::Conflict(format!(
+            "outbox map key does not match record key for {}:{}",
+            candidate.key.trial_id(),
+            candidate.key.epoch()
+        )));
+    }
+    let position = (candidate.terminal_seq, candidate.key);
+    if after.is_some_and(|after| position <= after) {
+        return Ok(());
+    }
+    match selected.entry(position) {
+        Entry::Occupied(_) => {
+            return Err(Error::Conflict(
+                "outbox page selector returned a duplicate candidate".into(),
+            ));
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(candidate.record);
+        }
+    }
+    if selected.len() > retained_limit {
+        let _ = selected.pop_last();
+    }
+    Ok(())
 }
 
 fn materialize_page(
@@ -481,7 +492,7 @@ impl Write for CountingWriter {
 mod tests {
     use super::{
         BorrowedOutboxRecord, DEFAULT_OUTBOX_PAGE_MAX_BYTES, DEFAULT_OUTBOX_PAGE_MAX_RECORDS,
-        OutboxCursor, OutboxPageRequest, collect_bounded,
+        OutboxCursor, OutboxPageRequest,
     };
     use crate::error::Error;
     use crate::id::{StudyId, TrialId, WorkerId};
@@ -558,7 +569,7 @@ mod tests {
                 record,
             })
         });
-        let page = collect_bounded(
+        let page = super::collect_bounded(
             &OutboxPageRequest::new(study, 3, DEFAULT_OUTBOX_PAGE_MAX_BYTES),
             16,
             candidates,

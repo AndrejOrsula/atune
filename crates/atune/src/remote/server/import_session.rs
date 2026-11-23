@@ -143,7 +143,7 @@ impl ImportSessionCache {
         studies: Vec<ImportStudy>,
         trials: Vec<ImportTrial>,
     ) -> Result<()> {
-        if studies.is_empty() && trials.is_empty() {
+        if import_chunk_is_empty(&studies, &trials) {
             return Err(Error::Conflict(
                 "remote atomic-import staging chunk is empty".to_owned(),
             ));
@@ -166,45 +166,14 @@ impl ImportSessionCache {
                 "remote atomic-import staging session belongs to another connection".to_owned(),
             ));
         }
-        let next_studies = record
-            .batch
-            .studies
-            .len()
-            .checked_add(studies.len())
-            .ok_or_else(|| Error::ResourceLimit {
-                resource: "atomic import study count".to_owned(),
-                limit: record.expected_studies,
-            })?;
-        let next_trials = record
-            .batch
-            .trials
-            .len()
-            .checked_add(trials.len())
-            .ok_or_else(|| Error::ResourceLimit {
-                resource: "atomic import trial count".to_owned(),
-                limit: record.expected_trials,
-            })?;
-        if next_studies > record.expected_studies {
-            return Err(Error::Conflict(format!(
-                "remote atomic-import staging received {next_studies} studies, expected {}",
-                record.expected_studies
-            )));
-        }
-        if next_trials > record.expected_trials {
-            return Err(Error::Conflict(format!(
-                "remote atomic-import staging received {next_trials} trials, expected {}",
-                record.expected_trials
-            )));
-        }
-        if chunk_bytes > max_bytes
-            || record.bytes.saturating_add(chunk_bytes) > max_bytes
-            || retained_bytes.saturating_add(chunk_bytes) > max_bytes
-        {
-            return Err(Error::ResourceLimit {
-                resource: "atomic import staging bytes".to_owned(),
-                limit: max_bytes,
-            });
-        }
+        validate_append(
+            record,
+            studies.len(),
+            trials.len(),
+            chunk_bytes,
+            max_bytes,
+            retained_bytes,
+        )?;
         record.batch.studies.extend(studies);
         record.batch.trials.extend(trials);
         record.bytes = record.bytes.saturating_add(chunk_bytes);
@@ -235,17 +204,7 @@ impl ImportSessionCache {
                 "remote atomic-import staging session belongs to another connection".to_owned(),
             ));
         }
-        if record.batch.studies.len() != record.expected_studies
-            || record.batch.trials.len() != record.expected_trials
-        {
-            return Err(Error::Conflict(format!(
-                "remote atomic-import staging is incomplete ({} of {} studies, {} of {} trials)",
-                record.batch.studies.len(),
-                record.expected_studies,
-                record.batch.trials.len(),
-                record.expected_trials
-            )));
-        }
+        validate_complete_session(record)?;
         let record = state.sessions.remove(&token).ok_or_else(|| {
             Error::Storage(
                 "remote atomic-import staging session expired or was abandoned".to_owned(),
@@ -323,6 +282,74 @@ impl ImportSessionCache {
         });
         state.bytes = state.bytes.saturating_sub(released);
     }
+}
+
+fn validate_complete_session(record: &ImportSessionRecord) -> Result<()> {
+    if record.batch.studies.len() != record.expected_studies
+        || record.batch.trials.len() != record.expected_trials
+    {
+        return Err(Error::Conflict(format!(
+            "remote atomic-import staging is incomplete ({} of {} studies, {} of {} trials)",
+            record.batch.studies.len(),
+            record.expected_studies,
+            record.batch.trials.len(),
+            record.expected_trials
+        )));
+    }
+    Ok(())
+}
+
+fn import_chunk_is_empty(studies: &[ImportStudy], trials: &[ImportTrial]) -> bool {
+    studies.is_empty() && trials.is_empty()
+}
+
+fn validate_append(
+    record: &ImportSessionRecord,
+    added_studies: usize,
+    added_trials: usize,
+    chunk_bytes: usize,
+    max_bytes: usize,
+    retained_bytes: usize,
+) -> Result<()> {
+    let next_studies = record
+        .batch
+        .studies
+        .len()
+        .checked_add(added_studies)
+        .ok_or_else(|| Error::ResourceLimit {
+            resource: "atomic import study count".to_owned(),
+            limit: record.expected_studies,
+        })?;
+    let next_trials = record
+        .batch
+        .trials
+        .len()
+        .checked_add(added_trials)
+        .ok_or_else(|| Error::ResourceLimit {
+            resource: "atomic import trial count".to_owned(),
+            limit: record.expected_trials,
+        })?;
+    validate_expected_count("studies", next_studies, record.expected_studies)?;
+    validate_expected_count("trials", next_trials, record.expected_trials)?;
+    if chunk_bytes > max_bytes
+        || record.bytes.saturating_add(chunk_bytes) > max_bytes
+        || retained_bytes.saturating_add(chunk_bytes) > max_bytes
+    {
+        return Err(Error::ResourceLimit {
+            resource: "atomic import staging bytes".to_owned(),
+            limit: max_bytes,
+        });
+    }
+    Ok(())
+}
+
+fn validate_expected_count(kind: &str, actual: usize, expected: usize) -> Result<()> {
+    if actual > expected {
+        return Err(Error::Conflict(format!(
+            "remote atomic-import staging received {actual} {kind}, expected {expected}"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

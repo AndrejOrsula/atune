@@ -27,29 +27,33 @@ pub(crate) fn parse_term(
     match state {
         // An explicit `"complete"` is the default completion, with the same
         // value validation.
-        None | Some("complete") => {
-            let values = values.ok_or_else(|| {
-                AtuneError::new_err("tell() needs a value unless a terminal state= is given")
-            })?;
-            let outcome = convert::outcome_from_py(values).map_err(AtuneError::new_err)?;
-            if outcome.len() != expected_objectives {
-                return Err(AtuneError::new_err(format!(
-                    "terminal complete: study declares {expected_objectives} objective(s), got {}",
-                    outcome.len()
-                )));
-            }
-            Ok(Term::Complete(outcome))
-        }
+        None | Some("complete") => parse_complete(values, expected_objectives),
         Some("pruned") => Ok(Term::Pruned),
-        Some("failed") => {
-            let message = match values {
-                Some(value) => value.str()?.extract::<String>()?,
-                None => "trial failed".to_owned(),
-            };
-            Ok(Term::Failed(message))
-        }
+        Some("failed") => parse_failed(values),
         Some(other) => Err(AtuneError::new_err(format!(
             "unknown tell state {other:?}: expected \"complete\", \"pruned\" or \"failed\""
         ))),
     }
+}
+
+fn parse_complete(values: Option<&Bound<'_, PyAny>>, expected_objectives: usize) -> PyResult<Term> {
+    let values = values.ok_or_else(|| {
+        AtuneError::new_err("tell() needs a value unless a terminal state= is given")
+    })?;
+    let outcome = convert::outcome_from_py(values).map_err(AtuneError::new_err)?;
+    if outcome.len() != expected_objectives {
+        return Err(AtuneError::new_err(format!(
+            "terminal complete: study declares {expected_objectives} objective(s), got {}",
+            outcome.len()
+        )));
+    }
+    Ok(Term::Complete(outcome))
+}
+
+fn parse_failed(values: Option<&Bound<'_, PyAny>>) -> PyResult<Term> {
+    let message = match values {
+        Some(value) => value.str()?.extract::<String>()?,
+        None => "trial failed".to_owned(),
+    };
+    Ok(Term::Failed(message))
 }

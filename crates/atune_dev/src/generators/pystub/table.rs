@@ -59,58 +59,46 @@ impl TypeTable {
             super::python_stub::unclassifiable(format!("{TABLE} is not valid TOML: {error}"))
         })?;
 
+        Self::from_document(&document)
+    }
+
+    fn from_document(document: &DocumentMut) -> Result<Self> {
         let mut table = Self::default();
         for (key, item) in document.iter() {
-            match key {
-                "stub" => {
-                    table.imports = string_array(item, "stub.imports", "imports")?;
-                    table.prelude = string_array(item, "stub.prelude", "prelude")?;
-                }
-                "submodules" => {
-                    let entries = item.as_table().ok_or_else(|| {
-                        super::python_stub::unclassifiable(format!(
-                            "{TABLE}: `submodules` must be a table"
-                        ))
-                    })?;
-                    for (name, annotation) in entries {
-                        table
-                            .submodules
-                            .insert(name.to_owned(), string_value(annotation, name)?);
-                    }
-                }
-                "constants" => {
-                    let entries = item.as_table().ok_or_else(|| {
-                        super::python_stub::unclassifiable(format!(
-                            "{TABLE}: `constants` must be a table"
-                        ))
-                    })?;
-                    for (dotted, annotation) in entries {
-                        table
-                            .constants
-                            .insert(dotted.to_owned(), string_value(annotation, dotted)?);
-                    }
-                }
-                "symbols" => {
-                    let entries = item.as_table().ok_or_else(|| {
-                        super::python_stub::unclassifiable(format!(
-                            "{TABLE}: `symbols` must be a table"
-                        ))
-                    })?;
-                    for (dotted, entry) in entries {
-                        table
-                            .symbols
-                            .insert(dotted.to_owned(), Self::symbol(dotted, entry)?);
-                    }
-                }
-                other => {
-                    return Err(super::python_stub::unclassifiable(format!(
-                        "{TABLE}: unknown top-level key `{other}`; expected `stub`, `submodules`, \
-                         `constants` or `symbols`"
-                    )));
-                }
-            }
+            Self::load_entry(&mut table, key, item)?;
         }
         Ok(table)
+    }
+
+    fn load_entry(table: &mut Self, key: &str, item: &toml_edit::Item) -> Result<()> {
+        match key {
+            "stub" => Self::load_stub(table, item),
+            "submodules" => load_string_table(&mut table.submodules, item, "submodules"),
+            "constants" => load_string_table(&mut table.constants, item, "constants"),
+            "symbols" => Self::load_symbols(table, item),
+            other => Err(super::python_stub::unclassifiable(format!(
+                "{TABLE}: unknown top-level key `{other}`; expected `stub`, `submodules`, \
+                 `constants` or `symbols`"
+            ))),
+        }
+    }
+
+    fn load_stub(table: &mut Self, item: &toml_edit::Item) -> Result<()> {
+        table.imports = string_array(item, "stub.imports", "imports")?;
+        table.prelude = string_array(item, "stub.prelude", "prelude")?;
+        Ok(())
+    }
+
+    fn load_symbols(table: &mut Self, item: &toml_edit::Item) -> Result<()> {
+        let entries = item.as_table().ok_or_else(|| {
+            super::python_stub::unclassifiable(format!("{TABLE}: `symbols` must be a table"))
+        })?;
+        for (dotted, entry) in entries {
+            table
+                .symbols
+                .insert(dotted.to_owned(), Self::symbol(dotted, entry)?);
+        }
+        Ok(())
     }
 
     /// Reads one `[symbols."…"]` entry.
@@ -120,14 +108,27 @@ impl TypeTable {
                 "{TABLE}: `symbols.\"{dotted}\"` must be a table"
             ))
         })?;
-        let returns = entry
+        let returns = Self::symbol_returns(entry, dotted)?;
+        let params = Self::symbol_params(entry, dotted)?;
+        Self::validate_symbol_keys(entry, dotted)?;
+        Ok(SymbolTypes { returns, params })
+    }
+
+    fn symbol_returns(entry: &dyn toml_edit::TableLike, dotted: &str) -> Result<String> {
+        entry
             .get("returns")
             .ok_or_else(|| {
                 super::python_stub::unclassifiable(format!(
                     "{TABLE}: `symbols.\"{dotted}\"` has no `returns` annotation"
                 ))
             })
-            .and_then(|item| string_value(item, dotted))?;
+            .and_then(|item| string_value(item, dotted))
+    }
+
+    fn symbol_params(
+        entry: &dyn toml_edit::TableLike,
+        dotted: &str,
+    ) -> Result<BTreeMap<String, String>> {
         let mut params = BTreeMap::new();
         if let Some(item) = entry.get("params") {
             let listed = item.as_table_like().ok_or_else(|| {
@@ -139,6 +140,10 @@ impl TypeTable {
                 params.insert(name.to_owned(), string_value(annotation, dotted)?);
             }
         }
+        Ok(params)
+    }
+
+    fn validate_symbol_keys(entry: &dyn toml_edit::TableLike, dotted: &str) -> Result<()> {
         for (key, _) in entry.iter() {
             if key != "returns" && key != "params" {
                 return Err(super::python_stub::unclassifiable(format!(
@@ -147,7 +152,7 @@ impl TypeTable {
                 )));
             }
         }
-        Ok(SymbolTypes { returns, params })
+        Ok(())
     }
 
     /// Fails on a symbol with no entry, and on an entry with no symbol.
@@ -176,59 +181,75 @@ impl TypeTable {
         let mut live = LiveCoverage::default();
         for surface in surfaces {
             for member in &surface.members {
-                match &member.kind {
-                    MemberKind::Submodule => {
-                        if !self.submodules.contains_key(&member.name) {
-                            return Err(missing(
-                                &format!("{}.{}", surface.dotted, member.name),
-                                "submodules",
-                            ));
-                        }
-                    }
-                    MemberKind::Constant => {
-                        let dotted = format!("{}.{}", surface.dotted, member.name);
-                        if !self.constants.contains_key(&dotted) {
-                            return Err(missing(&dotted, "constants"));
-                        }
-                        live.constants.insert(dotted);
-                    }
-                    // An enum's members carry their own values, read off the live
-                    // class, so there is nothing for the table to say about them:
-                    // the annotation `COMPLETE: str` is derivable from the class's
-                    // own `_member_type_`. Nothing is required, and nothing is
-                    // silently degraded to `Any` either.
-                    MemberKind::Enum { .. } => {
-                        live.types
-                            .insert(format!("{}.{}", surface.dotted, member.name));
-                    }
-                    // An alias has no callable/property annotations of its own,
-                    // but it is still part of the live surface. Keep it in this
-                    // coverage pass and verify its canonical target below rather
-                    // than allowing alias exports to disappear unnoticed.
-                    MemberKind::Alias { target } => {
-                        live.aliases.insert(
-                            format!("{}.{}", surface.dotted, member.name),
-                            target.clone(),
-                        );
-                    }
-                    MemberKind::Callable { .. } | MemberKind::Property => {
-                        live.required
-                            .insert(format!("{}.{}", surface.dotted, member.name));
-                    }
-                    MemberKind::Class { members, .. } => {
-                        live.types
-                            .insert(format!("{}.{}", surface.dotted, member.name));
-                        for nested in members {
-                            live.required.insert(format!(
-                                "{}.{}.{}",
-                                surface.dotted, member.name, nested.name
-                            ));
-                        }
-                    }
-                }
+                Self::collect_live_member(self, surface, member, &mut live)?;
             }
         }
         Ok(live)
+    }
+
+    fn collect_live_member(
+        &self,
+        surface: &ModuleSurface,
+        member: &super::introspection::Member,
+        live: &mut LiveCoverage,
+    ) -> Result<()> {
+        match &member.kind {
+            MemberKind::Submodule => {
+                if !self.submodules.contains_key(&member.name) {
+                    return Err(missing(
+                        &format!("{}.{}", surface.dotted, member.name),
+                        "submodules",
+                    ));
+                }
+            }
+            MemberKind::Constant => {
+                let dotted = format!("{}.{}", surface.dotted, member.name);
+                if !self.constants.contains_key(&dotted) {
+                    return Err(missing(&dotted, "constants"));
+                }
+                live.constants.insert(dotted);
+            }
+            // An enum's members carry their own values, read off the live
+            // class, so there is nothing for the table to say about them:
+            // the annotation `COMPLETE: str` is derivable from the class's
+            // own `_member_type_`. Nothing is required, and nothing is
+            // silently degraded to `Any` either.
+            MemberKind::Enum { .. } => {
+                live.types
+                    .insert(format!("{}.{}", surface.dotted, member.name));
+            }
+            // An alias has no callable/property annotations of its own,
+            // but it is still part of the live surface. Keep it in this
+            // coverage pass and verify its canonical target below rather
+            // than allowing alias exports to disappear unnoticed.
+            MemberKind::Alias { target } => {
+                live.aliases.insert(
+                    format!("{}.{}", surface.dotted, member.name),
+                    target.clone(),
+                );
+            }
+            MemberKind::Callable { .. } | MemberKind::Property => {
+                live.required
+                    .insert(format!("{}.{}", surface.dotted, member.name));
+            }
+            MemberKind::Class { members, .. } => {
+                Self::collect_live_class(surface, &member.name, members, live);
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_live_class(
+        surface: &ModuleSurface,
+        name: &str,
+        members: &[super::introspection::Member],
+        live: &mut LiveCoverage,
+    ) {
+        live.types.insert(format!("{}.{}", surface.dotted, name));
+        for nested in members {
+            live.required
+                .insert(format!("{}.{}.{}", surface.dotted, name, nested.name));
+        }
     }
 
     /// Verifies that aliases point to canonical live classes.
@@ -336,6 +357,26 @@ fn string_value(item: &toml_edit::Item, context: &str) -> Result<String> {
             "{TABLE}: every annotation must be a string ({context})"
         ))
     })
+}
+
+/// Reads a named TOML table.
+fn string_table<'a>(item: &'a toml_edit::Item, context: &str) -> Result<&'a toml_edit::Table> {
+    item.as_table().ok_or_else(|| {
+        super::python_stub::unclassifiable(format!("{TABLE}: `{context}` must be a table"))
+    })
+}
+
+fn load_string_table(
+    entries: &mut BTreeMap<String, String>,
+    item: &toml_edit::Item,
+    context: &str,
+) -> Result<()> {
+    let mut parsed = BTreeMap::new();
+    for (name, annotation) in string_table(item, context)? {
+        parsed.insert(name.to_owned(), string_value(annotation, name)?);
+    }
+    *entries = parsed;
+    Ok(())
 }
 
 /// Reads an array of TOML strings from `item[key]`.

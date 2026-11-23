@@ -381,6 +381,13 @@ impl Walk<'_> {
             return;
         }
         let key = format!("{key}::{}", leaf.name);
+        if self.skip_hidden_leaf(reference, &key, leaf) {
+            return;
+        }
+        self.record_leaf(reference, &key, doc_dir, leaf);
+    }
+
+    fn skip_hidden_leaf(&mut self, reference: &str, key: &str, leaf: &Leaf) -> bool {
         // Rustdoc omits a re-export of a hidden declaration unless the
         // re-export explicitly asks for inline documentation. Keep hidden
         // declarations in `Sources` so that this decision can be made without
@@ -391,19 +398,23 @@ impl Walk<'_> {
                 .sources
                 .is_hidden(reference, &leaf.from, &leaf.source_name, MAX_HOPS)
             {
-                Ok(true) => return,
+                Ok(true) => return true,
                 Err(detail) => {
                     self.unresolved.push(format!("`{key}` — {detail}"));
-                    return;
+                    return true;
                 }
                 Ok(false) => {}
             }
         }
+        false
+    }
+
+    fn record_leaf(&mut self, reference: &str, key: &str, doc_dir: &str, leaf: &Leaf) {
         match self.resolve(reference, doc_dir, leaf) {
             Ok((directory, kind, page_name)) => {
                 insert(
                     &mut self.collected,
-                    key.clone(),
+                    key.to_owned(),
                     kind,
                     join(&directory, &kind.page(&page_name)),
                 );
@@ -414,7 +425,7 @@ impl Walk<'_> {
                     (kind, self.sources.scope_of(reference, &leaf.from))
                 {
                     self.enqueue(
-                        key,
+                        key.to_owned(),
                         join(&directory, &page_name),
                         format!("{scope}/{}", leaf.source_name),
                     );
@@ -732,37 +743,14 @@ impl Sources {
         for file in source_files {
             let items = rust_source::items(&file.file);
             for item in &items {
-                let hidden = is_doc_hidden_item(item);
-                for (name, kind) in item_kinds(item) {
-                    if hidden {
-                        hidden_declarations.insert((file.path.clone(), name.clone()));
-                    }
-                    declared
-                        .entry((file.path.clone(), name.clone()))
-                        .or_default()
-                        .insert(kind);
-                    if kind == Kind::Macro && !hidden {
-                        exported_macros.insert((file.path.clone(), name));
-                    }
-                }
-                if let Item::Use(use_item) = item {
-                    let mut flat = Vec::new();
-                    collect_leaves(use_item, &mut flat);
-                    for leaf in flat {
-                        if leaf.from.is_empty() {
-                            continue;
-                        }
-                        reexported
-                            .entry((file.path.clone(), leaf.name))
-                            .or_default()
-                            .insert(Reexport {
-                                from: leaf.from,
-                                source_name: leaf.source_name,
-                                hidden: leaf.hidden,
-                                inline: leaf.inline,
-                            });
-                    }
-                }
+                index_item(
+                    file,
+                    item,
+                    &mut declared,
+                    &mut hidden_declarations,
+                    &mut reexported,
+                    &mut exported_macros,
+                );
             }
             for (name, kind) in macro_declared(&items) {
                 declared
@@ -930,7 +918,17 @@ impl Sources {
                  rustdoc page could be `struct.{name}.html`, `trait.{name}.html` or something else"
             ));
         }
+        let targets = self.onward_targets(reference, name, hops, onward)?;
+        unique_target(targets, name, &scope)
+    }
 
+    fn onward_targets(
+        &self,
+        reference: &str,
+        name: &str,
+        hops: usize,
+        onward: Vec<(&String, &Reexport)>,
+    ) -> result::Result<BTreeSet<(String, String)>, String> {
         let mut targets = BTreeSet::new();
         for (path, source) in onward {
             let source_module = module_dir_of(path);
@@ -946,18 +944,7 @@ impl Sources {
             };
             targets.insert(target);
         }
-        let mut targets = targets.into_iter();
-        let Some(target) = targets.next() else {
-            return Err(format!(
-                "no rustdoc page target found for `{name}` under `{scope}`"
-            ));
-        };
-        if targets.next().is_some() {
-            return Err(format!(
-                "`{name}` resolves to multiple rustdoc page targets under `{scope}`"
-            ));
-        }
-        Ok(target)
+        Ok(targets)
     }
 
     /// Whether the source item carries #[doc(hidden)], following re-exports.
@@ -985,16 +972,8 @@ impl Sources {
                  tree this site does not publish"
             )
         })?;
-        let declarations: Vec<&(String, String)> = self
-            .declared
-            .keys()
-            .filter(|(path, declared)| declared == name && in_scope(path, &scope))
-            .collect();
-        if !declarations.is_empty() {
-            return Ok(declarations.iter().any(|(path, declared)| {
-                self.hidden_declarations
-                    .contains(&((*path).clone(), (*declared).clone()))
-            }));
+        if let Some(hidden) = self.hidden_declaration(name, &scope) {
+            return Ok(hidden);
         }
 
         let onward: Vec<(&String, &Reexport)> = self
@@ -1009,6 +988,21 @@ impl Sources {
             }
         }
         Ok(false)
+    }
+
+    fn hidden_declaration(&self, name: &str, scope: &str) -> Option<bool> {
+        let declarations: Vec<&(String, String)> = self
+            .declared
+            .keys()
+            .filter(|(path, declared)| declared == name && in_scope(path, scope))
+            .collect();
+        if declarations.is_empty() {
+            return None;
+        }
+        Some(declarations.iter().any(|(path, declared)| {
+            self.hidden_declarations
+                .contains(&((*path).clone(), (*declared).clone()))
+        }))
     }
 
     /// The source directory a re-export path names, relative to the file that
@@ -1048,6 +1042,66 @@ impl Sources {
             scope.push_str(segment);
         }
         Some(scope)
+    }
+}
+
+fn unique_target(
+    targets: BTreeSet<(String, String)>,
+    name: &str,
+    scope: &str,
+) -> result::Result<(String, String), String> {
+    let mut targets = targets.into_iter();
+    let Some(target) = targets.next() else {
+        return Err(format!(
+            "no rustdoc page target found for `{name}` under `{scope}`"
+        ));
+    };
+    if targets.next().is_some() {
+        return Err(format!(
+            "`{name}` resolves to multiple rustdoc page targets under `{scope}`"
+        ));
+    }
+    Ok(target)
+}
+
+fn index_item(
+    file: &SourceFile,
+    item: &Item,
+    declared: &mut BTreeMap<(String, String), BTreeSet<Kind>>,
+    hidden_declarations: &mut BTreeSet<(String, String)>,
+    reexported: &mut BTreeMap<(String, String), BTreeSet<Reexport>>,
+    exported_macros: &mut BTreeSet<(String, String)>,
+) {
+    let hidden = is_doc_hidden_item(item);
+    for (name, kind) in item_kinds(item) {
+        if hidden {
+            hidden_declarations.insert((file.path.clone(), name.clone()));
+        }
+        declared
+            .entry((file.path.clone(), name.clone()))
+            .or_default()
+            .insert(kind);
+        if kind == Kind::Macro && !hidden {
+            exported_macros.insert((file.path.clone(), name));
+        }
+    }
+    if let Item::Use(use_item) = item {
+        let mut flat = Vec::new();
+        collect_leaves(use_item, &mut flat);
+        for leaf in flat {
+            if leaf.from.is_empty() {
+                continue;
+            }
+            reexported
+                .entry((file.path.clone(), leaf.name))
+                .or_default()
+                .insert(Reexport {
+                    from: leaf.from,
+                    source_name: leaf.source_name,
+                    hidden: leaf.hidden,
+                    inline: leaf.inline,
+                });
+        }
     }
 }
 
@@ -1287,50 +1341,56 @@ fn expansion_kind(tokens: proc_macro2::TokenStream) -> Option<Kind> {
 /// stream.
 fn top_level_public_kinds(tokens: proc_macro2::TokenStream) -> BTreeSet<Kind> {
     let flat: Vec<TokenTree> = tokens.into_iter().collect();
-    let mut kinds = BTreeSet::new();
-    for window in flat.windows(3) {
-        let [first, second, third] = window else {
-            continue;
-        };
-        let (TokenTree::Ident(first), TokenTree::Ident(second)) = (first, second) else {
-            continue;
-        };
-        if first != "pub" {
-            continue;
-        }
-        let third_is_fn = matches!(third, TokenTree::Ident(ident) if ident == "fn");
-        let kind = match second.to_string().as_str() {
-            "struct" => Kind::Struct,
-            "enum" => Kind::Enum,
-            "union" => Kind::Union,
-            "trait" => Kind::Trait,
-            "type" => Kind::Type,
-            "mod" => Kind::Module,
-            "fn" => Kind::Fn,
-            // `pub const fn` is a function; only a bare `pub const NAME` is a
-            // constant, and the same for `pub static`.
-            "const" if !third_is_fn => Kind::Const,
-            "static" if !third_is_fn => Kind::Static,
-            _ => continue,
-        };
-        kinds.insert(kind);
+    flat.windows(3)
+        .filter_map(|window| {
+            let [first, second, third] = window else {
+                return None;
+            };
+            top_level_public_kind(first, second, third)
+        })
+        .collect()
+}
+
+/// The item kind in a `pub <keyword>` token window, if it declares an item.
+fn top_level_public_kind(first: &TokenTree, second: &TokenTree, third: &TokenTree) -> Option<Kind> {
+    let (TokenTree::Ident(first), TokenTree::Ident(second)) = (first, second) else {
+        return None;
+    };
+    if first != "pub" {
+        return None;
     }
-    kinds
+    public_keyword_kind(second, third)
+}
+
+/// The item kind a `pub <keyword>` introduces, if any.
+fn public_keyword_kind(keyword: &proc_macro2::Ident, third: &TokenTree) -> Option<Kind> {
+    let third_is_fn = matches!(third, TokenTree::Ident(ident) if ident == "fn");
+    match keyword.to_string().as_str() {
+        "struct" => Some(Kind::Struct),
+        "enum" => Some(Kind::Enum),
+        "union" => Some(Kind::Union),
+        "trait" => Some(Kind::Trait),
+        "type" => Some(Kind::Type),
+        "mod" => Some(Kind::Module),
+        "fn" => Some(Kind::Fn),
+        // `pub const fn` is a function; only a bare `pub const NAME` is a
+        // constant, and the same for `pub static`.
+        "const" if !third_is_fn => Some(Kind::Const),
+        "static" if !third_is_fn => Some(Kind::Static),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CORE, DERIVE, FACADE, Kind, MAX_HOPS, Sources, Walk, crate_root_of, disambiguate,
-        module_dir_of, rust_symbols,
-    };
+    use super::{CORE, DERIVE, FACADE, Kind, MAX_HOPS, Sources, Walk};
     use crate::generators::api_links::registry;
     use crate::rust_source::{self, SourceFile};
     use std::collections::{BTreeMap, BTreeSet};
 
     /// The Rust half, resolved against the real tree.
     fn rust() -> BTreeMap<String, String> {
-        rust_symbols(&registry::workspace_crates().unwrap()).unwrap()
+        super::rust_symbols(&registry::workspace_crates().unwrap()).unwrap()
     }
 
     /// The three indexed crates, as the generator itself indexes them.
@@ -1379,7 +1439,7 @@ mod tests {
         }
         walk.exported_macros();
         assert!(walk.unresolved.is_empty(), "{:#?}", walk.unresolved);
-        disambiguate(walk.collected)
+        super::disambiguate(walk.collected)
     }
 
     #[test]
@@ -1709,6 +1769,82 @@ mod tests {
     }
 
     #[test]
+    fn macro_declared_public_items_keep_their_item_kinds() {
+        let rust = synthetic_rust(
+            "
+                macro_rules! declare_const_fn {
+                    ($name:ident) => { pub const fn $name() {} };
+                }
+                macro_rules! declare_const {
+                    ($name:ident) => { pub const $name: u32 = 1; };
+                }
+                macro_rules! declare_static {
+                    ($name:ident) => { pub static $name: u32 = 1; };
+                }
+                macro_rules! declare_enum {
+                    ($name:ident) => { pub enum $name {} };
+                }
+                macro_rules! declare_union {
+                    ($name:ident) => { pub union $name { value: u32 } };
+                }
+                macro_rules! declare_trait {
+                    ($name:ident) => { pub trait $name {} };
+                }
+                macro_rules! declare_type {
+                    ($name:ident) => { pub type $name = u32; };
+                }
+                macro_rules! declare_module {
+                    ($name:ident) => { pub mod $name {} };
+                }
+                macro_rules! declare_function {
+                    ($name:ident) => { pub fn $name() {} };
+                }
+                macro_rules! declare_reexport {
+                    ($name:ident) => { pub use other_crate::$name; };
+                }
+
+                declare_const_fn!(generated_fn);
+                declare_const!(GENERATED_CONST);
+                declare_static!(GENERATED_STATIC);
+                declare_enum!(GeneratedEnum);
+                declare_union!(GeneratedUnion);
+                declare_trait!(GeneratedTrait);
+                declare_type!(GeneratedType);
+                declare_module!(generated_module);
+                declare_function!(generated_function);
+                declare_reexport!(UnsupportedReexport);
+            ",
+            &[],
+        );
+
+        // The token scan declines to infer a kind from `pub const fn` or
+        // `pub use`; neither may be published as a constant or guessed item.
+        assert!(!rust.contains_key("fake::generated_fn"));
+        assert!(!rust.contains_key("fake::UnsupportedReexport"));
+        for (symbol, page) in [
+            (
+                "fake::GENERATED_CONST",
+                "fake/constant.GENERATED_CONST.html",
+            ),
+            (
+                "fake::GENERATED_STATIC",
+                "fake/static.GENERATED_STATIC.html",
+            ),
+            ("fake::GeneratedEnum", "fake/enum.GeneratedEnum.html"),
+            ("fake::GeneratedUnion", "fake/union.GeneratedUnion.html"),
+            ("fake::GeneratedTrait", "fake/trait.GeneratedTrait.html"),
+            ("fake::GeneratedType", "fake/type.GeneratedType.html"),
+            ("fake::generated_module", "fake/generated_module/index.html"),
+            (
+                "fake::generated_function",
+                "fake/fn.generated_function.html",
+            ),
+        ] {
+            assert_eq!(rust.get(symbol).map(String::as_str), Some(page), "{symbol}");
+        }
+    }
+
+    #[test]
     fn conformance_macros_moved_to_private_leaves_keep_their_root_paths() {
         let rust = rust();
         for name in [
@@ -1783,12 +1919,15 @@ mod tests {
         // root, where a *different* `gp` module happens to exist. Unreachable while
         // the walk stopped at the crate root; reachable the moment it did not.
         assert_eq!(
-            module_dir_of("crates/atune/src/pb2/mod.rs"),
+            super::module_dir_of("crates/atune/src/pb2/mod.rs"),
             "crates/atune/src/pb2"
         );
-        assert_eq!(module_dir_of("crates/atune/src/lib.rs"), "crates/atune/src");
         assert_eq!(
-            module_dir_of("crates/atune/src/transfer.rs"),
+            super::module_dir_of("crates/atune/src/lib.rs"),
+            "crates/atune/src"
+        );
+        assert_eq!(
+            super::module_dir_of("crates/atune/src/transfer.rs"),
             "crates/atune/src/transfer"
         );
 
@@ -1841,10 +1980,13 @@ mod tests {
     #[test]
     fn a_crate_root_is_cut_at_its_src_directory() {
         assert_eq!(
-            crate_root_of("crates/atune_core/src/study/mod.rs"),
+            super::crate_root_of("crates/atune_core/src/study/mod.rs"),
             "crates/atune_core/src"
         );
-        assert_eq!(crate_root_of("crates/atune/src/lib.rs"), "crates/atune/src");
+        assert_eq!(
+            super::crate_root_of("crates/atune/src/lib.rs"),
+            "crates/atune/src"
+        );
     }
 
     #[test]
@@ -1855,7 +1997,7 @@ mod tests {
             BTreeSet::from([(Kind::Struct, "atune/struct.Study.html".to_owned())]),
         );
         assert_eq!(
-            disambiguate(collected)
+            super::disambiguate(collected)
                 .get("atune::Study")
                 .map(String::as_str),
             Some("atune/struct.Study.html")

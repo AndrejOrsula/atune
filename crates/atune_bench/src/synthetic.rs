@@ -249,7 +249,7 @@ pub(crate) const fn splitmix64(x: u64) -> u64 {
 #[cfg(test)]
 #[allow(clippy::float_cmp, reason = "unit tests compare exact constants")]
 mod tests {
-    use super::{LabeledCurve, LearningCurve, noise_seed, splitmix64, unit_noise};
+    use super::{LabeledCurve, LearningCurve};
 
     #[test]
     fn saturating_is_monotone_and_approaches_its_asymptote() {
@@ -290,7 +290,7 @@ mod tests {
         // Bounded: the trend is 50, noise amplitude 8 -> within [42, 58].
         for step in 0..10 {
             for number in 0..20 {
-                let value = curve.value_at(step, noise_seed(7, number));
+                let value = curve.value_at(step, super::noise_seed(7, number));
                 assert!(
                     (42.0..58.0).contains(&value),
                     "noise stays in band: {value}"
@@ -298,8 +298,8 @@ mod tests {
             }
         }
         // Per-trial independence: two trials of the SAME curve differ.
-        let a = curve.value_at(3, noise_seed(7, 0));
-        let b = curve.value_at(3, noise_seed(7, 1));
+        let a = curve.value_at(3, super::noise_seed(7, 0));
+        let b = curve.value_at(3, super::noise_seed(7, 1));
         assert_ne!(a, b, "distinct trials get distinct noise");
     }
 
@@ -326,11 +326,11 @@ mod tests {
     #[test]
     fn unit_noise_stays_in_range_and_splitmix_is_stable() {
         for seed in 0..1000 {
-            let noise = unit_noise(seed, seed % 7);
+            let noise = super::unit_noise(seed, seed % 7);
             assert!((-1.0..1.0).contains(&noise));
         }
         // A fixed check value pins the mixer so the noise is reproducible.
-        assert_eq!(splitmix64(0), 0xe220_a839_7b1d_cdaf);
+        assert_eq!(super::splitmix64(0), 0xe220_a839_7b1d_cdaf);
     }
 
     #[test]

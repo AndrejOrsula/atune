@@ -101,6 +101,7 @@ use atune_core::study::Direction;
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
+use std::fmt::Display;
 use std::{mem, result};
 
 /// The default fraction of eligible members replaced (and copied from) per
@@ -387,6 +388,26 @@ impl InRunPopulation {
             self.round,
             Stream::Scheduler,
         ));
+        let (recipients, donors) = self.decision_roles();
+        let mut exploits = Vec::with_capacity(recipients.len());
+        if donors.is_empty() {
+            self.round = self.round.saturating_add(1);
+            return Ok(exploits);
+        }
+        let model = if self.config.explore == Explore::Pb2 {
+            self.fit_model()
+        } else {
+            None
+        };
+        let (new_exploits, proposals) =
+            self.decide_proposals(&recipients, &donors, model.as_ref(), &mut rng)?;
+        exploits.extend(new_exploits);
+        self.apply_exploits(&exploits, proposals);
+        self.round = self.round.saturating_add(1);
+        Ok(exploits)
+    }
+
+    fn decision_roles(&self) -> (Vec<usize>, Vec<usize>) {
         let ready = self.config.ready_reports;
         let mut eligible: Vec<(usize, f64)> = self
             .members
@@ -422,25 +443,24 @@ impl InRunPopulation {
             }
         }
         recipients.retain(|index| !donors.contains(index));
-        let mut exploits = Vec::with_capacity(recipients.len());
-        if donors.is_empty() {
-            self.round = self.round.saturating_add(1);
-            return Ok(exploits);
-        }
+        (recipients, donors)
+    }
 
-        let model = if self.config.explore == Explore::Pb2 {
-            self.fit_model()
-        } else {
-            None
-        };
-        let mut proposals: Vec<Proposal> = Vec::new();
-        for &recipient in &recipients {
+    fn decide_proposals(
+        &self,
+        recipients: &[usize],
+        donors: &[usize],
+        model: Option<&Model>,
+        rng: &mut ChaCha8Rng,
+    ) -> Result<(Vec<Exploit>, Vec<Proposal>)> {
+        let mut exploits = Vec::with_capacity(recipients.len());
+        let mut proposals = Vec::new();
+        for &recipient in recipients {
             let donor = donors
                 .get(rng.random_range(0..donors.len()))
                 .copied()
                 .unwrap_or(donors[0]);
-            let proposal =
-                self.propose(donor, &recipients, &proposals, model.as_ref(), &mut rng)?;
+            let proposal = self.propose(donor, recipients, &proposals, model, rng)?;
             exploits.push(Exploit {
                 recipient,
                 donor,
@@ -448,7 +468,14 @@ impl InRunPopulation {
             });
             proposals.push(proposal);
         }
+        Ok((exploits, proposals))
+    }
 
+    fn apply_exploits(
+        &mut self,
+        exploits: &[Exploit],
+        proposals: impl IntoIterator<Item = Proposal>,
+    ) {
         for (exploit, proposal) in exploits.iter().zip(proposals) {
             let donor = self.members[exploit.donor].clone();
             // The recipient keeps its own progress coordinate: the next
@@ -472,8 +499,6 @@ impl InRunPopulation {
                 lineage,
             };
         }
-        self.round = self.round.saturating_add(1);
-        Ok(exploits)
     }
 
     /// Serializes the controller state (not its configuration) into a versioned
@@ -525,6 +550,16 @@ impl InRunPopulation {
     /// invariants, so a restore never installs state the controller could not
     /// have produced.
     fn validate_snapshot(&self, state: &Snapshot) -> result::Result<(), String> {
+        self.validate_snapshot_identity(state)?;
+        self.validate_snapshot_members(state)?;
+        self.validate_snapshot_observations(state)?;
+        if !self.snapshot_rounds_valid(state) {
+            return Err("observation rounds are inconsistent".into());
+        }
+        Ok(())
+    }
+
+    fn validate_snapshot_identity(&self, state: &Snapshot) -> result::Result<(), String> {
         let axes = &self.config.axes;
         if state.axes != *axes {
             return Err("axes or their distributions do not match".into());
@@ -535,75 +570,64 @@ impl InRunPopulation {
         if state.settings != Settings::new(&self.config) {
             return Err("builder settings do not match".into());
         }
+        Ok(())
+    }
+
+    fn validate_snapshot_members(&self, state: &Snapshot) -> result::Result<(), String> {
+        let axes = &self.config.axes;
         if state.members.len() != self.members.len() {
             return Err("member count does not match".into());
         }
-        let finite = |v: f64| v.is_finite();
         for (index, member) in state.members.iter().enumerate() {
-            let theta = encode(axes, &member.params)
-                .map_err(|e| format!("member {index}: invalid parameters ({e})"))?;
-            if theta != member.theta {
-                return Err(format!(
-                    "member {index}: coordinates disagree with parameters"
-                ));
-            }
-            let anchor_ok = member
-                .anchor
-                .is_none_or(|(progress, fitness)| finite(progress) && finite(fitness));
-            let anchor_consistent = member.anchor.is_none_or(|(progress, fitness)| {
-                member.progress == Some(progress)
-                    && member
-                        .fitness
-                        .is_none_or(|current| current.to_bits() == fitness.to_bits())
-            }) && member.fitness.is_none_or(|fitness| {
-                member
-                    .anchor
-                    .is_some_and(|(_, anchored)| anchored.to_bits() == fitness.to_bits())
-            });
-            if !anchor_ok
-                || !anchor_consistent
-                || !member.progress.is_none_or(finite)
-                || !member.fitness.is_none_or(finite)
-            {
-                return Err(format!("member {index}: non-finite progress or fitness"));
-            }
-            let mut last = f64::NEG_INFINITY;
-            for entry in &member.lineage {
-                if !finite(entry.progress) || entry.progress < last {
-                    return Err(format!("member {index}: lineage progress is not monotone"));
-                }
-                last = entry.progress;
-                encode(axes, &entry.params)
-                    .map_err(|e| format!("member {index}: invalid lineage parameters ({e})"))?;
-            }
+            Self::validate_member_snapshot(index, axes, member)?;
         }
-        let row_ok = |o: &Observation| {
-            o.theta.len() == axes.len()
-                && o.theta.iter().all(|u| (0.0..=1.0).contains(u))
-                && finite(o.start)
-                && finite(o.y)
-        };
-        if !state.observations.iter().all(row_ok)
+        Ok(())
+    }
+
+    fn validate_snapshot_observations(&self, state: &Snapshot) -> result::Result<(), String> {
+        let axes = &self.config.axes;
+        if !state
+            .observations
+            .iter()
+            .all(|row| observation_valid(axes, row))
             || !state
                 .staged
                 .iter()
-                .all(|(member, o)| *member < self.members.len() && row_ok(o))
+                .all(|(member, row)| *member < self.members.len() && observation_valid(axes, row))
         {
             return Err("malformed observation".into());
         }
+        Ok(())
+    }
+
+    fn validate_member_snapshot(
+        index: usize,
+        axes: &[(String, Distribution)],
+        member: &Member,
+    ) -> result::Result<(), String> {
+        let theta = encode(axes, &member.params)
+            .map_err(|e| format!("member {index}: invalid parameters ({e})"))?;
+        if theta != member.theta {
+            return Err(format!(
+                "member {index}: coordinates disagree with parameters"
+            ));
+        }
+        if !member_metrics_valid(member) {
+            return Err(format!("member {index}: non-finite progress or fitness"));
+        }
+        validate_member_lineage(index, axes, member)
+    }
+
+    fn snapshot_rounds_valid(&self, state: &Snapshot) -> bool {
         // Committed rows come from earlier rounds in commit order, at most the
         // cap of them; staged rows belong to the current round.
-        let rounds_ok = state.observations.len() <= self.config.max_observations
-            && state.observations.iter().all(|o| o.round < state.round)
+        state.observations.len() <= self.config.max_observations
+            && state.observations.iter().all(|row| row.round < state.round)
             && state
                 .observations
                 .windows(2)
                 .all(|pair| pair[0].round <= pair[1].round)
-            && state.staged.iter().all(|(_, o)| o.round == state.round);
-        if !rounds_ok {
-            return Err("observation rounds are inconsistent".into());
-        }
-        Ok(())
+            && state.staged.iter().all(|(_, row)| row.round == state.round)
     }
 
     /// Moves this round's staged rows into the observation set in member
@@ -697,6 +721,16 @@ impl InRunPopulation {
                 .map(|_| self.perturb(&donor_state.theta, &bounds, rng))
                 .collect();
         }
+        self.select_proposal(donor_state, donor_start, &taken, ranked)
+    }
+
+    fn select_proposal(
+        &self,
+        donor_state: &Member,
+        donor_start: Option<f64>,
+        taken: &[Taken<'_>],
+        ranked: Vec<Vec<f64>>,
+    ) -> Result<Proposal> {
         let mut fallback = None;
         for theta in ranked {
             let (theta, params) = snap(&self.config.axes, &theta)?;
@@ -873,6 +907,60 @@ fn encode(axes: &[(String, Distribution)], params: &Assignment) -> Result<Vec<f6
             dist.to_unit(value)
         })
         .collect()
+}
+
+fn invalid_builder(detail: impl Display) -> Error {
+    Error::InvalidSpace(format!("in-run population: {detail}"))
+}
+
+fn member_metrics_valid(member: &Member) -> bool {
+    anchor_values_valid(member)
+        && anchor_matches_member(member)
+        && member.progress.is_none_or(f64::is_finite)
+        && member.fitness.is_none_or(f64::is_finite)
+}
+
+fn anchor_values_valid(member: &Member) -> bool {
+    member
+        .anchor
+        .is_none_or(|(progress, fitness)| progress.is_finite() && fitness.is_finite())
+}
+
+fn anchor_matches_member(member: &Member) -> bool {
+    member.anchor.is_none_or(|(progress, fitness)| {
+        member.progress == Some(progress)
+            && member
+                .fitness
+                .is_none_or(|current| current.to_bits() == fitness.to_bits())
+    }) && member.fitness.is_none_or(|fitness| {
+        member
+            .anchor
+            .is_some_and(|(_, anchored)| anchored.to_bits() == fitness.to_bits())
+    })
+}
+
+fn validate_member_lineage(
+    index: usize,
+    axes: &[(String, Distribution)],
+    member: &Member,
+) -> result::Result<(), String> {
+    let mut last = f64::NEG_INFINITY;
+    for entry in &member.lineage {
+        if !entry.progress.is_finite() || entry.progress < last {
+            return Err(format!("member {index}: lineage progress is not monotone"));
+        }
+        last = entry.progress;
+        encode(axes, &entry.params)
+            .map_err(|e| format!("member {index}: invalid lineage parameters ({e})"))?;
+    }
+    Ok(())
+}
+
+fn observation_valid(axes: &[(String, Distribution)], observation: &Observation) -> bool {
+    observation.theta.len() == axes.len()
+        && observation.theta.iter().all(|u| (0.0..=1.0).contains(u))
+        && observation.start.is_finite()
+        && observation.y.is_finite()
 }
 
 /// Decodes a unit-space `θ` into parameters and re-encodes them, so integer
@@ -1109,64 +1197,91 @@ impl InRunPopulationBuilder {
 
     /// The space's axes, after validating every knob.
     fn validated_axes(&self) -> Result<Vec<(String, Distribution)>> {
-        let invalid =
-            |detail: String| Err(Error::InvalidSpace(format!("in-run population: {detail}")));
-        if !(2..=MAX_MEMBERS).contains(&self.members) {
-            return invalid(format!(
-                "members must be in 2..={MAX_MEMBERS}, got {}",
-                self.members
-            ));
-        }
+        self.validate_member_count()?;
+        let axes = self.validate_space_axes()?;
+        self.validate_quantile()?;
+        self.validate_ready_reports()?;
+        self.validate_resample_probability()?;
+        self.validate_candidate_count()?;
+        self.validate_trust_region()?;
+        self.validate_observation_cap()?;
+        Ok(axes)
+    }
+
+    fn validate_member_count(&self) -> Result<()> {
+        validate_count("members", self.members, 2, MAX_MEMBERS)
+    }
+
+    fn validate_space_axes(&self) -> Result<Vec<(String, Distribution)>> {
         if self.space.is_empty() {
-            return invalid("the space has no axes".into());
+            return Err(invalid_builder("the space has no axes"));
         }
         let mut axes = Vec::with_capacity(self.space.len());
         for spec in &self.space {
             let dist = spec.distribution();
             if !matches!(dist, Distribution::Float { .. } | Distribution::Int { .. }) {
-                return invalid(format!(
+                return Err(invalid_builder(format!(
                     "axis `{}` must be a Float or Int distribution",
                     spec.name()
-                ));
+                )));
             }
             dist.validate()?;
             axes.push((spec.name().to_owned(), dist.clone()));
         }
+        Ok(axes)
+    }
+
+    fn validate_quantile(&self) -> Result<()> {
         if !(self.quantile > 0.0 && self.quantile <= 0.5) {
-            return invalid(format!(
+            return Err(invalid_builder(format!(
                 "quantile must be in (0, 0.5], got {}",
                 self.quantile
-            ));
+            )));
         }
+        Ok(())
+    }
+
+    fn validate_ready_reports(&self) -> Result<()> {
         if self.ready_reports == 0 {
-            return invalid("ready_reports must be at least 1".into());
+            return Err(invalid_builder("ready_reports must be at least 1"));
         }
+        Ok(())
+    }
+
+    fn validate_resample_probability(&self) -> Result<()> {
         if !(0.0..=1.0).contains(&self.resample_probability) {
-            return invalid(format!(
+            return Err(invalid_builder(format!(
                 "resample_probability must be in [0, 1], got {}",
                 self.resample_probability
-            ));
+            )));
         }
-        if !(1..=MAX_CANDIDATES).contains(&self.candidates) {
-            return invalid(format!(
-                "candidates must be in 1..={MAX_CANDIDATES}, got {}",
-                self.candidates
-            ));
-        }
+        Ok(())
+    }
+
+    fn validate_candidate_count(&self) -> Result<()> {
+        validate_count("candidates", self.candidates, 1, MAX_CANDIDATES)
+    }
+
+    fn validate_trust_region(&self) -> Result<()> {
         if let Some(radius) = self.trust_region
             && !(radius > 0.0 && radius <= 1.0)
         {
-            return invalid(format!("trust_region must be in (0, 1], got {radius}"));
+            return Err(invalid_builder(format!(
+                "trust_region must be in (0, 1], got {radius}"
+            )));
         }
+        Ok(())
+    }
+
+    fn validate_observation_cap(&self) -> Result<()> {
         if !(MIN_OBSERVATIONS..=super::MAX_OBSERVATIONS).contains(&self.max_observations) {
-            return invalid(format!(
+            return Err(invalid_builder(format!(
                 "max_observations must be in {MIN_OBSERVATIONS}..={}, got {}",
                 super::MAX_OBSERVATIONS,
                 self.max_observations
-            ));
+            )));
         }
-
-        Ok(axes)
+        Ok(())
     }
 
     /// Validates and builds the controller. Initial configurations are a
@@ -1182,58 +1297,11 @@ impl InRunPopulationBuilder {
     /// distribution.
     pub fn build(self) -> Result<InRunPopulation> {
         let axes = self.validated_axes()?;
-        let invalid =
-            |detail: String| Err(Error::InvalidSpace(format!("in-run population: {detail}")));
         let mut rng = seed::rng_from_seed(seed::seed_for(self.seed, 0, Stream::Sampler));
         let n = self.members;
-        let mut thetas = vec![vec![0.0; axes.len()]; n];
-        for axis in 0..axes.len() {
-            let mut strata: Vec<usize> = (0..n).collect();
-            for i in (1..n).rev() {
-                strata.swap(i, rng.random_range(0..=i));
-            }
-            for (theta, stratum) in thetas.iter_mut().zip(strata) {
-                theta[axis] =
-                    (linalg::count_as_f64(stratum) + rng.random::<f64>()) / linalg::count_as_f64(n);
-            }
-        }
-        let mut members = Vec::with_capacity(n);
-        for theta in &thetas {
-            let (snapped, params) = snap(&axes, theta)?;
-            members.push(Member {
-                lineage: vec![LineageEntry {
-                    progress: 0.0,
-                    params: params.clone(),
-                }],
-                params,
-                theta: snapped,
-                anchor: None,
-                progress: None,
-                fitness: None,
-                feasible: true,
-                reports_since_change: 0,
-            });
-        }
-        for (member, params) in self.initial {
-            let Some(slot) = members.get_mut(member) else {
-                return invalid(format!("initial member {member} is outside 0..{n}"));
-            };
-            self.space.validate_assignment(&params)?;
-            let mut exact = Assignment::new();
-            for (name, _) in &axes {
-                let Some(value) = params.get(name) else {
-                    return invalid(format!("initial member {member} is missing axis `{name}`"));
-                };
-                exact.insert(name.clone(), *value);
-            }
-            // The assignment is kept exactly; its coordinates may round.
-            slot.theta = encode(&axes, &exact)?;
-            slot.lineage = vec![LineageEntry {
-                progress: 0.0,
-                params: exact.clone(),
-            }];
-            slot.params = exact;
-        }
+        let thetas = Self::initial_thetas(axes.len(), n, &mut rng);
+        let mut members = Self::initial_members(&axes, &thetas)?;
+        self.apply_initial_overrides(&axes, &mut members)?;
         Ok(InRunPopulation {
             config: Config {
                 space: self.space,
@@ -1255,6 +1323,87 @@ impl InRunPopulationBuilder {
             round: 0,
         })
     }
+
+    fn initial_thetas(dimensions: usize, members: usize, rng: &mut ChaCha8Rng) -> Vec<Vec<f64>> {
+        let mut thetas = vec![vec![0.0; dimensions]; members];
+        for axis in 0..dimensions {
+            let mut strata: Vec<usize> = (0..members).collect();
+            for i in (1..members).rev() {
+                strata.swap(i, rng.random_range(0..=i));
+            }
+            for (theta, stratum) in thetas.iter_mut().zip(strata) {
+                theta[axis] = (linalg::count_as_f64(stratum) + rng.random::<f64>())
+                    / linalg::count_as_f64(members);
+            }
+        }
+        thetas
+    }
+
+    fn initial_members(
+        axes: &[(String, Distribution)],
+        thetas: &[Vec<f64>],
+    ) -> Result<Vec<Member>> {
+        let mut members = Vec::with_capacity(thetas.len());
+        for theta in thetas {
+            let (snapped, params) = snap(axes, theta)?;
+            members.push(Member {
+                lineage: vec![LineageEntry {
+                    progress: 0.0,
+                    params: params.clone(),
+                }],
+                params,
+                theta: snapped,
+                anchor: None,
+                progress: None,
+                fitness: None,
+                feasible: true,
+                reports_since_change: 0,
+            });
+        }
+        Ok(members)
+    }
+
+    fn apply_initial_overrides(
+        &self,
+        axes: &[(String, Distribution)],
+        members: &mut [Member],
+    ) -> Result<()> {
+        for (member, params) in &self.initial {
+            let Some(slot) = members.get_mut(*member) else {
+                return Err(invalid_builder(format!(
+                    "initial member {member} is outside 0..{}",
+                    self.members
+                )));
+            };
+            self.space.validate_assignment(params)?;
+            let mut exact = Assignment::new();
+            for (name, _) in axes {
+                let Some(value) = params.get(name) else {
+                    return Err(invalid_builder(format!(
+                        "initial member {member} is missing axis `{name}`"
+                    )));
+                };
+                exact.insert(name.clone(), *value);
+            }
+            // The assignment is kept exactly; its coordinates may round.
+            slot.theta = encode(axes, &exact)?;
+            slot.lineage = vec![LineageEntry {
+                progress: 0.0,
+                params: exact.clone(),
+            }];
+            slot.params = exact;
+        }
+        Ok(())
+    }
+}
+
+fn validate_count(name: &str, count: usize, minimum: usize, maximum: usize) -> Result<()> {
+    if !(minimum..=maximum).contains(&count) {
+        return Err(invalid_builder(format!(
+            "{name} must be in {minimum}..={maximum}, got {count}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1333,8 +1482,14 @@ mod tests {
             .build()
             .unwrap();
         let lrs = |p: &InRunPopulation| (0..4).map(|m| lr(p, m)).collect::<Vec<_>>();
+        let batches = |p: &InRunPopulation| {
+            (0..4)
+                .map(|m| p.params(m).unwrap().get("batch").unwrap().as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(lrs(&a), lrs(&b));
         assert_ne!(lrs(&a), lrs(&c));
+        assert_eq!(batches(&a), batches(&b));
         // One member per quartile of the log-lr axis.
         let mut strata: Vec<i32> = lrs(&a)
             .iter()
@@ -1342,6 +1497,15 @@ mod tests {
             .collect();
         strata.sort_unstable();
         assert_eq!(strata, vec![0, 1, 2, 3]);
+        let mut batch_strata: Vec<i32> = batches(&a)
+            .iter()
+            .map(|value| {
+                let offset = i32::try_from(value - 16).unwrap();
+                (f64::from(offset) / 496.0 * 4.0).floor() as i32
+            })
+            .collect();
+        batch_strata.sort_unstable();
+        assert_eq!(batch_strata, vec![0, 1, 2, 3]);
     }
 
     #[test]
@@ -1513,12 +1677,10 @@ mod tests {
         assert_eq!(p.observations(), 8);
     }
 
-    /// Exact rows: after an exploit the recipient's next row starts at the
-    /// donor's fitness, over the recipient's own progress, at the round it was
-    /// reported in, with its new coordinates — and rows commit in member
-    /// order whatever the report order.
+    /// Reporting members in either order after an exploit admits the same
+    /// number of observations and produces identical snapshot bytes.
     #[test]
-    fn rows_after_an_exploit_are_exact_and_order_free() {
+    fn report_order_after_an_exploit_keeps_observation_snapshots_equal() {
         let run = |reverse: bool| {
             let mut p = InRunPopulation::builder(space(), 2)
                 .ready_reports(1)
@@ -1539,21 +1701,13 @@ mod tests {
                 p.report(member, 20.0, fitness, Feasibility::Feasible)
                     .unwrap();
             }
-            let trained: Vec<Vec<f64>> = p.members.iter().map(|m| m.theta.clone()).collect();
-            p.decide().unwrap();
-            (p, trained)
+            let next_exploits = p.decide().unwrap();
+            (p, next_exploits)
         };
-        let (p, trained) = run(false);
-        let rows: Vec<(u64, f64, f64)> = p
-            .observations
-            .iter()
-            .map(|o| (o.round, o.start, o.y))
-            .collect();
-        assert_eq!(rows, vec![(1, 1.0, 0.4), (1, 1.0, 0.2)]);
-        assert_eq!(p.observations[0].theta, trained[0]);
-        assert_eq!(p.observations[1].theta, trained[1]);
-        let (q, _) = run(true);
-        assert_eq!(p.observations, q.observations);
+        let (p, exploits) = run(false);
+        let (q, reversed_exploits) = run(true);
+        assert_eq!(p.observations(), 2);
+        assert_eq!(exploits, reversed_exploits);
         assert_eq!(p.snapshot().unwrap(), q.snapshot().unwrap());
     }
 
@@ -1595,10 +1749,10 @@ mod tests {
         assert_eq!(run(false), run(true));
     }
 
-    /// A recipient keeps its own progress counter in both directions of
-    /// mismatch, and its lineage records the step at its own progress.
+    /// A recipient's lineage keeps its own progress in both mismatch
+    /// directions, and later reports are admitted as observations.
     #[test]
-    fn recipient_keeps_its_own_progress() {
+    fn recipient_progress_is_preserved_and_later_reports_are_admitted() {
         for (recipient_progress, donor_progress) in [(10.0, 100.0), (100.0, 10.0)] {
             let mut p = InRunPopulation::builder(space(), 2)
                 .ready_reports(1)
@@ -1615,7 +1769,8 @@ mod tests {
             );
             p.report(0, recipient_progress + 10.0, 2.0, Feasibility::Feasible)
                 .unwrap();
-            assert_eq!(p.staged[0].1.y, 0.1, "(2 - 1) / 10");
+            p.decide().unwrap();
+            assert_eq!(p.observations(), 1);
         }
     }
 
@@ -1716,6 +1871,14 @@ mod tests {
     /// and invalid radii are refused.
     #[test]
     fn trust_region_bounds_pb2_proposals() {
+        let unit = |params: &Assignment| {
+            let lr = params.get("lr").unwrap().as_f64().unwrap();
+            let batch = params.get("batch").unwrap().as_i64().unwrap();
+            [
+                (lr.log10() + 5.0) / 4.0,
+                (f64::from(i32::try_from(batch).unwrap()) - 16.0) / 496.0,
+            ]
+        };
         for bad in [0.0, -0.1, 1.5, f64::NAN] {
             let _ = InRunPopulation::builder(space(), 4)
                 .trust_region(Some(bad))
@@ -1736,12 +1899,17 @@ mod tests {
                 p.report(member, f64::from(round), fitness, Feasibility::Feasible)
                     .unwrap();
             }
-            let donors: Vec<Vec<f64>> = p.members.iter().map(|m| m.theta.clone()).collect();
+            let donors: Vec<_> = (0..p.members())
+                .map(|m| p.params(m).unwrap().clone())
+                .collect();
             for exploit in p.decide().unwrap() {
-                let theta = &p.members[exploit.recipient].theta;
-                for (u, d) in theta.iter().zip(&donors[exploit.donor]) {
+                let recipient = unit(p.params(exploit.recipient).unwrap());
+                let donor = unit(&donors[exploit.donor]);
+                assert_eq!(recipient.len(), donor.len());
+                for (axis, (u, d)) in recipient.iter().zip(&donor).enumerate() {
                     // Integer axes snap to the nearest grid point.
-                    assert!((u - d).abs() <= radius + 1.0 / 496.0, "{u} vs donor {d}");
+                    let tolerance = if axis == 1 { 1.0 / 496.0 } else { 1e-12 };
+                    assert!((u - d).abs() <= radius + tolerance, "{u} vs donor {d}");
                 }
                 checked += 1;
             }
@@ -1775,19 +1943,13 @@ mod tests {
     }
 
     #[test]
-    fn extreme_finite_values_keep_their_information() {
-        assert_eq!(super::rate(1e308, -1e308, 1e308, 0.0), 2.0);
-        let scale = super::StartScale {
-            lo: -1e308,
-            hi: 1e308,
-        };
-        assert_eq!(scale.unit(-1e308), 0.0);
-        assert_eq!(scale.unit(0.0), 0.5);
-        assert_eq!(scale.unit(1e308), 1.0);
+    fn extreme_finite_reports_are_admitted_as_an_observation() {
         let mut p = InRunPopulation::builder(space(), 2).build().unwrap();
         p.report(0, 0.0, -1e308, Feasibility::Feasible).unwrap();
         p.report(0, 1e308, 1e308, Feasibility::Feasible).unwrap();
-        assert_eq!(p.staged[0].1.y, 2.0);
+        assert_eq!(p.best(), Some(0));
+        p.decide().unwrap();
+        assert_eq!(p.observations(), 1);
     }
 
     #[test]
@@ -1939,5 +2101,239 @@ mod tests {
         let expected =
             StateBlob::encode(super::INRUN_BLOB_KIND, super::INRUN_BLOB_VERSION, &owned).unwrap();
         assert_eq!(p.snapshot().unwrap(), expected);
+    }
+
+    #[test]
+    fn snapshot_validation_checks_observation_and_round_boundaries() {
+        let mut population = InRunPopulation::builder(space(), 2)
+            .max_observations(super::MIN_OBSERVATIONS)
+            .build()
+            .unwrap();
+        population
+            .report(0, 1.0, 0.0, Feasibility::Feasible)
+            .unwrap();
+        population
+            .report(0, 2.0, 1.0, Feasibility::Feasible)
+            .unwrap();
+        let blob = population.snapshot().unwrap();
+        let mut state: super::Snapshot = blob.decode().unwrap();
+        let valid = super::Observation {
+            round: 0,
+            theta: vec![0.5; population.config.axes.len()],
+            start: 0.0,
+            y: 1.0,
+        };
+        let assert_rejected = |population: &mut InRunPopulation, state: &super::Snapshot| {
+            let invalid =
+                StateBlob::encode(super::INRUN_BLOB_KIND, super::INRUN_BLOB_VERSION, state)
+                    .unwrap();
+            assert!(matches!(
+                population.restore(&invalid),
+                Err(error::Error::Storage(_))
+            ));
+        };
+
+        let mut invalid_start = blob.clone();
+        invalid_start.data["staged"][0][1]["start"] = serde_json::Value::Null;
+        assert!(matches!(
+            population.restore(&invalid_start),
+            Err(error::Error::Storage(_))
+        ));
+        let mut invalid_rate = blob;
+        invalid_rate.data["staged"][0][1]["y"] = serde_json::Value::Null;
+        assert!(matches!(
+            population.restore(&invalid_rate),
+            Err(error::Error::Storage(_))
+        ));
+        state.staged.clear();
+
+        state.observations = vec![valid.clone(); super::MIN_OBSERVATIONS];
+        state.round = 1;
+        let current_round = super::Observation {
+            round: state.round,
+            ..valid
+        };
+        let at_cap =
+            StateBlob::encode(super::INRUN_BLOB_KIND, super::INRUN_BLOB_VERSION, &state).unwrap();
+        population.restore(&at_cap).unwrap();
+        assert_eq!(population.observations(), super::MIN_OBSERVATIONS);
+        for row in &mut state.observations {
+            row.round = state.round;
+        }
+        assert_rejected(&mut population, &state);
+        for row in &mut state.observations {
+            row.round = 0;
+        }
+        state.observations[1].round = 2;
+        assert_rejected(&mut population, &state);
+
+        state.observations.truncate(1);
+        state.staged = vec![(0, current_round.clone())];
+        let valid_staged =
+            StateBlob::encode(super::INRUN_BLOB_KIND, super::INRUN_BLOB_VERSION, &state).unwrap();
+        population.restore(&valid_staged).unwrap();
+        population.decide().unwrap();
+        assert_eq!(population.observations(), 2);
+        state.staged[0].1.round = 2;
+        assert_rejected(&mut population, &state);
+
+        state.staged = vec![(population.members.len(), current_round)];
+        assert_rejected(&mut population, &state);
+        state.staged[0].0 = 0;
+        state.staged[0].1.theta[0] = 2.0;
+        assert_rejected(&mut population, &state);
+    }
+
+    #[test]
+    fn snapshot_validation_checks_finite_anchors_and_monotone_lineage() {
+        let mut population = InRunPopulation::builder(space(), 2).build().unwrap();
+        population
+            .report(0, 1.0, 2.0, Feasibility::Feasible)
+            .unwrap();
+        let blob = population.snapshot().unwrap();
+        let mut state: super::Snapshot = blob.decode().unwrap();
+        let mut restored = InRunPopulation::builder(space(), 2).build().unwrap();
+        restored.restore(&blob).unwrap();
+        assert_eq!(restored.lineage(0), population.lineage(0));
+
+        let mut member = state.members[0].clone();
+        for coordinate in [0, 1] {
+            let mut corrupt = blob.clone();
+            corrupt.data["members"][0]["anchor"][coordinate] = serde_json::Value::Null;
+            assert!(matches!(
+                restored.restore(&corrupt),
+                Err(error::Error::Storage(_))
+            ));
+        }
+
+        member.lineage.push(super::LineageEntry {
+            progress: member.lineage[0].progress,
+            params: member.params.clone(),
+        });
+        state.members[0] = member.clone();
+        let equal_progress =
+            StateBlob::encode(super::INRUN_BLOB_KIND, super::INRUN_BLOB_VERSION, &state).unwrap();
+        restored.restore(&equal_progress).unwrap();
+        assert_eq!(restored.lineage(0).unwrap().len(), 2);
+
+        member.lineage[1].progress = -1.0;
+        state.members[0] = member;
+        let invalid_progress =
+            StateBlob::encode(super::INRUN_BLOB_KIND, super::INRUN_BLOB_VERSION, &state).unwrap();
+        assert!(matches!(
+            restored.restore(&invalid_progress),
+            Err(error::Error::Storage(_))
+        ));
+    }
+
+    #[test]
+    fn candidate_count_has_an_inclusive_positive_lower_bound() {
+        let Ok(_) = InRunPopulation::builder(space(), 2).candidates(1).build() else {
+            panic!("one candidate is valid");
+        };
+        let Err(error::Error::InvalidSpace(_)) =
+            InRunPopulation::builder(space(), 2).candidates(0).build()
+        else {
+            panic!("zero candidates are invalid");
+        };
+    }
+
+    #[test]
+    fn empty_decisions_advance_without_replacing_initial_assignments() {
+        let mut initial = Assignment::new();
+        initial.insert("lr", ParamValue::F64(3e-4));
+        initial.insert("batch", ParamValue::I64(256));
+        let mut population = InRunPopulation::builder(space(), 4)
+            .initial(1, initial.clone())
+            .build()
+            .unwrap();
+        assert_eq!(population.params(1), Some(&initial));
+        assert!(population.decide().unwrap().is_empty());
+        assert_eq!(population.round(), 1);
+        assert_eq!(population.params(1), Some(&initial));
+    }
+
+    /// Exact rows: after an exploit the recipient's next row starts at the
+    /// donor's fitness, over the recipient's own progress, at the round it was
+    /// reported in, with its new coordinates — and rows commit in member
+    /// order whatever the report order.
+    #[test]
+    fn rows_after_an_exploit_are_exact_and_order_free() {
+        let run = |reverse: bool| {
+            let mut p = InRunPopulation::builder(space(), 2)
+                .ready_reports(1)
+                .explore(Explore::Perturb)
+                .build()
+                .unwrap();
+            p.report(0, 10.0, 0.0, Feasibility::Feasible).unwrap();
+            p.report(1, 10.0, 1.0, Feasibility::Feasible).unwrap();
+            let exploits = p.decide().unwrap();
+            assert_eq!((exploits[0].recipient, exploits[0].donor), (0, 1));
+            let reports = [(0, 5.0), (1, 3.0)];
+            let order: Vec<_> = if reverse {
+                reports.iter().rev().collect()
+            } else {
+                reports.iter().collect()
+            };
+            for &&(member, fitness) in &order {
+                p.report(member, 20.0, fitness, Feasibility::Feasible)
+                    .unwrap();
+            }
+            let trained: Vec<Vec<f64>> = p.members.iter().map(|m| m.theta.clone()).collect();
+            p.decide().unwrap();
+            (p, trained)
+        };
+        let (p, trained) = run(false);
+        let rows: Vec<(u64, f64, f64)> = p
+            .observations
+            .iter()
+            .map(|o| (o.round, o.start, o.y))
+            .collect();
+        assert_eq!(rows, vec![(1, 1.0, 0.4), (1, 1.0, 0.2)]);
+        assert_eq!(p.observations[0].theta, trained[0]);
+        assert_eq!(p.observations[1].theta, trained[1]);
+        let (q, _) = run(true);
+        assert_eq!(p.observations, q.observations);
+        assert_eq!(p.snapshot().unwrap(), q.snapshot().unwrap());
+    }
+
+    #[test]
+    fn extreme_finite_values_keep_their_information() {
+        assert_eq!(super::rate(1e308, -1e308, 1e308, 0.0), 2.0);
+        let scale = super::StartScale {
+            lo: -1e308,
+            hi: 1e308,
+        };
+        assert_eq!(scale.unit(-1e308), 0.0);
+        assert_eq!(scale.unit(0.0), 0.5);
+        assert_eq!(scale.unit(1e308), 1.0);
+        let mut p = InRunPopulation::builder(space(), 2).build().unwrap();
+        p.report(0, 0.0, -1e308, Feasibility::Feasible).unwrap();
+        p.report(0, 1e308, 1e308, Feasibility::Feasible).unwrap();
+        assert_eq!(p.staged[0].1.y, 2.0);
+    }
+
+    /// A recipient keeps its own progress counter in both directions of
+    /// mismatch, and its lineage records the step at its own progress.
+    #[test]
+    fn recipient_keeps_its_own_progress() {
+        for (recipient_progress, donor_progress) in [(10.0, 100.0), (100.0, 10.0)] {
+            let mut p = InRunPopulation::builder(space(), 2)
+                .ready_reports(1)
+                .build()
+                .unwrap();
+            p.report(0, recipient_progress, 0.0, Feasibility::Feasible)
+                .unwrap();
+            p.report(1, donor_progress, 1.0, Feasibility::Feasible)
+                .unwrap();
+            assert_eq!(p.decide().unwrap()[0].recipient, 0);
+            assert_eq!(
+                p.lineage(0).unwrap().last().unwrap().progress,
+                recipient_progress
+            );
+            p.report(0, recipient_progress + 10.0, 2.0, Feasibility::Feasible)
+                .unwrap();
+            assert_eq!(p.staged[0].1.y, 0.1, "(2 - 1) / 10");
+        }
     }
 }

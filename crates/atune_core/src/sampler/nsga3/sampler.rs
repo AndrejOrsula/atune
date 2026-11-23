@@ -365,24 +365,11 @@ impl Sampler for Nsga3 {
         trial: &TrialMeta,
         space: &SpaceSchema,
     ) -> Result<Assignment> {
-        let mut assignment = Assignment::new();
         if space.is_empty() {
-            return Ok(assignment);
+            return Ok(Assignment::new());
         }
         let n_objectives = study.directions().len();
-        if let Some(width) = self
-            .reference_points
-            .as_ref()
-            .and_then(|points| points.first())
-            .map(Vec::len)
-            && n_objectives != 0
-            && width != n_objectives
-        {
-            return Err(Error::Sampler(format!(
-                "nsga3 reference points have {width} coordinates but the study has \
-                 {n_objectives} objectives"
-            )));
-        }
+        validate_reference_width(self.reference_points.as_deref(), n_objectives)?;
         let dim = space.len();
 
         let genes = {
@@ -393,12 +380,7 @@ impl Sampler for Nsga3 {
             }
             if state.dim != dim {
                 drop(state);
-                for spec in space {
-                    let value =
-                        Random::new().draw(trial.sampler_seed, spec.name(), spec.distribution())?;
-                    assignment.insert(spec.name(), value);
-                }
-                return Ok(assignment);
+                return sampler::sample_uniform_space(trial, space);
             }
             if state.survival_seed.is_none() {
                 state.survival_seed =
@@ -416,12 +398,7 @@ impl Sampler for Nsga3 {
             genes
         };
 
-        for (index, spec) in space.iter().enumerate() {
-            // `genes` has one coordinate per schema entry by construction.
-            let coordinate = genes.get(index).copied().unwrap_or(0.5);
-            assignment.insert(spec.name(), spec.distribution().from_unit(coordinate)?);
-        }
-        Ok(assignment)
+        genetic::assignment_from_genes(space, &genes)
     }
 
     /// The uniform draw keyed on `(sampler seed, name)`, as every population
@@ -499,6 +476,24 @@ impl Sampler for Nsga3 {
     /// A no-op: breeding is keyed on the per-trial seed and survival on the
     /// persisted survival seed, so there is no auxiliary stream to move.
     fn reseed(&self, _seed: u64) {}
+}
+
+fn validate_reference_width(
+    reference_points: Option<&[Vec<f64>]>,
+    n_objectives: usize,
+) -> Result<()> {
+    if let Some(width) = reference_points
+        .and_then(|points| points.first())
+        .map(Vec::len)
+        && n_objectives != 0
+        && width != n_objectives
+    {
+        return Err(Error::Sampler(format!(
+            "nsga3 reference points have {width} coordinates but the study has \
+             {n_objectives} objectives"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

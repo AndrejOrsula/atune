@@ -447,33 +447,37 @@ fn parse_loguniform(args: &[&str]) -> Result<Distribution> {
 
 /// `int(low, high)`, `int(low, high, log)`, or `int(low, high, step=<n>)`.
 fn parse_int(args: &[&str]) -> Result<Distribution> {
-    let (low, high) = match args {
-        [low, high] | [low, high, _] => (
-            number(low, "`int` lower bound")?.as_i64("`int` lower bound")?,
-            number(high, "`int` upper bound")?.as_i64("`int` upper bound")?,
-        ),
-        _ => {
-            return Err(invalid(format!(
-                "`int` expects 2 or 3 arguments (low, high[, log | step=<n>]), got {}",
-                args.len()
-            )));
-        }
-    };
+    let (low, high) = parse_int_bounds(args)?;
     match args {
         [_, _] => Distribution::try_new_with_int(low, high),
         [_, _, third] if *third == "log" => Distribution::try_new_with_log_int(low, high),
-        [_, _, third] => {
-            let value = strip_step_keyword(third).ok_or_else(|| {
-                invalid(format!(
-                    "`int`'s third argument must be `log` or `step=<n>`, got `{third}`"
-                ))
-            })?;
-            let step = number(value, "`int` step")?.as_i64("`int` step")?;
-            Distribution::try_new_with_stepped_int(low, high, step)
-        }
+        [_, _, third] => parse_int_step(low, high, third),
         // Unreachable: the arity was validated above.
         _ => Err(invalid("`int` expects 2 or 3 arguments")),
     }
+}
+
+fn parse_int_bounds(args: &[&str]) -> Result<(i64, i64)> {
+    match args {
+        [low, high] | [low, high, _] => Ok((
+            number(low, "`int` lower bound")?.as_i64("`int` lower bound")?,
+            number(high, "`int` upper bound")?.as_i64("`int` upper bound")?,
+        )),
+        _ => Err(invalid(format!(
+            "`int` expects 2 or 3 arguments (low, high[, log | step=<n>]), got {}",
+            args.len()
+        ))),
+    }
+}
+
+fn parse_int_step(low: i64, high: i64, third: &str) -> Result<Distribution> {
+    let value = strip_step_keyword(third).ok_or_else(|| {
+        invalid(format!(
+            "`int`'s third argument must be `log` or `step=<n>`, got `{third}`"
+        ))
+    })?;
+    let step = number(value, "`int` step")?.as_i64("`int` step")?;
+    Distribution::try_new_with_stepped_int(low, high, step)
 }
 
 /// `choice(a, b, c)` — one label per argument, in order.

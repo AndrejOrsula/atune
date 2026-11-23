@@ -3,6 +3,7 @@ use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId};
 use atune_core::space::{Distribution, ParamValue};
 use atune_core::study::{Direction, StudyConfig};
+use atune_core::trial::TrialState;
 use rusqlite::{Connection, OptionalExtension};
 use std::ops::Deref;
 
@@ -81,16 +82,7 @@ pub(super) fn lock_trial<C: Deref<Target = Connection>>(
     trial: TrialId,
     what: &str,
 ) -> Result<TrialLock> {
-    let (study, state): (i64, String) = tx
-        .query_row(
-            "SELECT study, state FROM trial WHERE id = ?1",
-            [encode::to_i64(trial.get())],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|err| encode::sql("reading a trial", &err))?
-        .ok_or_else(|| encode::no_trial(trial))?;
-    let state = encode::state_from_text(&state)?;
+    let (study, state) = trial_for_write(tx, trial)?;
     if lifecycle::lifecycle_row(tx, trial)?.is_some() {
         return Err(unsupported(what));
     }
@@ -104,6 +96,22 @@ pub(super) fn lock_trial<C: Deref<Target = Connection>>(
         study,
         row: study_row(tx, study)?,
     })
+}
+
+fn trial_for_write<C: Deref<Target = Connection>>(
+    tx: &C,
+    trial: TrialId,
+) -> Result<(i64, TrialState)> {
+    let (study, state): (i64, String) = tx
+        .query_row(
+            "SELECT study, state FROM trial WHERE id = ?1",
+            [encode::to_i64(trial.get())],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| encode::sql("reading a trial", &err))?
+        .ok_or_else(|| encode::no_trial(trial))?;
+    Ok((study, encode::state_from_text(&state)?))
 }
 
 /// Stamps a trial as changed: one new sequence number, one delta.

@@ -28,7 +28,7 @@ fn state_journal(directions: &str, state: Option<&str>, value: &str, values: &st
 /// The import's error text, which must be a refusal.
 fn refusal(text: &str) -> String {
     let storage = MemStorage::new();
-    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+    let error = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
     assert_eq!(storage.study_count().unwrap(), 0, "{error}");
     error.to_string()
 }
@@ -202,7 +202,7 @@ fn optuna_direction_codes_map_and_anything_else_is_refused() {
     }
     for code in ["0", "3", "-1"] {
         let storage = MemStorage::new();
-        let error = import_journal(
+        let error = super::import_journal(
             Cursor::new(state_journal(&format!("[{code}]"), Some("1"), "0.5", "null")),
             &storage,
         )

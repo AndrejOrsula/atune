@@ -106,14 +106,46 @@ where
 
 /// Parses the command line (without the program name).
 pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Config>, String> {
-    let mut problems = DEFAULT_PROBLEMS.to_owned();
-    let mut arms = DEFAULT_ARMS.to_owned();
-    let mut evaluations = DEFAULT_EVALUATIONS;
-    let (mut seed_start, mut seed_count) = (DEFAULT_SEED_START, DEFAULT_SEED_COUNT);
-    let mut population = POPULATION;
-    let mut jobs = thread::available_parallelism().map_or(1, usize::from);
-    let mut out = None;
+    let Some(options) = parse_options(args)? else {
+        return Ok(None);
+    };
+    let problems = parse_problems(&options.problems)?;
+    let arms = parse_arms(&options.arms)?;
+    validate_seed_range(options.seed_start, options.seed_count)?;
+    Ok(Some(Config {
+        problems,
+        arms,
+        evaluations: options.evaluations,
+        seed_start: options.seed_start,
+        seed_count: options.seed_count,
+        population: options.population,
+        jobs: options.jobs,
+        out: options.out,
+    }))
+}
 
+struct ParsedOptions {
+    problems: String,
+    arms: String,
+    evaluations: u64,
+    seed_start: u64,
+    seed_count: u64,
+    population: usize,
+    jobs: usize,
+    out: Option<String>,
+}
+
+fn parse_options(args: impl IntoIterator<Item = String>) -> Result<Option<ParsedOptions>, String> {
+    let mut options = ParsedOptions {
+        problems: DEFAULT_PROBLEMS.to_owned(),
+        arms: DEFAULT_ARMS.to_owned(),
+        evaluations: DEFAULT_EVALUATIONS,
+        seed_start: DEFAULT_SEED_START,
+        seed_count: DEFAULT_SEED_COUNT,
+        population: POPULATION,
+        jobs: thread::available_parallelism().map_or(1, usize::from),
+        out: None,
+    };
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         if flag == "--help" || flag == "-h" {
@@ -122,33 +154,47 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Con
         let value = args
             .next()
             .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
-        match flag.as_str() {
-            "--problems" => problems = value,
-            "--arms" => arms = value,
-            "--evaluations" => evaluations = positive(&value, &flag)?,
-            "--seeds" => {
-                let (start, count) = value
-                    .split_once(',')
-                    .ok_or_else(|| format!("--seeds expects START,COUNT, got `{value}`"))?;
-                seed_start = start
-                    .trim()
-                    .parse()
-                    .map_err(|err| format!("--seeds start `{start}`: {err}"))?;
-                seed_count = positive(count.trim(), "--seeds count")?;
-            }
-            "--population" => population = positive(&value, &flag)?,
-            "--jobs" => jobs = positive(&value, &flag)?,
-            "--out" => out = Some(value),
-            _ => return Err(format!("unknown flag `{flag}`\n{USAGE}")),
-        }
+        parse_option(&flag, value, &mut options)?;
     }
+    Ok(Some(options))
+}
 
-    let problems: Vec<_> = list(&problems, "--problems")?
+/// `--seeds START,COUNT`: the first seed and how many follow it.
+fn parse_seeds(value: &str) -> Result<(u64, u64), String> {
+    let (start, count) = value
+        .split_once(',')
+        .ok_or_else(|| format!("--seeds expects START,COUNT, got `{value}`"))?;
+    let start = start
+        .trim()
+        .parse()
+        .map_err(|err| format!("--seeds start `{start}`: {err}"))?;
+    Ok((start, positive(count.trim(), "--seeds count")?))
+}
+
+fn parse_option(flag: &str, value: String, options: &mut ParsedOptions) -> Result<(), String> {
+    match flag {
+        "--problems" => value.clone_into(&mut options.problems),
+        "--arms" => value.clone_into(&mut options.arms),
+        "--evaluations" => options.evaluations = positive(&value, flag)?,
+        "--population" => options.population = positive(&value, flag)?,
+        "--jobs" => options.jobs = positive(&value, flag)?,
+        "--seeds" => (options.seed_start, options.seed_count) = parse_seeds(&value)?,
+        "--out" => options.out = Some(value),
+        _ => return Err(format!("unknown flag `{flag}`\n{USAGE}")),
+    }
+    Ok(())
+}
+
+fn parse_problems(raw: &str) -> Result<Vec<MoProblem>, String> {
+    list(raw, "--problems")?
         .iter()
         .map(|spec| problem(spec))
-        .collect::<Result<_, _>>()?;
+        .collect()
+}
+
+fn parse_arms(raw: &str) -> Result<Vec<MoSearcher>, String> {
     let mut parsed_arms = Vec::new();
-    for label in list(&arms, "--arms")? {
+    for label in list(raw, "--arms")? {
         let arm = MoSearcher::from_label(&label)
             .ok_or_else(|| format!("unknown arm `{label}`\n{USAGE}"))?;
         if parsed_arms.contains(&arm) {
@@ -156,17 +202,12 @@ pub(super) fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Con
         }
         parsed_arms.push(arm);
     }
+    Ok(parsed_arms)
+}
+
+fn validate_seed_range(seed_start: u64, seed_count: u64) -> Result<(), String> {
     seed_start
         .checked_add(seed_count)
         .ok_or_else(|| "--seeds: START + COUNT overflows u64".to_owned())?;
-    Ok(Some(Config {
-        problems,
-        arms: parsed_arms,
-        evaluations,
-        seed_start,
-        seed_count,
-        population,
-        jobs,
-        out,
-    }))
+    Ok(())
 }

@@ -43,8 +43,9 @@ use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::{Cursor, MemStorage, ParamWrite, Scope, StateBlob, Storage, SyncPage};
 use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::{FrozenTrial, TrialState};
+use proptest::arbitrary;
 use proptest::prelude::{
-    Just, ProptestConfig, Strategy, any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest,
+    Just, ProptestConfig, Strategy, prop, prop_assert, prop_assert_eq, prop_oneof, proptest,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -257,15 +258,15 @@ fn param_entry(param: u8, raw: u8, shape: ParamShape) -> ParamWrite {
 /// are generators that can only produce trivial studies — a decorative test.
 fn op_strategy() -> impl Strategy<Value = Op> {
     prop_oneof![
-        1 => any::<bool>().prop_map(|multi| Op::CreateStudy { multi }),
-        5 => any::<u8>().prop_map(|study| Op::CreateTrial { study }),
-        9 => (any::<u8>(), any::<u8>()).prop_map(|(trial, choice)| Op::Advance { trial, choice }),
-        3 => (any::<u8>(), 0u8..6, 0u8..6)
+        1 => arbitrary::any::<bool>().prop_map(|multi| Op::CreateStudy { multi }),
+        5 => arbitrary::any::<u8>().prop_map(|study| Op::CreateTrial { study }),
+        9 => (arbitrary::any::<u8>(), arbitrary::any::<u8>()).prop_map(|(trial, choice)| Op::Advance { trial, choice }),
+        3 => (arbitrary::any::<u8>(), 0u8..6, 0u8..6)
             .prop_map(|(trial, from, to)| Op::Transition { trial, from, to }),
         6 => (
-            any::<u8>(),
-            any::<u8>(),
-            any::<u8>(),
+            arbitrary::any::<u8>(),
+            arbitrary::any::<u8>(),
+            arbitrary::any::<u8>(),
             prop_oneof![
                 3 => Just(ParamShape::Canonical),
                 1 => Just(ParamShape::Drifted),
@@ -278,18 +279,18 @@ fn op_strategy() -> impl Strategy<Value = Op> {
                 raw,
                 shape
             }),
-        4 => (any::<u8>(), 0u8..4, 0u8..3, any::<u8>())
+        4 => (arbitrary::any::<u8>(), 0u8..4, 0u8..3, arbitrary::any::<u8>())
             .prop_map(|(trial, step, arity, raw)| Op::Report {
                 trial,
                 step,
                 arity,
                 raw
             }),
-        4 => (any::<u8>(), 0u8..3, any::<u8>())
+        4 => (arbitrary::any::<u8>(), 0u8..3, arbitrary::any::<u8>())
             .prop_map(|(trial, arity, raw)| Op::SetValues { trial, arity, raw }),
-        2 => any::<u8>().prop_map(|trial| Op::SetError { trial }),
-        2 => (any::<u8>(), any::<u16>()).prop_map(|(trial, at)| Op::Heartbeat { trial, at }),
-        2 => (any::<u8>(), 0u8..3).prop_map(|(trial, version)| Op::PutState { trial, version }),
+        2 => arbitrary::any::<u8>().prop_map(|trial| Op::SetError { trial }),
+        2 => (arbitrary::any::<u8>(), arbitrary::any::<u16>()).prop_map(|(trial, at)| Op::Heartbeat { trial, at }),
+        2 => (arbitrary::any::<u8>(), 0u8..3).prop_map(|(trial, version)| Op::PutState { trial, version }),
     ]
 }
 
@@ -334,6 +335,48 @@ fn label(error: &Error) -> &'static str {
         Error::LostRace => "LostRace",
         Error::LeaseLost => "LeaseLost",
         _ => "Other",
+    }
+}
+
+fn generated_successor(current: TrialState, choice: u8) -> Option<TrialState> {
+    // Ordered by *progress*, and the choice is skewed towards the
+    // front. A uniform pick over the legal successors looks fair and
+    // is not: `Failed` is legal from every non-terminal state, so a
+    // uniform walk kills half the trials on their first step and a
+    // generated study ends up almost entirely `Waiting` and
+    // `Failed`. Measured on the audit run, uniform gave 94 `Failed`
+    // against 9 `Complete` across 96 sequences — the finishing paths
+    // that matter (a completed trial's `values`, a pruned trial
+    // adopting its last intermediate) were barely reached.
+    let legal: Vec<TrialState> = PROGRESS
+        .into_iter()
+        .filter(|next| current.can_transition_to(*next))
+        .collect();
+    if legal.is_empty() {
+        return None;
+    }
+    Some(if choice < 128 {
+        legal[0]
+    } else {
+        legal[usize::from(choice) % legal.len()]
+    })
+}
+
+fn generated_report_values(raw: u8, arity: u8) -> Vec<f64> {
+    let base = f64::from(raw) / 32.0;
+    match arity {
+        0 => vec![],
+        1 => vec![base],
+        _ => vec![base, f64::NAN],
+    }
+}
+
+fn generated_final_values(raw: u8, arity: u8) -> Vec<f64> {
+    let base = f64::from(raw) / 16.0;
+    match arity {
+        0 => vec![base],
+        1 => vec![base, -base],
+        _ => vec![],
     }
 }
 
@@ -400,176 +443,160 @@ impl<'storage> Harness<'storage> {
             .map_or(1, |(_, arity)| *arity)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one arm per generated operation; splitting the dispatch would \
-                  hide the language it implements"
-    )]
     fn apply(&mut self, op: &Op) -> Outcome {
         match *op {
-            Op::CreateStudy { multi } => {
-                let arity = if multi { 2 } else { 1 };
-                let mut cfg = StudyConfig::new(format!("prop-{}", self.next_study))
-                    .with_seed(self.next_study as u64);
-                if multi {
-                    cfg = cfg
-                        .with_directions([Direction::Minimize, Direction::Maximize])
-                        .expect("two directions are a valid configuration");
-                }
-                self.next_study += 1;
-                match self.storage.create_study(cfg) {
-                    Ok(id) => {
-                        self.studies.push((id, arity));
-                        Outcome::Study(id.get())
-                    }
-                    Err(error) => Outcome::Err(label(&error)),
-                }
-            }
-            Op::CreateTrial { study } => {
-                let Some((study, _)) = self.pick_study(study) else {
-                    return Outcome::Skipped;
-                };
-                match self.storage.create_trial(study, None) {
-                    Ok(record) => {
-                        self.trials.push(record.id);
-                        Outcome::Number(record.number.get())
-                    }
-                    Err(error) => Outcome::Err(label(&error)),
-                }
-            }
-            Op::Advance { trial, choice } => {
-                let Some(trial) = self.pick_trial(trial) else {
-                    return Outcome::Skipped;
-                };
-                let Ok(current) = self.storage.get_trial(trial).map(|frozen| frozen.state) else {
-                    return Outcome::Skipped;
-                };
-                // Ordered by *progress*, and the choice is skewed towards the
-                // front. A uniform pick over the legal successors looks fair and
-                // is not: `Failed` is legal from every non-terminal state, so a
-                // uniform walk kills half the trials on their first step and a
-                // generated study ends up almost entirely `Waiting` and
-                // `Failed`. Measured on the audit run, uniform gave 94 `Failed`
-                // against 9 `Complete` across 96 sequences — the finishing paths
-                // that matter (a completed trial's `values`, a pruned trial
-                // adopting its last intermediate) were barely reached.
-                let legal: Vec<TrialState> = PROGRESS
-                    .into_iter()
-                    .filter(|next| current.can_transition_to(*next))
-                    .collect();
-                if legal.is_empty() {
-                    // A finished trial has no successor: exercise the rule that
-                    // says so rather than skipping.
-                    return outcome(
-                        self.storage
-                            .try_transition(trial, current, TrialState::Running),
-                        Outcome::Bool,
-                    );
-                }
-                let next = if choice < 128 {
-                    legal[0]
-                } else {
-                    legal[usize::from(choice) % legal.len()]
-                };
-                outcome(
-                    self.storage.try_transition(trial, current, next),
-                    Outcome::Bool,
-                )
-            }
-            Op::Transition { trial, from, to } => {
-                let Some(trial) = self.pick_trial(trial) else {
-                    return Outcome::Skipped;
-                };
-                outcome(
-                    self.storage.try_transition(
-                        trial,
-                        STATES[usize::from(from)],
-                        STATES[usize::from(to)],
-                    ),
-                    Outcome::Bool,
-                )
-            }
+            Op::CreateStudy { multi } => self.create_study(multi),
+            Op::CreateTrial { study } => self.create_trial(study),
+            Op::Advance { trial, choice } => self.advance(trial, choice),
+            Op::Transition { trial, from, to } => self.transition(trial, from, to),
             Op::WriteParams {
                 trial,
                 param,
                 raw,
                 shape,
-            } => {
-                let Some(trial) = self.pick_trial(trial) else {
-                    return Outcome::Skipped;
-                };
-                let entry = param_entry(param, raw, shape);
-                outcome(self.storage.write_params(trial, &[entry]), |()| {
-                    Outcome::Unit
-                })
-            }
+            } => self.write_params(trial, param, raw, shape),
             Op::Report {
                 trial,
                 step,
                 arity,
                 raw,
-            } => {
-                let Some(trial) = self.pick_trial(trial) else {
-                    return Outcome::Skipped;
-                };
-                // Reports are intentionally unconstrained in arity and finiteness:
-                // storage stores them verbatim, and a `NaN` report is a real
-                // observation about a diverging run.
-                let base = f64::from(raw) / 32.0;
-                let values: Vec<f64> = match arity {
-                    0 => vec![],
-                    1 => vec![base],
-                    _ => vec![base, f64::NAN],
-                };
-                outcome(self.storage.report(trial, u64::from(step), &values), |()| {
-                    Outcome::Unit
-                })
-            }
-            Op::SetValues { trial, arity, raw } => {
-                let Some(trial) = self.pick_trial(trial) else {
-                    return Outcome::Skipped;
-                };
-                // `arity` is generated, not derived, so the wrong-arity rejection
-                // path is exercised as often as the accepted one.
-                let _ = self.arity_of(trial);
-                let base = f64::from(raw) / 16.0;
-                let values: Vec<f64> = match arity {
-                    0 => vec![base],
-                    1 => vec![base, -base],
-                    _ => vec![],
-                };
-                outcome(self.storage.set_values(trial, &values), |()| Outcome::Unit)
-            }
-            Op::SetError { trial } => {
-                let Some(trial) = self.pick_trial(trial) else {
-                    return Outcome::Skipped;
-                };
-                outcome(self.storage.set_error(trial, "generated failure"), |()| {
-                    Outcome::Unit
-                })
-            }
-            Op::Heartbeat { trial, at } => {
-                let Some(trial) = self.pick_trial(trial) else {
-                    return Outcome::Skipped;
-                };
-                outcome(self.storage.heartbeat(trial, u64::from(at)), |()| {
-                    Outcome::Unit
-                })
-            }
-            Op::PutState { trial, version } => {
-                let Some(trial) = self.pick_trial(trial) else {
-                    return Outcome::Skipped;
-                };
-                let blob = StateBlob::new(
-                    "prop",
-                    u32::from(version),
-                    serde_json::json!({ "v": version }),
-                );
-                outcome(self.storage.put_state(Scope::Trial(trial), blob), |()| {
-                    Outcome::Unit
-                })
-            }
+            } => self.report(trial, step, arity, raw),
+            Op::SetValues { trial, arity, raw } => self.set_values(trial, arity, raw),
+            Op::SetError { trial } => self.set_error(trial),
+            Op::Heartbeat { trial, at } => self.heartbeat(trial, at),
+            Op::PutState { trial, version } => self.put_state(trial, version),
         }
+    }
+
+    fn create_trial(&mut self, raw_study: u8) -> Outcome {
+        let Some((study, _)) = self.pick_study(raw_study) else {
+            return Outcome::Skipped;
+        };
+        match self.storage.create_trial(study, None) {
+            Ok(record) => {
+                self.trials.push(record.id);
+                Outcome::Number(record.number.get())
+            }
+            Err(error) => Outcome::Err(label(&error)),
+        }
+    }
+
+    fn transition(&self, raw_trial: u8, from: u8, to: u8) -> Outcome {
+        let Some(trial) = self.pick_trial(raw_trial) else {
+            return Outcome::Skipped;
+        };
+        outcome(
+            self.storage
+                .try_transition(trial, STATES[usize::from(from)], STATES[usize::from(to)]),
+            Outcome::Bool,
+        )
+    }
+
+    fn write_params(&self, raw_trial: u8, param: u8, raw: u8, shape: ParamShape) -> Outcome {
+        let Some(trial) = self.pick_trial(raw_trial) else {
+            return Outcome::Skipped;
+        };
+        let entry = param_entry(param, raw, shape);
+        outcome(self.storage.write_params(trial, &[entry]), |()| {
+            Outcome::Unit
+        })
+    }
+
+    fn report(&self, raw_trial: u8, step: u8, arity: u8, raw: u8) -> Outcome {
+        let Some(trial) = self.pick_trial(raw_trial) else {
+            return Outcome::Skipped;
+        };
+        // Reports are intentionally unconstrained in arity and finiteness:
+        // storage stores them verbatim, and a `NaN` report is a real
+        // observation about a diverging run.
+        let values = generated_report_values(raw, arity);
+        outcome(self.storage.report(trial, u64::from(step), &values), |()| {
+            Outcome::Unit
+        })
+    }
+
+    fn set_values(&self, raw_trial: u8, arity: u8, raw: u8) -> Outcome {
+        let Some(trial) = self.pick_trial(raw_trial) else {
+            return Outcome::Skipped;
+        };
+        // `arity` is generated, not derived, so the wrong-arity rejection
+        // path is exercised as often as the accepted one.
+        let _ = self.arity_of(trial);
+        let values = generated_final_values(raw, arity);
+        outcome(self.storage.set_values(trial, &values), |()| Outcome::Unit)
+    }
+
+    fn set_error(&self, raw_trial: u8) -> Outcome {
+        let Some(trial) = self.pick_trial(raw_trial) else {
+            return Outcome::Skipped;
+        };
+        outcome(self.storage.set_error(trial, "generated failure"), |()| {
+            Outcome::Unit
+        })
+    }
+
+    fn heartbeat(&self, raw_trial: u8, at: u16) -> Outcome {
+        let Some(trial) = self.pick_trial(raw_trial) else {
+            return Outcome::Skipped;
+        };
+        outcome(self.storage.heartbeat(trial, u64::from(at)), |()| {
+            Outcome::Unit
+        })
+    }
+
+    fn put_state(&self, raw_trial: u8, version: u8) -> Outcome {
+        let Some(trial) = self.pick_trial(raw_trial) else {
+            return Outcome::Skipped;
+        };
+        let blob = StateBlob::new(
+            "prop",
+            u32::from(version),
+            serde_json::json!({ "v": version }),
+        );
+        outcome(self.storage.put_state(Scope::Trial(trial), blob), |()| {
+            Outcome::Unit
+        })
+    }
+
+    fn create_study(&mut self, multi: bool) -> Outcome {
+        let arity = if multi { 2 } else { 1 };
+        let mut cfg =
+            StudyConfig::new(format!("prop-{}", self.next_study)).with_seed(self.next_study as u64);
+        if multi {
+            cfg = cfg
+                .with_directions([Direction::Minimize, Direction::Maximize])
+                .expect("two directions are a valid configuration");
+        }
+        self.next_study += 1;
+        match self.storage.create_study(cfg) {
+            Ok(id) => {
+                self.studies.push((id, arity));
+                Outcome::Study(id.get())
+            }
+            Err(error) => Outcome::Err(label(&error)),
+        }
+    }
+
+    fn advance(&self, raw_trial: u8, choice: u8) -> Outcome {
+        let Some(trial) = self.pick_trial(raw_trial) else {
+            return Outcome::Skipped;
+        };
+        let Ok(current) = self.storage.get_trial(trial).map(|frozen| frozen.state) else {
+            return Outcome::Skipped;
+        };
+        let Some(next) = generated_successor(current, choice) else {
+            // A finished trial has no successor: exercise the rule that
+            // says so rather than skipping.
+            return outcome(
+                self.storage
+                    .try_transition(trial, current, TrialState::Running),
+                Outcome::Bool,
+            );
+        };
+        outcome(
+            self.storage.try_transition(trial, current, next),
+            Outcome::Bool,
+        )
     }
 }
 

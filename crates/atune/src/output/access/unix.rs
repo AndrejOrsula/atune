@@ -9,8 +9,6 @@ use crate::error::{Error, Result};
 #[cfg(target_os = "linux")]
 use rustix::buffer;
 #[cfg(unix)]
-use rustix::fs;
-#[cfg(unix)]
 use rustix::fs::Gid;
 #[cfg(unix)]
 use rustix::fs::Mode;
@@ -18,6 +16,8 @@ use rustix::fs::Mode;
 use rustix::fs::Uid;
 #[cfg(all(unix, target_os = "linux"))]
 use rustix::fs::XattrFlags;
+#[cfg(unix)]
+use rustix::fs::{self, Stat};
 #[cfg(target_os = "linux")]
 use rustix::io::Errno;
 
@@ -44,16 +44,7 @@ pub(super) fn capture(path: &Path) -> Result<PlatformAccess> {
     // be stat-able but not readable; retain the path-based metadata fallback
     // for that case so permission preservation does not require read access.
     let file = File::open(path).ok();
-    let stat = match file.as_ref() {
-        Some(file) => fs::fstat(file),
-        None => fs::lstat(path),
-    }
-    .map_err(|error| {
-        Error::Storage(format!(
-            "reading access metadata `{}`: {error}",
-            path.display()
-        ))
-    })?;
+    let stat = stat_for_path(file.as_ref(), path)?;
     let uid = u32::try_from(stat.st_uid).map_err(|_| {
         Error::Storage(format!(
             "reading access metadata `{}`: owner id is out of range",
@@ -110,6 +101,20 @@ pub(super) fn capture(path: &Path) -> Result<PlatformAccess> {
         access_acl,
         #[cfg(target_os = "macos")]
         access_acl,
+    })
+}
+
+#[cfg(unix)]
+fn stat_for_path(file: Option<&File>, path: &Path) -> Result<Stat> {
+    match file {
+        Some(file) => fs::fstat(file),
+        None => fs::lstat(path),
+    }
+    .map_err(|error| {
+        Error::Storage(format!(
+            "reading access metadata `{}`: {error}",
+            path.display()
+        ))
     })
 }
 
@@ -244,29 +249,37 @@ fn verify_unix_access(temp: &NamedTempFile, expected: &PlatformAccess) -> Result
         ));
     }
 
-    #[cfg(target_os = "linux")]
-    {
-        let actual = capture_linux_acl_fd(temp.as_file())
-            .map_err(|error| Error::Storage(format!("reading staged Linux access ACL: {error}")))?;
-        if actual != expected.access_acl {
-            return Err(Error::Storage(
-                "staged Linux access ACL differs from destination".to_owned(),
-            ));
-        }
-    }
+    verify_unix_acl(temp, expected)?;
+    Ok(())
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        let mut actual = exacl::getfacl(temp.path(), None)
-            .map_err(|error| Error::Storage(format!("reading staged macOS access ACL: {error}")))?;
-        actual.sort();
-        if actual != expected.access_acl {
-            return Err(Error::Storage(
-                "staged macOS access ACL differs from destination".to_owned(),
-            ));
-        }
+#[cfg(target_os = "linux")]
+fn verify_unix_acl(temp: &NamedTempFile, expected: &PlatformAccess) -> Result<()> {
+    let actual = capture_linux_acl_fd(temp.as_file())
+        .map_err(|error| Error::Storage(format!("reading staged Linux access ACL: {error}")))?;
+    if actual != expected.access_acl {
+        return Err(Error::Storage(
+            "staged Linux access ACL differs from destination".to_owned(),
+        ));
     }
+    Ok(())
+}
 
+#[cfg(target_os = "macos")]
+fn verify_unix_acl(temp: &NamedTempFile, expected: &PlatformAccess) -> Result<()> {
+    let mut actual = exacl::getfacl(temp.path(), None)
+        .map_err(|error| Error::Storage(format!("reading staged macOS access ACL: {error}")))?;
+    actual.sort();
+    if actual != expected.access_acl {
+        return Err(Error::Storage(
+            "staged macOS access ACL differs from destination".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn verify_unix_acl(_temp: &NamedTempFile, _expected: &PlatformAccess) -> Result<()> {
     Ok(())
 }
 
@@ -332,4 +345,38 @@ pub(super) fn establish_private(temp: &mut NamedTempFile) -> Result<()> {
 
 pub(super) fn apply(temp: &mut NamedTempFile, access: &PlatformAccess) -> Result<()> {
     apply_unix_access(temp, access)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{PlatformAccess, verify_unix_acl};
+    use std::path::Path;
+
+    #[test]
+    fn capture_reports_linux_acl_read_errors() {
+        let path = Path::new("/proc/self/status");
+
+        let error = super::capture(path).unwrap_err();
+
+        assert!(error.to_string().contains("reading Linux access ACL"));
+    }
+
+    #[test]
+    fn verify_unix_acl_rejects_a_different_acl() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let expected = PlatformAccess {
+            uid: 0,
+            gid: 0,
+            mode: 0o600,
+            access_acl: Some(vec![1]),
+        };
+
+        let error = verify_unix_acl(&temp, &expected).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("staged Linux access ACL differs from destination")
+        );
+    }
 }

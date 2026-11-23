@@ -10,6 +10,7 @@ use atune_core::study::StudyView;
 use atune_core::trial::TrialMeta;
 use atune_core::{error, seed};
 use rand::RngExt;
+use std::cmp::Ordering;
 
 /// L-BFGS history size for acquisition maximization.
 const OPTUNA_LBFGS_HISTORY: usize = 10;
@@ -102,6 +103,15 @@ struct SearchHessian {
     updates: Vec<(Vec<f64>, Vec<f64>, f64, f64)>,
 }
 
+struct CauchyPath<'a> {
+    x: &'a [f64],
+    gradient: &'a [f64],
+    upper: &'a [f64],
+    point: &'a mut [f64],
+    path: &'a mut [f64],
+    elapsed: f64,
+}
+
 impl SearchHessian {
     fn new(history: &[(Vec<f64>, Vec<f64>, f64)]) -> Self {
         let scale = history
@@ -137,56 +147,89 @@ impl SearchHessian {
     /// Minimize the local quadratic along x(t) = clip(x - t g).
     fn cauchy_point(&self, x: &[f64], gradient: &[f64], upper: &[f64]) -> Vec<f64> {
         let mut point = x.to_vec();
-        let mut path: Vec<f64> = gradient.iter().map(|g| -g).collect();
-        let mut breaks = Vec::new();
-        for (axis, delta) in path.iter_mut().enumerate() {
-            let time = if *delta > 0.0 {
-                (upper[axis] - x[axis]) / *delta
-            } else if *delta < 0.0 {
-                -x[axis] / *delta
-            } else {
-                continue;
-            };
-            if time <= 0.0 {
-                *delta = 0.0;
-            } else {
-                breaks.push((time, axis));
-            }
-        }
-        breaks.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        breaks.push((f64::INFINITY, x.len()));
-        let mut elapsed = 0.0;
+        let (mut path, breaks) = cauchy_breakpoints(x, gradient, upper);
+        let mut state = CauchyPath {
+            x,
+            gradient,
+            upper,
+            point: &mut point,
+            path: &mut path,
+            elapsed: 0.0,
+        };
         for (time, axis) in breaks {
-            let displacement: Vec<f64> = point.iter().zip(x).map(|(a, b)| a - b).collect();
-            let correction = self.product(&displacement);
-            let derivative = linalg::dot(gradient, &path) + linalg::dot(&correction, &path);
-            if derivative >= 0.0 {
+            if self.advance_cauchy_segment(&mut state, time, axis) {
                 break;
             }
-            let curvature = linalg::dot(&path, &self.product(&path));
-            let optimum = if curvature > 0.0 {
-                -derivative / curvature
-            } else {
-                f64::INFINITY
-            };
-            let interval = time - elapsed;
-            let step = optimum.min(interval);
-            if !step.is_finite() {
-                break;
-            }
-            let point_path_bounds = point.iter_mut().zip(&path).zip(upper);
-            for ((slot, delta), bound) in point_path_bounds {
-                *slot = (*slot + step * delta).clamp(0.0, *bound);
-            }
-            if optimum <= interval {
-                break;
-            }
-            point[axis] = if path[axis] > 0.0 { upper[axis] } else { 0.0 };
-            path[axis] = 0.0;
-            elapsed = time;
         }
         point
     }
+
+    fn advance_cauchy_segment(&self, state: &mut CauchyPath<'_>, time: f64, axis: usize) -> bool {
+        let displacement: Vec<f64> = state
+            .point
+            .iter()
+            .zip(state.x)
+            .map(|(a, b)| a - b)
+            .collect();
+        let correction = self.product(&displacement);
+        let derivative =
+            linalg::dot(state.gradient, state.path) + linalg::dot(&correction, state.path);
+        if derivative >= 0.0 {
+            return true;
+        }
+        let curvature = linalg::dot(state.path, &self.product(state.path));
+        let optimum = if curvature > 0.0 {
+            -derivative / curvature
+        } else {
+            f64::INFINITY
+        };
+        let interval = time - state.elapsed;
+        let step = optimum.min(interval);
+        if !step.is_finite() {
+            return true;
+        }
+        for ((slot, delta), bound) in state
+            .point
+            .iter_mut()
+            .zip(state.path.iter())
+            .zip(state.upper)
+        {
+            *slot = (*slot + step * delta).clamp(0.0, *bound);
+        }
+        if optimum <= interval {
+            return true;
+        }
+        state.point[axis] = if state.path[axis] > 0.0 {
+            state.upper[axis]
+        } else {
+            0.0
+        };
+        state.path[axis] = 0.0;
+        state.elapsed = time;
+        false
+    }
+}
+
+fn cauchy_breakpoints(x: &[f64], gradient: &[f64], upper: &[f64]) -> (Vec<f64>, Vec<(f64, usize)>) {
+    let mut path: Vec<f64> = gradient.iter().map(|g| -g).collect();
+    let mut breaks = Vec::new();
+    for (axis, delta) in path.iter_mut().enumerate() {
+        let time = if *delta > 0.0 {
+            (upper[axis] - x[axis]) / *delta
+        } else if *delta < 0.0 {
+            -x[axis] / *delta
+        } else {
+            continue;
+        };
+        if time <= 0.0 {
+            *delta = 0.0;
+        } else {
+            breaks.push((time, axis));
+        }
+    }
+    breaks.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    breaks.push((f64::INFINITY, x.len()));
+    (path, breaks)
 }
 
 /// Generalized Cauchy point followed by a limited-memory free-coordinate
@@ -302,86 +345,129 @@ fn projected_lbfgs(
     for (value, bound) in x.iter_mut().zip(upper) {
         *value = value.clamp(0.0, *bound);
     }
-    let mut best_x = x.clone();
-    let mut best_value = eval(&x);
-    let (mut loss, mut gradient) = acquisition_loss_gradient(eval, analytic, axes, upper, &x);
-    let mut history: Vec<(Vec<f64>, Vec<f64>, f64)> = Vec::new();
-
+    let best_value = eval(&x);
+    let (loss, gradient) = acquisition_loss_gradient(eval, analytic, axes, upper, &x);
+    let mut state = LbfgsState {
+        x: x.clone(),
+        best_x: x,
+        best_value,
+        loss,
+        gradient,
+        history: Vec::new(),
+    };
     for iteration in 0..OPTUNA_LBFGS_ITERATIONS {
-        let projected_norm = x
-            .iter()
-            .zip(&gradient)
-            .zip(upper)
-            .map(|((value, grad), bound)| (value - (value - grad).clamp(0.0, *bound)).abs())
-            .fold(0.0, f64::max);
-        if projected_norm < 1e-2 {
+        if projected_converged(&state, upper) {
             break;
         }
-        let projected: Vec<f64> = x
-            .iter()
-            .zip(&gradient)
-            .zip(upper)
-            .map(|((value, grad), bound)| {
-                if (*value <= 0.0 && *grad > 0.0) || (*value >= *bound && *grad < 0.0) {
-                    0.0
-                } else {
-                    *grad
-                }
-            })
-            .collect();
-        let mut direction = bounded_lbfgs_direction(&x, &gradient, upper, &history);
-        for (axis, delta) in direction.iter_mut().enumerate() {
-            if (x[axis] <= 0.0 && *delta < 0.0) || (x[axis] >= upper[axis] && *delta > 0.0) {
-                *delta = 0.0;
-            }
-        }
-        if linalg::dot(&gradient, &direction) >= 0.0 {
-            history.clear();
-            direction = projected.iter().map(|g| -g).collect();
-        }
-        let directional = linalg::dot(&gradient, &direction);
-        if !directional.is_finite() || directional >= -1e-12 {
+        let Some(direction) = lbfgs_search_direction(&mut state, upper) else {
             break;
-        }
+        };
         let Some((candidate, candidate_loss, candidate_gradient)) = acquisition_line_search(
             eval,
             analytic,
             axes,
             upper,
-            &x,
-            (loss, &gradient, iteration == 0),
+            &state.x,
+            (state.loss, &state.gradient, iteration == 0),
             &direction,
         ) else {
             break;
         };
-        let reduction = loss - candidate_loss;
-        let tolerance = 1e7 * f64::EPSILON * loss.abs().max(candidate_loss.abs()).max(1.0);
-        let s: Vec<f64> = candidate.iter().zip(&x).map(|(a, b)| a - b).collect();
-        let y: Vec<f64> = candidate_gradient
-            .iter()
-            .zip(&gradient)
-            .map(|(a, b)| a - b)
-            .collect();
-        let sy = linalg::dot(&s, &y);
-        if sy > 1e-12 {
-            if history.len() == OPTUNA_LBFGS_HISTORY {
-                history.remove(0);
-            }
-            history.push((s, y, 1.0 / sy));
-        }
-        x = candidate;
-        loss = candidate_loss;
-        gradient = candidate_gradient;
-        let value = -loss;
-        if value > best_value {
-            best_value = value;
-            best_x.clone_from(&x);
-        }
-        if reduction <= tolerance {
+        if !accept_lbfgs_step(&mut state, candidate, candidate_loss, candidate_gradient) {
             break;
         }
     }
-    (best_x, best_value)
+    (state.best_x, state.best_value)
+}
+
+struct LbfgsState {
+    x: Vec<f64>,
+    best_x: Vec<f64>,
+    best_value: f64,
+    loss: f64,
+    gradient: Vec<f64>,
+    history: Vec<(Vec<f64>, Vec<f64>, f64)>,
+}
+
+fn projected_converged(state: &LbfgsState, upper: &[f64]) -> bool {
+    let projected_norm = state
+        .x
+        .iter()
+        .zip(&state.gradient)
+        .zip(upper)
+        .map(|((value, grad), bound)| (value - (value - grad).clamp(0.0, *bound)).abs())
+        .fold(0.0, f64::max);
+    projected_norm < 1e-2
+}
+
+fn lbfgs_search_direction(state: &mut LbfgsState, upper: &[f64]) -> Option<Vec<f64>> {
+    let projected = projected_gradient(&state.x, &state.gradient, upper);
+    let mut direction = bounded_lbfgs_direction(&state.x, &state.gradient, upper, &state.history);
+    zero_outward_direction(&mut direction, &state.x, upper);
+    if linalg::dot(&state.gradient, &direction) >= 0.0 {
+        state.history.clear();
+        direction = projected.iter().map(|g| -g).collect();
+    }
+    let directional = linalg::dot(&state.gradient, &direction);
+    (directional.is_finite() && directional < -1e-12).then_some(direction)
+}
+
+fn projected_gradient(x: &[f64], gradient: &[f64], upper: &[f64]) -> Vec<f64> {
+    x.iter()
+        .zip(gradient)
+        .zip(upper)
+        .map(|((value, grad), bound)| {
+            if (*value <= 0.0 && *grad > 0.0) || (*value >= *bound && *grad < 0.0) {
+                0.0
+            } else {
+                *grad
+            }
+        })
+        .collect()
+}
+
+fn zero_outward_direction(direction: &mut [f64], x: &[f64], upper: &[f64]) {
+    for (axis, delta) in direction.iter_mut().enumerate() {
+        if (x[axis] <= 0.0 && *delta < 0.0) || (x[axis] >= upper[axis] && *delta > 0.0) {
+            *delta = 0.0;
+        }
+    }
+}
+
+fn accept_lbfgs_step(
+    state: &mut LbfgsState,
+    candidate: Vec<f64>,
+    candidate_loss: f64,
+    candidate_gradient: Vec<f64>,
+) -> bool {
+    let reduction = state.loss - candidate_loss;
+    let tolerance = 1e7 * f64::EPSILON * state.loss.abs().max(candidate_loss.abs()).max(1.0);
+    let s: Vec<f64> = candidate.iter().zip(&state.x).map(|(a, b)| a - b).collect();
+    let y: Vec<f64> = candidate_gradient
+        .iter()
+        .zip(&state.gradient)
+        .map(|(a, b)| a - b)
+        .collect();
+    let sy = linalg::dot(&s, &y);
+    if sy > 1e-12 {
+        if state.history.len() == OPTUNA_LBFGS_HISTORY {
+            state.history.remove(0);
+        }
+        state.history.push((s, y, 1.0 / sy));
+    }
+    state.x = candidate;
+    state.loss = candidate_loss;
+    state.gradient = candidate_gradient;
+    let value = -state.loss;
+    if value > state.best_value {
+        state.best_value = value;
+        state.best_x.clone_from(&state.x);
+    }
+    // The original `reduction <= tolerance` stop test is false for NaN, so a
+    // NaN reduction continues the search.
+    reduction
+        .partial_cmp(&tolerance)
+        .is_none_or(Ordering::is_gt)
 }
 
 /// Bounded strong-Wolfe line search, with Optuna/SciPy's twenty evaluations
@@ -397,6 +483,55 @@ fn acquisition_line_search(
 ) -> Option<(Vec<f64>, f64, Vec<f64>)> {
     let (loss, gradient, first_iteration) = value_gradient;
     let slope = linalg::dot(gradient, direction);
+    let maximum = maximum_line_step(x, direction, upper, first_iteration);
+    if maximum <= 0.0 {
+        return None;
+    }
+    let mut search = LineSearchState {
+        left: 0.0,
+        right: f64::INFINITY,
+        best: None,
+    };
+    let context = LineSearchContext {
+        eval,
+        analytic,
+        axes,
+        upper,
+        x,
+        direction,
+        loss,
+        slope,
+        maximum,
+    };
+    let mut step = 1.0_f64.min(maximum);
+    for _ in 0..20 {
+        if line_search_step(&context, step, &mut search) {
+            return search.best;
+        }
+        step = next_line_step(step, search.left, search.right, maximum);
+    }
+    search.best
+}
+
+struct LineSearchState {
+    left: f64,
+    right: f64,
+    best: Option<(Vec<f64>, f64, Vec<f64>)>,
+}
+
+struct LineSearchContext<'a, Eval, Analytic> {
+    eval: &'a Eval,
+    analytic: &'a Analytic,
+    axes: &'a Axes,
+    upper: &'a [f64],
+    x: &'a [f64],
+    direction: &'a [f64],
+    loss: f64,
+    slope: f64,
+    maximum: f64,
+}
+
+fn maximum_line_step(x: &[f64], direction: &[f64], upper: &[f64], first: bool) -> f64 {
     let maximum = x
         .iter()
         .zip(direction)
@@ -413,51 +548,55 @@ fn acquisition_line_search(
         .fold(f64::INFINITY, f64::min);
     // SciPy lnsrlb caps the first bounded iteration at one. Later
     // iterations may expand up to the closest coordinate bound.
-    let maximum = if first_iteration {
-        maximum.min(1.0)
+    if first { maximum.min(1.0) } else { maximum }
+}
+
+fn line_search_step<E, A>(
+    context: &LineSearchContext<'_, E, A>,
+    step: f64,
+    search: &mut LineSearchState,
+) -> bool
+where
+    E: Fn(&[f64]) -> f64,
+    A: Fn(&[f64]) -> Option<Vec<f64>>,
+{
+    let candidate: Vec<f64> = context
+        .x
+        .iter()
+        .zip(context.direction)
+        .zip(context.upper)
+        .map(|((value, delta), bound)| (value + step * delta).clamp(0.0, *bound))
+        .collect();
+    let candidate_loss = -(context.eval)(&candidate);
+    if !candidate_loss.is_finite() || candidate_loss > context.loss + 1e-3 * step * context.slope {
+        search.right = step;
+        return false;
+    }
+    let (_, candidate_gradient) = acquisition_loss_gradient(
+        context.eval,
+        context.analytic,
+        context.axes,
+        context.upper,
+        &candidate,
+    );
+    let next_slope = linalg::dot(&candidate_gradient, context.direction);
+    let converged =
+        next_slope.abs() <= -0.9 * context.slope || (step >= context.maximum && next_slope < 0.0);
+    search.best = Some((candidate, candidate_loss, candidate_gradient));
+    if next_slope >= 0.0 {
+        search.right = step;
     } else {
-        maximum
-    };
-    if maximum <= 0.0 {
-        return None;
+        search.left = step;
     }
-    let mut step = 1.0_f64.min(maximum);
-    let mut left = 0.0;
-    let mut right = f64::INFINITY;
-    let mut best = None;
-    for _ in 0..20 {
-        let candidate: Vec<f64> = x
-            .iter()
-            .zip(direction)
-            .zip(upper)
-            .map(|((value, delta), bound)| (value + step * delta).clamp(0.0, *bound))
-            .collect();
-        let candidate_loss = -eval(&candidate);
-        if !candidate_loss.is_finite() || candidate_loss > loss + 1e-3 * step * slope {
-            right = step;
-        } else {
-            let (_, candidate_gradient) =
-                acquisition_loss_gradient(eval, analytic, axes, upper, &candidate);
-            let next_slope = linalg::dot(&candidate_gradient, direction);
-            let converged =
-                next_slope.abs() <= -0.9 * slope || (step >= maximum && next_slope < 0.0);
-            best = Some((candidate, candidate_loss, candidate_gradient));
-            if converged {
-                return best;
-            }
-            if next_slope >= 0.0 {
-                right = step;
-            } else {
-                left = step;
-            }
-        }
-        step = if right.is_finite() {
-            0.5 * (left + right)
-        } else {
-            (2.0 * step).min(maximum)
-        };
+    converged
+}
+
+fn next_line_step(step: f64, left: f64, right: f64, maximum: f64) -> f64 {
+    if right.is_finite() {
+        0.5 * (left + right)
+    } else {
+        (2.0 * step).min(maximum)
     }
-    best
 }
 
 /// Alternates continuous quasi-Newton refinement and legal discrete moves.
@@ -471,50 +610,73 @@ pub(super) fn bounded_local_search_with_gradient(
     let mut value = eval(&point);
     for _ in 0..100 {
         (point, value) = bounded_lbfgs_with_gradient(eval, analytic, axes, point);
-        let mut improved = false;
-        for (axis, kind) in axes.kinds.iter().enumerate() {
-            let choices = match kind {
-                AxisKind::Discrete {
-                    choices,
-                    categorical,
-                } if *categorical || choices.len() <= MAX_EXHAUSTIVE => choices.clone(),
-                AxisKind::Discrete { choices, .. } => {
-                    let index = choices.partition_point(|choice| *choice < point[axis]);
-                    let mut neighbors = Vec::new();
-                    let mut stride = (choices.len() / 4).max(1);
-                    while stride > 0 {
-                        for neighbor in [index.saturating_sub(stride), index.saturating_add(stride)]
-                        {
-                            if let Some(&choice) = choices.get(neighbor) {
-                                neighbors.push(choice);
-                            }
-                        }
-                        stride /= 2;
-                    }
-                    neighbors
-                }
-                AxisKind::Snapped => [0.25, -0.25, 0.125, -0.125]
-                    .iter()
-                    .map(|delta| axes.snap(axis, (point[axis] + delta).clamp(0.0, 1.0)))
-                    .collect(),
-                AxisKind::Continuous => continue,
-            };
-            for choice in choices {
-                let mut candidate = point.clone();
-                candidate[axis] = choice;
-                let candidate_value = eval(&candidate);
-                if candidate_value > value {
-                    point = candidate;
-                    value = candidate_value;
-                    improved = true;
-                }
-            }
-        }
-        if !improved {
+        if !refine_discrete_axes(eval, axes, &mut point, &mut value) {
             break;
         }
     }
     (point, value)
+}
+
+fn refine_discrete_axes(
+    eval: &impl Fn(&[f64]) -> f64,
+    axes: &Axes,
+    point: &mut Vec<f64>,
+    value: &mut f64,
+) -> bool {
+    let mut improved = false;
+    for (axis, kind) in axes.kinds.iter().enumerate() {
+        let Some(choices) = discrete_choices(kind, axes, axis, point) else {
+            continue;
+        };
+        for choice in choices {
+            let mut candidate = point.clone();
+            candidate[axis] = choice;
+            let candidate_value = eval(&candidate);
+            if candidate_value > *value {
+                *point = candidate;
+                *value = candidate_value;
+                improved = true;
+            }
+        }
+    }
+    improved
+}
+
+fn discrete_choices(
+    kind: &AxisKind,
+    axes: &Axes,
+    axis_index: usize,
+    point: &[f64],
+) -> Option<Vec<f64>> {
+    match kind {
+        AxisKind::Discrete {
+            choices,
+            categorical,
+        } if *categorical || choices.len() <= MAX_EXHAUSTIVE => Some(choices.clone()),
+        AxisKind::Discrete { choices, .. } => Some(discrete_neighbors(choices, point[axis_index])),
+        AxisKind::Snapped => Some(
+            [0.25, -0.25, 0.125, -0.125]
+                .iter()
+                .map(|delta| axes.snap(axis_index, (point[axis_index] + delta).clamp(0.0, 1.0)))
+                .collect(),
+        ),
+        AxisKind::Continuous => None,
+    }
+}
+
+fn discrete_neighbors(choices: &[f64], point: f64) -> Vec<f64> {
+    let index = choices.partition_point(|choice| *choice < point);
+    let mut neighbors = Vec::new();
+    let mut stride = (choices.len() / 4).max(1);
+    while stride > 0 {
+        for neighbor in [index.saturating_sub(stride), index.saturating_add(stride)] {
+            if let Some(&choice) = choices.get(neighbor) {
+                neighbors.push(choice);
+            }
+        }
+        stride /= 2;
+    }
+    neighbors
 }
 
 /// Optuna's modified roulette: best first, then exp(log acquisition - max)
@@ -524,7 +686,18 @@ pub(crate) fn optuna_start_indices(
     warm_starts: usize,
     rng: &mut impl RngExt,
 ) -> Vec<usize> {
-    let Some(best) = scores
+    let Some(best) = best_score_index(scores) else {
+        return Vec::new();
+    };
+    let weights: Vec<f64> = roulette_weights(scores, best);
+    let count = OPTUNA_LOCAL_STARTS
+        .saturating_sub(warm_starts + 1)
+        .min(weights.iter().filter(|w| **w > 0.0).count());
+    roulette_indices(weights, best, count, rng)
+}
+
+fn best_score_index(scores: &[f64]) -> Option<usize> {
+    scores
         .iter()
         .enumerate()
         .max_by(|a, b| {
@@ -533,10 +706,9 @@ pub(crate) fn optuna_start_indices(
                 .then_with(|| b.0.cmp(&a.0))
         })
         .map(|(index, _)| index)
-    else {
-        return Vec::new();
-    };
-    let mut selected = vec![best];
+}
+
+fn roulette_weights(scores: &[f64], best: usize) -> Vec<f64> {
     let mut weights: Vec<f64> = scores
         .iter()
         .enumerate()
@@ -554,9 +726,16 @@ pub(crate) fn optuna_start_indices(
             *weight /= mass;
         }
     }
-    let count = OPTUNA_LOCAL_STARTS
-        .saturating_sub(warm_starts + 1)
-        .min(weights.iter().filter(|w| **w > 0.0).count());
+    weights
+}
+
+fn roulette_indices(
+    mut weights: Vec<f64>,
+    best: usize,
+    count: usize,
+    rng: &mut impl RngExt,
+) -> Vec<usize> {
+    let mut selected = vec![best];
     // NumPy RandomState.choice draws a batch from a fixed CDF, retains
     // each index's first occurrence, then zeros those weights before the
     // next batch. Reweighting after each draw consumes a different stream.
@@ -565,30 +744,37 @@ pub(crate) fn optuna_start_indices(
         if total <= 0.0 || !total.is_finite() {
             break;
         }
-        let mut cumulative = 0.0;
-        let cdf: Vec<f64> = weights
-            .iter()
-            .map(|weight| {
-                cumulative += weight;
-                cumulative / total
-            })
-            .collect();
-        let mut batch = Vec::new();
-        for _ in 0..count + 1 - selected.len() {
-            let draw = rng.random::<f64>();
-            let index = cdf
-                .partition_point(|probability| *probability <= draw)
-                .min(weights.len() - 1);
-            if weights[index] > 0.0 && !batch.contains(&index) {
-                batch.push(index);
-            }
-        }
+        let cdf = cumulative_weights(&weights, total);
+        let batch = roulette_batch(&cdf, &weights, count + 1 - selected.len(), rng);
         for index in batch {
             selected.push(index);
             weights[index] = 0.0;
         }
     }
     selected
+}
+
+fn cumulative_weights(weights: &[f64], total: f64) -> Vec<f64> {
+    let mut cumulative = 0.0;
+    weights
+        .iter()
+        .map(|weight| {
+            cumulative += weight;
+            cumulative / total
+        })
+        .collect()
+}
+
+fn roulette_batch(cdf: &[f64], weights: &[f64], draws: usize, rng: &mut impl RngExt) -> Vec<usize> {
+    let mut batch = Vec::new();
+    for _ in 0..draws {
+        let draw = rng.random::<f64>();
+        let index = cdf.partition_point(|probability| *probability <= draw);
+        if weights[index] > 0.0 && !batch.contains(&index) {
+            batch.push(index);
+        }
+    }
+    batch
 }
 
 /// Builds the seeded Sobol candidate set for an Optuna-style search.
@@ -653,95 +839,149 @@ fn bounded_local_search(
 
 #[cfg(test)]
 mod tests {
-    use super::{Axes, bounded_lbfgs, bounded_local_search};
+    use super::Axes;
     use atune_core::space::{Distribution, ParamSpec, SpaceSchema};
+    use rand::SeedableRng;
+    use rand::rngs::Xoshiro256PlusPlus;
+    use std::cell::Cell;
+
+    /// Builds a unit-interval space with the requested continuous axes.
+    fn continuous_space(names: &[&str]) -> SpaceSchema {
+        SpaceSchema::try_new(names.iter().map(|name| {
+            ParamSpec::try_new(*name, Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap()
+        }))
+        .unwrap()
+    }
 
     #[test]
     fn local_search_refines_free_axis_when_another_axis_is_at_its_bound() {
-        let space = SpaceSchema::try_new([
-            ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
-            ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
-        ])
-        .unwrap();
-        let axes = Axes::new(&space, false);
+        let space = continuous_space(&["x", "y"]);
+        let axes = Axes::new(&space, /* mixed */ false);
         // SciPy 1.15.3: minimize(lambda x: 1e8*x[0]+(x[1]-.371)**2,
         // [0., .9], jac=lambda x: [1e8, 2*(x[1]-.371)],
         // bounds=[(0,1)]*2, method="L-BFGS-B").x == [0., .371].
         // The exact constrained maximizer is [0, .371]. The large outward
         // gradient on x must not prevent optimization of the free y axis.
         let eval = |x: &[f64]| -100_000_000.0 * x[0] - (x[1] - 0.371).powi(2);
-        let (point, value) = bounded_lbfgs(&eval, &axes, vec![0.0, 0.9]);
+        let gradient = |x: &[f64]| Some(vec![-100_000_000.0, -2.0 * (x[1] - 0.371)]);
+        let (point, value) =
+            super::bounded_local_search_with_gradient(&eval, &gradient, &axes, vec![0.0, 0.9]);
         assert!(point[0].abs() < 1e-10);
         assert!((point[1] - 0.371).abs() < 1e-5, "{point:?}");
         assert!(value > -1e-10, "{value}");
     }
 
     #[test]
-    fn local_search_combines_discrete_moves_with_continuous_refinement() {
+    fn bounded_search_finds_a_quadratic_maximum_without_an_analytic_gradient() {
+        let space = continuous_space(&["x"]);
+        let axes = Axes::new(&space, /* mixed */ false);
+        let eval = |x: &[f64]| 2.0 - (x[0] - 0.73).powi(2);
+
+        let (point, value) = super::bounded_lbfgs(&eval, &axes, vec![0.5]);
+
+        assert!((point[0] - 0.73).abs() < 1e-5, "{point:?}");
+        assert!(value > 2.0 - 1e-10, "{value}");
+    }
+
+    #[test]
+    fn local_search_refines_a_mixed_integer_and_continuous_space() {
         let space = SpaceSchema::try_new([
             ParamSpec::try_new("x", Distribution::try_new_with_int(0, 1000).unwrap()).unwrap(),
             ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
         ])
         .unwrap();
-        let axes = Axes::new(&space, true);
+        let axes = Axes::new(&space, /* mixed */ true);
         let eval = |x: &[f64]| -(x[0] - 0.731).powi(2) - (x[1] - 0.371).powi(2);
-        let (point, value) = bounded_local_search(&eval, &axes, vec![0.0, 0.9]);
+        let gradient = |x: &[f64]| Some(vec![-2.0 * (x[0] - 0.731), -2.0 * (x[1] - 0.371)]);
+        // 731 is a legal integer choice, and .371 is the continuous maximum.
+        let (point, value) =
+            super::bounded_local_search_with_gradient(&eval, &gradient, &axes, vec![0.0, 0.9]);
         assert!((point[0] - 0.731).abs() < 1e-10);
         assert!((point[1] - 0.371).abs() < 1e-5, "{point:?}");
         assert!(value > -1e-10, "{value}");
     }
+
     #[test]
     fn lengthscale_preconditioning_refines_anisotropic_and_boundary_starts() {
+        let space = continuous_space(&["x", "y"]);
+        let mut axes = Axes::new_with_optuna(&space);
+        axes.lengthscales = vec![0.0001, 10.0];
+        let eval = |x: &[f64]| -((x[0] - 0.371) / 0.0001).powi(2) - ((x[1] - 1.2) / 10.0).powi(2);
+        let gradient = |x: &[f64]| {
+            Some(vec![
+                -2.0 * (x[0] - 0.371) / 0.0001_f64.powi(2),
+                -2.0 * (x[1] - 1.2) / 10.0_f64.powi(2),
+            ])
+        };
+        let (point, value) =
+            super::bounded_local_search_with_gradient(&eval, &gradient, &axes, vec![0.7, 0.2]);
+        assert!((point[0] - 0.371).abs() < 1e-8, "{point:?}");
+        assert!((point[1] - 1.0).abs() < 1e-8, "{point:?}");
+        assert!((value + 0.0004).abs() < 1e-8, "{value}");
+    }
+
+    #[test]
+    fn stationary_start_keeps_its_coordinate_and_objective() {
+        let space = continuous_space(&["x"]);
+        let mut axes = Axes::new_with_optuna(&space);
+        axes.lengthscales = vec![0.03];
+        let start = vec![0.1];
+        let eval = |x: &[f64]| 1.3 - (x[0] - 0.1).powi(2);
+        let (point, value) = super::bounded_local_search(&eval, &axes, start.clone());
+        assert_eq!(point[0].to_bits(), start[0].to_bits());
+        assert_eq!(value.to_bits(), eval(&start).to_bits());
+    }
+
+    #[test]
+    fn roulette_start_selection_returns_distinct_scored_candidates() {
+        let scores = [1.0, 0.0, f64::NEG_INFINITY, 0.5, 1.0];
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(17);
+        let selected = super::optuna_start_indices(&scores, 0, &mut rng);
+        assert_eq!(selected.first(), Some(&0));
+        assert_eq!(selected.len(), 4);
+        assert!(!selected.contains(&2));
+        let mut unique = selected.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), selected.len());
+    }
+
+    #[test]
+    fn bounded_search_finds_the_constrained_winner_after_a_restart() {
         let space = SpaceSchema::try_new([
             ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
             ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
         ])
         .unwrap();
-        let mut axes = Axes::new_with_optuna(&space);
-        axes.lengthscales = vec![0.0001, 10.0];
-        let eval = |x: &[f64]| -((x[0] - 0.371) / 0.0001).powi(2) - ((x[1] - 1.2) / 10.0).powi(2);
-        let (point, value) = bounded_lbfgs(&eval, &axes, vec![0.7, 0.2]);
-        assert!((point[0] - 0.371).abs() < 1e-8, "{point:?}");
-        assert!((point[1] - 1.0).abs() < 1e-8, "{point:?}");
-        assert!((value + 0.0004).abs() < 1e-8, "{value}");
+        let axes = Axes::new_with_optuna(&space);
+        let (a, c, d, b0, b1) = (2.3, -0.8, 1.9, 0.4, -3.6);
+        let (frequency_x, frequency_y, amplitude, phase) = (22.0, 10.0, 3.0, 2.0 / 13.0);
+        let eval = |point: &[f64]| {
+            let phase = frequency_x * point[0] + frequency_y * point[1] + phase;
+            b0 * point[0] + b1 * point[1]
+                - 0.5
+                    * (a * point[0] * point[0]
+                        + 2.0 * c * point[0] * point[1]
+                        + d * point[1] * point[1])
+                + amplitude * phase.sin()
+        };
+        let gradient = |point: &[f64]| {
+            let phase = frequency_x * point[0] + frequency_y * point[1] + phase;
+            let oscillation = amplitude * phase.cos();
+            Some(vec![
+                b0 - a * point[0] - c * point[1] + oscillation * frequency_x,
+                b1 - c * point[0] - d * point[1] + oscillation * frequency_y,
+            ])
+        };
+        let (point, value) =
+            super::bounded_local_search_with_gradient(&eval, &gradient, &axes, vec![0.46, 0.02]);
+        // SciPy 1.15.3 L-BFGS-B gives this constrained local maximum; the
+        // callback gradient is the analytic derivative of `eval` above.
+        assert!((point[0] - 0.349_727_66).abs() < 1e-7, "{point:?}");
+        assert!(point[1].abs() < 1e-12, "{point:?}");
+        assert!((value - 2.999_178_903_1).abs() < 1e-9, "{value}");
     }
-    #[test]
-    fn stationary_start_keeps_exact_coordinates_after_preconditioning() {
-        let space = SpaceSchema::try_new([ParamSpec::try_new(
-            "x",
-            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
-        )
-        .unwrap()])
-        .unwrap();
-        let mut axes = Axes::new_with_optuna(&space);
-        axes.lengthscales = vec![0.03];
-        let start = vec![0.1];
-        let eval = |x: &[f64]| -(x[0] - 0.1).powi(2);
-        let (point, value) = bounded_lbfgs(&eval, &axes, start.clone());
-        assert_eq!(point[0].to_bits(), start[0].to_bits());
-        assert!(value.abs() < f64::EPSILON);
-    }
-    #[test]
-    fn limited_memory_hessian_and_cauchy_path_match_dense_golden() {
-        let history = vec![
-            (vec![0.2, -0.1], vec![0.4, 0.05], 1.0 / 0.075),
-            (vec![-0.1, 0.3], vec![-0.02, 0.7], 1.0 / 0.212),
-        ];
-        // Independent 60-digit dense mpmath BFGS updates:
-        // B = [[2.520425975815752, .7734753252719173],
-        //      [.7734753252719173, 2.591158441757306]].
-        let hessian = super::SearchHessian::new(&history);
-        let product = hessian.product(&[0.7, -0.4]);
-        assert!((product[0] - 1.454_908_052_962_259_4).abs() < 1e-12);
-        assert!((product[1] + 0.495_030_649_012_580_2).abs() < 1e-12);
-        let point = hessian.cauchy_point(&[0.2, 0.8], &[-1.0, 2.0], &[1.0, 1.0]);
-        // The path hits y=0 at t=.4, then minimizes the remaining quadratic.
-        let expected = 0.6
-            + (1.0 - 0.4 * 2.520_425_975_815_752 + 0.8 * 0.773_475_325_271_917_3)
-                / 2.520_425_975_815_752;
-        assert!((point[0] - expected).abs() < 1e-12, "{point:?}");
-        assert!(point[1].abs() < 1e-12);
-    }
+
     #[test]
     fn bounded_line_search_caps_only_the_first_iteration() {
         let space = SpaceSchema::try_new([ParamSpec::try_new(
@@ -778,5 +1018,84 @@ mod tests {
         )
         .unwrap();
         assert!(later[0] > 0.27, "later iterations may expand: {later:?}");
+    }
+
+    #[test]
+    fn limited_memory_hessian_and_cauchy_path_match_dense_golden() {
+        let history = vec![
+            (vec![0.2, -0.1], vec![0.4, 0.05], 1.0 / 0.075),
+            (vec![-0.1, 0.3], vec![-0.02, 0.7], 1.0 / 0.212),
+        ];
+        // Independent 60-digit dense mpmath BFGS updates:
+        // B = [[2.520425975815752, .7734753252719173],
+        //      [.7734753252719173, 2.591158441757306]].
+        let hessian = super::SearchHessian::new(&history);
+        let product = hessian.product(&[0.7, -0.4]);
+        assert!((product[0] - 1.454_908_052_962_259_4).abs() < 1e-12);
+        assert!((product[1] + 0.495_030_649_012_580_2).abs() < 1e-12);
+        let point = hessian.cauchy_point(&[0.2, 0.8], &[-1.0, 2.0], &[1.0, 1.0]);
+        // The path hits y=0 at t=.4, then minimizes the remaining quadratic.
+        let expected = 0.6
+            + (1.0 - 0.4 * 2.520_425_975_815_752 + 0.8 * 0.773_475_325_271_917_3)
+                / 2.520_425_975_815_752;
+        assert!((point[0] - expected).abs() < 1e-12, "{point:?}");
+        assert!(point[1].abs() < 1e-12);
+    }
+
+    #[test]
+    fn lbfgs_keeps_searching_after_nan_initial_loss() {
+        let space = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let axes = Axes::new(&space, /* mixed */ false);
+        let eval = |x: &[f64]| {
+            if x[0].to_bits() == 0.5_f64.to_bits() {
+                f64::NAN
+            } else {
+                -(x[0] - 0.8).powi(2)
+            }
+        };
+        let gradient_calls = Cell::new(0);
+        let analytic = |_: &[f64]| {
+            gradient_calls.set(gradient_calls.get() + 1);
+            Some(vec![0.1])
+        };
+        super::projected_lbfgs(&eval, &analytic, &axes, &[1.0], vec![0.5]);
+        assert!(gradient_calls.get() >= 3, "{}", gradient_calls.get());
+    }
+
+    #[test]
+    fn local_search_combines_discrete_moves_with_continuous_refinement() {
+        let space = SpaceSchema::try_new([
+            ParamSpec::try_new("x", Distribution::try_new_with_int(0, 1000).unwrap()).unwrap(),
+            ParamSpec::try_new("y", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
+        ])
+        .unwrap();
+        let axes = Axes::new(&space, /* mixed */ true);
+        let eval = |x: &[f64]| -(x[0] - 0.731).powi(2) - (x[1] - 0.371).powi(2);
+        let (point, value) = super::bounded_local_search(&eval, &axes, vec![0.0, 0.9]);
+        assert!((point[0] - 0.731).abs() < 1e-10);
+        assert!((point[1] - 0.371).abs() < 1e-5, "{point:?}");
+        assert!(value > -1e-10, "{value}");
+    }
+
+    #[test]
+    fn stationary_start_keeps_exact_coordinates_after_preconditioning() {
+        let space = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let mut axes = Axes::new_with_optuna(&space);
+        axes.lengthscales = vec![0.03];
+        let start = vec![0.1];
+        let eval = |x: &[f64]| -(x[0] - 0.1).powi(2);
+        let (point, value) = super::bounded_lbfgs(&eval, &axes, start.clone());
+        assert_eq!(point[0].to_bits(), start[0].to_bits());
+        assert!(value.abs() < f64::EPSILON);
     }
 }

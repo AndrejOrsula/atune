@@ -280,11 +280,7 @@ impl Scheduler for PauseRetryChild {
         _step: u64,
         _values: &[f64],
     ) -> Result<Decision> {
-        if trial.number.get() != 1 {
-            return Ok(Decision::Continue);
-        }
-        *self.child.lock().unwrap() = Some(trial.id);
-        Ok(Decision::Pause)
+        Ok(support::pause_trial_number(trial, 1, &self.child))
     }
 
     fn on_trial_end(&self, _study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {

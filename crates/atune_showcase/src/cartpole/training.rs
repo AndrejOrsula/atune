@@ -7,6 +7,7 @@ use super::{
 use crate::training;
 use crate::training::STEPS;
 use core::array;
+use core::str::Split;
 
 /// Training draws per epoch: per iteration and direction, one sign per weight
 /// and one start-state component per state variable.
@@ -145,33 +146,18 @@ impl Learner {
     /// that is not the epoch's.
     #[must_use]
     pub fn from_checkpoint(text: &str) -> Option<Self> {
-        let mut parts = text.split(':');
-        if parts.next()? != "ars2" {
+        let mut parts = checkpoint_fields(text)?;
+        let epoch = checkpoint_number(&mut parts)?;
+        let draws = checkpoint_number(&mut parts)?;
+        if !checkpoint_position_is_valid(epoch, draws) {
             return None;
         }
-        let mut number = || u64::from_str_radix(parts.next()?, 16).ok();
-        let epoch = number()?;
-        let draws = number()?;
-        if epoch > MAX_EPOCH || draws != epoch * DRAWS_PER_EPOCH {
+        let shortfall = f64::from_bits(checkpoint_number(&mut parts)?);
+        if !checkpoint_shortfall_is_valid(epoch, shortfall) {
             return None;
         }
-        let shortfall = f64::from_bits(number()?);
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "the epoch is at most 2³², exact in f64"
-        )]
-        let most = f64::from(MAX_STEPS) * epoch as f64;
-        if !(0.0..=most).contains(&shortfall) {
-            return None;
-        }
-        let mut weights = [0.0; WEIGHTS];
-        for weight in &mut weights {
-            *weight = f64::from_bits(number()?);
-            if !weight.is_finite() {
-                return None;
-            }
-        }
-        if parts.next().is_some() {
+        let weights = checkpoint_weights(&mut parts)?;
+        if !checkpoint_has_no_trailing_fields(&mut parts) {
             return None;
         }
         Some(Self {
@@ -181,6 +167,46 @@ impl Learner {
             shortfall,
         })
     }
+}
+
+fn checkpoint_fields(text: &str) -> Option<Split<'_, char>> {
+    let mut parts = text.split(':');
+    if parts.next()? != "ars2" {
+        return None;
+    }
+    Some(parts)
+}
+
+fn checkpoint_has_no_trailing_fields(parts: &mut Split<'_, char>) -> bool {
+    parts.next().is_none()
+}
+
+fn checkpoint_position_is_valid(epoch: u64, draws: u64) -> bool {
+    epoch <= MAX_EPOCH && draws == epoch * DRAWS_PER_EPOCH
+}
+
+fn checkpoint_shortfall_is_valid(epoch: u64, shortfall: f64) -> bool {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the epoch is at most 2³², exact in f64"
+    )]
+    let most = f64::from(MAX_STEPS) * epoch as f64;
+    (0.0..=most).contains(&shortfall)
+}
+
+fn checkpoint_number(parts: &mut Split<'_, char>) -> Option<u64> {
+    u64::from_str_radix(parts.next()?, 16).ok()
+}
+
+fn checkpoint_weights(parts: &mut Split<'_, char>) -> Option<[f64; WEIGHTS]> {
+    let mut weights = [0.0; WEIGHTS];
+    for weight in &mut weights {
+        *weight = f64::from_bits(checkpoint_number(parts)?);
+        if !weight.is_finite() {
+            return None;
+        }
+    }
+    Some(weights)
 }
 
 /// The objective at `(x, y) = (log10 α, log10 ν)`: a fresh run's mean

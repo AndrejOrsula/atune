@@ -241,10 +241,19 @@ impl Dom {
     fn sync_run(&mut self, session: &Session) {
         self.sync_custom(session);
         let controller = &session.controller;
-        let config = controller.config();
         let done = controller.records().len();
         let status = controller.status();
+        self.sync_toggle(status);
+        self.sync_step(status);
+        self.sync_reset(status, done);
+        self.sync_notes(controller);
+        self.sync_live_text(controller);
+        self.sync_stats(controller);
+        self.sync_rows(controller);
+        self.sync_run_attributes(controller, status, done);
+    }
 
+    fn sync_toggle(&self, status: &Status) {
         let (label, toggle_enabled) = match status {
             Status::Ready => ("Start", true),
             Status::Running => ("Pause", true),
@@ -255,12 +264,20 @@ impl Dom {
         self.toggle.set_text_content(Some(label));
         self.toggle
             .set_disabled(!self.controls_enabled || !toggle_enabled);
-        self.step.set_disabled(
-            !self.controls_enabled || !matches!(status, Status::Ready | Status::Paused(_)),
-        );
-        self.reset
-            .set_disabled(!self.controls_enabled || (status == &Status::Ready && done == 0));
-        let problem = &config.problem;
+    }
+
+    fn sync_step(&self, status: &Status) {
+        let enabled = matches!(status, Status::Ready | Status::Paused(_));
+        self.step.set_disabled(!self.controls_enabled || !enabled);
+    }
+
+    fn sync_reset(&self, status: &Status, done: usize) {
+        let disabled = !self.controls_enabled || (status == &Status::Ready && done == 0);
+        self.reset.set_disabled(disabled);
+    }
+
+    fn sync_notes(&self, controller: &Controller) {
+        let problem = &controller.config().problem;
         let note = if problem.landscape().is_some() || problem.is_learner() {
             problem.description().into_owned()
         } else {
@@ -268,11 +285,14 @@ impl Dom {
         };
         self.problem_note.set_text_content(Some(&note));
         self.sampler_note
-            .set_text_content(Some(&config.sampler_note()));
+            .set_text_content(Some(&controller.config().sampler_note()));
         self.scheduler_note
-            .set_text_content(Some(&config.scheduler_note()));
-        self.trial_note.set_text_content(Some(&config.trial_note()));
+            .set_text_content(Some(&controller.config().scheduler_note()));
+        self.trial_note
+            .set_text_content(Some(&controller.config().trial_note()));
+    }
 
+    fn sync_live_text(&self, controller: &Controller) {
         // The running sentence has no trial count, so the live region speaks
         // on state changes and manual steps, not on every trial.
         if !self.root.has_attribute("data-atune-startup-failed") {
@@ -283,9 +303,10 @@ impl Dom {
         }
         self.summary
             .set_text_content(Some(&super::text::summary_sentence(controller)));
-        self.sync_stats(controller);
-        self.sync_rows(controller);
+    }
 
+    fn sync_run_attributes(&mut self, controller: &Controller, status: &Status, done: usize) {
+        let config = controller.config();
         let attrs = [
             ("data-state", status.slug().to_owned()),
             ("data-run", config.key()),

@@ -535,16 +535,28 @@ pub fn validate_guarded_access(
     write_kind: FinalizationWriteKind,
 ) -> Result<()> {
     let state = decode_state(state_study, current)?;
-    let activated = state.fence != 0;
     if let Some(token) = token {
-        if token.study() != state_study {
-            return Err(Error::LeaseLost);
-        }
-        if !state.held || state.fence != token.fence() {
-            return Err(Error::LeaseLost);
-        }
-        return Ok(());
+        return validate_owned_access(&state, state_study, token);
     }
+    validate_unguarded_access(&state, write_kind)
+}
+
+fn validate_owned_access(
+    state: &FinalizationState,
+    state_study: StudyId,
+    token: FinalizationToken,
+) -> Result<()> {
+    if token.study() != state_study || !state.held || state.fence != token.fence() {
+        return Err(Error::LeaseLost);
+    }
+    Ok(())
+}
+
+fn validate_unguarded_access(
+    state: &FinalizationState,
+    write_kind: FinalizationWriteKind,
+) -> Result<()> {
+    let activated = state.fence != 0;
     if write_kind == FinalizationWriteKind::Owned
         || (write_kind.requires_guard() && (activated || state.held))
     {

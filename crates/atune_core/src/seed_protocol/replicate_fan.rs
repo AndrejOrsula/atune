@@ -1,9 +1,10 @@
-use super::{Aggregate, json_safe};
+use super::Aggregate;
 use crate::direction::Direction;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
-use crate::storage::Scope;
 use crate::storage::trial_state::TrialStateSpec;
+use crate::storage::{Scope, json_float};
+use crate::trial::Intermediate;
 use serde::{Deserialize, Serialize};
 
 /// The `kind` tag of the per-trial replicate-fan state blob.
@@ -17,8 +18,11 @@ pub const FAN_BLOB_KIND: &str = "atune.fan";
 /// The schema version of the [`FAN_BLOB_KIND`] payload ([`ReplicateFan`]).
 pub const FAN_BLOB_VERSION: u32 = 1;
 
-pub(crate) const FAN_STATE: TrialStateSpec =
-    TrialStateSpec::new(FAN_BLOB_KIND, FAN_BLOB_VERSION, true);
+pub(crate) const FAN_STATE: TrialStateSpec = TrialStateSpec::new(
+    FAN_BLOB_KIND,
+    FAN_BLOB_VERSION,
+    /* legacy_shared_scope */ true,
+);
 
 /// The independently keyed state scope for a trial's replicate fan.
 ///
@@ -49,16 +53,16 @@ pub struct ReplicateResult {
     /// The seed this replicate was evaluated under.
     pub seed: u64,
     /// The objective value(s), one per study direction.
-    #[serde(with = "json_safe::f64_vec")]
+    #[serde(with = "json_float::f64_vec")]
     pub values: Vec<f64>,
-    /// Intermediate reports as `(step, values)`, in report order. Empty unless
+    /// Intermediate reports, in report order. Empty unless
     /// the objective reported anything.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        with = "json_safe::steps"
+        with = "json_float::steps"
     )]
-    pub intermediates: Vec<(u64, Vec<f64>)>,
+    pub intermediates: Vec<Intermediate>,
     /// The constraint values **this replicate** recorded
     /// ([`TrialCtx::record_constraints`](crate::objective::TrialCtx::record_constraints)),
     /// empty unless it recorded any.
@@ -144,7 +148,7 @@ impl ReplicateFan {
                 "a fan cannot attach to a study with no objectives".into(),
             ));
         }
-        if self.tune.is_empty() {
+        let Some(first) = self.tune.first() else {
             validate_replicate_numbers("test", &self.test)?;
             if self.test.is_empty() {
                 return Err(Error::Conflict(
@@ -152,61 +156,13 @@ impl ReplicateFan {
                 ));
             }
             return Ok(());
-        }
+        };
         validate_replicate_numbers("tune", &self.tune)?;
         validate_replicate_numbers("test", &self.test)?;
-
         for row in &self.tune {
-            if row.values.len() != objective_arity {
-                return Err(Error::Conflict(format!(
-                    "fan tune replicate {} has {} objective values; expected {objective_arity}",
-                    row.replicate,
-                    row.values.len()
-                )));
-            }
-            if row.intermediates.iter().any(|(_, values)| {
-                values.len() != objective_arity || values.iter().any(|value| !value.is_finite())
-            }) {
-                return Err(Error::Conflict(format!(
-                    "fan tune replicate {} has an invalid intermediate shape",
-                    row.replicate
-                )));
-            }
+            validate_tune_row(row, objective_arity)?;
         }
-
-        let expected_steps = sorted_steps(&self.tune[0]);
-        if self
-            .tune
-            .iter()
-            .skip(1)
-            .any(|row| sorted_steps(row) != expected_steps)
-        {
-            return Err(Error::Conflict(
-                "fan tune replicates must report the same resource steps".into(),
-            ));
-        }
-
-        let constraint_arity = self.tune[0].constraints.len();
-        if self
-            .tune
-            .iter()
-            .any(|row| row.constraints.len() != constraint_arity)
-        {
-            return Err(Error::Conflict(
-                "fan tune replicates must use the same constraint dimensions".into(),
-            ));
-        }
-        if self
-            .tune
-            .iter()
-            .flat_map(|row| row.constraints.iter())
-            .any(|value| !value.is_finite())
-        {
-            return Err(Error::Conflict(
-                "fan tune constraints must be finite".into(),
-            ));
-        }
-        Ok(())
+        validate_tune_alignment(first, &self.tune)
     }
 
     /// The per-replicate values of objective dimension `index`, across the tune
@@ -255,8 +211,66 @@ fn validate_replicate_numbers(kind: &str, rows: &[ReplicateResult]) -> Result<()
     Ok(())
 }
 
+/// Checks one tune row: its objective arity, and that every intermediate
+/// report has that arity and only finite values.
+fn validate_tune_row(row: &ReplicateResult, objective_arity: usize) -> Result<()> {
+    if row.values.len() != objective_arity {
+        return Err(Error::Conflict(format!(
+            "fan tune replicate {} has {} objective values; expected {objective_arity}",
+            row.replicate,
+            row.values.len()
+        )));
+    }
+    if row
+        .intermediates
+        .iter()
+        .any(|Intermediate { values, .. }| !is_finite_row(values, objective_arity))
+    {
+        return Err(Error::Conflict(format!(
+            "fan tune replicate {} has an invalid intermediate shape",
+            row.replicate
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that the tune rows report the same resource steps as `first`, the
+/// first of them, and use the same, finite constraint dimensions.
+fn validate_tune_alignment(first: &ReplicateResult, tune: &[ReplicateResult]) -> Result<()> {
+    let expected_steps = sorted_steps(first);
+    if tune.iter().any(|row| sorted_steps(row) != expected_steps) {
+        return Err(Error::Conflict(
+            "fan tune replicates must report the same resource steps".into(),
+        ));
+    }
+    let constraint_arity = first.constraints.len();
+    if tune
+        .iter()
+        .any(|row| row.constraints.len() != constraint_arity)
+    {
+        return Err(Error::Conflict(
+            "fan tune replicates must use the same constraint dimensions".into(),
+        ));
+    }
+    if tune
+        .iter()
+        .flat_map(|row| row.constraints.iter())
+        .any(|value| !value.is_finite())
+    {
+        return Err(Error::Conflict(
+            "fan tune constraints must be finite".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `values` holds exactly `arity` values, all of them finite.
+pub(crate) fn is_finite_row(values: &[f64], arity: usize) -> bool {
+    values.len() == arity && values.iter().all(|value| value.is_finite())
+}
+
 fn sorted_steps(row: &ReplicateResult) -> Vec<u64> {
-    let mut steps: Vec<u64> = row.intermediates.iter().map(|(step, _)| *step).collect();
+    let mut steps: Vec<u64> = row.intermediates.iter().map(|report| report.step).collect();
     steps.sort_unstable();
     steps
 }
@@ -290,16 +304,20 @@ pub fn aggregate_columns(rows: &[Vec<f64>], aggregate: Aggregate) -> Result<Vec<
             "a replicate produced no objective values".into(),
         ));
     }
-    if rows.iter().any(|row| row.len() != width) {
-        return Err(Error::InvalidSpace(format!(
-            "replicates disagree on the number of objectives (expected {width})"
-        )));
+    let mut columns: Vec<Vec<f64>> = vec![Vec::with_capacity(rows.len()); width];
+    for row in rows {
+        if row.len() != width {
+            return Err(Error::InvalidSpace(format!(
+                "replicates disagree on the number of objectives (expected {width})"
+            )));
+        }
+        for (column, value) in columns.iter_mut().zip(row) {
+            column.push(*value);
+        }
     }
-    (0..width)
-        .map(|index| {
-            let column: Vec<f64> = rows.iter().map(|row| row[index]).collect();
-            aggregate.apply(&column)
-        })
+    columns
+        .iter()
+        .map(|column| aggregate.apply(column))
         .collect()
 }
 

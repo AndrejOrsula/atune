@@ -123,17 +123,42 @@ impl SchedulerChoice {
     }
 
     pub(super) fn build(self) -> atune::Result<Option<Arc<dyn Scheduler>>> {
-        let ladder = || AshaPruner::try_new(1, STEPS, REDUCTION_FACTOR);
-        Ok(Some(match self {
-            Self::None => return Ok(None),
-            Self::Median => Arc::new(MedianPruner::new()),
-            Self::Asha => Arc::new(ladder()?),
-            Self::Hyperband => Arc::new(HyperbandPruner::try_new(1, STEPS, REDUCTION_FACTOR)?),
-            Self::Wilcoxon => Arc::new(WilcoxonPruner::new()),
-            Self::Patient => Arc::new(Patient::new(1, Arc::new(MedianPruner::new()))),
-            Self::Pbt => Arc::new(Pbt::try_new(POPULATION_INTERVAL)?),
-            Self::Pb2 => Arc::new(Pb2::try_new(POPULATION_INTERVAL)?),
-            Self::FreezeThaw => Arc::new(FreezeThaw::try_new(POPULATION_INTERVAL)?),
-        }))
+        match self {
+            Self::None => Ok(None),
+            Self::Median => Ok(Some(Arc::new(MedianPruner::new()))),
+            Self::Asha => Ok(Some(Arc::new(AshaPruner::try_new(
+                1,
+                STEPS,
+                REDUCTION_FACTOR,
+            )?))),
+            Self::Hyperband => Ok(Some(Arc::new(HyperbandPruner::try_new(
+                1,
+                STEPS,
+                REDUCTION_FACTOR,
+            )?))),
+            Self::Wilcoxon => Ok(Some(Arc::new(WilcoxonPruner::new()))),
+            Self::Patient => Ok(Some(Arc::new(Patient::new(
+                1,
+                Arc::new(MedianPruner::new()),
+            )))),
+            Self::Pbt => Ok(Some(Arc::new(Pbt::try_new(POPULATION_INTERVAL)?))),
+            Self::Pb2 => Ok(Some(Arc::new(Pb2::try_new(POPULATION_INTERVAL)?))),
+            Self::FreezeThaw => Ok(Some(Arc::new(FreezeThaw::try_new(POPULATION_INTERVAL)?))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SchedulerChoice;
+
+    #[test]
+    fn every_choice_builds_with_only_none_unscheduled() {
+        for choice in SchedulerChoice::ALL {
+            let scheduler = choice
+                .build()
+                .unwrap_or_else(|error| panic!("{choice:?} failed to build: {error}"));
+            assert_eq!(scheduler.is_none(), choice == SchedulerChoice::None);
+        }
     }
 }

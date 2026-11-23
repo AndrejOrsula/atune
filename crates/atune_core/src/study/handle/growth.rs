@@ -284,6 +284,17 @@ impl GrowthCache {
         declared: Option<&SpaceSchema>,
         view: &StudyView,
     ) -> Result<()> {
+        for name in self.policy_candidates(declared, view) {
+            self.refresh_policy_name(storage, study, name)?;
+        }
+        Ok(())
+    }
+
+    fn policy_candidates(
+        &self,
+        declared: Option<&SpaceSchema>,
+        view: &StudyView,
+    ) -> BTreeSet<String> {
         let mut candidates: BTreeSet<String> = declared
             .map(|space| space.names().map(str::to_owned).collect())
             .unwrap_or_default();
@@ -292,24 +303,31 @@ impl GrowthCache {
                 candidates.insert(name.to_owned());
             }
         }
-        for name in candidates {
-            if self.policy.get(&name).is_some() || self.confirmed_closed.contains(&name) {
-                continue;
+        candidates
+    }
+
+    fn refresh_policy_name(
+        &mut self,
+        storage: &dyn Storage,
+        study: StudyId,
+        name: String,
+    ) -> Result<()> {
+        if self.policy.get(&name).is_some() || self.confirmed_closed.contains(&name) {
+            return Ok(());
+        }
+        let seen_before = self.absent.contains(&name);
+        match space_policy::read(storage, study, &name)? {
+            Some(open) => {
+                self.absent.remove(&name);
+                self.policy = mem::take(&mut self.policy).insert(name, open)?;
             }
-            let seen_before = self.absent.contains(&name);
-            match space_policy::read(storage, study, &name)? {
-                Some(open) => {
-                    self.absent.remove(&name);
-                    self.policy = mem::take(&mut self.policy).insert(name, open)?;
-                }
-                None if seen_before => {
-                    // Second miss, and the name is in a trial now: closed.
-                    self.absent.remove(&name);
-                    self.confirmed_closed.insert(name);
-                }
-                None => {
-                    self.absent.insert(name);
-                }
+            None if seen_before => {
+                // Second miss, and the name is in a trial now: closed.
+                self.absent.remove(&name);
+                self.confirmed_closed.insert(name);
+            }
+            None => {
+                self.absent.insert(name);
             }
         }
         Ok(())

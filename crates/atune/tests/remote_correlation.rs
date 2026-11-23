@@ -410,23 +410,14 @@ fn a_studys_operation_id_reaches_the_storage_server_that_serves_it() {
         .expect_err("missing trial must fail finalized state publication");
 
     // Every id the worker's own trial events carried.
-    let worker_ids: Vec<u64> = events
-        .lock()
-        .expect("the study event capture mutex is not poisoned")
-        .iter()
-        .filter_map(|event| match event {
-            StudyEvent::TrialStateChanged { operation, .. } => Some(operation.get()),
-            _ => None,
-        })
-        .filter(|id| *id != OperationId::NONE.get())
-        .collect();
-    assert!(
-        !worker_ids.is_empty(),
-        "the trials must have carried a correlation id at all"
+    let worker_ids = correlated_worker_ids(
+        &events
+            .lock()
+            .expect("the study event capture mutex is not poisoned"),
     );
 
     // Every id the server logged for the lifecycle requests it served.
-    let server_ids: Vec<u64> = seen
+    let server_ids: Vec<_> = seen
         .events
         .lock()
         .expect("the server event capture mutex is not poisoned")
@@ -444,6 +435,38 @@ fn a_studys_operation_id_reaches_the_storage_server_that_serves_it() {
         .events
         .lock()
         .expect("the server event capture mutex is not poisoned");
+    assert_correlations(
+        &server_events,
+        &worker_ids,
+        &server_ids,
+        explicit,
+        &correlated,
+    );
+}
+
+fn correlated_worker_ids(events: &[StudyEvent]) -> Vec<u64> {
+    let worker_ids: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            StudyEvent::TrialStateChanged { operation, .. } => Some(operation.get()),
+            _ => None,
+        })
+        .filter(|id| *id != OperationId::NONE.get())
+        .collect();
+    assert!(
+        !worker_ids.is_empty(),
+        "the trials must have carried a correlation id at all"
+    );
+    worker_ids
+}
+
+fn assert_correlations(
+    server_events: &[Event],
+    worker_ids: &[u64],
+    server_ids: &[u64],
+    explicit: OperationId,
+    correlated: &[(&'static str, OperationId)],
+) {
     assert!(
         server_events.iter().any(|event| {
             event.get("method") == "lifecycle.renew" && event.get("operation") == "0"
@@ -460,14 +483,14 @@ fn a_studys_operation_id_reaches_the_storage_server_that_serves_it() {
     for (method, operation) in correlated {
         assert!(
             server_events.iter().any(|event| {
-                event.get("method") == method
+                event.get("method") == *method
                     && event.get("operation") == operation.get().to_string()
             }),
             "{method} lost caller operation {operation:?}"
         );
     }
 
-    for id in &worker_ids {
+    for id in worker_ids {
         assert!(
             server_ids.contains(id),
             "operation {id} is in the worker's events but never reached the server: server saw \

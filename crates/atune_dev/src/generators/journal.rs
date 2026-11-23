@@ -59,27 +59,31 @@ impl GeneratedDoc for JournalFormat {
     }
 
     fn render(&self) -> Result<String> {
-        let source = fs::read_to_string(generated_doc::repo_root().join(SOURCE))
-            .map_err(|io| Error::io(Path::new(SOURCE), io))?;
-        let parsed = SourceFile {
-            path: SOURCE.to_owned(),
-            file: syn::parse_file(&source).map_err(|error| {
-                Error::unclassifiable(GENERATOR, format!("{SOURCE} does not parse: {error}"))
-            })?,
-        };
-        let items = rust_source::items(&parsed.file);
-        let version = format_version(&items, "FORMAT_VERSION")?;
-        let default_version = format_version(&items, "DEFAULT_FORMAT_VERSION")?;
-        let operations = operations(&items)?;
-
-        let mut out = String::new();
-        render_envelope(&mut out, &items, version, default_version)?;
+        let (mut out, parsed, default_version, operations) = read_journal_source()?;
         render_extent_layout(&mut out)?;
         render_operations(&mut out, &operations);
         render_floats(&mut out, &parsed)?;
         render_golden(&mut out, default_version, &operations)?;
         Ok(out)
     }
+}
+
+fn read_journal_source() -> Result<(String, SourceFile, u64, Vec<Operation>)> {
+    let source = fs::read_to_string(generated_doc::repo_root().join(SOURCE))
+        .map_err(|io| Error::io(Path::new(SOURCE), io))?;
+    let parsed = SourceFile {
+        path: SOURCE.to_owned(),
+        file: syn::parse_file(&source).map_err(|error| {
+            Error::unclassifiable(GENERATOR, format!("{SOURCE} does not parse: {error}"))
+        })?,
+    };
+    let items = rust_source::items(&parsed.file);
+    let version = format_version(&items, "FORMAT_VERSION")?;
+    let default_version = format_version(&items, "DEFAULT_FORMAT_VERSION")?;
+    let operations = operations(&items)?;
+    let mut out = String::new();
+    render_envelope(&mut out, &items, version, default_version)?;
+    Ok((out, parsed, default_version, operations))
 }
 
 /// One `Op` variant: its wire tag, its payload and its documentation.
@@ -317,46 +321,8 @@ fn render_golden(out: &mut String, version: u64, operations: &[Operation]) -> Re
         .filter(|line| operation_kind(line).is_some())
         .collect();
 
-    let header = lines.first().ok_or_else(|| {
-        Error::unclassifiable(
-            GENERATOR,
-            format!("{path} is empty, so it is not a journal"),
-        )
-    })?;
-    let declared = field_of(header, "format").ok_or_else(|| {
-        Error::unclassifiable(
-            GENERATOR,
-            format!("{path}'s first line carries no `format`, so it is not a header"),
-        )
-    })?;
-    if declared != version.to_string() {
-        return Err(Error::unclassifiable(
-            GENERATOR,
-            format!(
-                "{path} is a format-{declared} journal but the code writes format {version}; the \
-                 worked example on a format-{version} page must be a format-{version} file — \
-                 regenerate it with `{BLESS}`"
-            ),
-        ));
-    }
-    for (number, line) in operation_lines.iter().enumerate() {
-        let kind = operation_kind(line).ok_or_else(|| {
-            Error::unclassifiable(
-                GENERATOR,
-                format!("{path} line {} carries no operation `kind`", number + 1),
-            )
-        })?;
-        if !operations.iter().any(|operation| operation.tag == kind) {
-            return Err(Error::unclassifiable(
-                GENERATOR,
-                format!(
-                    "{path} line {} is a `\"{kind}\"` record, which `Op` does not declare; the \
-                     page would show an example it cannot explain",
-                    number + 1
-                ),
-            ));
-        }
-    }
+    validate_golden_header(&path, version, &lines)?;
+    validate_operation_lines(&path, &operation_lines, operations)?;
 
     let _ = writeln!(out, "## A whole study, byte for byte\n");
     let _ = writeln!(
@@ -381,6 +347,58 @@ fn render_golden(out: &mut String, version: u64, operations: &[Operation]) -> Re
         let _ = writeln!(out, "{line}");
     }
     let _ = writeln!(out, "```\n");
+    Ok(())
+}
+
+fn validate_golden_header(path: &str, version: u64, lines: &[&str]) -> Result<()> {
+    let header = lines.first().ok_or_else(|| {
+        Error::unclassifiable(
+            GENERATOR,
+            format!("{path} is empty, so it is not a journal"),
+        )
+    })?;
+    let declared = field_of(header, "format").ok_or_else(|| {
+        Error::unclassifiable(
+            GENERATOR,
+            format!("{path}'s first line carries no `format`, so it is not a header"),
+        )
+    })?;
+    if declared != version.to_string() {
+        return Err(Error::unclassifiable(
+            GENERATOR,
+            format!(
+                "{path} is a format-{declared} journal but the code writes format {version}; the \
+                 worked example on a format-{version} page must be a format-{version} file — \
+                 regenerate it with `{BLESS}`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_operation_lines(
+    path: &str,
+    operation_lines: &[&str],
+    operations: &[Operation],
+) -> Result<()> {
+    for (number, line) in operation_lines.iter().enumerate() {
+        let kind = operation_kind(line).ok_or_else(|| {
+            Error::unclassifiable(
+                GENERATOR,
+                format!("{path} line {} carries no operation `kind`", number + 1),
+            )
+        })?;
+        if !operations.iter().any(|operation| operation.tag == kind) {
+            return Err(Error::unclassifiable(
+                GENERATOR,
+                format!(
+                    "{path} line {} is a `\"{kind}\"` record, which `Op` does not declare; the \
+                     page would show an example it cannot explain",
+                    number + 1
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -429,41 +447,45 @@ fn operations(items: &[&Item]) -> Result<Vec<Operation>> {
 
     let mut operations = Vec::with_capacity(declaration.variants.len());
     for variant in &declaration.variants {
-        let mut fields = Vec::new();
-        for field in &variant.fields {
-            let Some(name) = field.ident.as_ref() else {
-                return Err(Error::unclassifiable(
-                    GENERATOR,
-                    format!(
-                        "`Op::{}` in {SOURCE} has an unnamed field, which has no wire name",
-                        variant.ident
-                    ),
-                ));
-            };
-            fields.push((
-                name.to_string(),
-                rust_source::doc_summary(GENERATOR, &field.attrs)?,
-            ));
-        }
-        let documentation = rust_source::doc_paragraphs(GENERATOR, &variant.attrs)?;
-        if documentation.is_empty() {
+        operations.push(operation(variant)?);
+    }
+    Ok(operations)
+}
+
+fn operation(variant: &syn::Variant) -> Result<Operation> {
+    let mut fields = Vec::new();
+    for field in &variant.fields {
+        let Some(name) = field.ident.as_ref() else {
             return Err(Error::unclassifiable(
                 GENERATOR,
                 format!(
-                    "`Op::{}` in {SOURCE} has no doc comment, so the page cannot say what the \
-                     record means",
+                    "`Op::{}` in {SOURCE} has an unnamed field, which has no wire name",
                     variant.ident
                 ),
             ));
-        }
-        operations.push(Operation {
-            variant: variant.ident.to_string(),
-            tag: kebab_case(&variant.ident.to_string()),
-            fields,
-            documentation,
-        });
+        };
+        fields.push((
+            name.to_string(),
+            rust_source::doc_summary(GENERATOR, &field.attrs)?,
+        ));
     }
-    Ok(operations)
+    let documentation = rust_source::doc_paragraphs(GENERATOR, &variant.attrs)?;
+    if documentation.is_empty() {
+        return Err(Error::unclassifiable(
+            GENERATOR,
+            format!(
+                "`Op::{}` in {SOURCE} has no doc comment, so the page cannot say what the \
+                 record means",
+                variant.ident
+            ),
+        ));
+    }
+    Ok(Operation {
+        variant: variant.ident.to_string(),
+        tag: kebab_case(&variant.ident.to_string()),
+        fields,
+        documentation,
+    })
 }
 
 /// The struct `name`, which must have named fields.
@@ -565,28 +587,28 @@ fn kebab_case(variant: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{JournalFormat, field_of, kebab_case, operation_kind};
+    use super::JournalFormat;
     use crate::generated_doc::GeneratedDoc;
 
     #[test]
     fn the_wire_tags_are_serdes_own_spelling() {
-        assert_eq!(kebab_case("CreateStudy"), "create-study");
-        assert_eq!(kebab_case("ParamsBatch"), "params-batch");
-        assert_eq!(kebab_case("Report"), "report");
+        assert_eq!(super::kebab_case("CreateStudy"), "create-study");
+        assert_eq!(super::kebab_case("ParamsBatch"), "params-batch");
+        assert_eq!(super::kebab_case("Report"), "report");
     }
 
     #[test]
     fn a_blobs_kind_is_never_read_as_the_records_kind() {
         // The one line of the golden that carries two `kind` fields.
         let line = r#"{"record":"op","seq":1,"op":{"kind":"put-state","blob":{"kind":"tpe"}}}"#;
-        assert_eq!(operation_kind(line).unwrap(), "put-state");
+        assert_eq!(super::operation_kind(line).unwrap(), "put-state");
     }
 
     #[test]
     fn a_header_field_is_read_as_written() {
         let line = r#"{"record":"header","format":2,"atune":"0.0.0-GOLDEN","created_by":0}"#;
-        assert_eq!(field_of(line, "format").unwrap(), "2");
-        assert_eq!(field_of(line, "atune").unwrap(), "0.0.0-GOLDEN");
+        assert_eq!(super::field_of(line, "format").unwrap(), "2");
+        assert_eq!(super::field_of(line, "atune").unwrap(), "0.0.0-GOLDEN");
     }
 
     #[test]

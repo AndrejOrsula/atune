@@ -15,7 +15,7 @@ fn system_constraint_list_and_named_keys_merge_in_numeric_then_lexical_order() {
         "{{\"op_code\":0,\"study_name\":\"keys\",\"directions\":[1]}}\n{first}\n{{\"op_code\":9,\"trial_id\":0,\"system_attr\":{{\"constraints:2\":-7.0}}}}\n{{\"op_code\":6,\"trial_id\":0,\"state\":1,\"values\":[1.0]}}\n"
     );
     let storage = Arc::new(MemStorage::new());
-    let report = import_journal(Cursor::new(text), storage.as_ref()).unwrap();
+    let report = super::import_journal(Cursor::new(text), storage.as_ref()).unwrap();
     assert_eq!(report.committed, 1);
     assert_eq!(report.skipped_total(), 1);
     let reader = StudyReader::try_new(storage, StudyId::new(0)).unwrap();
@@ -41,7 +41,7 @@ fn inconsistent_constraint_keys_abort_even_with_equal_width_and_skipped_trial() 
             "{{\"op_code\":0,\"study_name\":\"keys\",\"directions\":[1]}}\n{first}{second}\n"
         );
         let storage = MemStorage::new();
-        let error = import_journal(Cursor::new(text), &storage).unwrap_err();
+        let error = super::import_journal(Cursor::new(text), &storage).unwrap_err();
         assert!(
             matches!(error, Error::Incompatible { reason, .. } if reason.contains("constraint key set"))
         );
@@ -57,7 +57,7 @@ fn canonical_constraints_win_over_legacy_alias_and_user_keys_stay_metadata() {
     op["user_attrs"] = serde_json::json!({"atune:constraints": [99.0, 100.0], "constraints": [5.0], "constraints:metadata": 6.0});
     let text = format!("{{\"op_code\":0,\"study_name\":\"alias\",\"directions\":[1]}}\n{op}\n");
     let storage = Arc::new(MemStorage::new());
-    import_journal(Cursor::new(text), storage.as_ref()).unwrap();
+    super::import_journal(Cursor::new(text), storage.as_ref()).unwrap();
     let reader = StudyReader::try_new(storage, StudyId::new(0)).unwrap();
     let snapshot = reader.snapshot();
     let trial = snapshot.view().all().next().unwrap();
@@ -93,7 +93,7 @@ fn empty_parameter_names_are_explicit_incompatibilities_in_both_forms() {
         let text =
             format!("{{\"op_code\":0,\"study_name\":\"empty\",\"directions\":[1]}}\n{trial}");
         let storage = MemStorage::new();
-        let error = import_journal(Cursor::new(text), &storage).unwrap_err();
+        let error = super::import_journal(Cursor::new(text), &storage).unwrap_err();
         assert!(
             matches!(error, Error::Incompatible { reason, .. } if reason.contains("empty parameter names"))
         );
@@ -108,7 +108,7 @@ fn discard_trials_is_validated_and_counted_without_removing_trials() {
         system_template(serde_json::json!({}))
     );
     let storage = MemStorage::new();
-    let report = import_journal(
+    let report = super::import_journal(
         Cursor::new(format!("{start}{{\"op_code\":10,\"trial_ids\":[0]}}\n")),
         &storage,
     )
@@ -126,7 +126,7 @@ fn discard_trials_is_validated_and_counted_without_removing_trials() {
         let mut op = fields;
         op["op_code"] = serde_json::json!(10);
         let storage = MemStorage::new();
-        let error = import_journal(Cursor::new(format!("{start}{op}\n")), &storage).unwrap_err();
+        let error = super::import_journal(Cursor::new(format!("{start}{op}\n")), &storage).unwrap_err();
         assert!(matches!(error, Error::Storage(reason) if reason.contains("DISCARD_TRIALS")));
         assert_eq!(storage.study_count().unwrap(), 0);
     }
@@ -148,7 +148,7 @@ fn naive_offset_and_z_datetimes_are_accepted_and_remain_import_time() {
             format!("{{\"op_code\":0,\"study_name\":\"datetime\",\"directions\":[1]}}\n{op}\n");
         let storage = MemStorage::new();
         assert_eq!(
-            import_journal(Cursor::new(text), &storage)
+            super::import_journal(Cursor::new(text), &storage)
                 .unwrap()
                 .committed,
             1
@@ -175,7 +175,7 @@ fn malformed_rustuna_string_attrs_and_constraints_abort_before_mutation() {
     ] {
         let storage = MemStorage::new();
         assert!(matches!(
-            import_journal(Cursor::new(format!("{start}{op}\n")), &storage),
+            super::import_journal(Cursor::new(format!("{start}{op}\n")), &storage),
             Err(Error::Storage(_))
         ));
         assert_eq!(storage.study_count().unwrap(), 0);
@@ -220,7 +220,7 @@ fn malformed_trial_aborts_before_any_destination_creation() {
         "\n",
     );
     let storage = MemStorage::new();
-    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+    let error = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
     assert!(matches!(error, Error::Storage(_)));
     assert!(!matches!(error, Error::Incompatible { .. }));
     let _ = storage
@@ -235,7 +235,7 @@ fn malformed_trial_aborts_before_any_destination_creation() {
 fn semantic_incompatibility_is_counted_without_a_ghost_trial() {
     let text = complete_template_journal(r#"{"name":"FutureDistribution","attributes":{}}"#, "0");
     let storage = MemStorage::new();
-    let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+    let report = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
     assert_eq!(report.parsed, 1);
     assert_eq!(report.attempted, 0);
     assert_eq!(report.committed, 0);
@@ -260,7 +260,7 @@ fn importer_calls_atomic_capability_once_without_raw_trial_writes() {
         "\n",
     );
     let storage = FaultStorage::new_with_atomic(FaultPoint::Report, true);
-    let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+    let report = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
     assert_eq!(report.committed, 1);
     assert_eq!(storage.atomic_calls(), 1);
     assert_eq!(storage.raw_trial_calls(), 0);
@@ -273,7 +273,7 @@ fn unsupported_storage_is_rejected_before_any_writes() {
         "1.0",
     );
     let storage = FaultStorage::new(FaultPoint::Terminal);
-    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+    let error = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
     assert!(matches!(error, Error::Unsupported(reason) if reason.contains("AtomicImportStorage")));
     assert_eq!(storage.inner.study_count().unwrap(), 0);
     assert_eq!(storage.inner.trial_count().unwrap(), 0);
@@ -294,7 +294,7 @@ fn atomic_publication_failure_rolls_back_the_complete_import() {
     let text = format!("{first}{second_trial}");
     let storage = FaultStorage::new_with_late_failure(FaultPoint::Constraints);
 
-    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+    let error = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
 
     assert!(matches!(error, Error::Conflict(_)));
     assert_eq!(storage.atomic_calls(), 1);
@@ -313,7 +313,7 @@ fn atomic_first_study_failure_forwards_isolated_shadow_error() {
     );
     let storage = FaultStorage::new_with_study_failure(0);
 
-    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+    let error = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
 
     assert!(matches!(error, Error::Storage(reason) if reason.contains("index 0")));
     assert_eq!(storage.atomic_calls(), 1);
@@ -333,7 +333,7 @@ fn atomic_later_study_failure_forwards_isolated_shadow_error() {
     );
     let storage = FaultStorage::new_with_study_failure(1);
 
-    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+    let error = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
 
     assert!(matches!(error, Error::Storage(reason) if reason.contains("index 1")));
     assert_eq!(storage.atomic_calls(), 1);
@@ -348,7 +348,7 @@ fn atomic_later_study_failure_forwards_isolated_shadow_error() {
 fn interpreter_fenced_report_fault_aborts_and_cleans_up_claim() {
     let batch = interpreter_batch(vec![interpreter_trial(
         Vec::new(),
-        vec![(0, vec![0.5])],
+        vec![Intermediate { step: 0, values: vec![0.5] }],
         None,
         BatchOutcome::Complete(vec![1.0]),
     )]);
@@ -545,7 +545,7 @@ fn maps_int_bool_and_float_distributions() {
     ));
 }
 
-/// an imported categorical keeps each choice's scalar type, under
+/// An imported categorical keeps each choice's scalar type, under
 /// the label Python's `str()` gives it, which is what `suggest_categorical`
 /// records for the same choices.
 #[test]
@@ -827,56 +827,106 @@ fn multi_objective_directions_and_values() {
 /// pruned objectives. Their final vector wins over any intermediate report.
 #[test]
 fn pruned_import_keeps_values_through_views_and_journal_export() {
-    for multi in [false, true] {
-        for has_values in [false, true] {
-            for has_intermediates in [false, true] {
-                for template in [false, true] {
-                    let directions = if multi { "[1,2]" } else { "[1]" };
-                    let values = if !has_values {
-                        "null"
-                    } else if multi {
-                        "[0.7,3.0]"
-                    } else {
-                        "[0.7]"
-                    };
-                    let report = if has_intermediates {
-                        r#"{"op_code":7,"trial_id":0,"step":2,"intermediate_value":0.55}"#
-                    } else {
-                        ""
-                    };
-                    let intermediates = if has_intermediates {
-                        r#"{"2":0.55}"#
-                    } else {
-                        "{}"
-                    };
-                    let trial = if template {
-                        format!(
-                            r#"{{"op_code":4,"study_id":0,"state":2,"value":null,"values":{values},"distributions":{{}},"params":{{}},"user_attrs":{{}},"system_attrs":{{}},"intermediate_values":{intermediates}}}"#
-                        )
-                    } else {
-                        format!(
-                            "{{\"op_code\":4,\"study_id\":0}}\n{report}\n{{\"op_code\":6,\"trial_id\":0,\"state\":2,\"values\":{values}}}"
-                        )
-                    };
-                    let text = format!(
-                        "{{\"op_code\":0,\"study_name\":\"pruned-values\",\"directions\":{directions}}}\n{trial}\n"
-                    );
-                    let expected =
-                        has_values.then(|| if multi { vec![0.7, 3.0] } else { vec![0.7] });
-                    let intermediates = if has_intermediates {
-                        vec![Intermediate { step: 2, values: vec![0.55] }]
-                    } else {
-                        vec![]
-                    };
-                    assert_pruned_import_round_trip(
-                        &text,
-                        multi,
-                        expected.as_deref(),
-                        &intermediates,
-                    );
+    for objectives in [ObjectiveCount::Single, ObjectiveCount::Multiple] {
+        for values in [PrunedValues::Missing, PrunedValues::Present] {
+            for reports in [IntermediateReports::Missing, IntermediateReports::Present] {
+                for record in [TrialEncoding::Update, TrialEncoding::Template] {
+                    assert_pruned_import_case(&PrunedImportCase {
+                        objectives,
+                        values,
+                        reports,
+                        record,
+                    });
                 }
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObjectiveCount {
+    Single,
+    Multiple,
+}
+
+#[derive(Clone, Copy)]
+enum PrunedValues {
+    Missing,
+    Present,
+}
+
+#[derive(Clone, Copy)]
+enum IntermediateReports {
+    Missing,
+    Present,
+}
+
+#[derive(Clone, Copy)]
+enum TrialEncoding {
+    Template,
+    Update,
+}
+
+struct PrunedImportCase {
+    objectives: ObjectiveCount,
+    values: PrunedValues,
+    reports: IntermediateReports,
+    record: TrialEncoding,
+}
+
+fn assert_pruned_import_case(case: &PrunedImportCase) {
+    let multi = case.objectives == ObjectiveCount::Multiple;
+    let has_values = matches!(case.values, PrunedValues::Present);
+    let has_intermediates = matches!(case.reports, IntermediateReports::Present);
+    let template = matches!(case.record, TrialEncoding::Template);
+    let directions = if multi { "[1,2]" } else { "[1]" };
+    let values = trial_values(multi, has_values);
+    let (report, intermediate_json) = intermediate_source(has_intermediates);
+    let trial = pruned_trial(template, values, report, intermediate_json);
+    let text = format!(
+        "{{\"op_code\":0,\"study_name\":\"pruned-values\",\"directions\":{directions}}}\n{trial}\n"
+    );
+    let expected = has_values.then(|| if multi { vec![0.7, 3.0] } else { vec![0.7] });
+    let intermediates = expected_intermediates(has_intermediates);
+    assert_pruned_import_round_trip(&text, multi, expected.as_deref(), &intermediates);
+}
+
+fn trial_values(multi: bool, has_values: bool) -> &'static str {
+    match (has_values, multi) {
+        (false, _) => "null",
+        (true, true) => "[0.7,3.0]",
+        (true, false) => "[0.7]",
+    }
+}
+
+fn intermediate_source(has_intermediates: bool) -> (&'static str, &'static str) {
+    if has_intermediates {
+        (
+            r#"{"op_code":7,"trial_id":0,"step":2,"intermediate_value":0.55}"#,
+            r#"{"2":0.55}"#,
+        )
+    } else {
+        ("", "{}")
+    }
+}
+
+fn pruned_trial(template: bool, values: &str, report: &str, intermediates: &str) -> String {
+    if template {
+        format!(
+            r#"{{"op_code":4,"study_id":0,"state":2,"value":null,"values":{values},"distributions":{{}},"params":{{}},"user_attrs":{{}},"system_attrs":{{}},"intermediate_values":{intermediates}}}"#
+        )
+    } else {
+        format!(
+            "{{\"op_code\":4,\"study_id\":0}}\n{report}\n{{\"op_code\":6,\"trial_id\":0,\"state\":2,\"values\":{values}}}"
+        )
+    }
+}
+
+fn expected_intermediates(has_intermediates: bool) -> Vec<Intermediate> {
+    if has_intermediates {
+        vec![Intermediate { step: 2, values: vec![0.55] }]
+    } else {
+        vec![]
     }
 }
 
@@ -1016,7 +1066,7 @@ fn pruned_optuna_import_keeps_values_in_native_journal() {
                 "{{\"op_code\":0,\"study_name\":\"pruned-import\",\"directions\":[1,2]}}\n{trial}\n"
             );
             assert_eq!(
-                import_journal(Cursor::new(source), &storage)
+                super::import_journal(Cursor::new(source), &storage)
                     .unwrap()
                     .committed,
                 1

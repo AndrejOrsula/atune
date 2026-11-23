@@ -41,7 +41,7 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::{ParamImportance, PedAnova, normalized, param_importances};
+use super::{ParamImportance, PedAnova};
 use atune_core::error;
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler::Grid;
@@ -102,7 +102,7 @@ fn normalized_splits_an_all_zero_total_evenly() {
         name: name.into(),
         importance: 0.0,
     };
-    let shares: Vec<f64> = normalized(&[zero("a"), zero("b"), zero("c"), zero("d")])
+    let shares: Vec<f64> = super::normalized(&[zero("a"), zero("b"), zero("c"), zero("d")])
         .into_iter()
         .map(|entry| entry.importance)
         .collect();
@@ -112,11 +112,14 @@ fn normalized_splits_an_all_zero_total_evenly() {
         "no signal gives every parameter an equal share"
     );
     assert_eq!(
-        normalized(&[zero("only")])[0].importance,
+        super::normalized(&[zero("only")])[0].importance,
         1.0,
         "a lone parameter holds the whole share"
     );
-    assert!(normalized(&[]).is_empty(), "no parameters, no shares");
+    assert!(
+        super::normalized(&[]).is_empty(),
+        "no parameters, no shares"
+    );
 }
 
 #[test]
@@ -131,7 +134,7 @@ fn normalized_keeps_names_beside_their_shares() {
             importance: 1.0,
         },
     ];
-    let shares = normalized(&raw);
+    let shares = super::normalized(&raw);
     assert_eq!(
         shares,
         vec![
@@ -356,7 +359,7 @@ fn snapshot_importance_uses_the_hydrated_population() {
     );
     assert_eq!(
         super::param_importances_snapshot(&snapshot, 0).unwrap(),
-        param_importances(snapshot.view(), 0).unwrap()
+        super::param_importances(snapshot.view(), 0).unwrap()
     );
 }
 
@@ -376,7 +379,7 @@ fn single_objective_importance_rejects_extra_values() {
         )
     };
     let valid: Vec<FrozenTrial> = (0..6).map(|number| make(number, number as f64)).collect();
-    let expected = param_importances(&view_of(valid.clone()), 0).unwrap();
+    let expected = super::param_importances(&view_of(valid.clone()), 0).unwrap();
 
     let mut malformed = make(6, 10.0);
     malformed.values = Some(vec![-100.0, 123.0]);
@@ -384,7 +387,7 @@ fn single_objective_importance_rejects_extra_values() {
     with_malformed.push(malformed);
 
     assert_eq!(
-        param_importances(&view_of(with_malformed), 0).unwrap(),
+        super::param_importances(&view_of(with_malformed), 0).unwrap(),
         expected
     );
 }
@@ -407,8 +410,8 @@ fn multi_objective_importance_rejects_extra_values() {
         trial
     };
     let valid: Vec<FrozenTrial> = (0..6).map(|number| make(number, number as f64)).collect();
-    let expected_minimize = param_importances(&multi_view_of(valid.clone()), 0).unwrap();
-    let expected_maximize = param_importances(&multi_view_of(valid.clone()), 1).unwrap();
+    let expected_minimize = super::param_importances(&multi_view_of(valid.clone()), 0).unwrap();
+    let expected_maximize = super::param_importances(&multi_view_of(valid.clone()), 1).unwrap();
 
     let mut malformed = make(6, 10.0);
     malformed.values = Some(vec![-100.0, 100.0, 999.0]);
@@ -417,11 +420,11 @@ fn multi_objective_importance_rejects_extra_values() {
     let malformed_view = multi_view_of(with_malformed);
 
     assert_eq!(
-        param_importances(&malformed_view, 0).unwrap(),
+        super::param_importances(&malformed_view, 0).unwrap(),
         expected_minimize
     );
     assert_eq!(
-        param_importances(&malformed_view, 1).unwrap(),
+        super::param_importances(&malformed_view, 1).unwrap(),
         expected_maximize
     );
 }
@@ -477,7 +480,7 @@ fn hand_derived_categorical_golden() {
         })
         .collect();
 
-    let raw = param_importances(&view_of(trials), 0).unwrap();
+    let raw = super::param_importances(&view_of(trials), 0).unwrap();
 
     // 0.04 up to the `+1e-12` density floor (Optuna reports 0.03999999999992).
     assert!(
@@ -491,7 +494,7 @@ fn hand_derived_categorical_golden() {
     assert_eq!(raw[0].name, "c1");
 
     // Normalized: c1 takes essentially all the mass.
-    let norm = normalized(&raw);
+    let norm = super::normalized(&raw);
     assert!((get(&norm, "c1") - 1.0).abs() < 1e-9);
     assert!(get(&norm, "c2").abs() < 1e-9);
 }
@@ -515,7 +518,7 @@ fn numeric_path_golden() {
         })
         .collect();
 
-    let raw = param_importances(&view_of(trials), 0).unwrap();
+    let raw = super::param_importances(&view_of(trials), 0).unwrap();
     let expected = 0.133_999_939_084_564_37;
     assert!(
         (get(&raw, "x") - expected).abs() < 1e-9,
@@ -772,7 +775,7 @@ fn realistic_golden() {
         })
         .collect();
 
-    let raw = param_importances(&view_of(trials), 0).unwrap();
+    let raw = super::param_importances(&view_of(trials), 0).unwrap();
     assert!(
         (get(&raw, "x1") - 0.059_625_983_461_711_156).abs() < 1e-6,
         "x1 = {}",
@@ -797,7 +800,7 @@ fn realistic_golden() {
         ["x1", "x2", "c"]
     );
 
-    let norm = normalized(&raw);
+    let norm = super::normalized(&raw);
     assert!((get(&norm, "x1") - 0.886_027_057_377_956_2).abs() < 1e-6);
     assert!((get(&norm, "x2") - 0.112_965_744_313_611_34).abs() < 1e-6);
     assert!((get(&norm, "c") - 0.001_007_198_308_432_342_5).abs() < 1e-6);
@@ -994,8 +997,8 @@ fn realistic_golden_global_reference() {
 fn is_deterministic() {
     let (trials, _) = mixed_study(64, 20_240_724);
     let view = view_of(trials);
-    let first = param_importances(&view, 0).unwrap();
-    let second = param_importances(&view, 0).unwrap();
+    let first = super::param_importances(&view, 0).unwrap();
+    let second = super::param_importances(&view, 0).unwrap();
     assert_eq!(first, second);
 }
 
@@ -1018,7 +1021,7 @@ fn few_trials_are_all_zero() {
 
     for count in 0..=2u64 {
         let trials: Vec<FrozenTrial> = (0..count).map(|n| one(n, f64::from(n as u32))).collect();
-        let raw = param_importances(&view_of(trials), 0).unwrap();
+        let raw = super::param_importances(&view_of(trials), 0).unwrap();
         // 0 trials -> no intersection -> empty; 1-2 trials -> the one param at 0.0.
         if count == 0 {
             assert_eq!(raw, [] as [ParamImportance; 0]);
@@ -1056,7 +1059,7 @@ fn single_valued_param_is_zero() {
         })
         .collect();
 
-    let raw = param_importances(&view_of(trials), 0).unwrap();
+    let raw = super::param_importances(&view_of(trials), 0).unwrap();
     assert_eq!(get(&raw, "pinned"), 0.0);
     assert!(
         get(&raw, "x") > 0.0,
@@ -1087,7 +1090,7 @@ fn define_by_run_param_is_excluded_without_panic() {
         })
         .collect();
 
-    let raw = param_importances(&view_of(trials), 0).unwrap();
+    let raw = super::param_importances(&view_of(trials), 0).unwrap();
     assert!(
         raw.iter().all(|entry| entry.name == "x"),
         "extra must be excluded: {raw:?}"
@@ -1102,7 +1105,7 @@ fn objective_out_of_range_errors() {
     let mut params = Assignment::new();
     params.insert("x", ParamValue::F64(1.0));
     let trial = complete(0, params, BTreeMap::from([("x".to_owned(), dist)]), 1.0);
-    let err = param_importances(&view_of(vec![trial]), 3).unwrap_err();
+    let err = super::param_importances(&view_of(vec![trial]), 3).unwrap_err();
     assert!(
         matches!(err, error::Error::OutOfRange { .. }),
         "got {err:?}"
@@ -1224,7 +1227,7 @@ fn a_float_range_wider_than_f64_max_still_resolves_importance() {
         })
         .collect();
 
-    let importances = param_importances(&view_of(trials), 0).unwrap();
+    let importances = super::param_importances(&view_of(trials), 0).unwrap();
     let wide_importance = get(&importances, "wide");
     let narrow_importance = get(&importances, "narrow");
     assert!(
@@ -1280,7 +1283,7 @@ fn a_stepped_range_of_two_pow_64_cells_scores_like_any_wide_range() {
                     complete(n, params, dists.clone(), unit)
                 })
                 .collect();
-            param_importances(&view_of(trials), 0).unwrap()
+            super::param_importances(&view_of(trials), 0).unwrap()
         };
         let stepped_scores = score(&stepped, false);
         let unstepped_scores = score(&unstepped, true);
@@ -1398,7 +1401,7 @@ print(json.dumps(dict(imp)))
     let optuna_imp: BTreeMap<String, f64> =
         serde_json::from_slice(&output.stdout).expect("optuna emitted JSON");
 
-    let atune_imp = param_importances(&view_of(trials), 0).unwrap();
+    let atune_imp = super::param_importances(&view_of(trials), 0).unwrap();
     eprintln!("atune : {atune_imp:?}");
     eprintln!("optuna: {optuna_imp:?}");
 
@@ -1482,7 +1485,7 @@ fn conditional_hand_derived_golden() {
     assert!((get(&conditional, "sub") - 1.0 / 72.0).abs() < 1e-9);
     assert!((get(&conditional, "kind") - 1.0 / 144.0).abs() < 1e-9);
 
-    let default = param_importances(&view, 0).unwrap();
+    let default = super::param_importances(&view, 0).unwrap();
     let [_] = default.as_slice() else {
         panic!("{default:?}");
     };
@@ -1501,7 +1504,7 @@ fn ped_anova_defaults_match_free_function() {
     let view = view_of(trials);
     assert_eq!(
         PedAnova::new().param_importances(&view, 0).unwrap(),
-        param_importances(&view, 0).unwrap()
+        super::param_importances(&view, 0).unwrap()
     );
 }
 
@@ -1587,7 +1590,7 @@ fn conditional_regime_edge_cases() {
     assert_eq!(get(&conditional, "fixed"), 0.0);
     assert_eq!(get(&conditional, "once"), 0.0);
     // The default intersection drops both `x` (drifted) and `once` (absent).
-    let default = param_importances(&view, 0).unwrap();
+    let default = super::param_importances(&view, 0).unwrap();
     assert_eq!(
         default,
         vec![ParamImportance {
@@ -1704,7 +1707,7 @@ fn conditional_branch_presence_hand_derived_score() {
 
     // The plain evaluator assesses only the intersection space: `y` is gone
     // and `kind` is unchanged.
-    let default = param_importances(&view, 0).unwrap();
+    let default = super::param_importances(&view, 0).unwrap();
     let [first] = default.as_slice() else {
         panic!("{default:?}");
     };

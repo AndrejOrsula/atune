@@ -134,40 +134,77 @@ impl SamplerChoice {
     /// so the controller can read DEHB's per-trial fidelity and CMA-ES's
     /// search distribution.
     pub(super) fn build(self, space: &SpaceSchema) -> atune::Result<BuiltSampler> {
-        let mut dehb = None;
-        let mut cmaes = None;
-        let sampler: Arc<dyn Sampler> = match self {
-            Self::Random => Arc::new(Random::new()),
-            Self::Grid => Arc::new(Grid::try_new(space.clone())?),
-            Self::Qmc => Arc::new(Qmc::new()),
-            Self::Tpe => Arc::new(Tpe::new()),
-            Self::Cmaes => {
-                let typed = Arc::new(Cmaes::new());
-                cmaes = Some(Arc::clone(&typed));
-                typed
+        match self {
+            Self::Random => Ok(BuiltSampler {
+                sampler: Arc::new(Random::new()),
+                dehb: None,
+                cmaes: None,
+            }),
+            Self::Grid => Ok(BuiltSampler {
+                sampler: Arc::new(Grid::try_new(space.clone())?),
+                dehb: None,
+                cmaes: None,
+            }),
+            Self::Qmc => Ok(BuiltSampler {
+                sampler: Arc::new(Qmc::new()),
+                dehb: None,
+                cmaes: None,
+            }),
+            Self::Tpe => Ok(BuiltSampler {
+                sampler: Arc::new(Tpe::new()),
+                dehb: None,
+                cmaes: None,
+            }),
+            Self::Cmaes => Ok(Self::build_cmaes()),
+            Self::GpEi => {
+                // The earlier search, not the default Optuna-style one: its
+                // continuous L-BFGS refinement turns last-bit differences between
+                // the native and wasm builds' `exp`, `ln` and faer kernels into
+                // fourth-decimal differences, so the page would not list the
+                // host's trials to the displayed precision.
+                Ok(BuiltSampler {
+                    sampler: Arc::new(
+                        GpEi::new()
+                            .with_optuna_search(false)
+                            .with_hyperparameter_fit(HyperFit::MedianHeuristic),
+                    ),
+                    dehb: None,
+                    cmaes: None,
+                })
             }
-            // The earlier search, not the default Optuna-style one: its
-            // continuous L-BFGS refinement turns last-bit differences between
-            // the native and wasm builds' `exp`, `ln` and faer kernels into
-            // fourth-decimal differences, so the page would not list the
-            // host's trials to the displayed precision.
-            Self::GpEi => Arc::new(
-                GpEi::new()
-                    .with_optuna_search(false)
-                    .with_hyperparameter_fit(HyperFit::MedianHeuristic),
-            ),
-            Self::Nsga2 => Arc::new(Nsga2::try_new_with_population_size(NSGA2_POPULATION)?),
-            Self::Dehb => {
-                let typed = Arc::new(Dehb::try_new(1, STEPS)?);
-                dehb = Some(Arc::clone(&typed));
-                typed
-            }
-            Self::Carbs => Arc::new(Carbs::new()),
-        };
+            Self::Nsga2 => Ok(BuiltSampler {
+                sampler: Arc::new(Nsga2::try_new_with_population_size(NSGA2_POPULATION)?),
+                dehb: None,
+                cmaes: None,
+            }),
+            Self::Dehb => Self::build_dehb(),
+            Self::Carbs => Ok(BuiltSampler {
+                sampler: Arc::new(Carbs::new()),
+                dehb: None,
+                cmaes: None,
+            }),
+        }
+    }
+
+    fn build_cmaes() -> BuiltSampler {
+        let typed = Arc::new(Cmaes::new());
+        let cloned = Arc::clone(&typed);
+        let sampler: Arc<dyn Sampler> = cloned;
+        BuiltSampler {
+            sampler,
+            dehb: None,
+            cmaes: Some(typed),
+        }
+    }
+
+    fn build_dehb() -> atune::Result<BuiltSampler> {
+        let typed = Arc::new(Dehb::try_new(1, STEPS)?);
+        let cloned = Arc::clone(&typed);
+        let sampler: Arc<dyn Sampler> = cloned;
         Ok(BuiltSampler {
             sampler,
-            dehb,
-            cmaes,
+            dehb: Some(typed),
+            cmaes: None,
         })
     }
 }

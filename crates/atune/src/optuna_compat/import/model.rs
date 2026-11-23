@@ -222,54 +222,80 @@ fn json_shape(value: &Value, max_entries: usize, max_bytes: usize) -> Result<(us
     let mut entries = 0usize;
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
-        match value {
-            Value::Null => checked_shape_bytes(&mut bytes, 4, max_bytes)?,
-            Value::Bool(value) => {
-                checked_shape_bytes(&mut bytes, if *value { 4 } else { 5 }, max_bytes)?;
-            }
-            Value::Number(value) => {
-                checked_shape_bytes(&mut bytes, value.to_string().len(), max_bytes)?;
-            }
-            Value::String(value) => {
-                checked_shape_bytes(&mut bytes, json_string_len(value)?, max_bytes)?;
-            }
-            Value::Array(values) => {
-                checked_shape_bytes(&mut bytes, 2, max_bytes)?;
-                let next_entries = entries.checked_add(values.len()).ok_or_else(|| {
-                    importer::resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, max_entries)
-                })?;
-                if next_entries > max_entries {
-                    return Err(importer::resource_limit(
-                        IMPORT_MODEL_ENTRIES_RESOURCE,
-                        max_entries,
-                    ));
-                }
-                entries = next_entries;
-                checked_shape_bytes(&mut bytes, values.len().saturating_sub(1), max_bytes)?;
-                pending.extend(values.iter());
-            }
-            Value::Object(values) => {
-                checked_shape_bytes(&mut bytes, 2, max_bytes)?;
-                let next_entries = entries.checked_add(values.len()).ok_or_else(|| {
-                    importer::resource_limit(IMPORT_MODEL_ENTRIES_RESOURCE, max_entries)
-                })?;
-                if next_entries > max_entries {
-                    return Err(importer::resource_limit(
-                        IMPORT_MODEL_ENTRIES_RESOURCE,
-                        max_entries,
-                    ));
-                }
-                entries = next_entries;
-                checked_shape_bytes(&mut bytes, values.len().saturating_sub(1), max_bytes)?;
-                for (key, value) in values {
-                    checked_shape_bytes(&mut bytes, json_string_len(key)?, max_bytes)?;
-                    checked_shape_bytes(&mut bytes, 1, max_bytes)?;
-                    pending.push(value);
-                }
-            }
-        }
+        shape_value(
+            value,
+            &mut pending,
+            &mut bytes,
+            &mut entries,
+            max_entries,
+            max_bytes,
+        )?;
     }
     Ok((bytes, entries))
+}
+
+fn shape_value<'value>(
+    value: &'value Value,
+    pending: &mut Vec<&'value Value>,
+    bytes: &mut usize,
+    entries: &mut usize,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<()> {
+    match value {
+        Value::Null => checked_shape_bytes(bytes, 4, max_bytes),
+        Value::Bool(value) => checked_shape_bytes(bytes, if *value { 4 } else { 5 }, max_bytes),
+        Value::Number(value) => checked_shape_bytes(bytes, value.to_string().len(), max_bytes),
+        Value::String(value) => checked_shape_bytes(bytes, json_string_len(value)?, max_bytes),
+        Value::Array(values) => {
+            shape_array(values, pending, bytes, entries, max_entries, max_bytes)
+        }
+        Value::Object(values) => {
+            shape_object(values, pending, bytes, entries, max_entries, max_bytes)
+        }
+    }
+}
+
+fn shape_array<'value>(
+    values: &'value [Value],
+    pending: &mut Vec<&'value Value>,
+    bytes: &mut usize,
+    entries: &mut usize,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<()> {
+    shape_container_header(values.len(), bytes, entries, max_entries, max_bytes)?;
+    pending.extend(values.iter());
+    Ok(())
+}
+
+fn shape_object<'value>(
+    values: &'value serde_json::Map<String, Value>,
+    pending: &mut Vec<&'value Value>,
+    bytes: &mut usize,
+    entries: &mut usize,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<()> {
+    shape_container_header(values.len(), bytes, entries, max_entries, max_bytes)?;
+    for (key, value) in values {
+        checked_shape_bytes(bytes, json_string_len(key)?, max_bytes)?;
+        checked_shape_bytes(bytes, 1, max_bytes)?;
+        pending.push(value);
+    }
+    Ok(())
+}
+
+fn shape_container_header(
+    len: usize,
+    bytes: &mut usize,
+    entries: &mut usize,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<()> {
+    checked_shape_bytes(bytes, 2, max_bytes)?;
+    *entries = checked_admission(*entries, len, max_entries, IMPORT_MODEL_ENTRIES_RESOURCE)?;
+    checked_shape_bytes(bytes, len.saturating_sub(1), max_bytes)
 }
 
 fn checked_shape_bytes(bytes: &mut usize, added: usize, limit: usize) -> Result<()> {
@@ -798,43 +824,71 @@ fn retain_system_attrs(
     admission: &mut ModelAdmission,
 ) -> Result<()> {
     for (key, value) in attrs {
-        if key == "constraints" || key.starts_with("constraints:") {
-            admission.admit_entries(1)?;
-            admission.admit_bytes(key.len())?;
-            admission.admit_json(value)?;
-            let value = if string_values {
-                let text = value
-                    .as_str()
-                    .ok_or_else(|| importer::malformed("constraint attr is not a string"))?;
-                let parsed = if key == "constraints" {
-                    input::preflight_json_entries(
-                        text,
-                        admission.max_entries.saturating_sub(admission.entries),
-                    )?;
-                    serde_json::from_str(text)
-                        .map_err(|_| importer::malformed("constraints string is not a JSON list"))?
-                } else {
-                    let number = text.parse::<f64>().map_err(|_| {
-                        importer::malformed("named constraint is not a decimal number")
-                    })?;
-                    serde_json::Number::from_f64(number)
-                        .map(Value::Number)
-                        .ok_or_else(|| importer::malformed("named constraint is non-finite"))?
-                };
-                admission.admit_json(&parsed)?;
-                parsed
-            } else {
-                value.clone()
-            };
-            trial.system_attrs.push((key.clone(), value));
-        } else {
-            report.incompatible(
-                "trial system attr",
-                "Optuna sampler state has no atune representation",
-            );
-        }
+        retain_system_attr(trial, key, value, string_values, report, admission)?;
     }
     Ok(())
+}
+
+fn retain_system_attr(
+    trial: &mut PendingTrial,
+    key: &str,
+    value: &Value,
+    string_values: bool,
+    report: &mut ImportReport,
+    admission: &mut ModelAdmission,
+) -> Result<()> {
+    if !is_constraint_attr(key) {
+        report.incompatible(
+            "trial system attr",
+            "Optuna sampler state has no atune representation",
+        );
+        return Ok(());
+    }
+    admission.admit_entries(1)?;
+    admission.admit_bytes(key.len())?;
+    admission.admit_json(value)?;
+    let retained = if string_values {
+        parse_system_constraint(key, value, admission)?
+    } else {
+        value.clone()
+    };
+    trial.system_attrs.push((key.to_owned(), retained));
+    Ok(())
+}
+
+fn is_constraint_attr(key: &str) -> bool {
+    key == "constraints" || key.starts_with("constraints:")
+}
+
+fn parse_system_constraint(
+    key: &str,
+    value: &Value,
+    admission: &mut ModelAdmission,
+) -> Result<Value> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| importer::malformed("constraint attr is not a string"))?;
+    let parsed = if key == "constraints" {
+        input::preflight_json_entries(
+            text,
+            admission.max_entries.saturating_sub(admission.entries),
+        )?;
+        serde_json::from_str(text)
+            .map_err(|_| importer::malformed("constraints string is not a JSON list"))?
+    } else {
+        parse_named_constraint(text)?
+    };
+    admission.admit_json(&parsed)?;
+    Ok(parsed)
+}
+
+fn parse_named_constraint(text: &str) -> Result<Value> {
+    let number = text
+        .parse::<f64>()
+        .map_err(|_| importer::malformed("named constraint is not a decimal number"))?;
+    serde_json::Number::from_f64(number)
+        .map(Value::Number)
+        .ok_or_else(|| importer::malformed("named constraint is non-finite"))
 }
 
 /// Builds a [`PendingParam`] from a `SET_TRIAL_PARAM` op's fields.
@@ -915,26 +969,35 @@ fn apply_intermediate_op(
 }
 
 /// Fills a template-form `CREATE_TRIAL` (the whole trial in one op).
-#[expect(
-    clippy::too_many_lines,
-    reason = "template conversion validates every retained field before publication"
-)]
 fn populate_template(
     trial: &mut PendingTrial,
     op: &Value,
     report: &mut ImportReport,
     admission: &mut ModelAdmission,
 ) -> Result<()> {
-    trial.state = match op.get("state") {
+    trial.state = template_state(op)?;
+    trial.objective = template_objective(op, admission)?;
+    let (distributions, params) = template_params(op)?;
+    populate_template_params(trial, distributions, params, admission)?;
+    populate_template_intermediates(trial, op.get("intermediate_values"), admission)?;
+    populate_template_user_attrs(trial, op.get("user_attrs"), admission)?;
+    populate_template_system_attrs(trial, op.get("system_attrs"), report, admission)
+}
+
+fn template_state(op: &Value) -> Result<Option<i64>> {
+    Ok(match op.get("state") {
         None | Some(Value::Null) => None,
         Some(value) => Some(
             value
                 .as_i64()
                 .ok_or_else(|| importer::malformed("template trial state is not an integer"))?,
         ),
-    };
+    })
+}
+
+fn template_objective(op: &Value, admission: &mut ModelAdmission) -> Result<Option<Vec<f64>>> {
     // Template objective: `values` (multi-objective) wins, else `value`.
-    trial.objective = match op.get("values") {
+    Ok(match op.get("values") {
         None | Some(Value::Null) => match op.get("value") {
             None | Some(Value::Null) => None,
             Some(value) => {
@@ -945,8 +1008,15 @@ fn populate_template(
             }
         },
         Some(values) => importer::parse_optional_values(Some(values), admission)?,
-    };
+    })
+}
 
+type TemplateParamMaps<'value> = (
+    &'value serde_json::Map<String, Value>,
+    &'value serde_json::Map<String, Value>,
+);
+
+fn template_params(op: &Value) -> Result<TemplateParamMaps<'_>> {
     let distributions = op
         .get("distributions")
         .and_then(Value::as_object)
@@ -958,47 +1028,81 @@ fn populate_template(
     for name in distributions.keys().chain(params.keys()) {
         validate_param_name(name)?;
     }
+    Ok((distributions, params))
+}
+
+fn populate_template_params(
+    trial: &mut PendingTrial,
+    distributions: &serde_json::Map<String, Value>,
+    params: &serde_json::Map<String, Value>,
+    admission: &mut ModelAdmission,
+) -> Result<()> {
     for (name, internal) in params {
-        let distribution_text =
-            distributions
-                .get(name)
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    importer::malformed(format!("template param `{name}` has no distribution"))
-                })?;
-        let distribution = importer::parse_distribution_doc(
-            distribution_text,
-            admission
-                .max_json_bytes
-                .saturating_sub(admission.json_bytes),
-            admission.max_entries.saturating_sub(admission.entries),
-        )?
-        .ok_or_else(|| {
-            importer::malformed(format!(
-                "template param `{name}` has an invalid distribution document"
-            ))
-        })?;
-        admission.admit_entries(1)?;
-        admission.admit_bytes(name.len())?;
-        admission.admit_json(&distribution)?;
-        admission.admit_json(internal)?;
-        trial.params.push(PendingParam {
-            name: name.clone(),
-            distribution,
-            internal: importer::tolerant_f64(internal).ok_or_else(|| {
-                importer::malformed(format!(
-                    "template param `{name}` has no numeric internal value"
-                ))
-            })?,
-        });
+        trial
+            .params
+            .push(template_param(name, internal, distributions, admission)?);
     }
+    validate_template_distribution_names(distributions, params)
+}
+
+fn template_param(
+    name: &str,
+    internal: &Value,
+    distributions: &serde_json::Map<String, Value>,
+    admission: &mut ModelAdmission,
+) -> Result<PendingParam> {
+    let distribution_text = distributions
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            importer::malformed(format!("template param `{name}` has no distribution"))
+        })?;
+    let distribution = importer::parse_distribution_doc(
+        distribution_text,
+        admission
+            .max_json_bytes
+            .saturating_sub(admission.json_bytes),
+        admission.max_entries.saturating_sub(admission.entries),
+    )?
+    .ok_or_else(|| {
+        importer::malformed(format!(
+            "template param `{name}` has an invalid distribution document"
+        ))
+    })?;
+    admission.admit_entries(1)?;
+    admission.admit_bytes(name.len())?;
+    admission.admit_json(&distribution)?;
+    admission.admit_json(internal)?;
+    let internal = importer::tolerant_f64(internal).ok_or_else(|| {
+        importer::malformed(format!(
+            "template param `{name}` has no numeric internal value"
+        ))
+    })?;
+    Ok(PendingParam {
+        name: name.to_owned(),
+        distribution,
+        internal,
+    })
+}
+
+fn validate_template_distribution_names(
+    distributions: &serde_json::Map<String, Value>,
+    params: &serde_json::Map<String, Value>,
+) -> Result<()> {
     if distributions.keys().any(|name| !params.contains_key(name)) {
         return Err(importer::malformed(
             "template distributions contain a parameter absent from params",
         ));
     }
+    Ok(())
+}
 
-    if let Some(intermediates) = op.get("intermediate_values") {
+fn populate_template_intermediates(
+    trial: &mut PendingTrial,
+    source: Option<&Value>,
+    admission: &mut ModelAdmission,
+) -> Result<()> {
+    if let Some(intermediates) = source {
         let intermediates = intermediates
             .as_object()
             .ok_or_else(|| importer::malformed("template intermediate_values is not an object"))?;
@@ -1014,7 +1118,15 @@ fn populate_template(
             trial.intermediates.insert(step, value);
         }
     }
-    if let Some(attrs) = op.get("user_attrs") {
+    Ok(())
+}
+
+fn populate_template_user_attrs(
+    trial: &mut PendingTrial,
+    source: Option<&Value>,
+    admission: &mut ModelAdmission,
+) -> Result<()> {
+    if let Some(attrs) = source {
         let attrs = attrs
             .as_object()
             .ok_or_else(|| importer::malformed("template user_attrs is not an object"))?;
@@ -1025,7 +1137,16 @@ fn populate_template(
             trial.user_attrs.push((key.clone(), value.clone()));
         }
     }
-    if let Some(system) = op.get("system_attrs") {
+    Ok(())
+}
+
+fn populate_template_system_attrs(
+    trial: &mut PendingTrial,
+    source: Option<&Value>,
+    report: &mut ImportReport,
+    admission: &mut ModelAdmission,
+) -> Result<()> {
+    if let Some(system) = source {
         let system = system
             .as_object()
             .ok_or_else(|| importer::malformed("template system_attrs is not an object"))?;
@@ -1084,7 +1205,7 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
 
-    use super::{ModelAdmission, PendingTrial, apply_intermediate_op, checked_admission};
+    use super::{ModelAdmission, PendingTrial};
 
     #[test]
     fn intermediate_ops_need_a_known_trial_and_keep_the_last_value_per_step() {
@@ -1103,28 +1224,29 @@ mod tests {
             op(1, 0, 1.0),
             op(-1, 0, 1.0),
         ] {
-            let error = apply_intermediate_op(&unknown, &mut trials, &mut admission).unwrap_err();
+            let error =
+                super::apply_intermediate_op(&unknown, &mut trials, &mut admission).unwrap_err();
             assert!(
                 matches!(&error, Error::Storage(message)
                     if message.ends_with("SET_TRIAL_INTERMEDIATE_VALUE references an unknown trial_id")),
                 "{error}"
             );
         }
-        apply_intermediate_op(&op(0, 3, 0.5), &mut trials, &mut admission).unwrap();
-        apply_intermediate_op(&op(0, 3, 0.25), &mut trials, &mut admission).unwrap();
+        super::apply_intermediate_op(&op(0, 3, 0.5), &mut trials, &mut admission).unwrap();
+        super::apply_intermediate_op(&op(0, 3, 0.25), &mut trials, &mut admission).unwrap();
         assert_eq!(trials[0].intermediates, BTreeMap::from([(3, 0.25)]));
         assert_eq!(admission.entries, 1, "a replaced step admits no new entry");
     }
 
     #[test]
     fn admission_accepts_a_sum_equal_to_the_cap_and_refuses_one_past_it() {
-        assert_eq!(checked_admission(2, 3, 5, "entries").unwrap(), 5);
+        assert_eq!(super::checked_admission(2, 3, 5, "entries").unwrap(), 5);
         assert!(matches!(
-            checked_admission(2, 4, 5, "entries"),
+            super::checked_admission(2, 4, 5, "entries"),
             Err(Error::ResourceLimit { resource, limit: 5 }) if resource == "entries"
         ));
         assert!(matches!(
-            checked_admission(usize::MAX, 1, usize::MAX, "bytes"),
+            super::checked_admission(usize::MAX, 1, usize::MAX, "bytes"),
             Err(Error::ResourceLimit { resource, limit: usize::MAX }) if resource == "bytes"
         ));
     }

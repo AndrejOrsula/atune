@@ -27,8 +27,9 @@
 
 use std::sync::Arc;
 
-use pyo3::prelude::{Bound, PyAnyMethods, PyDictMethods, PyResult, pyclass, pyfunction, pymethods};
-use pyo3::types::PyDict;
+use pyo3::prelude;
+use pyo3::prelude::{Bound, PyAnyMethods, PyDictMethods, PyResult, pyfunction, pymethods};
+use pyo3::types::{PyAny, PyDict};
 
 use crate::errors::{self, AtuneError};
 use crate::frozen::FrozenTrial;
@@ -47,7 +48,7 @@ use atune_facade::{auto_sampler, sampler};
 /// Produced by the `atune.samplers` factories and consumed by
 /// [`create_study`](crate::create_study). It carries an
 /// `Arc<dyn Sampler>`, which is `Send + Sync`, so the handle is freely shared.
-#[pyclass(name = "Sampler", frozen, module = "atune.samplers")]
+#[prelude::pyclass(name = "Sampler", frozen, module = "atune.samplers")]
 pub(crate) struct Sampler {
     inner: Arc<dyn sampler::Sampler>,
     declared_space: Option<SpaceSchema>,
@@ -185,28 +186,7 @@ pub(crate) fn grid(search_space: &Bound<'_, PyDict>) -> PyResult<Sampler> {
     // is what decides *which* parameter varies fastest — is the order the caller
     // wrote the space in.
     for (key, value) in search_space {
-        let name = key.extract::<String>().map_err(|_| {
-            AtuneError::new_err(
-                "a Grid search space is keyed by parameter name, so every key \
-                                 must be a string",
-            )
-        })?;
-        let choices = value.try_iter().map_err(|_| {
-            AtuneError::new_err(format!(
-                "Grid search space entry `{name}` must be a sequence of choices"
-            ))
-        })?;
-        let typed: Vec<_> = choices
-            .map(|choice| convert::categorical_choice(&choice?))
-            .collect::<PyResult<_>>()?;
-        if typed.is_empty() {
-            return Err(AtuneError::new_err(format!(
-                "Grid search space entry `{name}` has no choices to enumerate"
-            )));
-        }
-        let choices = CatChoices::try_new_with_typed_choices(typed).map_err(errors::err_to_py)?;
-        let dist = Distribution::new_with_categorical_choices(choices);
-        specs.push(ParamSpec::try_new(name, dist).map_err(errors::err_to_py)?);
+        specs.push(grid_param_spec(&key, &value)?);
     }
     let space = SpaceSchema::try_new(specs).map_err(errors::err_to_py)?;
     Ok(Sampler {
@@ -214,6 +194,31 @@ pub(crate) fn grid(search_space: &Bound<'_, PyDict>) -> PyResult<Sampler> {
         directions: None,
         inner: Arc::new(atune_facade::Grid::try_new(space).map_err(errors::err_to_py)?),
     })
+}
+
+fn grid_param_spec(key: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<ParamSpec> {
+    let name = key.extract::<String>().map_err(|_| {
+        AtuneError::new_err(
+            "a Grid search space is keyed by parameter name, so every key \
+                             must be a string",
+        )
+    })?;
+    let choices = value.try_iter().map_err(|_| {
+        AtuneError::new_err(format!(
+            "Grid search space entry `{name}` must be a sequence of choices"
+        ))
+    })?;
+    let typed: Vec<_> = choices
+        .map(|choice| convert::categorical_choice(&choice?))
+        .collect::<PyResult<_>>()?;
+    if typed.is_empty() {
+        return Err(AtuneError::new_err(format!(
+            "Grid search space entry `{name}` has no choices to enumerate"
+        )));
+    }
+    let choices = CatChoices::try_new_with_typed_choices(typed).map_err(errors::err_to_py)?;
+    let dist = Distribution::new_with_categorical_choices(choices);
+    ParamSpec::try_new(name, dist).map_err(errors::err_to_py)
 }
 
 /// The Tree-structured Parzen Estimator sampler (`atune.samplers.Tpe`).

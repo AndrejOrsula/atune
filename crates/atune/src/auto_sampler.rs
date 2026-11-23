@@ -230,11 +230,7 @@ pub fn auto_sampler_choice(
     // 3. A small, fully finite space the budget can enumerate: Grid is
     //    optimal — unless the space can grow, in which case its cardinality
     //    changes underneath the enumeration and the arm is skipped.
-    if !open
-        && let Some(cardinality) = space.cardinality()
-        && cardinality <= GRID_CARDINALITY_CAP
-        && budget.max_trials.is_none_or(|max| max >= cardinality)
-    {
+    if grid_fits(space, budget, open) {
         return Ok(SamplerChoice::Grid);
     }
 
@@ -251,32 +247,57 @@ pub fn auto_sampler_choice(
     // 6. All-continuous with an adequate budget: a model-based continuous
     //    optimizer when one is compiled in, else TPE.
     if categorical == 0 {
-        #[cfg(feature = "gp")]
-        if dim <= GP_MAX_DIM && budget_at_least(budget, dim.saturating_mul(4)) {
-            return Ok(SamplerChoice::GpEi);
-        }
-        // CMA-ES persists a mean and covariance in unit coordinates of a
-        // fixed box, so the arm is skipped under a policy — falling to its
-        // own documented `Tpe` fallback.
-        // `Cmaes::new()` has no margin, so it drives only non-degenerate
-        // unstepped floats with finite spans; discrete or stepped dimensions
-        // would be left to its fallback, and an all-integer space has nothing
-        // to adapt at all.
-        #[cfg(feature = "cmaes")]
-        if !open
-            && (CMAES_MIN_DIM..=CMAES_MAX_DIM).contains(&dim)
-            && space
-                .iter()
-                .all(|spec| cmaes::is_continuous(spec.distribution()))
-            && budget_at_least(budget, cmaes_min_budget(dim))
-        {
-            return Ok(SamplerChoice::Cmaes);
-        }
-        return Ok(SamplerChoice::Tpe);
+        return Ok(continuous_choice(space, budget, open, dim));
     }
 
     // 7. A mixed space that is not categorical-heavy: TPE, the robust default.
     Ok(SamplerChoice::Tpe)
+}
+
+fn grid_fits(space: &SpaceSchema, budget: &Budget, open: bool) -> bool {
+    !open
+        && space.cardinality().is_some_and(|cardinality| {
+            cardinality <= GRID_CARDINALITY_CAP
+                && budget.max_trials.is_none_or(|max| max >= cardinality)
+        })
+}
+
+fn continuous_choice(
+    space: &SpaceSchema,
+    budget: &Budget,
+    open: bool,
+    dim: usize,
+) -> SamplerChoice {
+    #[cfg(not(feature = "cmaes"))]
+    let _ = (space, open);
+    #[cfg(not(any(feature = "gp", feature = "cmaes")))]
+    let _ = (budget, dim);
+    #[cfg(feature = "gp")]
+    if dim <= GP_MAX_DIM && budget_at_least(budget, dim.saturating_mul(4)) {
+        return SamplerChoice::GpEi;
+    }
+    #[cfg(feature = "cmaes")]
+    if cmaes_fits(space, budget, open, dim) {
+        return SamplerChoice::Cmaes;
+    }
+    SamplerChoice::Tpe
+}
+
+#[cfg(feature = "cmaes")]
+fn cmaes_fits(space: &SpaceSchema, budget: &Budget, open: bool, dim: usize) -> bool {
+    // CMA-ES persists a mean and covariance in unit coordinates of a
+    // fixed box, so the arm is skipped under a policy — falling to its
+    // own documented `Tpe` fallback.
+    // `Cmaes::new()` has no margin, so it drives only non-degenerate
+    // unstepped floats with finite spans; discrete or stepped dimensions
+    // would be left to its fallback, and an all-integer space has nothing
+    // to adapt at all.
+    !open
+        && (CMAES_MIN_DIM..=CMAES_MAX_DIM).contains(&dim)
+        && space
+            .iter()
+            .all(|spec| cmaes::is_continuous(spec.distribution()))
+        && budget_at_least(budget, cmaes_min_budget(dim))
 }
 
 /// Picks a sampler for a study of this shape and budget, ready to hand to
@@ -495,30 +516,43 @@ pub fn auto_sampler_with(
     policy: &SpacePolicy,
     settings: &AutoSamplerSettings,
 ) -> Result<Arc<dyn Sampler>> {
+    Ok(construct_sampler(
+        auto_sampler_choice(space, budget, directions, policy)?,
+        space,
+        settings,
+    ))
+}
+
+fn construct_sampler(
+    choice: SamplerChoice,
+    space: &SpaceSchema,
+    settings: &AutoSamplerSettings,
+) -> Arc<dyn Sampler> {
     // Read only by the `gp` arm; a build without it has nothing to route.
     #[cfg(not(feature = "gp"))]
     let _ = settings;
-    Ok(
-        match auto_sampler_choice(space, budget, directions, policy)? {
-            SamplerChoice::Random => arc(Random::new()),
-            // `Grid::try_new` can only fail on a space rule 3 already excluded (a
-            // continuous parameter, or a cardinality above the grid ceiling); fall
-            // back to QMC on the unreachable error rather than panic.
-            SamplerChoice::Grid => {
-                Grid::try_new(space.clone()).map_or_else(|_| arc(Qmc::new()), arc)
-            }
-            SamplerChoice::Qmc => arc(Qmc::new()),
-            SamplerChoice::Tpe => arc(Tpe::new()),
-            SamplerChoice::Nsga2 => arc(Nsga2::new()),
-            #[cfg(feature = "gp")]
-            SamplerChoice::GpEi => match settings.gp_cost_budget {
-                None => arc(GpEi::default()),
-                Some(cost_budget) => arc(GpCostRouter::new(space.len(), cost_budget)),
-            },
-            #[cfg(feature = "cmaes")]
-            SamplerChoice::Cmaes => arc(Cmaes::new()),
-        },
-    )
+    match choice {
+        SamplerChoice::Random => arc(Random::new()),
+        // `Grid::try_new` can only fail on a space rule 3 already excluded (a
+        // continuous parameter, or a cardinality above the grid ceiling); fall
+        // back to QMC on the unreachable error rather than panic.
+        SamplerChoice::Grid => Grid::try_new(space.clone()).map_or_else(|_| arc(Qmc::new()), arc),
+        SamplerChoice::Qmc => arc(Qmc::new()),
+        SamplerChoice::Tpe => arc(Tpe::new()),
+        SamplerChoice::Nsga2 => arc(Nsga2::new()),
+        #[cfg(feature = "gp")]
+        SamplerChoice::GpEi => construct_gp_sampler(space, settings),
+        #[cfg(feature = "cmaes")]
+        SamplerChoice::Cmaes => arc(Cmaes::new()),
+    }
+}
+
+#[cfg(feature = "gp")]
+fn construct_gp_sampler(space: &SpaceSchema, settings: &AutoSamplerSettings) -> Arc<dyn Sampler> {
+    match settings.gp_cost_budget {
+        None => arc(GpEi::default()),
+        Some(cost_budget) => arc(GpCostRouter::new(space.len(), cost_budget)),
+    }
 }
 
 /// Erases a concrete sampler to the injected `Arc<dyn Sampler>` shape, so the
@@ -660,10 +694,7 @@ pub(crate) fn cmaes_min_budget(dim: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AutoSamplerSettings, DEFAULT_GP_COST_BUDGET, SamplerChoice, auto_sampler,
-        auto_sampler_choice, auto_sampler_with, gp_ask_cost, gp_cost_trial_cap,
-    };
+    use super::{AutoSamplerSettings, DEFAULT_GP_COST_BUDGET, SamplerChoice};
     #[cfg(feature = "gp")]
     use crate::gp;
     #[cfg(feature = "gp")]
@@ -711,7 +742,7 @@ mod tests {
 
     #[test]
     fn multi_objective_picks_nsga2() {
-        let choice = auto_sampler_choice(
+        let choice = super::auto_sampler_choice(
             &floats(2),
             &Budget::new_with_trials(100),
             &[Direction::Minimize, Direction::Maximize],
@@ -723,7 +754,7 @@ mod tests {
 
     #[test]
     fn empty_space_falls_back_to_random() {
-        let choice = auto_sampler_choice(
+        let choice = super::auto_sampler_choice(
             &SpaceSchema::new(),
             &Budget::new_with_trials(100),
             &MIN,
@@ -738,7 +769,7 @@ mod tests {
         // Two ternary categoricals: cardinality 9, an unbounded budget covers
         // it, so exhaustive Grid is the pick.
         let choice =
-            auto_sampler_choice(&categoricals(2), &Budget::new(), &MIN, &SpacePolicy::new())
+            super::auto_sampler_choice(&categoricals(2), &Budget::new(), &MIN, &SpacePolicy::new())
                 .unwrap();
         assert_eq!(choice, SamplerChoice::Grid);
     }
@@ -747,7 +778,7 @@ mod tests {
     fn tiny_budget_picks_qmc() {
         // Three continuous params, but only three trials: too few to model, so
         // a space-filling QMC design is chosen.
-        let choice = auto_sampler_choice(
+        let choice = super::auto_sampler_choice(
             &floats(3),
             &Budget::new_with_trials(3),
             &MIN,
@@ -768,7 +799,7 @@ mod tests {
                 Distribution::try_new_with_float_options(0.0, 1.0, Scale::Linear, None).unwrap(),
             )
             .unwrap();
-        let choice = auto_sampler_choice(
+        let choice = super::auto_sampler_choice(
             &space,
             &Budget::new_with_trials(100),
             &MIN,
@@ -780,7 +811,7 @@ mod tests {
 
     #[test]
     fn low_dim_continuous_with_healthy_budget_picks_the_model_based_sampler() {
-        let choice = auto_sampler_choice(
+        let choice = super::auto_sampler_choice(
             &floats(3),
             &Budget::new_with_trials(100),
             &MIN,
@@ -806,7 +837,7 @@ mod tests {
     fn medium_dim_continuous_with_large_budget_picks_cmaes() {
         // Twelve continuous params (above the GP cap) with a large budget: the
         // dimension/budget regime CMA-ES is auto-selected for.
-        let choice = auto_sampler_choice(
+        let choice = super::auto_sampler_choice(
             &floats(12),
             &Budget::new_with_trials(1000),
             &MIN,
@@ -831,10 +862,10 @@ mod tests {
         .unwrap();
         let budget = Budget::new_with_trials(500);
         assert_eq!(
-            auto_sampler_choice(&space, &budget, &MIN, &SpacePolicy::new()).unwrap(),
+            super::auto_sampler_choice(&space, &budget, &MIN, &SpacePolicy::new()).unwrap(),
             SamplerChoice::Tpe
         );
-        let sampler = auto_sampler(&space, &budget, &MIN, &SpacePolicy::new()).unwrap();
+        let sampler = super::auto_sampler(&space, &budget, &MIN, &SpacePolicy::new()).unwrap();
         let study = Study::builder()
             .budget(Budget::new_with_trials(4))
             .sampler(sampler)
@@ -857,8 +888,8 @@ mod tests {
     fn the_pick_is_deterministic() {
         let space = floats(3);
         let budget = Budget::new_with_trials(100);
-        let a = auto_sampler_choice(&space, &budget, &MIN, &SpacePolicy::new()).unwrap();
-        let b = auto_sampler_choice(&space, &budget, &MIN, &SpacePolicy::new()).unwrap();
+        let a = super::auto_sampler_choice(&space, &budget, &MIN, &SpacePolicy::new()).unwrap();
+        let b = super::auto_sampler_choice(&space, &budget, &MIN, &SpacePolicy::new()).unwrap();
         assert_eq!(a, b, "same inputs, same pick");
     }
 
@@ -868,7 +899,7 @@ mod tests {
         // shapes without panicking; `infer_relative_space` proves it is wired.
         use atune_core::study::StudyView;
         for space in [SpaceSchema::new(), floats(3), categoricals(2)] {
-            let sampler = auto_sampler(
+            let sampler = super::auto_sampler(
                 &space,
                 &Budget::new_with_trials(100),
                 &MIN,
@@ -950,9 +981,10 @@ mod tests {
         let space = floats(3);
         let budget = Budget::new_with_trials(24);
         let policy = SpacePolicy::new();
-        let default = auto_sampler(&space, &budget, &MIN, &policy).unwrap();
+        let default = super::auto_sampler(&space, &budget, &MIN, &policy).unwrap();
         let off =
-            auto_sampler_with(&space, &budget, &MIN, &policy, &AutoSamplerSettings::new()).unwrap();
+            super::auto_sampler_with(&space, &budget, &MIN, &policy, &AutoSamplerSettings::new())
+                .unwrap();
         let expected = seeded_run(default, 3, 24);
         assert_eq!(expected.len(), 24);
         assert_eq!(seeded_run(off, 3, 24), expected);
@@ -966,8 +998,8 @@ mod tests {
         let budget = Budget::new_with_trials(24);
         let policy = SpacePolicy::new();
         let settings = AutoSamplerSettings::new().with_gp_cost_budget(0);
-        let plain = auto_sampler(&space, &budget, &MIN, &policy).unwrap();
-        let routed = auto_sampler_with(&space, &budget, &MIN, &policy, &settings).unwrap();
+        let plain = super::auto_sampler(&space, &budget, &MIN, &policy).unwrap();
+        let routed = super::auto_sampler_with(&space, &budget, &MIN, &policy, &settings).unwrap();
         let view = StudyView::new(StudyId::new(0), MIN.to_vec(), Some(space));
         assert_eq!(
             plain.infer_relative_space(&view).unwrap(),
@@ -979,11 +1011,19 @@ mod tests {
     fn gp_ask_cost_is_the_documented_formula() {
         for n in [0_u64, 1, 2, 7, 100, 256, 512] {
             for d in [0_u64, 1, 3, 8, 40] {
-                assert_eq!(gp_ask_cost(n, d), n * n * n + n * n * d, "n={n}, d={d}");
+                assert_eq!(
+                    super::gp_ask_cost(n, d),
+                    n * n * n + n * n * d,
+                    "n={n}, d={d}"
+                );
             }
         }
         assert_eq!(DEFAULT_GP_COST_BUDGET, 17_301_504);
-        assert_eq!(gp_ask_cost(u64::MAX, 1), u64::MAX, "saturates, never wraps");
+        assert_eq!(
+            super::gp_ask_cost(u64::MAX, 1),
+            u64::MAX,
+            "saturates, never wraps"
+        );
     }
 
     /// The cap is the exact inverse of the cost: a budget of exactly
@@ -992,16 +1032,16 @@ mod tests {
     fn the_trial_cap_inverts_the_cost_exactly() {
         for d in [0_u64, 1, 2, 3, 8, 40] {
             for n in [1_u64, 2, 7, 12, 100, 256, 257, 512, 10_000, 2_000_000] {
-                let cost = gp_ask_cost(n, d);
-                assert_eq!(gp_cost_trial_cap(d, cost), n, "n={n}, d={d}");
-                assert_eq!(gp_cost_trial_cap(d, cost - 1), n - 1, "n={n}, d={d}");
+                let cost = super::gp_ask_cost(n, d);
+                assert_eq!(super::gp_cost_trial_cap(d, cost), n, "n={n}, d={d}");
+                assert_eq!(super::gp_cost_trial_cap(d, cost - 1), n - 1, "n={n}, d={d}");
             }
-            assert_eq!(gp_cost_trial_cap(d, 0), 0);
+            assert_eq!(super::gp_cost_trial_cap(d, 0), 0);
         }
-        assert_eq!(gp_cost_trial_cap(8, DEFAULT_GP_COST_BUDGET), 256);
-        assert_eq!(gp_cost_trial_cap(2, DEFAULT_GP_COST_BUDGET), 257);
+        assert_eq!(super::gp_cost_trial_cap(8, DEFAULT_GP_COST_BUDGET), 256);
+        assert_eq!(super::gp_cost_trial_cap(2, DEFAULT_GP_COST_BUDGET), 257);
         assert!(
-            gp_cost_trial_cap(8, u64::MAX) > 512,
+            super::gp_cost_trial_cap(8, u64::MAX) > 512,
             "a saturated budget never binds"
         );
     }
@@ -1057,8 +1097,8 @@ mod tests {
 
         const CAP: u64 = 12;
         let space = floats(2);
-        let budget = gp_ask_cost(CAP, 2);
-        assert_eq!(gp_cost_trial_cap(2, budget), CAP);
+        let budget = super::gp_ask_cost(CAP, 2);
+        assert_eq!(super::gp_cost_trial_cap(2, budget), CAP);
         let router = GpCostRouter::new(2, budget);
         let gp = GpEi::new();
         let tpe = Tpe::new();
@@ -1101,15 +1141,15 @@ mod tests {
         let space = floats(2);
         let budget = Budget::new_with_trials(TRIALS);
         let policy = SpacePolicy::new();
-        let settings = AutoSamplerSettings::new().with_gp_cost_budget(gp_ask_cost(CAP, 2));
+        let settings = AutoSamplerSettings::new().with_gp_cost_budget(super::gp_ask_cost(CAP, 2));
         assert_eq!(
-            auto_sampler_choice(&space, &budget, &MIN, &policy).unwrap(),
+            super::auto_sampler_choice(&space, &budget, &MIN, &policy).unwrap(),
             SamplerChoice::GpEi,
             "the choice still names the opening sampler"
         );
         let routed = || {
             seeded_run(
-                auto_sampler_with(&space, &budget, &MIN, &policy, &settings).unwrap(),
+                super::auto_sampler_with(&space, &budget, &MIN, &policy, &settings).unwrap(),
                 2,
                 TRIALS,
             )
@@ -1130,7 +1170,7 @@ mod tests {
         // Single worker: trial `k` is asked with `k` completed trials, so trials
         // `0..=CAP` are GP-EI's and must match an unrouted GP-EI run exactly.
         let gp_only = seeded_run(
-            auto_sampler(&space, &budget, &MIN, &policy).unwrap(),
+            super::auto_sampler(&space, &budget, &MIN, &policy).unwrap(),
             2,
             TRIALS,
         );
@@ -1173,28 +1213,28 @@ mod tests {
         let budget = Budget::new_with_trials(TRIALS);
         let policy = SpacePolicy::new();
         assert_eq!(
-            auto_sampler_choice(&space, &budget, &MIN, &policy).unwrap(),
+            super::auto_sampler_choice(&space, &budget, &MIN, &policy).unwrap(),
             SamplerChoice::GpEi,
             "the space is past Auto's GP switch"
         );
-        let last_ask = gp_ask_cost(TRIALS - 1, 3);
+        let last_ask = super::gp_ask_cost(TRIALS - 1, 3);
         assert_eq!(last_ask, 13_754);
-        assert_eq!(gp_cost_trial_cap(3, DEFAULT_GP_COST_BUDGET), 257);
-        assert_eq!(gp_cost_trial_cap(3, last_ask), TRIALS - 1);
-        assert_eq!(gp_cost_trial_cap(3, last_ask - 1), TRIALS - 2);
-        let small = gp_ask_cost(SMALL_CAP, 3);
+        assert_eq!(super::gp_cost_trial_cap(3, DEFAULT_GP_COST_BUDGET), 257);
+        assert_eq!(super::gp_cost_trial_cap(3, last_ask), TRIALS - 1);
+        assert_eq!(super::gp_cost_trial_cap(3, last_ask - 1), TRIALS - 2);
+        let small = super::gp_ask_cost(SMALL_CAP, 3);
         assert_eq!(small, 704);
-        assert_eq!(gp_cost_trial_cap(3, small), SMALL_CAP);
+        assert_eq!(super::gp_cost_trial_cap(3, small), SMALL_CAP);
 
         let run = |settings: AutoSamplerSettings| {
             seeded_run(
-                auto_sampler_with(&space, &budget, &MIN, &policy, &settings).unwrap(),
+                super::auto_sampler_with(&space, &budget, &MIN, &policy, &settings).unwrap(),
                 DIM,
                 TRIALS,
             )
         };
         let default = seeded_run(
-            auto_sampler(&space, &budget, &MIN, &policy).unwrap(),
+            super::auto_sampler(&space, &budget, &MIN, &policy).unwrap(),
             DIM,
             TRIALS,
         );

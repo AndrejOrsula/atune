@@ -9,6 +9,7 @@ fn population_stub_types_live_constructors_and_methods() {
     let stub = render::render_module(&table, &surfaces, "atune.pb2").unwrap();
     assert!(stub.contains("class InRunPopulation:"), "{stub}");
     assert!(stub.contains("class Ipbt:"), "{stub}");
+    assert!(!stub.contains("def __new__("), "{stub}");
     assert_eq!(stub.matches("def __init__(self, search_space:").count(), 2);
     assert!(stub.contains("trust_region: float | None = 0.2"), "{stub}");
     assert!(stub.contains("oversample: int = 2"), "{stub}");
@@ -234,6 +235,19 @@ fn a_method_signature_drops_self_and_keeps_the_keyword_marker() {
 }
 
 #[test]
+fn positional_only_signature_marker_is_not_a_parameter() {
+    let (params, is_method, is_class_method) =
+        introspection::parse_signature("($self, value, /, *, label=None)", "probe").unwrap();
+
+    assert!(is_method);
+    assert!(!is_class_method);
+    assert_eq!(params.len(), 2);
+    assert_eq!(params[0].name, "value");
+    assert_eq!(params[1].name, "label");
+    assert!(params[1].keyword_only);
+}
+
+#[test]
 fn a_function_signature_has_no_self() {
     let (params, is_method, is_class_method) =
         introspection::parse_signature("(*, seed=None, gamma=0.25)", "probe").unwrap();
@@ -289,6 +303,8 @@ fn immutable_tuple_defaults_are_literal_and_fail_closed() {
         .expect_err("call expression is not a literal");
     introspection::literal("(,)", "callback").expect_err("malformed tuple is refused");
     introspection::literal("('complete',,)", "callback").expect_err("malformed tuple is refused");
+    introspection::literal("(1", "callback").expect_err("unterminated tuple is refused");
+    introspection::literal("1)", "callback").expect_err("unopened tuple is refused");
 }
 
 #[test]
@@ -309,6 +325,44 @@ fn a_non_literal_default_is_refused() {
     introspection::literal("-1.5", "probe").expect("negative float is a literal");
     introspection::literal("\"study\"", "probe").expect("string is a literal");
     introspection::literal("None", "probe").expect("None is a literal");
+    introspection::literal("'unfinished", "probe").expect_err("unclosed string is refused");
+}
+
+#[test]
+fn an_empty_string_default_is_rendered_with_its_quotes() {
+    let (params, is_method, is_class_method) =
+        introspection::parse_signature("(value='')", "atune.empty_default").unwrap();
+    assert!(!is_method);
+    assert!(!is_class_method);
+    let mut table = TypeTable::default();
+    table.symbols.insert(
+        "atune.empty_default".to_owned(),
+        super::table::SymbolTypes {
+            returns: "None".to_owned(),
+            params: [("value".to_owned(), "str".to_owned())].into(),
+        },
+    );
+    let surfaces = [ModuleSurface {
+        dotted: "atune",
+        doc: None,
+        members: vec![Member {
+            name: "empty_default".to_owned(),
+            doc: None,
+            live_type_identity: None,
+            kind: MemberKind::Callable {
+                params,
+                is_method,
+                is_class_method,
+            },
+        }],
+    }];
+
+    let stub = render::render_module(&table, &surfaces, "atune").unwrap();
+
+    assert!(
+        stub.contains("def empty_default(value: str = '') -> None: ..."),
+        "{stub}"
+    );
 }
 
 #[test]

@@ -213,19 +213,15 @@ fn run_arm(
     let mut hit = None;
 
     for n in 0..BUDGET {
-        if strategy == Strategy::Policy {
-            // The product's cache path, verbatim: advance the replay
-            // over whatever finished since the last ask, then rebuild the
-            // live space from the *declared* seed. A moved bound must reach
-            // the view the sampler reads, exactly as the manual arm's paste
-            // does.
-            replay.advance(&view);
-            let live = space::widen_with(&replay, &policy, declared.clone()).unwrap();
-            if live != schema {
-                schema = live;
-                view = view_of(&schema, &history);
-            }
-        }
+        apply_policy_growth_if_needed(
+            strategy,
+            &mut replay,
+            &policy,
+            &declared,
+            &mut schema,
+            &history,
+            &mut view,
+        );
         let number = n as u64;
         let params = harness::suggest(&*sampler, &view, seed, number).unwrap();
         let value = problem.eval(&params);
@@ -243,23 +239,12 @@ fn run_arm(
             value,
             schema: schema.clone(),
         });
-        if value < best {
-            best = value;
-        }
-        if hit.is_none() && best - problem.optimum() <= EPS {
-            hit = Some(number);
-        }
+        update_best(value, number, problem.optimum(), &mut best, &mut hit);
 
         // The user checks in every ROUND trials, not after the last one —
         // there is no budget left to act on a final-round finding.
         if strategy == Strategy::Manual && (n + 1) % ROUND == 0 && n + 1 < BUDGET {
-            let diagnosis = Diagnosis::compute(&view, Some(choice));
-            let (wider, moved) = apply_boundary_findings(&schema, &diagnosis)?;
-            if moved > 0 {
-                schema = wider;
-                moved_total += moved;
-                view = view_of(&schema, &history);
-            }
+            apply_manual_growth(choice, &mut schema, &history, &mut view, &mut moved_total)?;
         }
     }
 
@@ -275,6 +260,67 @@ fn run_arm(
         moved: moved_total,
         hit,
     })
+}
+
+fn apply_policy_growth_if_needed(
+    strategy: Strategy,
+    replay: &mut GrowthReplay,
+    policy: &SpacePolicy,
+    declared: &SpaceSchema,
+    schema: &mut SpaceSchema,
+    history: &[Observation],
+    view: &mut StudyView,
+) {
+    if strategy == Strategy::Policy {
+        apply_policy_growth(replay, policy, declared, schema, history, view);
+    }
+}
+
+fn apply_policy_growth(
+    replay: &mut GrowthReplay,
+    policy: &SpacePolicy,
+    declared: &SpaceSchema,
+    schema: &mut SpaceSchema,
+    history: &[Observation],
+    view: &mut StudyView,
+) {
+    // The product's cache path, verbatim: advance the replay
+    // over whatever finished since the last ask, then rebuild the
+    // live space from the *declared* seed. A moved bound must reach
+    // the view the sampler reads, exactly as the manual arm's paste
+    // does.
+    replay.advance(view);
+    let live = space::widen_with(replay, policy, declared.clone()).unwrap();
+    if live != *schema {
+        *schema = live;
+        *view = view_of(schema, history);
+    }
+}
+
+fn update_best(value: f64, number: u64, optimum: f64, best: &mut f64, hit: &mut Option<u64>) {
+    if value < *best {
+        *best = value;
+    }
+    if hit.is_none() && *best - optimum <= EPS {
+        *hit = Some(number);
+    }
+}
+
+fn apply_manual_growth(
+    choice: SamplerChoice,
+    schema: &mut SpaceSchema,
+    history: &[Observation],
+    view: &mut StudyView,
+    moved_total: &mut usize,
+) -> Result<()> {
+    let diagnosis = Diagnosis::compute(view, Some(choice));
+    let (wider, moved) = apply_boundary_findings(schema, &diagnosis)?;
+    if moved > 0 {
+        *schema = wider;
+        *moved_total += moved;
+        *view = view_of(schema, history);
+    }
+    Ok(())
 }
 
 /// Median over the (small, odd-length) per-seed results.

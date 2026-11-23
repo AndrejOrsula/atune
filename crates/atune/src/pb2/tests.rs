@@ -233,6 +233,10 @@ fn a_seeded_tie_break_lets_a_tied_population_exploit() {
     let seeded = Pb2::try_new(2).unwrap().with_tie_break(TieBreak::Seeded);
     assert_eq!(strict.tie_break(), TieBreak::Strict);
     assert_eq!(seeded.tie_break(), TieBreak::Seeded);
+    assert!(matches!(
+        seeded.on_report(&tied, &reporter(0), 2, &[0.0]).unwrap(),
+        Decision::Fork { .. }
+    ));
     let mut forks = 0;
     for number in 0..400 {
         let meta = reporter(number);
@@ -264,6 +268,62 @@ fn a_seeded_tie_break_lets_a_tied_population_exploit() {
     }
 }
 
+#[test]
+fn a_single_tie_is_ranked_by_a_seeded_draw() {
+    let mut population = view(Direction::Minimize);
+    for number in 0..7 {
+        population.upsert(member(number, 2, number as f64, 0.1, None));
+    }
+    population.upsert(member(7, 2, 7.0, 0.1, None)); // reporter's one tie
+    population.upsert(member(8, 2, 8.0, 0.1, None)); // one strictly worse
+
+    let pb2 = Pb2::try_new(2).unwrap().with_tie_break(TieBreak::Seeded);
+    let mut forks = 0;
+    let mut continues = 0;
+    for number in 0..100 {
+        match pb2
+            .on_report(&population, &reporter(number), 2, &[7.0])
+            .unwrap()
+        {
+            Decision::Fork { .. } => forks += 1,
+            Decision::Continue => continues += 1,
+            other => panic!("unexpected PB2 decision: {other:?}"),
+        }
+    }
+    assert!(
+        forks > 0,
+        "the tied rank must sometimes fall in the exploit quantile"
+    );
+    assert!(
+        continues > 0,
+        "the tied rank must sometimes remain above the exploit quantile"
+    );
+}
+
+#[test]
+fn a_non_tied_reporter_keeps_its_strict_rank() {
+    let mut population = view(Direction::Minimize);
+    for number in 0..9 {
+        population.upsert(member(number, 2, number as f64, 0.1, None));
+    }
+    let pb2 = Pb2::try_new(2)
+        .unwrap()
+        .with_tie_break(TieBreak::Seeded)
+        .with_gp_exploit(false);
+    // Ten values including the reporter: 6.5 is rank 7, while 99 is among
+    // the two worst. The top two donors have the fixed values 0 and 1.
+    assert_eq!(
+        pb2.on_report(&population, &reporter(0), 2, &[6.5]).unwrap(),
+        Decision::Continue,
+        "a no-tie draw contributes no rank above the reporter"
+    );
+    assert!(matches!(
+        pb2.on_report(&population, &reporter(0), 2, &[99.0]).unwrap(),
+        Decision::Fork { parent, .. }
+            if parent == TrialId::new(100) || parent == TrialId::new(101)
+    ));
+}
+
 /// A trial above the exploit quantile just continues.
 #[test]
 fn a_top_performer_continues() {
@@ -279,7 +339,7 @@ fn a_top_performer_continues() {
 /// Between intervals nothing is a decision point.
 #[test]
 fn between_intervals_is_never_a_decision_point() {
-    let pb2 = Pb2::try_new(2).unwrap();
+    let pb2 = Pb2::try_new(2).unwrap().with_gp_exploit(false);
     let v = lineage_population(Direction::Minimize);
     for step in [1, 3, 5] {
         assert_eq!(
@@ -292,6 +352,84 @@ fn between_intervals_is_never_a_decision_point() {
         pb2.on_report(&v, &reporter(9), 2, &[999.0]).unwrap(),
         Decision::Fork { .. }
     ));
+    let mut zero_step_population = view(Direction::Minimize);
+    for number in 0..9 {
+        zero_step_population.upsert(member(number, 0, 10.0 + number as f64, 0.1, None));
+    }
+    assert_eq!(
+        pb2.on_report(&zero_step_population, &reporter(9), 0, &[999.0])
+            .unwrap(),
+        Decision::Continue,
+        "step 0 is the start line, not a decision point"
+    );
+}
+
+#[test]
+fn zero_quantile_disables_exploiting() {
+    let v = lineage_population(Direction::Minimize);
+    // At step 2 the four children plus reporter make five ranks. Positive
+    // 0.2 quantiles select one worst reporter and the value-10 donor (id 103).
+    let positive_quantiles = Pb2::try_new(2)
+        .unwrap()
+        .with_bottom_fraction(0.2)
+        .with_top_fraction(0.2)
+        .with_gp_exploit(false);
+    assert!(matches!(
+        positive_quantiles
+            .on_report(&v, &reporter(9), 2, &[99.0])
+            .unwrap(),
+        Decision::Fork { parent, .. } if parent == TrialId::new(103)
+    ));
+    for pb2 in [
+        Pb2::try_new(2)
+            .unwrap()
+            .with_bottom_fraction(0.0)
+            .with_gp_exploit(false),
+        Pb2::try_new(2)
+            .unwrap()
+            .with_top_fraction(0.0)
+            .with_gp_exploit(false),
+    ] {
+        assert_eq!(
+            pb2.on_report(&v, &reporter(9), 2, &[99.0]).unwrap(),
+            Decision::Continue,
+            "a zero exploit or donor quantile disables the fork"
+        );
+    }
+}
+
+#[test]
+fn zero_bottom_quantile_continues_for_a_diverged_reporter() {
+    let mut population = view(Direction::Minimize);
+    for number in 0..4 {
+        population.upsert(member(number, 2, number as f64, 0.1, None));
+    }
+    let pb2 = Pb2::try_new(2)
+        .unwrap()
+        .with_bottom_fraction(0.0)
+        .with_top_fraction(0.2)
+        .with_gp_exploit(false);
+
+    let positive_bottom = Pb2::try_new(2)
+        .unwrap()
+        .with_bottom_fraction(0.2)
+        .with_top_fraction(0.2)
+        .with_gp_exploit(false);
+    // Four members plus reporter make five ranks, so each positive 0.2
+    // quantile contains exactly one member. The sole top donor is id 100.
+    assert!(matches!(
+        positive_bottom
+            .on_report(&population, &reporter(9), 2, &[f64::NAN])
+            .unwrap(),
+        Decision::Fork { parent, .. } if parent == TrialId::new(100)
+    ));
+
+    assert_eq!(
+        pb2.on_report(&population, &reporter(9), 2, &[f64::NAN])
+            .unwrap(),
+        Decision::Continue,
+        "a zero bottom quantile disables the exploit even for a diverged reporter"
+    );
 }
 
 /// A diverged (NaN) reporter is always an underperformer and exploits.

@@ -138,7 +138,6 @@ fn objective(trial: &FrozenTrial, obj: usize) -> Option<f64> {
     reason = "geometry maps exact hand-computed constants"
 )]
 mod tests {
-    use super::parallel_coords;
     use crate::demo;
     use crate::geometry::parallel::ParallelLine;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -165,7 +164,7 @@ mod tests {
         let mut view = StudyView::new(StudyId::new(0), vec![Direction::Minimize], None);
         view.upsert(trial(0, 0.1, 16, 5.0));
         view.upsert(trial(1, 0.2, 32, 3.0));
-        let pc = parallel_coords(&view, 0);
+        let pc = super::parallel_coords(&view, 0);
         let names: Vec<&str> = pc.axes.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["lr", "width", "objective"]);
         let [first, second] = pc.lines.as_slice() else {
@@ -181,7 +180,7 @@ mod tests {
     #[test]
     fn the_demo_has_several_axes() {
         let data = &demo::demo_studies()[0];
-        let pc = parallel_coords(&data.view, 0);
+        let pc = super::parallel_coords(&data.view, 0);
         assert!(
             pc.axes.len() >= 3,
             "several hyperparameters plus the objective"
@@ -197,7 +196,7 @@ mod tests {
         view.upsert(wrong);
 
         assert!(
-            parallel_coords(&view, 0).lines.is_empty(),
+            super::parallel_coords(&view, 0).lines.is_empty(),
             "a scalar coordinate plot must not accept a multi-objective trial"
         );
     }

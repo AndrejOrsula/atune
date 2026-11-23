@@ -579,37 +579,7 @@ impl Storage for MemStorage {
 
     fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
         let mut guard = self.write()?;
-        if let Some(trial) = managed_trial_for_scope(&guard, &scope) {
-            return Err(unsupported(&format!("put_state for {trial}")));
-        }
-        match &scope {
-            Scope::Study(study)
-            | Scope::Sampler(study)
-            | Scope::Scheduler(study)
-            | Scope::Named(study, _) => {
-                if !guard.studies.contains_key(study) {
-                    return Err(no_study(*study));
-                }
-                if finalization::is_reserved_finalization_scope(&scope, *study) {
-                    return Err(Error::Unsupported(
-                        "finalization ownership state is reserved".into(),
-                    ));
-                }
-                if matches!(&scope, Scope::Sampler(_) | Scope::Scheduler(_)) {
-                    validate_finalization_access(
-                        &guard,
-                        *study,
-                        None,
-                        FinalizationWriteKind::CanonicalStateReplacement,
-                    )?;
-                }
-            }
-            Scope::Trial(trial) => {
-                if !guard.trials.contains_key(trial) {
-                    return Err(no_trial(*trial));
-                }
-            }
-        }
+        validate_put_state_scope(&guard, &scope)?;
         guard.states.insert(scope, blob);
         Ok(())
     }
@@ -717,6 +687,41 @@ impl Storage for MemStorage {
             .map(|entry| entry.trial.clone())
             .ok_or_else(|| no_trial(trial))
     }
+}
+
+fn validate_put_state_scope(guard: &Inner, scope: &Scope) -> Result<()> {
+    if let Some(trial) = managed_trial_for_scope(guard, scope) {
+        return Err(unsupported(&format!("put_state for {trial}")));
+    }
+    match scope {
+        Scope::Study(study)
+        | Scope::Sampler(study)
+        | Scope::Scheduler(study)
+        | Scope::Named(study, _) => {
+            if !guard.studies.contains_key(study) {
+                return Err(no_study(*study));
+            }
+            if finalization::is_reserved_finalization_scope(scope, *study) {
+                return Err(Error::Unsupported(
+                    "finalization ownership state is reserved".into(),
+                ));
+            }
+            if matches!(scope, Scope::Sampler(_) | Scope::Scheduler(_)) {
+                validate_finalization_access(
+                    guard,
+                    *study,
+                    None,
+                    FinalizationWriteKind::CanonicalStateReplacement,
+                )?;
+            }
+        }
+        Scope::Trial(trial) => {
+            if !guard.trials.contains_key(trial) {
+                return Err(no_trial(*trial));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl AtomicImportStorage for MemStorage {

@@ -185,7 +185,7 @@ fn paired_counts_ties_as_half_wins() {
 }
 
 #[test]
-fn the_default_comparisons_cover_the_plan_questions() {
+fn default_comparisons_cover_paired_metrics_and_baselines() {
     let pairs = stats::comparisons(&MoSearcher::MEASURED);
     let labels: Vec<(&str, &str)> = pairs
         .iter()
@@ -238,4 +238,10 @@ fn the_command_line_parses_defaults_and_rejects_nonsense() {
         cli::parse(args(bad)).expect_err(&format!("`{bad}` must be rejected"));
     }
     assert!(cli::parse(args("--help")).unwrap().is_none());
+}
+
+#[test]
+fn a_seeds_value_without_a_count_is_quoted_in_the_error() {
+    let error = cli::parse(["--seeds", "3"].map(str::to_owned)).unwrap_err();
+    assert_eq!(error, "--seeds expects START,COUNT, got `3`");
 }

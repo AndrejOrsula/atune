@@ -55,13 +55,15 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
+use atune_facade::atune_core::study::StudySnapshot;
+use atune_facade::id::TrialId;
 use atune_facade::scheduler::Scheduler;
 use atune_facade::space::{Assignment, CatChoices, Distribution, ParamValue, ValueKind};
 use atune_facade::trial::TrialState;
 use numpy::PyArray1;
+use pyo3::prelude;
 use pyo3::prelude::{
-    Bound, Py, PyAnyMethods, PyDictMethods, PyListMethods, PyRef, PyResult, Python, pyclass,
-    pymethods,
+    Bound, Py, PyAnyMethods, PyDictMethods, PyListMethods, PyRef, PyResult, Python, pymethods,
 };
 use pyo3::types::{PyAny, PyBool, PyDict, PyList};
 
@@ -73,7 +75,7 @@ use crate::report::{LineageNode, ReevalReport, ResourceLedger};
 use crate::trial::Trial;
 use crate::{constraints, convert, dto, enums, history, objective, optuna_interop, ownership};
 use atune_facade::diagnose::Diagnosis;
-use atune_facade::objective::Objective;
+use atune_facade::objective::{Objective, TrialCtx};
 use atune_facade::sampler::Sampler;
 use atune_facade::storage::Storage;
 use atune_facade::study::{FinalReport, StudyBuilder};
@@ -84,7 +86,7 @@ use std::fmt::{Debug, Formatter};
 use std::path::PathBuf;
 
 /// A Python-callable study handle.
-#[pyclass(name = "Study", module = "atune")]
+#[prelude::pyclass(name = "Study", module = "atune")]
 pub(crate) struct Study {
     // The parked owner is declared before the core handle it borrows. It also
     // retains an Arc of that core handle for its full context lifetime.
@@ -209,6 +211,17 @@ impl Study {
     /// recorded choice set to resolve against, or one that is not among its
     /// choices.
     fn enqueued_value(&self, name: &str, value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
+        if let Some(value) = self.enqueued_categorical_value(name, value)? {
+            return Ok(value);
+        }
+        Self::enqueued_scalar_value(name, value)
+    }
+
+    fn enqueued_categorical_value(
+        &self,
+        name: &str,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<ParamValue>> {
         // A recorded categorical wins before Python scalar classification. A
         // categorical integer is still ParamValue::Cat(index), not I64, and
         // both its stable label and exact payload must match.
@@ -221,9 +234,12 @@ impl Study {
                     choices.as_slice()
                 ))
             })?;
-            return Ok(ParamValue::Cat(index));
+            return Ok(Some(ParamValue::Cat(index)));
         }
+        Ok(None)
+    }
 
+    fn enqueued_scalar_value(name: &str, value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
         // `bool` before `int`, because Python's `bool` **is** an `int` subclass:
         // extracting an integer first would enqueue `True` as the integer `1` and a
         // `suggest_bool` would then reject it as the wrong kind.
@@ -340,6 +356,19 @@ impl Study {
     /// history import is not the per-trial path the release exists for.
     fn append_history(&self, trial: &FrozenTrial) -> PyResult<()> {
         let trial = &trial.inner;
+        self.validate_history_shape(trial)?;
+        let snapshot = self.inner.snapshot().map_err(errors::err_to_py)?;
+        Self::validate_history_distributions(trial, &snapshot)?;
+        let keys = history::constraint_keys(trial)?;
+        constraints::validate_keys(&self.inner, &keys)?;
+        constraints::remember_keys(&self.inner, &keys)?;
+        self.inner
+            .recover_finalizations()
+            .map_err(errors::err_to_py)?;
+        history::append(self.storage.as_ref(), self.inner.id(), trial).map_err(errors::err_to_py)
+    }
+
+    fn validate_history_shape(&self, trial: &trial::FrozenTrial) -> PyResult<()> {
         if !matches!(
             trial.state,
             TrialState::Complete | TrialState::Pruned | TrialState::Failed
@@ -363,7 +392,13 @@ impl Study {
                 "trial params and distributions must have identical keys",
             ));
         }
-        let snapshot = self.inner.snapshot().map_err(errors::err_to_py)?;
+        Ok(())
+    }
+
+    fn validate_history_distributions(
+        trial: &trial::FrozenTrial,
+        snapshot: &StudySnapshot,
+    ) -> PyResult<()> {
         for (name, value) in &trial.params {
             let distribution = trial
                 .distributions
@@ -380,11 +415,11 @@ impl Study {
                     "trial parameter is outside its distribution",
                 ));
             }
-            let previous_distributions = snapshot
+            for previous in snapshot
                 .view()
                 .all()
-                .filter_map(|trial| trial.distributions.get(name));
-            for previous in previous_distributions {
+                .filter_map(|trial| trial.distributions.get(name))
+            {
                 if !previous.is_compatible_with(distribution) {
                     return Err(AtuneError::new_err(format!(
                         "incompatible distribution for {name:?}"
@@ -392,13 +427,7 @@ impl Study {
                 }
             }
         }
-        let keys = history::constraint_keys(trial)?;
-        constraints::validate_keys(&self.inner, &keys)?;
-        constraints::remember_keys(&self.inner, &keys)?;
-        self.inner
-            .recover_finalizations()
-            .map_err(errors::err_to_py)?;
-        history::append(self.storage.as_ref(), self.inner.id(), trial).map_err(errors::err_to_py)
+        Ok(())
     }
 
     /// Rejects live operations from a thread other than the creating thread.
@@ -854,23 +883,7 @@ impl Study {
     fn ask(&self, py: Python<'_>) -> PyResult<Py<Trial>> {
         self.ensure_owner()?;
         self.active_run.ensure_idle()?;
-        {
-            let mut parked = self
-                .parked
-                .lock()
-                .map_err(|_| ownership::poisoned_ownership_state())?;
-            if let Some(owner) = parked.as_ref()
-                && owner.is_active()?
-            {
-                return Err(AtuneError::new_err(
-                    "a previous trial is still outstanding: call tell() before ask() again",
-                ));
-            }
-            // Dropping the Python Trial may have terminalized its owner while
-            // this Study handle remained alive. Retire that inactive slot so
-            // the next ask can recover finalization and continue.
-            parked.take();
-        }
+        self.clear_inactive_parked_trial()?;
         // Recovery and the claim keep the GIL; `Study::detached` explains why.
         self.inner
             .recover_finalizations()
@@ -923,67 +936,11 @@ impl Study {
     ) -> PyResult<()> {
         self.ensure_owner()?;
         self.active_run.ensure_idle()?;
-        // Decide (and parse) the terminal action first, so a bad argument leaves
-        // the trial parked and recoverable rather than dropped mid-flight.
-        let action = ownership::parse_term(values, state, self.inner.config().directions().len())?;
-        let owner = self
-            .parked
-            .lock()
-            .map_err(|_| ownership::poisoned_ownership_state())?
-            .as_ref()
-            .cloned()
-            .ok_or_else(|| {
-                AtuneError::new_err("tell() called with no outstanding trial; call ask() first")
-            })?;
-        if !trial.borrow().points_to(&owner)? {
-            return Err(AtuneError::new_err(
-                "tell() trial does not match this study's outstanding ask",
-            ));
-        }
-        trial.borrow().flush_constraints()?;
-        let trial_id = owner.with_ctx(|ctx| Ok(ctx.meta().id))?;
+        let (action, owner, trial_id) = self.prepare_tell(trial, values, state)?;
         // The terminal write keeps the GIL; `Study::detached` explains why.
-        let result: PyResult<()> = owner.with_ctx(|ctx| {
-            let result = match action {
-                // A completion consults the context: a scheduler that pruned or
-                // paused the trial via `report` is authoritative, so a caught-and-
-                // returned prune is still recorded pruned (as core's `run_trial`
-                // does). `state="complete"` arrives here too, so it follows the
-                // same rule; an explicit `state="pruned"` or `"failed"` below is
-                // the caller's own decision and is honoured verbatim.
-                Term::Complete(outcome) => {
-                    if ctx.is_pruned() {
-                        self.inner.tell_pruned_recoverable(ctx)
-                    } else if ctx.is_paused() {
-                        self.inner.tell_paused_recoverable(ctx)
-                    } else {
-                        self.inner.tell_recoverable(ctx, outcome)
-                    }
-                }
-                Term::Pruned => self.inner.tell_pruned_recoverable(ctx),
-                Term::Failed(message) => self.inner.tell_failed_recoverable(ctx, &message),
-            };
-            result.map_err(errors::err_to_py)
-        });
-        let committed = result.is_ok()
-            || self.inner.view().is_ok_and(|view| {
-                view.all()
-                    .find(|trial| trial.id == trial_id)
-                    .is_some_and(|trial| trial.state != TrialState::Running)
-            });
-        if committed {
-            owner.retire()?;
-            let mut parked = self
-                .parked
-                .lock()
-                .map_err(|_| ownership::poisoned_ownership_state())?;
-            if parked
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &owner))
-            {
-                parked.take();
-            }
-        }
+        let result: PyResult<()> = owner
+            .with_ctx(|ctx| tell_from_action(&self.inner, ctx, action).map_err(errors::err_to_py));
+        self.finish_tell(&owner, trial_id, result.is_ok())?;
         result
     }
 
@@ -1558,81 +1515,213 @@ impl Study {
         })?;
         let directions = self.inner.config().directions().len();
         let dict = PyDict::new(py);
-
-        // number
-        let numbers: Vec<i64> = trials
-            .iter()
-            .map(|trial| i64::try_from(trial.number.get()).unwrap_or(i64::MAX))
-            .collect();
-        dict.set_item("number", PyArray1::<i64>::from_vec(py, numbers))?;
-
-        // state (a pandas-friendly object column of `atune.TrialState` members,
-        // which *are* the lowercase strings this column has always held — so
-        // `df["state"] == "complete"` and `df["state"] == atune.TrialState.COMPLETE`
-        // both select the same rows)
-        let states = PyList::empty(py);
-        for trial in &trials {
-            states.append(enums::state_member(py, trial.state)?)?;
-        }
-        dict.set_item("state", states)?;
-
-        // objective value(s)
-        if directions <= 1 {
-            let values: Vec<f64> = trials
-                .iter()
-                .map(|trial| trial.single_objective_value().unwrap_or(f64::NAN))
-                .collect();
-            dict.set_item("value", PyArray1::<f64>::from_vec(py, values))?;
-        } else {
-            for obj in 0..directions {
-                let column: Vec<f64> = trials
-                    .iter()
-                    .map(|trial| {
-                        trial
-                            .objective_value()
-                            .filter(|values| values.len() == directions)
-                            .and_then(|values| values.get(obj).copied())
-                            .unwrap_or(f64::NAN)
-                    })
-                    .collect();
-                dict.set_item(
-                    format!("values_{obj}"),
-                    PyArray1::<f64>::from_vec(py, column),
-                )?;
-            }
-        }
-
-        // one column per distinct parameter name, across all trials
-        let mut names: BTreeSet<&str> = BTreeSet::new();
-        for trial in &trials {
-            for (name, _) in &trial.params {
-                names.insert(name.as_str());
-            }
-        }
-        for name in names {
-            let key = format!("param_{name}");
-            // The column kind is the kind of the first trial that carries the name;
-            // storage's compatibility gate keeps it consistent across trials.
-            let kind = trials
-                .iter()
-                .find_map(|trial| trial.params.get(name).map(ParamValue::kind));
-            match kind {
-                Some(ValueKind::Cat) => {
-                    dict.set_item(key, dto::categorical_column(py, &trials, name)?)?;
-                }
-                _ => {
-                    dict.set_item(key, dto::numeric_column(py, &trials, name, kind))?;
-                }
-            }
-        }
-
+        add_dataframe_numbers(py, &dict, &trials)?;
+        add_dataframe_states(py, &dict, &trials)?;
+        add_dataframe_objectives(py, &dict, &trials, directions)?;
+        add_dataframe_params(py, &dict, &trials)?;
         Ok(dict)
+    }
+}
+
+fn add_dataframe_numbers(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    trials: &[trial::FrozenTrial],
+) -> PyResult<()> {
+    // number
+    let numbers: Vec<i64> = trials
+        .iter()
+        .map(|trial| i64::try_from(trial.number.get()).unwrap_or(i64::MAX))
+        .collect();
+    dict.set_item("number", PyArray1::<i64>::from_vec(py, numbers))
+}
+
+fn add_dataframe_states(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    trials: &[trial::FrozenTrial],
+) -> PyResult<()> {
+    // state (a pandas-friendly object column of `atune.TrialState` members,
+    // which *are* the lowercase strings this column has always held — so
+    // `df["state"] == "complete"` and `df["state"] == atune.TrialState.COMPLETE`
+    // both select the same rows)
+    let states = PyList::empty(py);
+    for trial in trials {
+        states.append(enums::state_member(py, trial.state)?)?;
+    }
+    dict.set_item("state", states)
+}
+
+fn add_dataframe_objectives(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    trials: &[trial::FrozenTrial],
+    directions: usize,
+) -> PyResult<()> {
+    // objective value(s)
+    if directions <= 1 {
+        let values: Vec<f64> = trials
+            .iter()
+            .map(|trial| trial.single_objective_value().unwrap_or(f64::NAN))
+            .collect();
+        dict.set_item("value", PyArray1::<f64>::from_vec(py, values))?;
+        return Ok(());
+    }
+    for objective in 0..directions {
+        let column: Vec<f64> = trials
+            .iter()
+            .map(|trial| {
+                trial
+                    .objective_value()
+                    .filter(|values| values.len() == directions)
+                    .and_then(|values| values.get(objective).copied())
+                    .unwrap_or(f64::NAN)
+            })
+            .collect();
+        dict.set_item(
+            format!("values_{objective}"),
+            PyArray1::<f64>::from_vec(py, column),
+        )?;
+    }
+    Ok(())
+}
+
+fn add_dataframe_params(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    trials: &[trial::FrozenTrial],
+) -> PyResult<()> {
+    // one column per distinct parameter name, across all trials
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    for trial in trials {
+        for (name, _) in &trial.params {
+            names.insert(name.as_str());
+        }
+    }
+    for name in names {
+        add_dataframe_param(py, dict, trials, name)?;
+    }
+    Ok(())
+}
+
+fn add_dataframe_param(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    trials: &[trial::FrozenTrial],
+    name: &str,
+) -> PyResult<()> {
+    let key = format!("param_{name}");
+    // The column kind is the kind of the first trial that carries the name;
+    // storage's compatibility gate keeps it consistent across trials.
+    let kind = trials
+        .iter()
+        .find_map(|trial| trial.params.get(name).map(ParamValue::kind));
+    let column = match kind {
+        Some(ValueKind::Cat) => dto::categorical_column(py, trials, name)?.into_any(),
+        _ => dto::numeric_column(py, trials, name, kind),
+    };
+    dict.set_item(key, column)
+}
+
+fn tell_from_action(
+    study: &atune_facade::Study,
+    ctx: &mut TrialCtx<'_>,
+    action: Term,
+) -> atune_facade::Result<()> {
+    match action {
+        // A completion consults the context: a scheduler that pruned or
+        // paused the trial via `report` is authoritative, so a caught-and-
+        // returned prune is still recorded pruned (as core's `run_trial`
+        // does). `state="complete"` arrives here too, so it follows the
+        // same rule; an explicit `state="pruned"` or `"failed"` below is
+        // the caller's own decision and is honoured verbatim.
+        Term::Complete(_) if ctx.is_pruned() => study.tell_pruned_recoverable(ctx),
+        Term::Complete(_) if ctx.is_paused() => study.tell_paused_recoverable(ctx),
+        Term::Complete(outcome) => study.tell_recoverable(ctx, outcome),
+        Term::Pruned => study.tell_pruned_recoverable(ctx),
+        Term::Failed(message) => study.tell_failed_recoverable(ctx, &message),
     }
 }
 
 /// The best trials as a list: the Pareto front for a multi-objective study, or
 /// the single best (or empty) for a single-objective one.
 impl Study {
+    fn clear_inactive_parked_trial(&self) -> PyResult<()> {
+        let mut parked = self
+            .parked
+            .lock()
+            .map_err(|_| ownership::poisoned_ownership_state())?;
+        if let Some(owner) = parked.as_ref()
+            && owner.is_active()?
+        {
+            return Err(AtuneError::new_err(
+                "a previous trial is still outstanding: call tell() before ask() again",
+            ));
+        }
+        // Dropping the Python Trial may have terminalized its owner while
+        // this Study handle remained alive. Retire that inactive slot so
+        // the next ask can recover finalization and continue.
+        parked.take();
+        Ok(())
+    }
+
+    fn prepare_tell(
+        &self,
+        trial: &Bound<'_, Trial>,
+        values: Option<&Bound<'_, PyAny>>,
+        state: Option<&str>,
+    ) -> PyResult<(Term, Arc<ParkedTrial>, TrialId)> {
+        // Decide (and parse) the terminal action first, so a bad argument leaves
+        // the trial parked and recoverable rather than dropped mid-flight.
+        let action = ownership::parse_term(values, state, self.inner.config().directions().len())?;
+        let owner = self
+            .parked
+            .lock()
+            .map_err(|_| ownership::poisoned_ownership_state())?
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| {
+                AtuneError::new_err("tell() called with no outstanding trial; call ask() first")
+            })?;
+        if !trial.borrow().points_to(&owner)? {
+            return Err(AtuneError::new_err(
+                "tell() trial does not match this study's outstanding ask",
+            ));
+        }
+        trial.borrow().flush_constraints()?;
+        let trial_id = owner.with_ctx(|ctx| Ok(ctx.meta().id))?;
+        Ok((action, owner, trial_id))
+    }
+
+    fn finish_tell(
+        &self,
+        owner: &Arc<ParkedTrial>,
+        trial_id: TrialId,
+        result_ok: bool,
+    ) -> PyResult<()> {
+        let committed = result_ok
+            || self.inner.view().is_ok_and(|view| {
+                view.all()
+                    .find(|trial| trial.id == trial_id)
+                    .is_some_and(|trial| trial.state != TrialState::Running)
+            });
+        if !committed {
+            return Ok(());
+        }
+        owner.retire()?;
+        let mut parked = self
+            .parked
+            .lock()
+            .map_err(|_| ownership::poisoned_ownership_state())?;
+        if parked
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, owner))
+        {
+            parked.take();
+        }
+        Ok(())
+    }
+
     /// Runs one held-out final stage (`reevaluate` or an estimand) with a
     /// Python objective adapted into a core `Objective`.
     fn final_stage(

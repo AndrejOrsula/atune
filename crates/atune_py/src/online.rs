@@ -5,8 +5,9 @@ use atune_facade::online::{
     OnlineTunerBuilder,
 };
 use atune_facade::{Mabc as CoreMabc, OnlineTuner as CoreOnlineTuner, PbtLite as CorePbtLite};
+use pyo3::prelude;
 use pyo3::prelude::{
-    Bound, PyAny, PyAnyMethods, PyDictMethods, PyRef, PyResult, Python, pyclass, pymethods,
+    Bound, PyAny, PyAnyMethods, PyDictMethods, PyRef, PyResult, Python, pymethods,
 };
 use pyo3::types::{PyBytes, PyDict};
 
@@ -14,7 +15,7 @@ use crate::errors::{self, AtuneError};
 use crate::{convert, enums, state_blob};
 
 /// The clustered sliding-window UCB policy for `OnlineTuner`.
-#[pyclass(module = "atune")]
+#[prelude::pyclass(module = "atune")]
 pub(crate) struct Mabc {
     inner: CoreMabc,
 }
@@ -31,7 +32,7 @@ impl Mabc {
 }
 
 /// The deterministic scalar-perturbation policy for `OnlineTuner`.
-#[pyclass(module = "atune")]
+#[prelude::pyclass(module = "atune")]
 pub(crate) struct PbtLite {
     inner: CorePbtLite,
 }
@@ -54,7 +55,7 @@ impl PbtLite {
 /// Use `suggest()` and then `observe(round_return)` once per round. The callback-
 /// driven `drive_round` and RNG-object `round_rng` methods have no Python
 /// counterpart and are intentionally not bound.
-#[pyclass(module = "atune")]
+#[prelude::pyclass(module = "atune")]
 pub(crate) struct OnlineTuner {
     inner: CoreOnlineTuner,
 }

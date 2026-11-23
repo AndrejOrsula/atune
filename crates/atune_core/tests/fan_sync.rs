@@ -570,3 +570,236 @@ fn a_replicate_that_fails_fails_the_synced_fan() {
     assert!(study.trial_fan(trials[0].id).unwrap().is_none());
     assert_eq!(trials[2].state, TrialState::Complete);
 }
+
+/// A one-trial synced fan with sync steps 10 and 20 that never prunes.
+fn synced_study() -> Study {
+    Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .scheduler(Arc::new(PruneTrialOne::default()))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
+        .fan_sync_steps([10, 20])
+        .create(StudyConfig::new("fan-sync").with_seed(7))
+        .unwrap()
+}
+
+/// Runs [`synced_study`] with an objective in which replicate 1 ends its
+/// last segment with `end` instead of its value, and returns the trial.
+fn synced_fan_ended_by_replicate_one(end: fn() -> Result<Outcome>) -> (Study, FrozenTrial) {
+    let study = synced_study();
+    let trace = Trace::default();
+    study
+        .optimize(|ctx| {
+            let replicate = ctx.replicate_index().unwrap();
+            let last_segment = ctx.parent_step() == Some(20);
+            let outcome = resumable(&trace, ctx)?;
+            if replicate == 1 && last_segment {
+                return end();
+            }
+            Ok(outcome)
+        })
+        .unwrap();
+    let trial = study.view().unwrap().all().next().unwrap().clone();
+    (study, trial)
+}
+
+/// A replicate that prunes itself in the last segment prunes the whole fan,
+/// charged for the steps every replicate ran: replicates 0 and 1 reached 30,
+/// replicate 2 had not resumed past 20.
+#[test]
+fn a_replicate_prune_ends_a_synced_fan() {
+    let (study, trial) = synced_fan_ended_by_replicate_one(|| Err(Error::TrialPruned));
+    assert_eq!(trial.state, TrialState::Pruned);
+    assert_eq!(trained(&study, trial.id), 30 + 30 + 20);
+    assert!(study.trial_fan(trial.id).unwrap().is_none());
+}
+
+/// A replicate that returns the wrong number of values fails the whole fan,
+/// charged like the prune above.
+#[test]
+fn a_replicate_of_the_wrong_arity_fails_a_synced_fan() {
+    let (study, trial) = synced_fan_ended_by_replicate_one(|| Ok(vec![1.0, 2.0].into()));
+    assert_eq!(trial.state, TrialState::Failed);
+    let error = trial.error.as_deref().unwrap();
+    assert!(
+        error.contains(
+            "objective returned 2 value(s) for a study with 1 direction(s) (replicate 1)"
+        ),
+        "{error}"
+    );
+    assert_eq!(trained(&study, trial.id), 30 + 30 + 20);
+    assert!(study.trial_fan(trial.id).unwrap().is_none());
+}
+
+/// Replicates that report different steps before a sync step cannot be
+/// aggregated there: the fan fails, charged for what every replicate ran.
+#[test]
+fn replicates_misaligned_at_a_sync_step_fail_a_synced_fan() {
+    let study = synced_study();
+    study
+        .optimize(|ctx| {
+            let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
+            // Replicate 2 reports every 3 steps, the others every 5.
+            let stride = if ctx.replicate_index() == Some(2) {
+                3
+            } else {
+                5
+            };
+            let mut step = ctx.parent_step().unwrap_or(0);
+            while step < FINAL_STEP {
+                step += stride;
+                ctx.report(step, &[x])?;
+            }
+            Ok(x.into())
+        })
+        .unwrap();
+    let trial = study.view().unwrap().all().next().unwrap().clone();
+    assert_eq!(trial.state, TrialState::Failed);
+    let error = trial.error.as_deref().unwrap();
+    assert!(
+        error.contains("fan replicates must report the same resource steps"),
+        "{error}"
+    );
+    // Replicates 0 and 1 yielded at 10, replicate 2 at 12.
+    assert_eq!(trained(&study, trial.id), 10 + 10 + 12);
+}
+
+/// A fan whose replicates report no step trained nothing, so the fidelity
+/// budget charges it nothing, sequential or synced.
+#[test]
+fn a_fan_that_reports_no_step_is_charged_nothing() {
+    for sync in [&[][..], &[10, 20][..]] {
+        let study = Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::new_with_trials(1))
+            .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
+            .fan_sync_steps(sync.iter().copied())
+            .create(StudyConfig::new("fan-sync").with_seed(7))
+            .unwrap();
+        study
+            .optimize(|ctx| Ok(ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?.into()))
+            .unwrap();
+        let trial = study.view().unwrap().all().next().unwrap().clone();
+        assert_eq!(trial.state, TrialState::Complete, "sync {sync:?}");
+        let charged = study
+            .resource_ledger()
+            .unwrap()
+            .trials
+            .iter()
+            .find(|entry| entry.trial == trial.id)
+            .map_or(0, |entry| entry.trained);
+        assert_eq!(charged, 0, "sync {sync:?}");
+        assert_eq!(trial.intermediates, [], "sync {sync:?}");
+    }
+}
+
+/// A one-trial sequential fan of three replicates, each recording the
+/// constraint vector `constraints` gives its replicate index.
+fn constrained_fan(constraints: fn(u32) -> Vec<f64>) -> (Study, FrozenTrial) {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(1))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
+        .create(StudyConfig::new("fan-constraints").with_seed(7))
+        .unwrap();
+    study
+        .optimize(|ctx| {
+            let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
+            ctx.record_constraints(&constraints(ctx.replicate_index().unwrap()))?;
+            Ok(x.into())
+        })
+        .unwrap();
+    let trial = study.view().unwrap().all().next().unwrap().clone();
+    (study, trial)
+}
+
+/// The fan's constraint vector is the worst value each dimension took over
+/// its replicates.
+#[test]
+fn a_fan_records_the_worst_constraint_of_its_replicates() {
+    let (study, trial) = constrained_fan(|replicate| vec![f64::from(replicate) - 1.0, -2.0]);
+    assert_eq!(trial.state, TrialState::Complete, "{:?}", trial.error);
+    assert_eq!(
+        study.trial_constraints(trial.id).unwrap(),
+        Some(vec![1.0, -2.0])
+    );
+}
+
+/// Replicates that disagree on how many constraints there are cannot be
+/// aggregated: the fan fails instead of ranking on a partial vector.
+#[test]
+fn a_fan_whose_replicates_disagree_on_constraint_dimensions_fails() {
+    let (_, trial) = constrained_fan(|replicate| vec![0.0; 1 + usize::from(replicate == 1)]);
+    assert_eq!(trial.state, TrialState::Failed);
+    let error = trial.error.as_deref().unwrap();
+    assert!(
+        error.contains("fan replicates recorded different constraint dimensions"),
+        "{error}"
+    );
+}
+
+/// Pauses trial 0 at its first aggregate and resumes it once another trial
+/// ends.
+#[derive(Default)]
+struct PauseAtFirstReport(PauseTrialZero);
+
+impl Scheduler for PauseAtFirstReport {
+    fn fan_report_mode(&self) -> FanReportMode {
+        FanReportMode::AlignedAggregate
+    }
+
+    fn on_report(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        _step: u64,
+        values: &[f64],
+    ) -> Result<Decision> {
+        self.0.on_report(study, trial, 10, values)
+    }
+
+    fn on_trial_end(&self, study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
+        self.0.on_trial_end(study, trial)
+    }
+}
+
+/// A synced fan the scheduler pauses once every replicate has finished keeps
+/// its fidelity report for the resumed run: the pause itself records none.
+#[test]
+fn a_fan_paused_after_its_replicates_finished_reports_its_fidelity_once() {
+    let study = Study::builder()
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(2))
+        .scheduler(Arc::new(PauseAtFirstReport::default()))
+        .seed_protocol(SeedProtocol::new().with_tune_seeds(3))
+        .fan_sync_steps([10])
+        .create(StudyConfig::new("fan-sync").with_seed(7))
+        .unwrap();
+    study
+        .optimize(|ctx| {
+            let x = ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear)?;
+            // One report short of the sync step, so no replicate yields there.
+            ctx.report(5, &[x])?;
+            Ok(x.into())
+        })
+        .unwrap();
+    let paused = study.view().unwrap().all().next().unwrap().clone();
+    let steps: Vec<u64> = paused
+        .intermediates
+        .iter()
+        .map(|report| report.step)
+        .collect();
+    assert_eq!(paused.state, TrialState::Complete);
+    assert_eq!(steps, [5, 15], "{:?}", paused.intermediates);
+}
+
+/// Only the fan pauses a replicate, at a sync step: a replicate whose own
+/// objective returns a pause in its last segment fails the fan.
+#[test]
+fn a_replicate_pause_outside_a_sync_step_fails_a_synced_fan() {
+    let (study, trial) = synced_fan_ended_by_replicate_one(|| Err(Error::TrialPaused));
+    assert_eq!(trial.state, TrialState::Failed);
+    let error = trial.error.as_deref().unwrap();
+    assert!(error.starts_with("replicate 1: "), "{error}");
+    assert_eq!(trained(&study, trial.id), 30 + 30 + 20);
+}

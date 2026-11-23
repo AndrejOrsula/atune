@@ -10,6 +10,7 @@ use atune_core::storage::{
     ImportTrialOutcome, ParamWrite, Storage,
 };
 use atune_core::study::{ResourceUnit, StudyConfig};
+use atune_core::trial::Intermediate;
 use serde_json::{Map, Value};
 
 use super::super::mapping::{
@@ -207,7 +208,8 @@ impl ImportReport {
 ///
 /// [`Error::Storage`] if a line cannot be read or is malformed, or if the
 /// destination backend faults while publishing the batch;
-/// [`Error::Unsupported`] if the destination lacks atomic import capability.
+/// [`Error::Unsupported`] if the destination lacks atomic import capability;
+/// [`Error::ResourceLimit`] if the source exceeds a default input limit.
 /// Empty parameter names and inconsistent non-empty constraint key sets or
 /// widths within a non-deleted source study abort with [`Error::Incompatible`]
 /// before publication, including schemas on otherwise skipped source rows.
@@ -286,7 +288,7 @@ pub(super) fn resource_limit(resource: &str, limit: usize) -> Error {
 struct StagedTrial {
     study: usize,
     params: Vec<ParamWrite>,
-    intermediates: Vec<(u64, Vec<f64>)>,
+    intermediates: Vec<Intermediate>,
     user_attrs: UserAttrs,
     constraints: Option<Vec<f64>>,
     outcome: BatchOutcome,
@@ -354,32 +356,62 @@ fn stage_trials(
     let mut staged = Vec::with_capacity(trials.len());
     let mut constraint_widths = Vec::with_capacity(trials.len());
     for (ordinal, trial) in trials.iter().enumerate() {
-        match stage_trial(studies, ordinal, trial, report, max_model_entries) {
-            Ok(trial) => {
-                if let Some(constraints) = &trial.constraints {
-                    constraint_widths.push((trial.study, constraints.len()));
-                }
-                staged.push(trial);
-            }
-            Err(Error::Incompatible { param, reason }) => {
-                // Deleted studies are already excluded by stage_trial and
-                // retain their historical skip semantics. Every other
-                // incompatible source row still participates in the
-                // study-wide constraint schema check.
-                if studies.get(trial.study).is_some_and(|study| !study.deleted)
-                    && let Some(width) =
-                        constraints::source_constraint_width(trial, max_model_entries)?
-                {
-                    constraint_widths.push((trial.study, width));
-                }
-                report.incompatible(&param, &reason);
-            }
-            Err(error) => return Err(error),
-        }
+        stage_trial_row(
+            studies,
+            ordinal,
+            trial,
+            report,
+            max_model_entries,
+            &mut staged,
+            &mut constraint_widths,
+        )?;
     }
     constraints::validate_constraint_widths(studies, &constraint_widths)?;
     constraints::validate_constraint_keys(studies, trials, max_model_entries)?;
     Ok(staged)
+}
+
+fn stage_trial_row(
+    studies: &[PendingStudy],
+    ordinal: usize,
+    trial: &PendingTrial,
+    report: &mut ImportReport,
+    max_model_entries: usize,
+    staged: &mut Vec<StagedTrial>,
+    constraint_widths: &mut Vec<(usize, usize)>,
+) -> Result<()> {
+    match stage_trial(studies, ordinal, trial, report, max_model_entries) {
+        Ok(trial) => {
+            if let Some(constraints) = &trial.constraints {
+                constraint_widths.push((trial.study, constraints.len()));
+            }
+            staged.push(trial);
+        }
+        Err(Error::Incompatible { param, reason }) => {
+            record_incompatible_trial_width(studies, trial, max_model_entries, constraint_widths)?;
+            report.incompatible(&param, &reason);
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+fn record_incompatible_trial_width(
+    studies: &[PendingStudy],
+    trial: &PendingTrial,
+    max_model_entries: usize,
+    constraint_widths: &mut Vec<(usize, usize)>,
+) -> Result<()> {
+    // Deleted studies are already excluded by stage_trial and
+    // retain their historical skip semantics. Every other
+    // incompatible source row still participates in the
+    // study-wide constraint schema check.
+    if studies.get(trial.study).is_some_and(|study| !study.deleted)
+        && let Some(width) = constraints::source_constraint_width(trial, max_model_entries)?
+    {
+        constraint_widths.push((trial.study, width));
+    }
+    Ok(())
 }
 
 /// Semantically validates one complete source trial without touching storage.
@@ -418,7 +450,10 @@ fn stage_trial(
         intermediates: trial
             .intermediates
             .iter()
-            .map(|(&step, &value)| (step, vec![value]))
+            .map(|(&step, &value)| Intermediate {
+                step,
+                values: vec![value],
+            })
             .collect(),
         user_attrs,
         constraints,
@@ -626,65 +661,96 @@ fn build_config(study: &PendingStudy, report: &mut ImportReport) -> StudyConfig 
     let mut metric_names: Option<Vec<String>> = None;
 
     for (key, value) in &study.user_attrs {
-        match key.as_str() {
-            // Provenance the round trip re-derives; dropped silently.
-            "atune:exported_by" => {}
-            "atune:seed" => match value.as_str().and_then(|s| s.parse::<u64>().ok()) {
-                Some(seed) => config = config.with_seed(seed),
-                None => report.incompatible(
-                    "study attr `atune:seed`",
-                    "value is not an unsigned integer",
-                ),
-            },
-            "atune:resource_unit" => match value.as_str() {
-                Some(label) => config = config.with_resource_unit(resource_unit(label)),
-                None => {
-                    report
-                        .incompatible("study attr `atune:resource_unit`", "value is not a string");
-                }
-            },
-            "atune:metric_names" => match value.as_array() {
-                Some(array) => {
-                    match array
-                        .iter()
-                        .map(|v| v.as_str().map(str::to_owned))
-                        .collect::<Option<Vec<String>>>()
-                    {
-                        Some(names) => metric_names = Some(names),
-                        None => report.incompatible(
-                            "study attr `atune:metric_names`",
-                            "array contains a non-string entry",
-                        ),
-                    }
-                }
-                None => {
-                    report.incompatible("study attr `atune:metric_names`", "value is not an array");
-                }
-            },
-            "atune:seed_protocol" => match parse_seed_protocol(value) {
-                Ok(protocol) => config = config.with_seed_protocol(protocol),
-                Err(reason) => report.incompatible("study attr `atune:seed_protocol`", reason),
-            },
-            other if other.starts_with("atune:") => {
-                report.incompatible(
-                    &format!("study attr `{other}`"),
-                    "attribute has no atune representation",
-                );
-            }
-            _ => {}
-        }
+        apply_study_config_attr(key, value, &mut config, &mut metric_names, report);
     }
 
-    if let Some(names) = metric_names {
-        match config.clone().with_metric_names(names) {
-            Ok(updated) => config = updated,
-            Err(_) => report.incompatible(
-                "study attr `atune:metric_names`",
-                "count does not match objective directions",
-            ),
-        }
+    apply_metric_names(config, metric_names, report)
+}
+
+fn apply_study_config_attr(
+    key: &str,
+    value: &Value,
+    config: &mut StudyConfig,
+    metric_names: &mut Option<Vec<String>>,
+    report: &mut ImportReport,
+) {
+    match key {
+        // Provenance the round trip re-derives; dropped silently.
+        "atune:exported_by" => {}
+        "atune:seed" => apply_seed_attr(value, config, report),
+        "atune:resource_unit" => apply_resource_unit_attr(value, config, report),
+        "atune:metric_names" => apply_metric_names_attr(value, metric_names, report),
+        "atune:seed_protocol" => apply_seed_protocol_attr(value, config, report),
+        other if other.starts_with("atune:") => report.incompatible(
+            &format!("study attr `{other}`"),
+            "attribute has no atune representation",
+        ),
+        _ => {}
     }
-    config
+}
+
+fn apply_seed_attr(value: &Value, config: &mut StudyConfig, report: &mut ImportReport) {
+    match value.as_str().and_then(|s| s.parse::<u64>().ok()) {
+        Some(seed) => *config = config.clone().with_seed(seed),
+        None => report.incompatible(
+            "study attr `atune:seed`",
+            "value is not an unsigned integer",
+        ),
+    }
+}
+
+fn apply_resource_unit_attr(value: &Value, config: &mut StudyConfig, report: &mut ImportReport) {
+    match value.as_str() {
+        Some(label) => *config = config.clone().with_resource_unit(resource_unit(label)),
+        None => report.incompatible("study attr `atune:resource_unit`", "value is not a string"),
+    }
+}
+
+fn apply_metric_names_attr(
+    value: &Value,
+    metric_names: &mut Option<Vec<String>>,
+    report: &mut ImportReport,
+) {
+    let Some(array) = value.as_array() else {
+        report.incompatible("study attr `atune:metric_names`", "value is not an array");
+        return;
+    };
+    match array
+        .iter()
+        .map(|value| value.as_str().map(str::to_owned))
+        .collect::<Option<Vec<String>>>()
+    {
+        Some(names) => *metric_names = Some(names),
+        None => report.incompatible(
+            "study attr `atune:metric_names`",
+            "array contains a non-string entry",
+        ),
+    }
+}
+
+fn apply_seed_protocol_attr(value: &Value, config: &mut StudyConfig, report: &mut ImportReport) {
+    match parse_seed_protocol(value) {
+        Ok(protocol) => *config = config.clone().with_seed_protocol(protocol),
+        Err(reason) => report.incompatible("study attr `atune:seed_protocol`", reason),
+    }
+}
+
+fn apply_metric_names(
+    config: StudyConfig,
+    metric_names: Option<Vec<String>>,
+    report: &mut ImportReport,
+) -> StudyConfig {
+    let Some(names) = metric_names else {
+        return config;
+    };
+    let Ok(updated) = config.clone().with_metric_names(names) else {
+        report.incompatible(
+            "study attr `atune:metric_names`",
+            "count does not match objective directions",
+        );
+        return config;
+    };
+    updated
 }
 
 /// Keeps the portable, user-owned part of an Optuna study's attributes.
@@ -720,31 +786,64 @@ fn parse_seed_protocol(value: &Value) -> result::Result<SeedProtocol, &'static s
     const UNSUPPORTED: &str = "value is not a supported seed protocol";
     let object = value.as_object().ok_or(UNSUPPORTED)?;
     let mut protocol = SeedProtocol::new();
-    if let Some(tune) = object.get("tune_seeds") {
-        protocol = protocol.with_tune_seeds(
-            seed_count(tune).ok_or("`tune_seeds` is not an integer in the u32 range")?,
-        );
-    }
-    if let Some(test) = object.get("test_seeds") {
-        protocol = protocol.with_test_seeds(
-            seed_count(test).ok_or("`test_seeds` is not an integer in the u32 range")?,
-        );
-    }
-    if let Some(pairing) = object.get("pairing") {
-        protocol = protocol.with_pairing(match pairing.as_str() {
-            Some("paired") => Pairing::Paired,
-            Some("independent") => Pairing::Independent,
-            _ => return Err("`pairing` is neither `paired` nor `independent`"),
-        });
-    }
-    if let Some(aggregate) = object.get("aggregate") {
-        let aggregate = aggregate
-            .as_str()
-            .and_then(parse_aggregate)
-            .ok_or("`aggregate` is not a supported aggregate label")?;
-        protocol = protocol.with_aggregate(aggregate);
-    }
+    protocol = parse_tune_seeds(object, protocol)?;
+    protocol = parse_test_seeds(object, protocol)?;
+    protocol = parse_pairing(object, protocol)?;
+    protocol = parse_protocol_aggregate(object, protocol)?;
     Ok(protocol)
+}
+
+fn parse_tune_seeds(
+    object: &Map<String, Value>,
+    protocol: SeedProtocol,
+) -> result::Result<SeedProtocol, &'static str> {
+    match object.get("tune_seeds") {
+        Some(value) => Ok(protocol.with_tune_seeds(
+            seed_count(value).ok_or("`tune_seeds` is not an integer in the u32 range")?,
+        )),
+        None => Ok(protocol),
+    }
+}
+
+fn parse_test_seeds(
+    object: &Map<String, Value>,
+    protocol: SeedProtocol,
+) -> result::Result<SeedProtocol, &'static str> {
+    match object.get("test_seeds") {
+        Some(value) => Ok(protocol.with_test_seeds(
+            seed_count(value).ok_or("`test_seeds` is not an integer in the u32 range")?,
+        )),
+        None => Ok(protocol),
+    }
+}
+
+fn parse_pairing(
+    object: &Map<String, Value>,
+    protocol: SeedProtocol,
+) -> result::Result<SeedProtocol, &'static str> {
+    let Some(pairing) = object.get("pairing") else {
+        return Ok(protocol);
+    };
+    let pairing = match pairing.as_str() {
+        Some("paired") => Pairing::Paired,
+        Some("independent") => Pairing::Independent,
+        _ => return Err("`pairing` is neither `paired` nor `independent`"),
+    };
+    Ok(protocol.with_pairing(pairing))
+}
+
+fn parse_protocol_aggregate(
+    object: &Map<String, Value>,
+    protocol: SeedProtocol,
+) -> result::Result<SeedProtocol, &'static str> {
+    let Some(value) = object.get("aggregate") else {
+        return Ok(protocol);
+    };
+    let aggregate = value
+        .as_str()
+        .and_then(parse_aggregate)
+        .ok_or("`aggregate` is not a supported aggregate label")?;
+    Ok(protocol.with_aggregate(aggregate))
 }
 
 /// A seed count exactly as recorded: a JSON integer that fits `u32`.
@@ -776,54 +875,75 @@ fn trial_metadata(
     report: &mut ImportReport,
     max_model_entries: usize,
 ) -> Result<(Option<String>, Option<Vec<f64>>, UserAttrs)> {
-    let mut error = None;
-    let mut constraints = None;
-    let mut user_attrs = UserAttrs::new();
+    let mut metadata = TrialMetadata::default();
     for (key, value) in &trial.user_attrs {
-        match key.as_str() {
-            "atune:error" => {
-                error = Some(
-                    value
-                        .as_str()
-                        .ok_or_else(|| malformed("atune:error is not a string"))?
-                        .to_owned(),
-                );
-            }
-            "atune:constraints" => {
-                if trial.system_attrs.is_empty() {
-                    constraints = constraints::parse_constraints(value, max_model_entries)?;
-                }
-            }
-            // Provenance the round trip re-derives; dropped silently.
-            "atune:trial_id" | "atune:aggregate" | "atune:exported_by" => {}
-            "atune:retries" | "atune:worker" | "atune:parent_trial_id" => {
-                report.incompatible(
-                    &format!("trial attr `{key}`"),
-                    "reserved provenance has no lifecycle storage field",
-                );
-            }
-            "atune:tune_replicates" | "atune:test_replicates" => {
-                report.incompatible(
-                    &format!("trial attr `{key}`"),
-                    "multi-seed side-channel is outside Optuna import scope",
-                );
-            }
-            other if other.starts_with("atune:") => {
-                report.incompatible(
-                    &format!("trial attr `{other}`"),
-                    "attribute has no atune lifecycle representation",
-                );
-            }
-            _ => {
-                user_attrs.insert(key.clone(), value.clone());
+        retain_trial_user_attr(trial, key, value, report, max_model_entries, &mut metadata)?;
+    }
+    let constraints = retained_trial_constraints(trial, metadata.constraints, max_model_entries)?;
+    Ok((metadata.error, constraints, metadata.user_attrs))
+}
+
+#[derive(Default)]
+struct TrialMetadata {
+    error: Option<String>,
+    constraints: Option<Vec<f64>>,
+    user_attrs: UserAttrs,
+}
+
+fn retained_trial_constraints(
+    trial: &PendingTrial,
+    current: Option<Vec<f64>>,
+    max_model_entries: usize,
+) -> Result<Option<Vec<f64>>> {
+    if !trial.system_attrs.is_empty() {
+        return Ok(
+            constraints::effective_constraints(trial, max_model_entries)?.map(|(_, values)| values),
+        );
+    }
+    Ok(current)
+}
+
+fn retain_trial_user_attr(
+    trial: &PendingTrial,
+    key: &str,
+    value: &Value,
+    report: &mut ImportReport,
+    max_model_entries: usize,
+    metadata: &mut TrialMetadata,
+) -> Result<()> {
+    match key {
+        "atune:error" => metadata.error = Some(parse_trial_error(value)?),
+        "atune:constraints" => {
+            if trial.system_attrs.is_empty() {
+                metadata.constraints = constraints::parse_constraints(value, max_model_entries)?;
             }
         }
+        // Provenance the round trip re-derives; dropped silently.
+        "atune:trial_id" | "atune:aggregate" | "atune:exported_by" => {}
+        "atune:retries" | "atune:worker" | "atune:parent_trial_id" => report.incompatible(
+            &format!("trial attr `{key}`"),
+            "reserved provenance has no lifecycle storage field",
+        ),
+        "atune:tune_replicates" | "atune:test_replicates" => report.incompatible(
+            &format!("trial attr `{key}`"),
+            "multi-seed side-channel is outside Optuna import scope",
+        ),
+        other if other.starts_with("atune:") => report.incompatible(
+            &format!("trial attr `{other}`"),
+            "attribute has no atune lifecycle representation",
+        ),
+        _ => {
+            metadata.user_attrs.insert(key.to_owned(), value.clone());
+        }
     }
-    if !trial.system_attrs.is_empty() {
-        constraints =
-            constraints::effective_constraints(trial, max_model_entries)?.map(|(_, values)| values);
-    }
-    Ok((error, constraints, user_attrs))
+    Ok(())
+}
+
+fn parse_trial_error(value: &Value) -> Result<String> {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| malformed("atune:error is not a string"))
 }
 
 // -------------------------------------------------------------- value mapping
@@ -1085,4 +1205,50 @@ fn checked_index(value: f64, choices: usize, param: &str) -> Result<u32> {
         });
     }
     Ok(index as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{ImportReport, PendingTrial, TrialMetadata, retain_trial_user_attr};
+
+    #[test]
+    fn multi_seed_trial_attrs_are_counted_as_incompatible_and_dropped() {
+        let trial = PendingTrial {
+            study: 0,
+            state: None,
+            objective: None,
+            params: Vec::new(),
+            intermediates: BTreeMap::default(),
+            user_attrs: Vec::new(),
+            system_attrs: Vec::new(),
+        };
+
+        for key in ["atune:tune_replicates", "atune:test_replicates"] {
+            let value = serde_json::json!([101, 203]);
+            let mut report = ImportReport::default();
+            let mut metadata = TrialMetadata::default();
+
+            retain_trial_user_attr(
+                &trial,
+                key,
+                &value,
+                &mut report,
+                super::DEFAULT_IMPORT_MAX_MODEL_ENTRIES,
+                &mut metadata,
+            )
+            .unwrap();
+
+            assert_eq!(report.incompatible, 1, "{key}");
+            assert_eq!(
+                report.skipped_notes(),
+                vec![format!(
+                    "1× trial attr `{key}`: multi-seed side-channel is outside Optuna import scope"
+                )],
+                "{key}"
+            );
+            assert!(metadata.user_attrs.is_empty(), "{key}");
+        }
+    }
 }

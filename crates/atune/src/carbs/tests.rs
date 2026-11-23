@@ -9,7 +9,7 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::{Carbs, subsample_frontier_origins};
+use super::Carbs;
 use crate::gp;
 use crate::gp::{Gp, Posterior};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -286,7 +286,7 @@ fn frontier_origins_are_subsampled_by_cost_quantiles() {
     let log_cost = [100.0, 0.0, 50.0, 1.0, 99.0, 2.0];
     let inputs: Vec<Vec<f64>> = (0..6).map(|i| vec![f64::from(i)]).collect();
 
-    let got = subsample_frontier_origins(&frontier, &log_cost, &inputs, 3);
+    let got = super::subsample_frontier_origins(&frontier, &log_cost, &inputs, 3);
 
     // Sorted costs are 0(i=1), 1(i=3), 2(i=5), 50(i=2), 99(i=4),
     // 100(i=0): the three empirical quantiles are ranks 0, 2 and 5.

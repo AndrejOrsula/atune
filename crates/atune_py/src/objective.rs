@@ -1,6 +1,6 @@
 //! Python callback bridging for core objective and scheduler seams.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use atune_facade::clock::{Clock, SystemClock};
@@ -136,7 +136,7 @@ impl ErrSlot {
     /// Records an exception an objective or a callback raised. Process-control
     /// exceptions always escape `optimize`, even when `catch` names
     /// `BaseException`, and stop the run, whichever of the two raised them
-    /// core still finalizes the trial in flight first. Any other
+    /// them; core still finalizes the trial in flight first. Any other
     /// exception is recorded unless `catch` matches it, and the run continues.
     pub(crate) fn record_raised(&self, py: Python<'_>, error: PyErr, catch: Option<&Py<PyTuple>>) {
         if error.is_instance_of::<PyKeyboardInterrupt>(py)
@@ -288,37 +288,53 @@ impl Objective for PyObjective {
                     return Err(objective_error("could not construct the Trial handle"));
                 }
             };
-            let mut call = self.obj.call1(py, (&bound,));
-            // Schema and storage errors remain typed Python exceptions. An
-            // objective's original failure remains authoritative if it raised.
-            if let Err(error) = bound.borrow().flush_constraints()
-                && (call.is_ok()
-                    || call.as_ref().is_err_and(|error| {
-                        is_pruned(py, error) || error.is_instance_of::<Paused>(py)
-                    }))
-            {
-                call = Err(error);
-            }
-            // Retire the borrowed handle before core moves or drops its stack
-            // context. The atomic flip is safe if Python holds the handle past
-            // this objective call or releases it on another thread.
-            active.store(false, Ordering::SeqCst);
-            match call {
-                Ok(value) => match convert::outcome_from_py(value.bind(py)) {
-                    Ok(outcome) => Ok(outcome),
-                    Err(message) => Err(objective_error(&message)),
-                },
-                Err(error) if is_pruned(py, &error) => Err(atune_facade::Error::TrialPruned),
-                Err(error) if error.is_instance_of::<Paused>(py) => {
-                    Err(atune_facade::Error::TrialPaused)
-                }
-                Err(error) => {
-                    let summary = pyerr_summary(py, &error);
-                    self.record_err(py, error);
-                    Err(objective_error(&summary))
-                }
-            }
+            let call = self.obj.call1(py, (&bound,));
+            finish_evaluation(self, py, &bound, &active, call)
         })
+    }
+}
+
+fn finish_evaluation(
+    objective: &PyObjective,
+    py: Python<'_>,
+    bound: &Bound<'_, Trial>,
+    active: &Arc<AtomicBool>,
+    mut call: PyResult<Py<PyAny>>,
+) -> atune_facade::Result<Outcome> {
+    // Schema and storage errors remain typed Python exceptions. An
+    // objective's original failure remains authoritative if it raised.
+    if let Err(error) = bound.borrow().flush_constraints()
+        && (call.is_ok()
+            || call
+                .as_ref()
+                .is_err_and(|error| is_pruned(py, error) || error.is_instance_of::<Paused>(py)))
+    {
+        call = Err(error);
+    }
+    // Retire the borrowed handle before core moves or drops its stack
+    // context. The atomic flip is safe if Python holds the handle past
+    // this objective call or releases it on another thread.
+    active.store(false, Ordering::SeqCst);
+    map_evaluation_call(objective, py, call)
+}
+
+fn map_evaluation_call(
+    objective: &PyObjective,
+    py: Python<'_>,
+    call: PyResult<Py<PyAny>>,
+) -> atune_facade::Result<Outcome> {
+    match call {
+        Ok(value) => match convert::outcome_from_py(value.bind(py)) {
+            Ok(outcome) => Ok(outcome),
+            Err(message) => Err(objective_error(&message)),
+        },
+        Err(error) if is_pruned(py, &error) => Err(atune_facade::Error::TrialPruned),
+        Err(error) if error.is_instance_of::<Paused>(py) => Err(atune_facade::Error::TrialPaused),
+        Err(error) => {
+            let summary = pyerr_summary(py, &error);
+            objective.record_err(py, error);
+            Err(objective_error(&summary))
+        }
     }
 }
 

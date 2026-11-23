@@ -41,6 +41,8 @@
 //! parameters.
 // Design provenance: the determinism contract — `docs/concepts/determinism.md`.
 
+use std::cmp::Ordering;
+
 use super::linalg::Cholesky;
 use super::{kernel, linalg};
 
@@ -250,21 +252,45 @@ impl Problem<'_> {
         let (prior, prior_grad) = self.log_prior(&params);
 
         let n_ls = self.n_lengthscale_params();
-        let mut grad = vec![0.0; n_ls + 2];
+        let (per_dim, signal_term, noise_term) =
+            self.likelihood_gradient_terms(&params, &s, &alpha, &kinv);
+        // The objective is `loss = −(MLL + prior)`, so its gradient is the
+        // negated sum of the likelihood and prior gradients.
+        let grad = assemble_gradient(
+            &per_dim,
+            &params,
+            n_ls,
+            self.shared,
+            signal_term,
+            noise_term,
+            &prior_grad,
+        );
+        let loss = -mll - prior;
+        (loss.is_finite() && grad.iter().all(|g| g.is_finite())).then_some((loss, grad))
+    }
+
+    fn likelihood_gradient_terms(
+        &self,
+        params: &Params,
+        distances: &[f64],
+        alpha: &[f64],
+        inverse: &[f64],
+    ) -> (Vec<f64>, f64, f64) {
+        let n = self.n;
         let mut per_dim = vec![0.0; self.dim];
         let mut signal_term = 0.0;
         let mut noise_term = 0.0;
         for i in 0..n {
             let ai = alpha.get(i).copied().unwrap_or(0.0);
-            let kii_inv = kinv.get(i * n + i).copied().unwrap_or(0.0);
+            let kii_inv = inverse.get(i * n + i).copied().unwrap_or(0.0);
             // Diagonal: K_f,ii = σ_f², and δ = 0 contributes no lengthscale term.
             let cii = ai.mul_add(ai, -kii_inv);
             signal_term += 0.5 * cii * params.signal;
             noise_term += 0.5 * cii;
             for j in (i + 1)..n {
                 let aj = alpha.get(j).copied().unwrap_or(0.0);
-                let cij = ai.mul_add(aj, -kinv.get(i * n + j).copied().unwrap_or(0.0));
-                let sij = s.get(i * n + j).copied().unwrap_or(0.0);
+                let cij = ai.mul_add(aj, -inverse.get(i * n + j).copied().unwrap_or(0.0));
+                let sij = distances.get(i * n + j).copied().unwrap_or(0.0);
                 // The symmetric (i, j) and (j, i) halves: ½·2 = 1.
                 signal_term += cij * params.signal * kernel::matern52_squared(sij);
                 let coefficient = cij * params.signal * kernel::matern52_squared_derivative(sij);
@@ -278,26 +304,37 @@ impl Problem<'_> {
                 }
             }
         }
-        let dimensions_with_terms_and_weights = per_dim.iter().zip(&params.weights).enumerate();
-        for (d, (term, w)) in dimensions_with_terms_and_weights {
-            let slot = if self.shared { 0 } else { d };
-            if let Some(g) = grad.get_mut(slot) {
-                *g += term * w;
-            }
-        }
-        if let Some(g) = grad.get_mut(n_ls) {
-            *g = signal_term;
-        }
-        if let Some(g) = grad.get_mut(n_ls + 1) {
-            *g = noise_term * (params.noise - MINIMUM_NOISE);
-        }
-        // loss = −(MLL + prior), so its gradient is the negated sum.
-        for (g, p) in grad.iter_mut().zip(&prior_grad) {
-            *g = -(*g + p);
-        }
-        let loss = -mll - prior;
-        (loss.is_finite() && grad.iter().all(|g| g.is_finite())).then_some((loss, grad))
+        (per_dim, signal_term, noise_term)
     }
+}
+
+fn assemble_gradient(
+    per_dim: &[f64],
+    params: &Params,
+    n_ls: usize,
+    shared: bool,
+    signal_term: f64,
+    noise_term: f64,
+    prior_grad: &[f64],
+) -> Vec<f64> {
+    let mut grad = vec![0.0; n_ls + 2];
+    for (d, (term, weight)) in per_dim.iter().zip(&params.weights).enumerate() {
+        let slot = if shared { 0 } else { d };
+        if let Some(g) = grad.get_mut(slot) {
+            *g += term * weight;
+        }
+    }
+    if let Some(g) = grad.get_mut(n_ls) {
+        *g = signal_term;
+    }
+    if let Some(g) = grad.get_mut(n_ls + 1) {
+        *g = noise_term * (params.noise - MINIMUM_NOISE);
+    }
+    // loss = −(MLL + prior), so its gradient is the negated sum.
+    for (g, prior) in grad.iter_mut().zip(prior_grad) {
+        *g = -(*g + prior);
+    }
+    grad
 }
 
 /// Clamps a raw point into the guard box.
@@ -345,74 +382,111 @@ fn lbfgs_direction(g: &[f64], history: &[(Vec<f64>, Vec<f64>)]) -> Vec<f64> {
 
 /// Minimizes the loss from `x0` with projected L-BFGS; `None` when the start
 /// itself cannot be evaluated.
-#[expect(
-    clippy::many_single_char_names,
-    reason = "x, f, g, s, y are the standard L-BFGS iterate names"
-)]
 fn minimize(problem: &Problem<'_>, x0: Vec<f64>) -> Option<Vec<f64>> {
     let mut x = x0;
     project(&mut x);
-    let (mut f, mut g) = problem.loss_and_gradient(&x)?;
-    let mut history: Vec<(Vec<f64>, Vec<f64>)> = Vec::with_capacity(HISTORY);
+    let (f, g) = problem.loss_and_gradient(&x)?;
+    let mut state = MapState {
+        x,
+        f,
+        g,
+        history: Vec::with_capacity(HISTORY),
+    };
     for _ in 0..MAX_ITERS {
-        let gnorm = projected_gradient_norm(&x, &g);
-        if gnorm < GTOL {
-            break;
-        }
-        let mut direction = lbfgs_direction(&g, &history);
-        let slope = linalg::dot(&g, &direction);
-        if slope.is_nan() || slope >= 0.0 {
-            // Not a descent direction (stale curvature): restart from −g.
-            history.clear();
-            direction = g.iter().map(|v| -v).collect();
-        }
-        // The first step of a fresh history is scaled like scipy's, so a large
-        // gradient does not throw the iterate across the box.
-        let mut step = if history.is_empty() {
-            (1.0 / gnorm).min(1.0)
-        } else {
-            1.0
-        };
-        let mut accepted: Option<(Vec<f64>, f64)> = None;
-        for _ in 0..MAX_BACKTRACK {
-            let mut candidate: Vec<f64> = x
-                .iter()
-                .zip(&direction)
-                .map(|(xi, di)| step.mul_add(*di, *xi))
-                .collect();
-            project(&mut candidate);
-            let moved: Vec<f64> = candidate.iter().zip(&x).map(|(c, xi)| c - xi).collect();
-            if let Some(fc) = problem.loss(&candidate)
-                && fc <= ARMIJO.mul_add(linalg::dot(&g, &moved), f)
-            {
-                accepted = Some((candidate, fc));
-                break;
-            }
-            step *= 0.5;
-        }
-        let Some((candidate, _)) = accepted else {
-            break;
-        };
-        let Some((fc, gc)) = problem.loss_and_gradient(&candidate) else {
-            break;
-        };
-        let s: Vec<f64> = candidate.iter().zip(&x).map(|(c, xi)| c - xi).collect();
-        let y: Vec<f64> = gc.iter().zip(&g).map(|(a, b)| a - b).collect();
-        if linalg::dot(&s, &y) > CURVATURE_FLOOR {
-            if history.len() == HISTORY {
-                history.remove(0);
-            }
-            history.push((s, y));
-        }
-        let relative = (f - fc) / f.abs().max(fc.abs()).max(1.0);
-        x = candidate;
-        f = fc;
-        g = gc;
-        if relative <= FTOL {
+        if !minimize_iteration(problem, &mut state) {
             break;
         }
     }
-    Some(x)
+    Some(state.x)
+}
+
+struct MapState {
+    x: Vec<f64>,
+    f: f64,
+    g: Vec<f64>,
+    history: Vec<(Vec<f64>, Vec<f64>)>,
+}
+
+fn minimize_iteration(problem: &Problem<'_>, state: &mut MapState) -> bool {
+    let gnorm = projected_gradient_norm(&state.x, &state.g);
+    if gnorm < GTOL {
+        return false;
+    }
+    let direction = minimizer_direction(&state.g, &mut state.history);
+    // The first step of a fresh history is scaled like scipy's, so a large
+    // gradient does not throw the iterate across the box.
+    let mut step = if state.history.is_empty() {
+        (1.0 / gnorm).min(1.0)
+    } else {
+        1.0
+    };
+    let Some((candidate, _)) =
+        backtrack_candidate(problem, &state.x, state.f, &state.g, &direction, &mut step)
+    else {
+        return false;
+    };
+    update_map_state(problem, state, candidate)
+}
+
+fn minimizer_direction(g: &[f64], history: &mut Vec<(Vec<f64>, Vec<f64>)>) -> Vec<f64> {
+    let mut direction = lbfgs_direction(g, history);
+    let slope = linalg::dot(g, &direction);
+    if slope.is_nan() || slope >= 0.0 {
+        // Not a descent direction (stale curvature): restart from −g.
+        history.clear();
+        direction = g.iter().map(|v| -v).collect();
+    }
+    direction
+}
+
+fn backtrack_candidate(
+    problem: &Problem<'_>,
+    x: &[f64],
+    f: f64,
+    g: &[f64],
+    direction: &[f64],
+    step: &mut f64,
+) -> Option<(Vec<f64>, f64)> {
+    for _ in 0..MAX_BACKTRACK {
+        let mut candidate: Vec<f64> = x
+            .iter()
+            .zip(direction)
+            .map(|(xi, di)| step.mul_add(*di, *xi))
+            .collect();
+        project(&mut candidate);
+        let moved: Vec<f64> = candidate.iter().zip(x).map(|(c, xi)| c - xi).collect();
+        if let Some(fc) = problem.loss(&candidate)
+            && fc <= ARMIJO.mul_add(linalg::dot(g, &moved), f)
+        {
+            return Some((candidate, fc));
+        }
+        *step *= 0.5;
+    }
+    None
+}
+
+fn update_map_state(problem: &Problem<'_>, state: &mut MapState, candidate: Vec<f64>) -> bool {
+    let Some((fc, gc)) = problem.loss_and_gradient(&candidate) else {
+        return false;
+    };
+    let s: Vec<f64> = candidate
+        .iter()
+        .zip(&state.x)
+        .map(|(c, xi)| c - xi)
+        .collect();
+    let y: Vec<f64> = gc.iter().zip(&state.g).map(|(a, b)| a - b).collect();
+    if linalg::dot(&s, &y) > CURVATURE_FLOOR {
+        if state.history.len() == HISTORY {
+            state.history.remove(0);
+        }
+        state.history.push((s, y));
+    }
+    let relative = (state.f - fc) / state.f.abs().max(fc.abs()).max(1.0);
+    state.x = candidate;
+    state.f = fc;
+    state.g = gc;
+    // The original `relative <= FTOL` stop test is false for NaN, so continue.
+    relative.partial_cmp(&FTOL).is_none_or(Ordering::is_gt)
 }
 
 /// Fits the ARD kernel's hyperparameters by MAP over standardized `targets`.
@@ -457,6 +531,26 @@ pub(crate) fn fit_map(
     }
 }
 
+#[cfg(test)]
+impl<'training_data> Problem<'training_data> {
+    /// A problem with one lengthscale per dimension over `inputs`, as the
+    /// finite-difference tests evaluate it.
+    fn per_dimension(
+        inputs: &'training_data [Vec<f64>],
+        targets: &'training_data [f64],
+        categorical: &'training_data [bool],
+    ) -> Self {
+        Self {
+            inputs,
+            targets,
+            categorical,
+            dim: inputs.first().map_or(0, Vec::len),
+            n: targets.len(),
+            shared: false,
+        }
+    }
+}
+
 /// The MAP loss and its raw gradient at natural-unit hyperparameters — the
 /// finite-difference test's entry point.
 #[cfg(test)]
@@ -466,15 +560,7 @@ pub(crate) fn loss_and_gradient_at(
     categorical: &[bool],
     raw: &[f64],
 ) -> Option<(f64, Vec<f64>)> {
-    let problem = Problem {
-        inputs,
-        targets,
-        categorical,
-        dim: inputs.first().map_or(0, Vec::len),
-        n: targets.len(),
-        shared: false,
-    };
-    problem.loss_and_gradient(raw)
+    Problem::per_dimension(inputs, targets, categorical).loss_and_gradient(raw)
 }
 
 /// The MAP loss alone at a raw point (finite-difference oracle).
@@ -485,20 +571,12 @@ pub(crate) fn loss_at(
     categorical: &[bool],
     raw: &[f64],
 ) -> Option<f64> {
-    let problem = Problem {
-        inputs,
-        targets,
-        categorical,
-        dim: inputs.first().map_or(0, Vec::len),
-        n: targets.len(),
-        shared: false,
-    };
-    problem.loss(raw)
+    Problem::per_dimension(inputs, targets, categorical).loss(raw)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MapFit, fit_map, loss_and_gradient_at, loss_at};
+    use super::MapFit;
     use std::f64::consts;
 
     /// A seeded 2-D design: the first axis drives a fast oscillation, the second
@@ -537,15 +615,27 @@ mod tests {
         let targets = vec![0.8, -1.1, 0.4, -0.6, 0.5];
         let categorical = vec![false, true, false];
         let raw = [0.3, -0.4, 1.1, 0.2, -2.0];
-        let (_, grad) = loss_and_gradient_at(&inputs, &targets, &categorical, &raw).unwrap();
+        let Some((loss, grad)) = super::loss_and_gradient_at(&inputs, &targets, &categorical, &raw)
+        else {
+            panic!("MAP loss and gradient must be finite");
+        };
+        assert_eq!(grad.len(), raw.len());
+        assert!(
+            loss.abs() > f64::EPSILON,
+            "MAP loss must not collapse to zero"
+        );
+        assert!(
+            grad.iter().any(|value| value.abs() > 1e-8),
+            "MAP gradient must contain a nonzero component"
+        );
         let h = 1e-6;
         for k in 0..raw.len() {
             let mut up = raw;
             let mut down = raw;
             up[k] += h;
             down[k] -= h;
-            let numeric = (loss_at(&inputs, &targets, &categorical, &up).unwrap()
-                - loss_at(&inputs, &targets, &categorical, &down).unwrap())
+            let numeric = (super::loss_at(&inputs, &targets, &categorical, &up).unwrap()
+                - super::loss_at(&inputs, &targets, &categorical, &down).unwrap())
                 / (2.0 * h);
             assert!(
                 (grad[k] - numeric).abs() <= 1e-6 * (1.0 + numeric.abs()),
@@ -555,13 +645,60 @@ mod tests {
         }
     }
 
+    /// Shared fitting ties all axes and improves the MAP objective from its
+    /// all-ones start through the fitting entry point.
+    #[test]
+    fn shared_fit_ties_axes_and_lowers_the_map_loss() {
+        let (inputs, targets) = anisotropic_dataset();
+        let fit = super::fit_map(&inputs, &targets, &[], true);
+        assert_eq!(fit.inverse_squared_lengthscales.len(), 2);
+        assert!(fit.inverse_squared_lengthscales[0].is_finite());
+        assert!(fit.inverse_squared_lengthscales[0] > 0.0);
+        assert_eq!(
+            fit.inverse_squared_lengthscales[0].to_bits(),
+            fit.inverse_squared_lengthscales[1].to_bits()
+        );
+        assert_ne!(fit, MapFit::new(2));
+
+        // Equal fitted weights make the per-axis loss entry point an independent
+        // observer of the shared fit's objective. The fixed final coordinate is
+        // ln(0.99999901), Optuna's noise start before the variance floor.
+        let fitted = [
+            fit.inverse_squared_lengthscales[0].ln(),
+            fit.signal_variance.ln(),
+            (fit.noise_variance - super::MINIMUM_NOISE).ln(),
+        ];
+        let start = [0.0, 0.0, -9.900_004_900_288_314e-7];
+        let Some(start_loss) = super::loss_at(&inputs, &targets, &[], &start) else {
+            panic!("all-ones shared start must have a finite loss");
+        };
+        let Some(fitted_loss) = super::loss_at(&inputs, &targets, &[], &fitted) else {
+            panic!("fitted shared parameters must have a finite loss");
+        };
+        assert!(
+            fitted_loss < start_loss,
+            "{fitted_loss} is not below {start_loss}"
+        );
+    }
+
+    /// A finite MAP loss still rejects a gradient whose quadratic terms
+    /// overflow, rather than accepting either condition independently.
+    #[test]
+    fn loss_and_gradient_requires_both_finite_results() {
+        let inputs = vec![vec![0.5], vec![0.5]];
+        let targets = vec![1e150, -1e150];
+        let raw = [0.0, 0.0, -30.0];
+        assert!(super::loss_at(&inputs, &targets, &[], &raw).is_some());
+        assert!(super::loss_and_gradient_at(&inputs, &targets, &[], &raw).is_none());
+    }
+
     /// THE ARD NUMERICAL CHECK: on a surface that oscillates along `x0` and is
     /// flat along `x1`, the fit recovers a short lengthscale on `x0` and a long
     /// one on `x1`, and lowers the loss below Optuna's all-ones start.
     #[test]
     fn ard_recovers_a_short_and_a_long_lengthscale() {
         let (inputs, targets) = anisotropic_dataset();
-        let fit = fit_map(&inputs, &targets, &[], false);
+        let fit = super::fit_map(&inputs, &targets, &[], false);
         let ls: Vec<f64> = fit
             .inverse_squared_lengthscales
             .iter()
@@ -579,8 +716,8 @@ mod tests {
             fit.signal_variance.ln(),
             (fit.noise_variance - 1e-6).ln(),
         ];
-        let l0 = loss_at(&inputs, &targets, &[], &start).unwrap();
-        let l1 = loss_at(&inputs, &targets, &[], &fitted).unwrap();
+        let l0 = super::loss_at(&inputs, &targets, &[], &start).unwrap();
+        let l1 = super::loss_at(&inputs, &targets, &[], &fitted).unwrap();
         assert!(l1 < l0, "fit must lower the loss: {l1} vs start {l0}");
         assert!(fit.noise_variance >= 1e-6);
     }
@@ -590,10 +727,12 @@ mod tests {
     #[test]
     fn fit_is_deterministic_and_shared_mode_ties_lengthscales() {
         let (inputs, targets) = anisotropic_dataset();
-        let a = fit_map(&inputs, &targets, &[], false);
-        let b = fit_map(&inputs, &targets, &[], false);
+        let a = super::fit_map(&inputs, &targets, &[], false);
+        let b = super::fit_map(&inputs, &targets, &[], false);
         assert_eq!(a, b);
-        let shared = fit_map(&inputs, &targets, &[], true);
+        assert_ne!(a, MapFit::new(2));
+        let shared = super::fit_map(&inputs, &targets, &[], true);
+        assert_ne!(shared, MapFit::new(2));
         assert_eq!(
             shared.inverse_squared_lengthscales[0].to_bits(),
             shared.inverse_squared_lengthscales[1].to_bits()
@@ -603,8 +742,8 @@ mod tests {
     /// Degenerate input returns Optuna's all-ones default rather than panicking.
     #[test]
     fn degenerate_input_returns_the_default() {
-        assert_eq!(fit_map(&[], &[], &[], false), MapFit::new(0));
-        let fit = fit_map(&[vec![0.5, 0.5]], &[0.0, 1.0], &[], false);
+        assert_eq!(super::fit_map(&[], &[], &[], false), MapFit::new(0));
+        let fit = super::fit_map(&[vec![0.5, 0.5]], &[0.0, 1.0], &[], false);
         assert_eq!(fit, MapFit::new(2));
     }
 }

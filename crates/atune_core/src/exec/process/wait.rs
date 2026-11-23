@@ -84,67 +84,8 @@ pub(in crate::exec) fn wait_capped(
     own_process_group: bool,
 ) -> io::Result<Wait> {
     let mut cleanup = ChildCleanup::new(child, own_process_group);
-    let out_reader = imp::required_reader(cleanup.child().stdout.take(), stdout_cap, "stdout")?;
-    let (out_reader, err_reader) = setup_second_reader(out_reader, &mut cleanup, |cleanup| {
-        imp::required_reader(cleanup.child().stderr.take(), stderr_cap, "stderr")
-    })?;
-
-    let timed_out = match timeout {
-        None => {
-            // Waits for exit *without reaping*, so the child stays a zombie and
-            // its pid — which is also its process-group id — cannot be recycled
-            // before the group kill below. See `await_exit`.
-            imp::await_exit(cleanup.child())?;
-            // Normal exit still ends ownership of the whole process group.
-            // A shell can return while a background descendant retains the
-            // inherited pipes; kill the group before joining the readers.
-            kill_group(cleanup.child(), own_process_group);
-            false
-        }
-        Some(dur) => {
-            if wait_deadline(cleanup.child(), dur)? {
-                // The direct child exited before the deadline but has not been
-                // reaped, so its pid still names its group. Its process group
-                // remains owned until the readers have observed EOF.
-                kill_group(cleanup.child(), own_process_group);
-                false
-            } else {
-                tracing::warn!(
-                    target: "atune_core::exec",
-                    process_id = cleanup.child().id(),
-                    timeout_ms = dur.as_millis(),
-                    event = "process_timed_out",
-                    "child process timed out"
-                );
-                // The deadline passed. Kill the whole process group — a bare
-                // `child.kill()` would leave a grandchild running and holding
-                // the pipe open — then reap the direct child. A kill error means
-                // the child already exited, which is fine. The reap disarms the
-                // cleanup at once: from here on the pid, which is also the group
-                // id, may name another process, so a failed reader join below
-                // must not send the guard's group kill to it. The reap is
-                // bounded: a killed child stuck in the kernel (say, in
-                // uninterruptible sleep on a hard NFS mount) is abandoned
-                // unreaped, a zombie until this process exits, and the run
-                // still reports its timeout rather than holding the slot.
-                kill_group(cleanup.child(), own_process_group);
-                match cleanup.reap_killed() {
-                    Ok(_) => {}
-                    Err(err) if err.kind() == io::ErrorKind::TimedOut => {
-                        tracing::warn!(
-                            target: "atune_core::exec",
-                            process_id = cleanup.child().id(),
-                            grace_ms = KILLED_REAP_GRACE.as_millis(),
-                            event = "process_reap_abandoned",
-                            "killed child did not exit; abandoning it unreaped"
-                        );
-                    }
-                    Err(err) => return Err(err),
-                }
-                true
-            }
-        }
-    };
+    let (out_reader, err_reader) = setup_output_readers(&mut cleanup, stdout_cap, stderr_cap)?;
+    let timed_out = wait_for_child(&mut cleanup, timeout)?;
 
     // Drain within a bounded grace so, on Unix, a descendant that inherited a
     // pipe cannot stall the run (see `READER_DRAIN_GRACE`); elsewhere readers
@@ -173,6 +114,88 @@ pub(in crate::exec) fn wait_capped(
             stderr,
         })
     }
+}
+
+fn setup_output_readers(
+    cleanup: &mut ChildCleanup<'_>,
+    stdout_cap: usize,
+    stderr_cap: usize,
+) -> io::Result<(Reader, Reader)> {
+    let out_reader = imp::required_reader(cleanup.child().stdout.take(), stdout_cap, "stdout")?;
+    setup_second_reader(out_reader, cleanup, |cleanup| {
+        imp::required_reader(cleanup.child().stderr.take(), stderr_cap, "stderr")
+    })
+}
+
+fn wait_for_child(cleanup: &mut ChildCleanup<'_>, timeout: Option<Duration>) -> io::Result<bool> {
+    match timeout {
+        None => wait_without_deadline(cleanup),
+        Some(duration) => wait_with_deadline(cleanup, duration),
+    }
+}
+
+fn wait_without_deadline(cleanup: &mut ChildCleanup<'_>) -> io::Result<bool> {
+    // Waits for exit *without reaping*, so the child stays a zombie and
+    // its pid — which is also its process-group id — cannot be recycled
+    // before the group kill below. See `await_exit`.
+    imp::await_exit(cleanup.child())?;
+    // Normal exit still ends ownership of the whole process group.
+    // A shell can return while a background descendant retains the
+    // inherited pipes; kill the group before joining the readers.
+    let own_process_group = cleanup.own_process_group;
+    kill_group(cleanup.child(), own_process_group);
+    Ok(false)
+}
+
+fn wait_with_deadline(cleanup: &mut ChildCleanup<'_>, duration: Duration) -> io::Result<bool> {
+    if wait_deadline(cleanup.child(), duration)? {
+        // The direct child exited before the deadline but has not been
+        // reaped, so its pid still names its group. Its process group
+        // remains owned until the readers have observed EOF.
+        let own_process_group = cleanup.own_process_group;
+        kill_group(cleanup.child(), own_process_group);
+        return Ok(false);
+    }
+
+    tracing::warn!(
+        target: "atune_core::exec",
+        process_id = cleanup.child().id(),
+        timeout_ms = duration.as_millis(),
+        event = "process_timed_out",
+        "child process timed out"
+    );
+    reap_timed_out_child(cleanup)?;
+    Ok(true)
+}
+
+fn reap_timed_out_child(cleanup: &mut ChildCleanup<'_>) -> io::Result<()> {
+    // The deadline passed. Kill the whole process group — a bare
+    // `child.kill()` would leave a grandchild running and holding
+    // the pipe open — then reap the direct child. A kill error means
+    // the child already exited, which is fine. The reap disarms the
+    // cleanup at once: from here on the pid, which is also the group
+    // id, may name another process, so a failed reader join below
+    // must not send the guard's group kill to it. The reap is
+    // bounded: a killed child stuck in the kernel (say, in
+    // uninterruptible sleep on a hard NFS mount) is abandoned
+    // unreaped, a zombie until this process exits, and the run
+    // still reports its timeout rather than holding the slot.
+    let own_process_group = cleanup.own_process_group;
+    kill_group(cleanup.child(), own_process_group);
+    match cleanup.reap_killed() {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+            tracing::warn!(
+                target: "atune_core::exec",
+                process_id = cleanup.child().id(),
+                grace_ms = KILLED_REAP_GRACE.as_millis(),
+                event = "process_reap_abandoned",
+                "killed child did not exit; abandoning it unreaped"
+            );
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(())
 }
 
 /// Owns cleanup while [`wait_capped`] performs fallible setup, waiting, and
@@ -553,7 +576,7 @@ fn join_reader_bounded(mut reader: Reader, deadline: Instant) -> io::Result<Vec<
 
 #[cfg(test)]
 mod tests {
-    use super::{TailBuffer, drain_pipe, retry_interrupted};
+    use super::TailBuffer;
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::io::{self, Read};
@@ -638,7 +661,7 @@ mod tests {
     #[test]
     fn retry_interrupted_repeats_only_interrupted_calls() {
         let mut calls = 0_u32;
-        let answer = retry_interrupted(|| {
+        let answer = super::retry_interrupted(|| {
             calls += 1;
             if calls <= 3 {
                 Err(interrupted())
@@ -650,7 +673,7 @@ mod tests {
         assert_eq!((answer, calls), (4, 4));
 
         let mut calls = 0_u32;
-        let error = retry_interrupted(|| -> io::Result<()> {
+        let error = super::retry_interrupted(|| -> io::Result<()> {
             calls += 1;
             if calls == 1 {
                 Err(interrupted())
@@ -710,7 +733,7 @@ mod tests {
         }
         let cap = 5_000;
         let mut tail = TailBuffer::new(cap);
-        drain_pipe(&mut Scripted::new(steps), &mut tail, |_| Ok(true))
+        super::drain_pipe(&mut Scripted::new(steps), &mut tail, |_| Ok(true))
             .expect("interruptions are not failures");
         assert_eq!(
             tail.take(),
@@ -725,7 +748,7 @@ mod tests {
     fn the_shared_reader_stops_on_cancel_and_reports_real_errors() {
         let mut tail = TailBuffer::new(0);
         let mut readiness = [true, true, false].into_iter();
-        drain_pipe(
+        super::drain_pipe(
             &mut Scripted::new([Ok(b"ab".to_vec()), Ok(b"cd".to_vec()), Ok(b"ef".to_vec())]),
             &mut tail,
             |_| Ok(readiness.next().unwrap_or(false)),
@@ -733,7 +756,7 @@ mod tests {
         .expect("a cancellation is not an error");
         assert_eq!(tail.take(), b"abcd");
 
-        let error = drain_pipe(
+        let error = super::drain_pipe(
             &mut Scripted::new([
                 Ok(b"ab".to_vec()),
                 Err(io::Error::from(io::ErrorKind::ConnectionReset)),
@@ -744,7 +767,7 @@ mod tests {
         .expect_err("a read failure must propagate");
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
 
-        let error = drain_pipe(&mut Scripted::new([]), &mut tail, |_| {
+        let error = super::drain_pipe(&mut Scripted::new([]), &mut tail, |_| {
             Err(io::Error::from(io::ErrorKind::InvalidData))
         })
         .expect_err("a readiness failure must propagate");

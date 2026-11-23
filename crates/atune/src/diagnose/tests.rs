@@ -31,6 +31,7 @@ use atune_core::space::{
 };
 use atune_core::study::{Budget, Direction, Study, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialState};
+use std::collections::BTreeMap;
 
 const STUDY: StudyId = StudyId::new(1);
 
@@ -684,6 +685,206 @@ fn scale_mismatch_advises_linear_when_a_wide_log_range_is_actually_narrow() {
     );
 }
 
+/// Ten trials over a logarithmic integer `width` in `1..=high`, whose best
+/// four sit inside a factor-of-two window.
+fn narrow_top_set_on_a_log_int(high: i64) -> Diagnosis {
+    let dist = Distribution::try_new_with_log_int(1, high).unwrap();
+    let trials = (0_u32..10)
+        .map(|i| {
+            let width = match i {
+                0 => 90,
+                1 => 95,
+                2 => 100,
+                3 => 105,
+                _ => 400,
+            };
+            complete(
+                u64::from(i),
+                vec![f64::from(i)],
+                &[("width", ParamValue::I64(width), dist.clone())],
+            )
+        })
+        .collect();
+    Diagnosis::compute(&view_of(vec![Direction::Minimize], trials), None)
+}
+
+#[test]
+fn scale_mismatch_advises_linear_on_a_wide_log_int_that_is_actually_narrow() {
+    let diagnosis = narrow_top_set_on_a_log_int(10_000);
+    let advised = find(&diagnosis, "width", |rule| {
+        matches!(rule, Rule::ScaleMismatch { to_log: false })
+    });
+    assert!(advised.is_some(), "{:#?}", diagnosis.findings);
+}
+
+#[test]
+fn scale_mismatch_keeps_a_log_int_declared_under_three_decades() {
+    let diagnosis = narrow_top_set_on_a_log_int(999);
+    let advised = find(&diagnosis, "width", |rule| {
+        matches!(rule, Rule::ScaleMismatch { .. })
+    });
+    assert!(advised.is_none(), "{:#?}", diagnosis.findings);
+}
+
+#[test]
+fn widened_log_int_multiplies_the_ratio_on_the_crowded_side() {
+    let dist = Distribution::try_new_with_log_int(16, 64).unwrap();
+    assert_eq!(
+        super::rules::widened(&dist, Side::High),
+        Some(Distribution::try_new_with_log_int(16, 256).unwrap())
+    );
+    assert_eq!(
+        super::rules::widened(&dist, Side::Low),
+        Some(Distribution::try_new_with_log_int(4, 64).unwrap())
+    );
+}
+
+#[test]
+fn widened_log_int_declines_a_low_bound_that_would_leave_the_positive_range() {
+    let dist = Distribution::try_new_with_log_int(4, 64).unwrap();
+    assert_eq!(super::rules::widened(&dist, Side::Low), None);
+}
+
+#[test]
+fn widened_log_int_raises_the_high_bound_by_the_range_ratio() {
+    let dist = Distribution::try_new_with_log_int(4, 64).unwrap();
+    assert_eq!(
+        super::rules::widened(&dist, Side::High),
+        Some(Distribution::try_new_with_log_int(4, 1024).unwrap())
+    );
+}
+
+#[test]
+fn widened_log_int_moves_at_least_one_whole_value() {
+    // Ratio 3 / 2 = 1.5: the low target floors to 1, one below 2 anyway;
+    // the high target ceils to 5.
+    let dist = Distribution::try_new_with_log_int(2, 3).unwrap();
+    assert_eq!(
+        super::rules::widened(&dist, Side::Low),
+        Some(Distribution::try_new_with_log_int(1, 3).unwrap())
+    );
+    assert_eq!(
+        super::rules::widened(&dist, Side::High),
+        Some(Distribution::try_new_with_log_int(2, 5).unwrap())
+    );
+}
+
+#[test]
+fn widened_measures_the_span_from_a_non_zero_low_bound() {
+    let float = Distribution::try_new_with_float(10.0, 30.0).unwrap();
+    assert_eq!(
+        super::rules::widened(&float, Side::High),
+        Some(Distribution::try_new_with_float(10.0, 50.0).unwrap())
+    );
+    assert_eq!(
+        super::rules::widened(&float, Side::Low),
+        Some(Distribution::try_new_with_float(-10.0, 30.0).unwrap())
+    );
+    let int = Distribution::try_new_with_int(10, 30).unwrap();
+    assert_eq!(
+        super::rules::widened(&int, Side::High),
+        Some(Distribution::try_new_with_int(10, 50).unwrap())
+    );
+    assert_eq!(
+        super::rules::widened(&int, Side::Low),
+        Some(Distribution::try_new_with_int(-10, 30).unwrap())
+    );
+}
+
+#[test]
+fn widened_declines_a_single_point_range_it_cannot_scale() {
+    let float = Distribution::try_new_with_float(5.0, 5.0).unwrap();
+    let log_float = Distribution::try_new_with_log_float(2.0, 2.0).unwrap();
+    let log_int = Distribution::try_new_with_log_int(4, 4).unwrap();
+    for dist in [float, log_float, log_int] {
+        assert_eq!(super::rules::widened(&dist, Side::High), None, "{dist:?}");
+        assert_eq!(super::rules::widened(&dist, Side::Low), None, "{dist:?}");
+    }
+}
+
+#[test]
+fn widened_moves_a_single_point_integer_range_by_one_step() {
+    let int = Distribution::try_new_with_int(5, 5).unwrap();
+    assert_eq!(
+        super::rules::widened(&int, Side::High),
+        Some(Distribution::try_new_with_int(5, 6).unwrap())
+    );
+    assert_eq!(
+        super::rules::widened(&int, Side::Low),
+        Some(Distribution::try_new_with_int(4, 5).unwrap())
+    );
+}
+
+#[test]
+fn a_linear_range_spans_decades_from_a_ratio_of_one_hundred() {
+    let spans = super::rules::linear_spans_decades;
+    let float = Distribution::try_new_with_float(1.0, 1e6).unwrap();
+    let int = Distribution::try_new_with_int(1, 1_000_000).unwrap();
+    for dist in [&float, &int] {
+        assert!(spans(dist, 2.0, 200.0), "ratio exactly 100: {dist:?}");
+        assert!(!spans(dist, 5.0, 50.0), "ratio 10: {dist:?}");
+    }
+}
+
+#[test]
+fn a_linear_range_that_reaches_zero_never_spans_decades() {
+    let spans = super::rules::linear_spans_decades;
+    let float = Distribution::try_new_with_float(0.0, 1e6).unwrap();
+    let int = Distribution::try_new_with_int(0, 1_000_000).unwrap();
+    assert!(!spans(&float, 1.0, 1000.0));
+    assert!(!spans(&int, 1.0, 1000.0));
+}
+
+#[test]
+fn a_logarithmic_range_never_spans_decades() {
+    let spans = super::rules::linear_spans_decades;
+    let float = Distribution::try_new_with_log_float(1.0, 1e6).unwrap();
+    let int = Distribution::try_new_with_log_int(1, 1_000_000).unwrap();
+    assert!(!spans(&float, 1.0, 1000.0));
+    assert!(!spans(&int, 1.0, 1000.0));
+}
+
+/// A top set whose parameter values are `values`.
+fn top_values(values: &[f64]) -> Vec<(ParamValue, f64)> {
+    values
+        .iter()
+        .map(|&value| (ParamValue::F64(value), value))
+        .collect()
+}
+
+#[test]
+fn a_log_range_fits_a_narrow_window_from_three_declared_decades() {
+    let fits = super::rules::log_fits_narrow_window;
+    let narrow = top_values(&[90.0, 100.0, 180.0]);
+    let float = Distribution::try_new_with_log_float(1.0, 1000.0).unwrap();
+    let int = Distribution::try_new_with_log_int(1, 1000).unwrap();
+    assert!(fits(&float, &narrow), "declared ratio exactly 1000");
+    assert!(fits(&int, &narrow), "declared ratio exactly 1000");
+    // Under three decades, even where the bounds' product passes 1000.
+    let float = Distribution::try_new_with_log_float(10.0, 5000.0).unwrap();
+    let int = Distribution::try_new_with_log_int(10, 5000).unwrap();
+    assert!(!fits(&float, &narrow));
+    assert!(!fits(&int, &narrow));
+}
+
+#[test]
+fn a_log_range_with_a_wide_top_set_does_not_fit_a_narrow_window() {
+    let fits = super::rules::log_fits_narrow_window;
+    let wide = top_values(&[1.0, 10.0, 100.0]);
+    let float = Distribution::try_new_with_log_float(1.0, 1e6).unwrap();
+    let int = Distribution::try_new_with_log_int(1, 1_000_000).unwrap();
+    assert!(!fits(&float, &wide));
+    assert!(!fits(&int, &wide));
+}
+
+#[test]
+fn a_linear_range_does_not_fit_a_narrow_log_window() {
+    let fits = super::rules::log_fits_narrow_window;
+    let narrow = top_values(&[90.0, 100.0]);
+    let float = Distribution::try_new_with_float(1.0, 1e6).unwrap();
+    assert!(!fits(&float, &narrow));
+}
+
 /// The stepped-support guard: a stepped float can never legally be
 /// logarithmic (`validate` rejects it), so `ScaleMismatch` must not advise
 /// `log` even though the top set otherwise qualifies.
@@ -796,6 +997,35 @@ fn scale_mismatch_requires_at_least_half_the_top_set_to_have_recorded_the_parame
 /// A parameter with importance below the threshold on the study's only
 /// objective, over enough trials, is reported inert and fixed to a good
 /// trial's value.
+/// The inert test over per-objective importance maps: below the threshold on
+/// every objective, reporting the largest.
+#[test]
+fn inert_needs_every_objective_below_the_threshold() {
+    use super::rules;
+    let map = |value: f64| BTreeMap::from([(String::from("x"), value)]);
+    let low = INERT_THRESHOLD / 4.0;
+    let lower = INERT_THRESHOLD / 8.0;
+    assert_eq!(rules::inert_on_every_objective(&[], "x"), None);
+    assert_eq!(rules::inert_on_every_objective(&[map(low)], "x"), Some(low));
+    assert_eq!(
+        rules::inert_on_every_objective(&[map(lower), map(low)], "x"),
+        Some(low)
+    );
+    assert_eq!(
+        rules::inert_on_every_objective(&[map(low), map(lower)], "x"),
+        Some(low)
+    );
+    assert_eq!(
+        rules::inert_on_every_objective(&[map(low), BTreeMap::new()], "x"),
+        None
+    );
+    assert_eq!(
+        rules::inert_on_every_objective(&[map(low), map(INERT_THRESHOLD)], "x"),
+        None
+    );
+    assert_eq!(rules::inert_on_every_objective(&[map(0.0)], "y"), None);
+}
+
 #[test]
 fn inert_fires_for_a_parameter_that_never_mattered() {
     let important_dist = Distribution::try_new_with_int(0, 31).unwrap();

@@ -433,18 +433,7 @@ impl StudyBuilder {
     /// [`Error::Conflict`] if the backend enforces unique names and the name
     /// is taken; [`Error::Storage`] on a backend fault.
     pub fn create(mut self, cfg: StudyConfig) -> Result<Study> {
-        if self.shared_queue.is_some() {
-            return Err(Error::Conflict(
-                "share_queue_from is only valid with load; a shared queue cannot create a new study"
-                    .into(),
-            ));
-        }
-        if self.shared_finalization.is_some() {
-            return Err(Error::Conflict(
-                "share_finalization_runtime_from is only valid with load; shared finalization cannot create a new study"
-                    .into(),
-            ));
-        }
+        self.validate_create()?;
         // The protocol is a persisted property of the study: fold a builder-set
         // protocol into the config *before* it is stored, so it is written to
         // the backend and restored on every later resume. If none was set here,
@@ -473,6 +462,22 @@ impl StudyBuilder {
             operation: OperationId::next(),
         });
         Ok(study)
+    }
+
+    fn validate_create(&self) -> Result<()> {
+        if self.shared_queue.is_some() {
+            return Err(Error::Conflict(
+                "share_queue_from is only valid with load; a shared queue cannot create a new study"
+                    .into(),
+            ));
+        }
+        if self.shared_finalization.is_some() {
+            return Err(Error::Conflict(
+                "share_finalization_runtime_from is only valid with load; shared finalization cannot create a new study"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Loads an existing study — the resume path.
@@ -518,38 +523,40 @@ impl StudyBuilder {
     /// [`Error::Incompatible`] for invalid persisted state; [`Error::LeaseLost`]
     /// if the exact acquisition observation loses a race; or [`Error::Storage`]
     /// on a backend fault.
-    pub fn load(mut self, id: StudyId) -> Result<Study> {
+    pub fn load(self, id: StudyId) -> Result<Study> {
+        let (study, existing) = self.load_inner(id)?;
+        study.emit(StudyEvent::StudyLoaded {
+            study: study.id,
+            worker: study.worker,
+            existing_trials: existing,
+            operation: OperationId::next(),
+        });
+        Ok(study)
+    }
+
+    fn load_inner(mut self, id: StudyId) -> Result<(Study, u64)> {
         let storage = self.backend();
-        if let Some(shared) = self.shared_queue.as_ref() {
-            if shared.source_id != id {
-                return Err(Error::Conflict(format!(
-                    "shared template queue belongs to study {}, but load requested study {}",
-                    shared.source_id, id
-                )));
-            }
-            if !Arc::ptr_eq(&shared.storage, &storage) {
-                return Err(Error::Conflict(
-                    "shared template queue requires the exact source storage Arc".into(),
-                ));
-            }
-        }
-        if let Some(shared) = self.shared_finalization.as_ref() {
-            if shared.source_id != id {
-                return Err(Error::Conflict(format!(
-                    "shared finalization runtime belongs to study {}, but load requested study {}",
-                    shared.source_id, id
-                )));
-            }
-            if !Arc::ptr_eq(&shared.storage, &storage) {
-                return Err(Error::Conflict(
-                    "shared finalization runtime requires the exact source storage Arc".into(),
-                ));
-            }
-        }
+        self.validate_shared_sources(id, &storage)?;
         let cfg = storage.study_config(id)?;
-        self.validate_fan_scheduler(&cfg)?;
-        self.validate_fan_sync(&cfg)?;
-        self.validate_target(&cfg)?;
+        self.validate_load_config(&cfg)?;
+        let (study, existing) = self.restore_loaded_study(id, &storage, cfg)?;
+        study.recover_finalizations_for_load()?;
+        Ok((study, existing))
+    }
+
+    fn validate_load_config(&mut self, cfg: &StudyConfig) -> Result<()> {
+        self.validate_fan_scheduler(cfg)?;
+        self.validate_fan_sync(cfg)?;
+        self.validate_target(cfg)?;
+        Ok(())
+    }
+
+    fn restore_loaded_study(
+        self,
+        id: StudyId,
+        storage: &Arc<dyn Storage>,
+        cfg: StudyConfig,
+    ) -> Result<(Study, u64)> {
         let mut view = StudyView::new(id, cfg.directions().to_vec(), cfg.space().cloned());
         let mut page = storage.sync(id, Cursor::BEGIN)?;
         if self
@@ -565,14 +572,37 @@ impl StudyBuilder {
         view.apply(page.deltas, page.cursor)?;
         let existing = u64::try_from(view.len()).unwrap_or(u64::MAX);
         let study = self.assemble(id, cfg, view, existing);
-        study.recover_finalizations_for_load()?;
-        study.emit(StudyEvent::StudyLoaded {
-            study: study.id,
-            worker: study.worker,
-            existing_trials: existing,
-            operation: OperationId::next(),
-        });
-        Ok(study)
+        Ok((study, existing))
+    }
+
+    fn validate_shared_sources(&self, id: StudyId, storage: &Arc<dyn Storage>) -> Result<()> {
+        if let Some(shared) = self.shared_queue.as_ref() {
+            if shared.source_id != id {
+                return Err(Error::Conflict(format!(
+                    "shared template queue belongs to study {}, but load requested study {}",
+                    shared.source_id, id
+                )));
+            }
+            if !Arc::ptr_eq(&shared.storage, storage) {
+                return Err(Error::Conflict(
+                    "shared template queue requires the exact source storage Arc".into(),
+                ));
+            }
+        }
+        if let Some(shared) = self.shared_finalization.as_ref() {
+            if shared.source_id != id {
+                return Err(Error::Conflict(format!(
+                    "shared finalization runtime belongs to study {}, but load requested study {}",
+                    shared.source_id, id
+                )));
+            }
+            if !Arc::ptr_eq(&shared.storage, storage) {
+                return Err(Error::Conflict(
+                    "shared finalization runtime requires the exact source storage Arc".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The chosen backend, defaulting to a fresh in-memory one.

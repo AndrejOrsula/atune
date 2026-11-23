@@ -29,12 +29,10 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 #[cfg(feature = "system")]
 use std::collections::VecDeque;
-use std::sync::Arc;
 #[cfg(feature = "system")]
 use std::sync::Condvar;
-#[cfg(feature = "system")]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 #[cfg(feature = "system")]
 use std::time;
 
@@ -1472,3 +1470,17 @@ lifecycle_proxy!(
         TrialLifecycleStorage::terminal_with_intent(&this.inner, request, intent)
     },
 );
+
+/// Pauses the trial numbered `number` on its report and records its id in
+/// `paused`; every other trial continues.
+pub(super) fn pause_trial_number(
+    trial: &TrialMeta,
+    number: u64,
+    paused: &Mutex<Option<TrialId>>,
+) -> Decision {
+    if trial.number.get() != number {
+        return Decision::Continue;
+    }
+    *paused.lock().unwrap() = Some(trial.id);
+    Decision::Pause
+}

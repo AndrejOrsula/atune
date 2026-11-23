@@ -44,7 +44,7 @@ const STD_FLOOR: f64 = 1e-12;
 /// median-heuristic lengthscale.
 ///
 /// `None` when there are fewer than two points (no pairs to measure).
-pub(super) fn median_pairwise_distance(inputs: &[Vec<f64>]) -> Option<f64> {
+fn median_pairwise_distance(inputs: &[Vec<f64>]) -> Option<f64> {
     let n = inputs.len();
     if n < 2 {
         return None;
@@ -69,23 +69,110 @@ pub(super) fn median_pairwise_distance(inputs: &[Vec<f64>]) -> Option<f64> {
     }
 }
 
-/// Standardizes `targets` to zero mean and unit variance, returning
-/// `(mean, std, standardized)`.
+/// Factors the `targets.len()`-square `covariance` and solves it for the
+/// posterior weights `α`; `label` names the model in the error.
+///
+/// # Errors
+///
+/// [`Error::Sampler`] if `covariance` is not positive definite or a weight is
+/// not finite.
+pub(crate) fn posterior_weights(
+    covariance: &[f64],
+    targets: &[f64],
+    label: &str,
+) -> Result<(Cholesky, Vec<f64>)> {
+    let chol = Cholesky::factor(covariance, targets.len(), 0.0).ok_or_else(|| {
+        Error::Sampler(format!(
+            "{label} covariance is not positive definite even after jitter"
+        ))
+    })?;
+    let alpha = chol.solve(targets);
+    if alpha.iter().any(|weight| !weight.is_finite()) {
+        return Err(Error::Sampler(format!(
+            "{label} posterior weights are not finite"
+        )));
+    }
+    Ok((chol, alpha))
+}
+
+/// Whether `targets` and the frame `(target_mean, target_std)` that maps
+/// them back to objective units are finite, the squared spread included.
+pub(crate) fn finite_targets_frame(targets: &[f64], target_mean: f64, target_std: f64) -> bool {
+    targets.iter().all(|target| target.is_finite())
+        && target_mean.is_finite()
+        && target_std.is_finite()
+        && (target_std * target_std).is_finite()
+}
+
+/// Whether `targets` and the frame `(target_mean, target_std)` are finite and
+/// the prior variance stays finite in objective units.
+fn finite_frame(targets: &[f64], target_mean: f64, target_std: f64, prior_variance: f64) -> bool {
+    finite_targets_frame(targets, target_mean, target_std)
+        // The posterior variance is bounded by the kernel's prior variance.
+        // Check that bound in the same multiplication order as `posterior`
+        // so every accepted model can return a finite variance at any query.
+        && (prior_variance * target_std * target_std).is_finite()
+}
+
+/// The row-major training covariance `K + σ²I`.
+fn covariance_matrix(inputs: &[Vec<f64>], kernel: &GpKernel, noise_variance: f64) -> Vec<f64> {
+    let mut covariance = Vec::with_capacity(inputs.len().saturating_mul(inputs.len()));
+    for (i, xi) in inputs.iter().enumerate() {
+        for (j, xj) in inputs.iter().enumerate() {
+            let mut entry = kernel.eval(xi, xj);
+            if i == j {
+                entry += noise_variance;
+            }
+            covariance.push(entry);
+        }
+    }
+    covariance
+}
+
+/// Targets standardized to zero mean and unit variance, with the frame that
+/// maps them back.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Standardized {
+    /// The mean subtracted from every target.
+    pub(crate) mean: f64,
+    /// The standard deviation every centered target was divided by.
+    pub(crate) std: f64,
+    /// The standardized targets, in input order.
+    pub(crate) values: Vec<f64>,
+}
+
+/// Standardizes `targets` to zero mean and unit variance.
 ///
 /// This is the exact transform [`Gp::try_new`] and [`Gp::try_new_with_mle`] share; see
 /// [`standardize_labeled`].
-fn standardize(targets: &[f64]) -> Result<(f64, f64, Vec<f64>)> {
+fn standardize(targets: &[f64]) -> Result<Standardized> {
     standardize_labeled(targets, "gp")
 }
 
-/// Standardizes `targets` to zero mean and unit variance, returning
-/// `(mean, std, standardized)`, and names the caller as `label` in every error.
+/// Standardizes `targets` to zero mean and unit variance, and names the caller
+/// as `label` in every error.
 ///
 /// A degenerate flat spread falls back to a `std` of `1.0` so a flat surface
 /// standardizes to zeros rather than dividing by zero. Overflowing finite inputs
 /// use a scaled frame when representable, or fail at the fit boundary. The one
 /// transform [`Gp`] and PB2's time-varying GP share, so they cannot drift apart.
-pub(crate) fn standardize_labeled(targets: &[f64], label: &str) -> Result<(f64, f64, Vec<f64>)> {
+pub(crate) fn standardize_labeled(targets: &[f64], label: &str) -> Result<Standardized> {
+    // Keep the established arithmetic for ordinary inputs, including its exact
+    // rounding. Use a scaled frame only when that path overflows or poisons data.
+    if let Some(standardized) = standardize_directly(targets) {
+        return Ok(standardized);
+    }
+    if targets.iter().any(|target| !target.is_finite()) {
+        return Err(Error::Sampler(format!(
+            "{label} targets must be finite to standardize"
+        )));
+    }
+    standardize_scaled(targets, label)
+}
+
+/// The ordinary standardization, or `None` when its mean, spread or a
+/// standardized value is not finite.
+fn standardize_directly(targets: &[f64]) -> Option<Standardized> {
     let n = targets.len();
     let mean = targets.iter().sum::<f64>() / linalg::count_as_f64(n);
     let variance = targets
@@ -103,28 +190,37 @@ pub(crate) fn standardize_labeled(targets: &[f64], label: &str) -> Result<(f64, 
         1.0
     };
     let standardized: Vec<f64> = targets.iter().map(|t| (t - mean) / std).collect();
-    // Keep the established arithmetic for ordinary inputs, including its exact
-    // rounding. Use a scaled frame only when that path overflows or poisons data.
-    if mean.is_finite()
+    // A finite variance has a finite squared spread: the largest finite
+    // `f64` has a square root whose square is still finite.
+    let representable = mean.is_finite()
         && variance.is_finite()
-        && std.is_finite()
-        && (std * std).is_finite()
-        && standardized.iter().all(|value| value.is_finite())
-    {
-        return Ok((mean, std, standardized));
-    }
+        && standardized.iter().all(|value| value.is_finite());
+    representable.then_some(Standardized {
+        mean,
+        std,
+        values: standardized,
+    })
+}
 
-    if targets.iter().any(|target| !target.is_finite()) {
-        return Err(Error::Sampler(format!(
-            "{label} targets must be finite to standardize"
-        )));
-    }
+/// Standardizes finite `targets` in a frame scaled by their largest magnitude,
+/// for inputs whose ordinary mean or variance overflows.
+///
+/// Every scaled target lies in `[-1, 1]`, so the scaled mean and spread, the
+/// mean in the original frame (at most the scale in magnitude) and every
+/// standardized value are finite; only the squared spread in the original
+/// frame can overflow.
+fn standardize_scaled(targets: &[f64], label: &str) -> Result<Standardized> {
+    let n = targets.len();
     let scale = targets
         .iter()
         .map(|target| target.abs())
         .fold(0.0_f64, f64::max);
     if scale == 0.0 {
-        return Ok((0.0, 1.0, vec![0.0; n]));
+        return Ok(Standardized {
+            mean: 0.0,
+            std: 1.0,
+            values: vec![0.0; n],
+        });
     }
 
     let scaled_mean =
@@ -139,43 +235,36 @@ pub(crate) fn standardize_labeled(targets: &[f64], label: &str) -> Result<(f64, 
         / linalg::count_as_f64(n);
     let scaled_std = scaled_variance.sqrt();
     let mean = scaled_mean * scale;
-    if !mean.is_finite() || !scaled_std.is_finite() {
-        return Err(Error::Sampler(format!(
-            "{label} target mean or spread cannot be represented"
-        )));
-    }
     if scaled_std == 0.0 || scaled_std * scale <= STD_FLOOR {
-        let standardized: Vec<f64> = targets.iter().map(|target| target - mean).collect();
-        if standardized.iter().all(|value| value.is_finite()) {
-            return Ok((mean, 1.0, standardized));
-        }
-        return Err(Error::Sampler(format!(
-            "{label} standardized targets cannot be represented"
-        )));
+        // A flat spread only centers, as the ordinary path does.
+        return Ok(Standardized {
+            mean,
+            std: 1.0,
+            values: targets.iter().map(|target| target - mean).collect(),
+        });
     }
     let std = scaled_std * scale;
-    if !std.is_finite() || !(std * std).is_finite() {
+    if !(std * std).is_finite() {
         return Err(Error::Sampler(format!(
             "{label} target variance cannot be represented"
         )));
     }
-    let standardized: Vec<f64> = targets
-        .iter()
-        .map(|target| (target / scale - scaled_mean) / scaled_std)
-        .collect();
-    if standardized.iter().any(|value| !value.is_finite()) {
-        return Err(Error::Sampler(format!(
-            "{label} standardized targets cannot be represented"
-        )));
-    }
-    Ok((mean, std, standardized))
+    Ok(Standardized {
+        mean,
+        std,
+        values: targets
+            .iter()
+            .map(|target| (target / scale - scaled_mean) / scaled_std)
+            .collect(),
+    })
 }
 
 /// The median-heuristic lengthscale of `inputs`, with the degenerate case
-/// (fewer than two points, all coincident, or a non-finite median) falling back
-/// to [`DEFAULT_LENGTHSCALE`]. Shared by [`Gp::try_new`] and [`Gp::try_new_with_mle`] so the
-/// MLE's heuristic multi-start matches [`Gp::try_new`] exactly.
-pub(super) fn heuristic_lengthscale(inputs: &[Vec<f64>]) -> f64 {
+/// (fewer than two points, a median at or below [`LENGTHSCALE_FLOOR`], or a
+/// non-finite median) falling back to [`DEFAULT_LENGTHSCALE`]. Shared by
+/// [`Gp::try_new`], [`Gp::try_new_with_mle`] and PB2's time-varying GP so
+/// every heuristic start is the same.
+pub(crate) fn heuristic_lengthscale(inputs: &[Vec<f64>]) -> f64 {
     median_pairwise_distance(inputs)
         .filter(|l| l.is_finite() && *l > LENGTHSCALE_FLOOR)
         .unwrap_or(DEFAULT_LENGTHSCALE)
@@ -239,6 +328,18 @@ pub struct Posterior {
     pub variance: f64,
 }
 
+impl Posterior {
+    /// This standardized-space posterior in the objective's own units, for
+    /// targets standardized to zero mean and unit variance from `mean` and
+    /// `std`.
+    pub(crate) fn unstandardized(self, mean: f64, std: f64) -> Self {
+        Self {
+            mean: self.mean.mul_add(std, mean),
+            variance: self.variance * std * std,
+        }
+    }
+}
+
 /// A fitted Gaussian process over the unit hypercube: a posterior mean and
 /// variance at any point, and the logEI acquisition over it.
 ///
@@ -295,7 +396,11 @@ impl Gp {
             ));
         }
         validate_input_dimensions(inputs)?;
-        let (mean, std, standardized) = standardize(targets)?;
+        let Standardized {
+            mean,
+            std,
+            values: standardized,
+        } = standardize(targets)?;
         let lengthscale = heuristic_lengthscale(inputs);
         Self::try_new_with_kernel(
             inputs.to_vec(),
@@ -334,7 +439,11 @@ impl Gp {
             ));
         }
         validate_input_dimensions(inputs)?;
-        let (mean, std, standardized) = standardize(targets)?;
+        let Standardized {
+            mean,
+            std,
+            values: standardized,
+        } = standardize(targets)?;
         let median = heuristic_lengthscale(inputs);
         let hyper = mle::fit_hyperparameters(inputs, &standardized, median, seed);
         Self::try_new_with_kernel(
@@ -401,7 +510,7 @@ impl Gp {
     ///     .map(|i| vec![f64::from(i) / 11.0, f64::from((i * 7) % 12) / 11.0])
     ///     .collect();
     /// let targets: Vec<f64> = inputs.iter().map(|x| (6.0 * x[0]).sin()).collect();
-    /// let gp = Gp::try_new_with_map(&inputs, &targets, &[], true)?;
+    /// let gp = Gp::try_new_with_map(&inputs, &targets, &[], /* ard */ true)?;
     /// let ls = gp.lengthscales();
     /// assert!(ls[0] < ls[1], "the relevant axis gets the shorter lengthscale");
     /// # Ok::<(), atune::Error>(())
@@ -431,7 +540,11 @@ impl Gp {
                 "gp inputs and categorical mask disagree in dimension".into(),
             ));
         }
-        let (mean, std, standardized) = standardize(targets)?;
+        let Standardized {
+            mean,
+            std,
+            values: standardized,
+        } = standardize(targets)?;
         let fit = ard::fit_map(inputs, &standardized, categorical, !ard);
         let build = |fit: MapFit| {
             Self::try_new_with_gp_kernel(
@@ -487,7 +600,7 @@ impl Gp {
         let mut inputs = self.inputs.clone();
         let mut targets = self.targets.clone();
         for x in pending {
-            targets.push(self.posterior_standardized(x).0);
+            targets.push(self.posterior_standardized(x).mean);
             inputs.push(x.clone());
         }
         Self::try_new_with_gp_kernel(
@@ -517,7 +630,7 @@ impl Gp {
     /// ```
     #[must_use]
     pub fn log_prob_below(&self, x: &[f64], threshold: f64) -> f64 {
-        let (mean, variance) = self.posterior_standardized(x);
+        let Posterior { mean, variance } = self.posterior_standardized(x);
         let threshold = (threshold - self.target_mean) / self.target_std;
         let sigma = (variance + 1e-12).sqrt();
         logei_functions::log_std_normal_cdf((threshold - mean) / sigma)
@@ -545,6 +658,12 @@ impl Gp {
     }
 
     /// The shared construction: build `K`, factor it, solve for `α`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Sampler`] if there is no training point, the inputs and
+    /// targets disagree in shape, a value or the frame is not finite, `K` is
+    /// not positive definite, or the posterior weights are not finite.
     pub(super) fn try_new_with_gp_kernel(
         inputs: Vec<Vec<f64>>,
         targets: Vec<f64>,
@@ -555,50 +674,23 @@ impl Gp {
         observed: usize,
     ) -> Result<Self> {
         let n = inputs.len();
-        if n == 0 {
+        let Some(dim) = inputs.first().map(Vec::len) else {
             return Err(Error::Sampler(
                 "gp needs at least one training point".into(),
             ));
-        }
+        };
         if targets.len() != n {
             return Err(Error::Sampler(
                 "gp inputs and targets disagree in length".into(),
             ));
         }
-        let prior_variance = kernel.signal_variance();
-        if targets.iter().any(|target| !target.is_finite())
-            || !target_mean.is_finite()
-            || !target_std.is_finite()
-            || !(target_std * target_std).is_finite()
-            // The posterior variance is bounded by the kernel's prior variance.
-            // Check that bound in the same multiplication order as `posterior`
-            // so every accepted model can return a finite variance at any query.
-            || !(prior_variance * target_std * target_std).is_finite()
-        {
+        if !finite_frame(&targets, target_mean, target_std, kernel.signal_variance()) {
             return Err(Error::Sampler(
                 "gp targets or inverse scaling are not finite".into(),
             ));
         }
-        let dim = inputs.first().map_or(0, Vec::len);
-        let mut covariance = vec![0.0; n.saturating_mul(n)];
-        for (i, xi) in inputs.iter().enumerate() {
-            for (j, xj) in inputs.iter().enumerate() {
-                let mut entry = kernel.eval(xi, xj);
-                if i == j {
-                    entry += noise_variance;
-                }
-                if let Some(slot) = covariance.get_mut(i * n + j) {
-                    *slot = entry;
-                }
-            }
-        }
-        let chol = Cholesky::factor(&covariance, n, 0.0).ok_or_else(|| {
-            Error::Sampler("gp covariance is not positive definite even after jitter".into())
-        })?;
-        let alpha = chol.solve(&targets);
-        if alpha.iter().any(|weight| !weight.is_finite()) {
-            return Err(Error::Sampler("gp posterior weights are not finite".into()));
-        }
+        let covariance = covariance_matrix(&inputs, &kernel, noise_variance);
+        let (chol, alpha) = posterior_weights(&covariance, &targets, "gp")?;
         Ok(Self {
             inputs,
             targets,
@@ -620,16 +712,13 @@ impl Gp {
     /// make the raw `k(x*, x*) − vᵀv` marginally negative.
     #[must_use]
     pub fn posterior(&self, x: &[f64]) -> Posterior {
-        let (mean, variance) = self.posterior_standardized(x);
-        Posterior {
-            mean: mean.mul_add(self.target_std, self.target_mean),
-            variance: variance * self.target_std * self.target_std,
-        }
+        self.posterior_standardized(x)
+            .unstandardized(self.target_mean, self.target_std)
     }
 
     /// The posterior mean and variance in **standardized** space (zero-mean,
     /// unit-variance targets) — the space the acquisition works in.
-    pub(super) fn posterior_standardized(&self, x: &[f64]) -> (f64, f64) {
+    pub(super) fn posterior_standardized(&self, x: &[f64]) -> Posterior {
         let cross: Vec<f64> = self
             .inputs
             .iter()
@@ -638,7 +727,7 @@ impl Gp {
         let mean = linalg::dot(&cross, &self.alpha);
         let whitened = self.chol.solve_lower(&cross);
         let variance = (self.kernel.signal_variance() - linalg::dot(&whitened, &whitened)).max(0.0);
-        (mean, variance)
+        Posterior { mean, variance }
     }
 
     /// The logEI acquisition at unit-space point `x`, against the best observed
@@ -653,7 +742,7 @@ impl Gp {
 
     /// The logEI acquisition at `x` against an explicit standardized incumbent.
     pub(super) fn log_ei_with_best(&self, x: &[f64], direction: Direction, best: f64) -> f64 {
-        let (mean, variance) = self.posterior_standardized(x);
+        let Posterior { mean, variance } = self.posterior_standardized(x);
         logei_functions::log_ei(mean, variance.sqrt(), best, direction)
     }
 
@@ -669,19 +758,14 @@ impl Gp {
     /// The unit-space input of the best observed trial, the incumbent seed for
     /// the acquisition search.
     pub(super) fn best_input(&self, direction: Direction) -> Option<Vec<f64>> {
-        let mut best: Option<(usize, f64)> = None;
-        let observed_targets_with_indices = self.targets.iter().take(self.observed).enumerate();
-        for (index, &target) in observed_targets_with_indices {
-            let better = best.is_none_or(|(_, incumbent)| match direction {
-                Direction::Minimize => target < incumbent,
-                Direction::Maximize => target > incumbent,
-            });
-            if better {
-                best = Some((index, target));
+        let mut best: Option<(&Vec<f64>, f64)> = None;
+        let observed = self.inputs.iter().zip(&self.targets).take(self.observed);
+        for (input, &target) in observed {
+            if best.is_none_or(|(_, incumbent)| direction.is_better(target, incumbent)) {
+                best = Some((input, target));
             }
         }
-        let (index, _) = best?;
-        self.inputs.get(index).cloned()
+        best.map(|(input, _)| input.clone())
     }
 
     /// The number of training points, including kriging-believer fantasies.
@@ -736,5 +820,230 @@ impl Gp {
     #[must_use]
     pub fn jitter(&self) -> f64 {
         self.chol.jitter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Gp, GpKernel, Standardized};
+    use crate::gp::Matern52;
+    use atune_core::Error;
+    use atune_core::study::Direction;
+
+    /// A model over one-dimensional inputs `0, 1, 2, …` with these
+    /// standardized `targets`, the first `observed` of them real.
+    fn model(targets: &[f64], observed: usize) -> Gp {
+        let inputs = (0..targets.len())
+            .map(|index| vec![f64::from(u8::try_from(index).unwrap())])
+            .collect();
+        let kernel = GpKernel::Iso(Matern52::new(1.0, 1.0));
+        Gp::try_new_with_gp_kernel(inputs, targets.to_vec(), kernel, 1e-6, 0.0, 1.0, observed)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_heuristic_lengthscale_is_the_median_distance_above_the_floor() {
+        let spread = [vec![0.0], vec![1.0], vec![3.0]];
+        assert_eq!(
+            super::heuristic_lengthscale(&spread).to_bits(),
+            2.0_f64.to_bits()
+        );
+        let at_floor = [vec![0.0], vec![super::LENGTHSCALE_FLOOR]];
+        let coincident = [vec![0.5], vec![0.5]];
+        let unbounded = [vec![f64::MAX], vec![-f64::MAX]];
+        for degenerate in [&at_floor[..], &coincident[..], &unbounded[..], &spread[..1]] {
+            assert_eq!(
+                super::heuristic_lengthscale(degenerate).to_bits(),
+                super::DEFAULT_LENGTHSCALE.to_bits(),
+                "{degenerate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_best_input_follows_the_direction() {
+        let gp = model(&[0.5, -1.0, 2.0], 3);
+        assert_eq!(gp.best_input(Direction::Minimize), Some(vec![1.0]));
+        assert_eq!(gp.best_input(Direction::Maximize), Some(vec![2.0]));
+    }
+
+    #[test]
+    fn the_first_of_tied_best_targets_is_the_best_input() {
+        let gp = model(&[1.0, 1.0, 1.0], 3);
+        assert_eq!(gp.best_input(Direction::Minimize), Some(vec![0.0]));
+        assert_eq!(gp.best_input(Direction::Maximize), Some(vec![0.0]));
+    }
+
+    #[test]
+    fn a_fantasy_is_never_the_best_input() {
+        let gp = model(&[0.5, 0.0, -9.0, 9.0], 2);
+        assert_eq!(gp.best_input(Direction::Minimize), Some(vec![1.0]));
+        assert_eq!(gp.best_input(Direction::Maximize), Some(vec![0.0]));
+    }
+
+    #[test]
+    fn a_model_without_real_observations_has_no_best_input() {
+        let gp = model(&[0.5], 0);
+        assert_eq!(gp.best_input(Direction::Minimize), None);
+    }
+
+    #[test]
+    fn a_finite_frame_over_finite_targets_is_accepted() {
+        assert!(super::finite_targets_frame(&[0.0, 1.0], 3.0, 2.0));
+    }
+
+    #[test]
+    fn a_frame_with_a_non_finite_part_is_refused() {
+        let refused: [(&[f64], f64, f64); 4] = [
+            (&[0.0, f64::NAN], 3.0, 2.0),
+            (&[0.0], f64::INFINITY, 2.0),
+            (&[0.0], 3.0, f64::NAN),
+            // The spread is finite; its square is not.
+            (&[0.0], 3.0, 1e200),
+        ];
+        for (targets, mean, spread) in refused {
+            assert!(
+                !super::finite_targets_frame(targets, mean, spread),
+                "targets {targets:?}, mean {mean}, spread {spread}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_whose_posterior_variance_could_overflow_is_refused() {
+        let kernel = GpKernel::Iso(Matern52::new(1.0, 1e200));
+        let refused =
+            Gp::try_new_with_gp_kernel(vec![vec![0.0]], vec![0.0], kernel, 1e-6, 0.0, 1e100, 1)
+                .unwrap_err();
+        assert!(
+            matches!(&refused, Error::Sampler(message) if message == "gp targets or inverse scaling are not finite"),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn ordinary_targets_standardize_directly() {
+        assert_eq!(
+            super::standardize_labeled(&[1.0, 3.0], "gp").unwrap(),
+            Standardized {
+                mean: 2.0,
+                std: 1.0,
+                values: vec![-1.0, 1.0],
+            }
+        );
+        assert_eq!(
+            super::standardize_directly(&[5.0, 5.0]),
+            Some(Standardized {
+                mean: 5.0,
+                std: 1.0,
+                values: vec![0.0, 0.0],
+            }),
+            "a flat spread only centers"
+        );
+        assert_eq!(
+            super::standardize_directly(&[0.0, 2e-12]).map(|flat| flat.std),
+            Some(1.0),
+            "a spread at the floor counts as flat"
+        );
+        assert_eq!(
+            super::standardize_directly(&[0.0, 4e-12]).map(|spread| spread.std),
+            Some(2e-12),
+            "a spread above the floor is kept"
+        );
+    }
+
+    #[test]
+    fn overflowing_or_non_finite_targets_leave_the_direct_path() {
+        assert_eq!(super::standardize_directly(&[1e308, 1e308]), None, "mean");
+        assert_eq!(
+            super::standardize_directly(&[-1e200, 1e200]),
+            None,
+            "variance"
+        );
+        assert_eq!(super::standardize_directly(&[f64::NAN, 1.0]), None, "NaN");
+    }
+
+    #[test]
+    fn non_finite_targets_are_refused_under_the_callers_label() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = super::standardize_labeled(&[1.0, bad], "caller").unwrap_err();
+            assert!(
+                matches!(&error, Error::Sampler(message)
+                    if message == "caller targets must be finite to standardize"),
+                "{bad}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_scaled_frame_matches_the_direct_one_where_both_apply() {
+        for targets in [[2.0, 4.0], [-4.0, -8.0]] {
+            assert_eq!(
+                super::standardize_scaled(&targets, "gp").unwrap(),
+                super::standardize_directly(&targets).unwrap(),
+                "{targets:?}"
+            );
+        }
+        assert_eq!(
+            super::standardize_scaled(&[-4.0, -8.0], "gp").unwrap(),
+            Standardized {
+                mean: -6.0,
+                std: 2.0,
+                values: vec![1.0, -1.0],
+            },
+            "the scale is the largest magnitude, not the largest value"
+        );
+    }
+
+    #[test]
+    fn the_scaled_frame_keeps_flat_and_zero_targets_centered() {
+        assert_eq!(
+            super::standardize_scaled(&[0.0, 0.0], "gp").unwrap(),
+            Standardized {
+                mean: 0.0,
+                std: 1.0,
+                values: vec![0.0, 0.0],
+            }
+        );
+        assert_eq!(
+            super::standardize_labeled(&[1e308, 1e308], "gp").unwrap(),
+            Standardized {
+                mean: 1e308,
+                std: 1.0,
+                values: vec![0.0, 0.0],
+            }
+        );
+        assert_eq!(
+            super::standardize_scaled(&[0.0, 2e-12], "gp")
+                .unwrap()
+                .std
+                .to_bits(),
+            1.0_f64.to_bits(),
+            "a spread at the floor counts as flat"
+        );
+        assert_eq!(
+            super::standardize_scaled(&[0.0, 4e-12], "gp")
+                .unwrap()
+                .std
+                .to_bits(),
+            2e-12_f64.to_bits(),
+            "a spread above the floor is kept"
+        );
+    }
+
+    #[test]
+    fn an_unrepresentable_variance_is_refused_under_the_callers_label() {
+        let error = super::standardize_labeled(&[-1e308, 1e308], "caller").unwrap_err();
+        assert!(
+            matches!(&error, Error::Sampler(message)
+                if message == "caller target variance cannot be represented"),
+            "{error}"
+        );
+        let largest = super::standardize_scaled(&[-1e154, 1e154], "gp").unwrap();
+        assert_eq!(
+            largest.std.to_bits(),
+            1e154_f64.to_bits(),
+            "a squared spread of 1e308 still fits"
+        );
     }
 }

@@ -86,21 +86,25 @@ impl Aggregate {
 
         // Keep ordinary finite results bit-for-bit identical. Only recover when
         // finite inputs made the legacy sum or squared deviations overflow.
-        Ok(match self {
-            Self::Mean => exact_finite_mean(values),
-            Self::Iqm => {
-                let sorted = sorted(values);
-                let drop = sorted.len() / 4;
-                let middle = &sorted[drop..sorted.len() - drop];
-                exact_finite_mean(middle)
-            }
-            Self::MeanMinusStd(lambda) if lambda.is_finite() => {
-                scaled_mean_minus_std(values, max_abs(values), lambda)
-            }
-            // Median is finite for finite inputs; non-finite coefficients keep
-            // their historical IEEE-754 behavior.
-            Self::Median | Self::MeanMinusStd(_) => legacy,
-        })
+        Ok(recover_overflow(self, values, legacy))
+    }
+}
+
+fn recover_overflow(aggregate: Aggregate, values: &[f64], legacy: f64) -> f64 {
+    match aggregate {
+        Aggregate::Mean => exact_finite_mean(values),
+        Aggregate::Iqm => {
+            let sorted = sorted(values);
+            let drop = sorted.len() / 4;
+            let middle = &sorted[drop..sorted.len() - drop];
+            exact_finite_mean(middle)
+        }
+        Aggregate::MeanMinusStd(lambda) if lambda.is_finite() => {
+            scaled_mean_minus_std(values, max_abs(values), lambda)
+        }
+        // Median is finite for finite inputs; non-finite coefficients keep
+        // their historical IEEE-754 behavior.
+        Aggregate::Median | Aggregate::MeanMinusStd(_) => legacy,
     }
 }
 
@@ -228,19 +232,33 @@ fn round_quotient_to_f64(quotient: &[u64; 36], remainder: usize, denominator: us
             0.0
         };
     };
-    let mut high_bit = high_word * 64 + (63 - quotient[high_word].leading_zeros() as usize);
+    let high_bit = high_word * 64 + (63 - quotient[high_word].leading_zeros() as usize);
 
     // Below the normal range, the accumulator unit is exactly one subnormal
     // ulp, so round quotient + remainder/count directly to an integer.
     if high_bit < 52 {
-        let twice_remainder = usize_as_u128(remainder) * 2;
-        let round_bit = twice_remainder.cmp(&usize_as_u128(denominator));
-        let significand = quotient[0];
-        let round_up = round_bit == cmp::Ordering::Greater
-            || (round_bit == cmp::Ordering::Equal && significand & 1 != 0);
-        return f64::from_bits(significand + u64::from(round_up));
+        return round_subnormal_quotient(quotient[0], remainder, denominator);
     }
 
+    round_normal_quotient(quotient, remainder, denominator, high_bit)
+}
+
+/// Rounds the quotient directly in subnormal ulps, including ties to even.
+fn round_subnormal_quotient(significand: u64, remainder: usize, denominator: usize) -> f64 {
+    let twice_remainder = usize_as_u128(remainder) * 2;
+    let round_bit = twice_remainder.cmp(&usize_as_u128(denominator));
+    let round_up = round_bit == cmp::Ordering::Greater
+        || (round_bit == cmp::Ordering::Equal && significand & 1 != 0);
+    f64::from_bits(significand + u64::from(round_up))
+}
+
+/// Rounds a normal quotient with guard, sticky, and division-remainder bits.
+fn round_normal_quotient(
+    quotient: &[u64; 36],
+    remainder: usize,
+    denominator: usize,
+    mut high_bit: usize,
+) -> f64 {
     // For normal results, round the 53-bit significand with guard, sticky, and
     // division-remainder bits. This also handles exact halfway cases.
     let shift = high_bit - 52;

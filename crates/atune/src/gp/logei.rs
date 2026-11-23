@@ -246,10 +246,7 @@ pub fn log_ei(mean: f64, sigma: f64, best: f64, direction: Direction) -> f64 {
 )]
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::{
-        HALF_LN_2PI, NEG_INV_SQRT_EPS, erfcx, log_ei, log_h, log_std_normal_cdf,
-        log_std_normal_pdf, log1mexp, std_normal_cdf,
-    };
+    use super::{HALF_LN_2PI, NEG_INV_SQRT_EPS};
     use atune_core::study::Direction;
     use std::f64::consts;
 
@@ -285,16 +282,21 @@ mod tests {
             (-1000.0, -500_014.734_452_091_16), // middle, deep in the tail
         ];
         for &(u, want) in cases {
-            close(log_h(u), want, 1e-9, &format!("log_h({u})"));
+            close(super::log_h(u), want, 1e-9, &format!("log_h({u})"));
         }
 
         // Third branch (u ≤ -1e6): the value is ~-5e11, so assert relatively.
         // mpmath: log_h(-2e6) = -2.000000000029940e12.
-        close(log_h(-2e6), -2.000_000_000_029_940e12, 1e-12, "log_h(-2e6)");
+        close(
+            super::log_h(-2e6),
+            -2.000_000_000_029_940e12,
+            1e-12,
+            "log_h(-2e6)",
+        );
         // Continuity across the -1e6 cutoff (middle vs asymptote): the two forms
         // agree to a rounding, which is why -1e6 is a sound switch point.
-        let middle = log_h(NEG_INV_SQRT_EPS + 0.1);
-        let asymptote = log_h(NEG_INV_SQRT_EPS - 0.1);
+        let middle = super::log_h(NEG_INV_SQRT_EPS + 0.1);
+        let asymptote = super::log_h(NEG_INV_SQRT_EPS - 0.1);
         assert!(
             (middle - asymptote).abs() / asymptote.abs() < 1e-6,
             "branch discontinuity at -1e6: {middle} vs {asymptote}"
@@ -309,15 +311,15 @@ mod tests {
     fn naive_ei_underflows_where_logei_stays_finite() {
         let u = -1000.0_f64;
         // Naive EI kernel in f64: φ(u) + u·Φ(u).
-        let phi = log_std_normal_pdf(u).exp();
-        let cdf = std_normal_cdf(u);
+        let phi = super::log_std_normal_pdf(u).exp();
+        let cdf = super::std_normal_cdf(u);
         let naive_h = phi + u * cdf;
         assert_eq!(naive_h, 0.0, "naive h(u) must underflow to exactly 0");
         assert_eq!(naive_h.ln(), f64::NEG_INFINITY, "so ln(EI) is -∞");
 
         // logEI stays finite and matches the reference (minimize: u = (f*-μ)/σ,
         // μ=1000, f*=0, σ=1 → u=-1000). log_ei = ln(1) + log_h(-1000).
-        let lei = log_ei(1000.0, 1.0, 0.0, Direction::Minimize);
+        let lei = super::log_ei(1000.0, 1.0, 0.0, Direction::Minimize);
         assert!(lei.is_finite(), "logEI must be finite where ln(EI) is not");
         close(lei, -500_014.734_452_091_16, 1e-9, "log_ei(-1000)");
     }
@@ -326,20 +328,20 @@ mod tests {
     #[test]
     fn injected_errors_break_the_golden() {
         // Correct: maximizing, μ=1, best=0, σ=1 → u=+1 → log_ei = ln(1)+log_h(1).
-        let correct = log_ei(1.0, 1.0, 0.0, Direction::Maximize);
+        let correct = super::log_ei(1.0, 1.0, 0.0, Direction::Maximize);
         close(correct, 0.080_026_218_849_306_94, 1e-12, "correct");
 
         // 1) Wrong sign of u (treating a maximize as a minimize): u=-1, a very
         //    different value.
-        let wrong_sign = log_ei(1.0, 1.0, 0.0, Direction::Minimize);
+        let wrong_sign = super::log_ei(1.0, 1.0, 0.0, Direction::Minimize);
         assert!(
             (wrong_sign - correct).abs() > 1.0,
             "flipping the direction must change logEI"
         );
 
         // 2) Dropped `ln σ`: at σ=2 the term ln(2)=0.693 is not optional.
-        let with_sigma = log_ei(2.0, 2.0, 0.0, Direction::Maximize); // u=1, +ln2
-        let dropped_lnsigma = log_h(1.0); // the bug: forgot + ln σ
+        let with_sigma = super::log_ei(2.0, 2.0, 0.0, Direction::Maximize); // u=1, +ln2
+        let dropped_lnsigma = super::log_h(1.0); // the bug: forgot + ln σ
         assert!(
             (with_sigma - dropped_lnsigma - consts::LN_2).abs() < 1e-12,
             "logEI must carry + ln σ"
@@ -386,20 +388,20 @@ mod tests {
         for pair in grid.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             assert!(
-                log_h(b) >= log_h(a),
+                super::log_h(b) >= super::log_h(a),
                 "log_h inverted between {a:e} and {b:e}: {:e} then {:e}",
-                log_h(a),
-                log_h(b)
+                super::log_h(a),
+                super::log_h(b)
             );
         }
 
         // Finite everywhere `-u²/2` fits, saturating (never `NaN`) past it.
         for &u in &[-1e154_f64, -1e100, -1e10, -1e6, -1.0, 0.0, 1e300] {
-            assert!(log_h(u).is_finite(), "log_h({u:e}) must be finite");
+            assert!(super::log_h(u).is_finite(), "log_h({u:e}) must be finite");
         }
         for &u in &[-1e155_f64, -1e300, f64::MIN] {
             assert_eq!(
-                log_h(u),
+                super::log_h(u),
                 f64::NEG_INFINITY,
                 "log_h({u:e}) must saturate, not produce a NaN"
             );
@@ -426,7 +428,7 @@ mod tests {
             (-20.0, -2.061_153_624_562_735e-9), // far tail
         ];
         for &(x, want) in cases {
-            close(log1mexp(x), want, 1e-12, &format!("log1mexp({x})"));
+            close(super::log1mexp(x), want, 1e-12, &format!("log1mexp({x})"));
         }
     }
 
@@ -434,33 +436,48 @@ mod tests {
     #[test]
     fn density_and_cdf_helpers_are_correct() {
         // log φ(0) = -½ln(2π).
-        close(log_std_normal_pdf(0.0), -HALF_LN_2PI, 1e-15, "log φ(0)");
+        close(
+            super::log_std_normal_pdf(0.0),
+            -HALF_LN_2PI,
+            1e-15,
+            "log φ(0)",
+        );
         // Φ(0) = 0.5; Φ(∞)→1, Φ(-∞)→0.
-        close(std_normal_cdf(0.0), 0.5, 1e-15, "Φ(0)");
-        close(std_normal_cdf(6.0), 1.0, 1e-8, "Φ(6)");
+        close(super::std_normal_cdf(0.0), 0.5, 1e-15, "Φ(0)");
+        close(super::std_normal_cdf(6.0), 1.0, 1e-8, "Φ(6)");
     }
 
     /// The public `erfcx` is the shared one on both branches (its full golden
     /// lives in `atune_core::special`); `mpmath` at 50 digits.
     #[test]
     fn public_erfcx_matches_the_reference() {
-        close(erfcx(0.5), 0.615_690_344_192_925_87, 1e-15, "erfcx(0.5)");
-        close(erfcx(30.0), 0.018_795_888_861_416_751, 1e-15, "erfcx(30)");
+        close(
+            super::erfcx(0.5),
+            0.615_690_344_192_925_87,
+            1e-15,
+            "erfcx(0.5)",
+        );
+        close(
+            super::erfcx(30.0),
+            0.018_795_888_861_416_751,
+            1e-15,
+            "erfcx(30)",
+        );
     }
 
     /// `sigma ≤ 0` yields the finite-comparable `-∞` sentinel, not a `NaN`.
     #[test]
     fn nonpositive_sigma_is_negative_infinity() {
         assert_eq!(
-            log_ei(1.0, 0.0, 0.0, Direction::Maximize),
+            super::log_ei(1.0, 0.0, 0.0, Direction::Maximize),
             f64::NEG_INFINITY
         );
         assert_eq!(
-            log_ei(1.0, -1.0, 0.0, Direction::Minimize),
+            super::log_ei(1.0, -1.0, 0.0, Direction::Minimize),
             f64::NEG_INFINITY
         );
         assert_eq!(
-            log_ei(1.0, f64::NAN, 0.0, Direction::Maximize),
+            super::log_ei(1.0, f64::NAN, 0.0, Direction::Maximize),
             f64::NEG_INFINITY
         );
     }
@@ -478,10 +495,18 @@ mod tests {
             (10.0, -7.619_853_024_160_526_066e-24),
         ];
         for &(z, want) in cases {
-            close(log_std_normal_cdf(z), want, 1e-12, &format!("ln Φ({z})"));
+            close(
+                super::log_std_normal_cdf(z),
+                want,
+                1e-12,
+                &format!("ln Φ({z})"),
+            );
         }
-        assert_eq!(log_std_normal_cdf(f64::NEG_INFINITY), f64::NEG_INFINITY);
-        assert_eq!(log_std_normal_cdf(f64::INFINITY), 0.0);
-        assert!(log_std_normal_cdf(f64::NAN).is_nan());
+        assert_eq!(
+            super::log_std_normal_cdf(f64::NEG_INFINITY),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(super::log_std_normal_cdf(f64::INFINITY), 0.0);
+        assert!(super::log_std_normal_cdf(f64::NAN).is_nan());
     }
 }

@@ -738,7 +738,6 @@ impl Serializer for KeyWriter<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::first_non_finite;
     use serde::{Serialize, Serializer};
     use std::collections::BTreeMap;
 
@@ -829,15 +828,15 @@ mod tests {
     fn finite_values_report_nothing() {
         let value = finite();
         assert!(value.scratch.is_nan(), "the skipped field holds a NaN");
-        assert_eq!(first_non_finite(&value), None);
-        assert_eq!(first_non_finite(&Shape::Newtype(1.0)), None);
-        assert_eq!(first_non_finite(&Shape::Tuple(3, 2.0)), None);
-        assert_eq!(first_non_finite(&()), None);
-        assert_eq!(first_non_finite("text"), None);
-        assert_eq!(first_non_finite(&[1.0_f32, 2.0]), None);
-        assert_eq!(first_non_finite(&FloatKeys(vec![(1.5, 1.0)])), None);
+        assert_eq!(super::first_non_finite(&value), None);
+        assert_eq!(super::first_non_finite(&Shape::Newtype(1.0)), None);
+        assert_eq!(super::first_non_finite(&Shape::Tuple(3, 2.0)), None);
+        assert_eq!(super::first_non_finite(&()), None);
+        assert_eq!(super::first_non_finite("text"), None);
+        assert_eq!(super::first_non_finite(&[1.0_f32, 2.0]), None);
+        assert_eq!(super::first_non_finite(&FloatKeys(vec![(1.5, 1.0)])), None);
         assert_eq!(
-            first_non_finite(&serde_json::json!({"x": [1.0, {"y": 2}]})),
+            super::first_non_finite(&serde_json::json!({"x": [1.0, {"y": 2}]})),
             None
         );
     }
@@ -882,7 +881,7 @@ mod tests {
                 let mut value = finite();
                 poison(&mut value, wide, narrow);
                 assert_eq!(
-                    first_non_finite(&value).as_deref(),
+                    super::first_non_finite(&value).as_deref(),
                     Some(pointer),
                     "{wide} at {pointer}"
                 );
@@ -893,10 +892,14 @@ mod tests {
                     "{wide}: serde_json agrees on {pointer}"
                 );
             }
-            assert_eq!(first_non_finite(&wide).as_deref(), Some(""), "the root");
-            assert_eq!(first_non_finite(&Some(narrow)).as_deref(), Some(""));
             assert_eq!(
-                first_non_finite(&Shape::Struct {
+                super::first_non_finite(&wide).as_deref(),
+                Some(""),
+                "the root"
+            );
+            assert_eq!(super::first_non_finite(&Some(narrow)).as_deref(), Some(""));
+            assert_eq!(
+                super::first_non_finite(&Shape::Struct {
                     radius: 0.0,
                     centre: (1.0, wide),
                 })
@@ -913,7 +916,7 @@ mod tests {
         value.inner[0].pair.1 = f64::INFINITY;
         value.inner[1].best = Some(f64::NEG_INFINITY);
         assert_eq!(
-            first_non_finite(&value).as_deref(),
+            super::first_non_finite(&value).as_deref(),
             Some("/inner/0/pair/1"),
             "inner 0 is serialized before inner 1"
         );
@@ -924,7 +927,7 @@ mod tests {
         let mut value = finite();
         value.inner[0].by_name.insert("a~b/c".to_owned(), f64::NAN);
         assert_eq!(
-            first_non_finite(&value).as_deref(),
+            super::first_non_finite(&value).as_deref(),
             Some("/inner/0/by_name/a~0b~1c")
         );
 
@@ -936,31 +939,43 @@ mod tests {
                 BTreeMap::from([("k".to_owned(), f64::INFINITY)]),
             ),
         ]);
-        assert_eq!(first_non_finite(&nested).as_deref(), Some("/second/k"));
+        assert_eq!(
+            super::first_non_finite(&nested).as_deref(),
+            Some("/second/k")
+        );
 
         // Non-string keys by their display form, as serde_json names them.
         let by_number = BTreeMap::from([(-3_i64, vec![0.0, f64::NAN])]);
-        assert_eq!(first_non_finite(&by_number).as_deref(), Some("/-3/1"));
+        assert_eq!(
+            super::first_non_finite(&by_number).as_deref(),
+            Some("/-3/1")
+        );
         let by_char = BTreeMap::from([('/', f64::NAN)]);
-        assert_eq!(first_non_finite(&by_char).as_deref(), Some("/~1"));
+        assert_eq!(super::first_non_finite(&by_char).as_deref(), Some("/~1"));
         let by_variant = BTreeMap::from([(Side::Left, 0.0), (Side::Right, f64::NAN)]);
-        assert_eq!(first_non_finite(&by_variant).as_deref(), Some("/Right"));
+        assert_eq!(
+            super::first_non_finite(&by_variant).as_deref(),
+            Some("/Right")
+        );
         let by_float = FloatKeys(vec![(0.5, 1.0), (1.5, f64::NAN)]);
-        assert_eq!(first_non_finite(&by_float).as_deref(), Some("/1.5"));
+        assert_eq!(super::first_non_finite(&by_float).as_deref(), Some("/1.5"));
         // serde_json names a whole float key `1.0`, where Rust displays `1`.
         let by_whole_float = FloatKeys(vec![(1.0, f64::NAN)]);
-        assert_eq!(first_non_finite(&by_whole_float).as_deref(), Some("/1.0"));
+        assert_eq!(
+            super::first_non_finite(&by_whole_float).as_deref(),
+            Some("/1.0")
+        );
         assert!(serde_json::to_value(FloatKeys(vec![(1.0, 0.0)])).unwrap()["1.0"].is_number());
     }
 
     #[test]
     fn a_non_finite_float_key_is_reported_at_its_entry() {
         assert_eq!(
-            first_non_finite(&FloatKeys(vec![(1.0, 0.0), (f64::NAN, 0.0)])).as_deref(),
+            super::first_non_finite(&FloatKeys(vec![(1.0, 0.0), (f64::NAN, 0.0)])).as_deref(),
             Some("/NaN")
         );
         assert_eq!(
-            first_non_finite(&FloatKeys(vec![(f64::NEG_INFINITY, 0.0)])).as_deref(),
+            super::first_non_finite(&FloatKeys(vec![(f64::NEG_INFINITY, 0.0)])).as_deref(),
             Some("/-inf")
         );
     }
@@ -970,7 +985,7 @@ mod tests {
         // serde_json reports its own error for such a key; the probe must not
         // claim a non-finite float it never reached.
         let by_list = BTreeMap::from([(vec![1_u8], f64::NAN)]);
-        assert_eq!(first_non_finite(&by_list), None);
+        assert_eq!(super::first_non_finite(&by_list), None);
         serde_json::to_value(&by_list).expect_err("serde_json refuses a list key");
     }
 }

@@ -284,41 +284,8 @@ impl Controller {
     #[must_use]
     pub fn sequence_digest(&self) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        let mut feed = |word: u64| {
-            for byte in word.to_le_bytes() {
-                hash ^= u64::from(byte);
-                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-            }
-        };
         for record in &self.records {
-            feed(record.number);
-            feed(record.sampler_seed);
-            for param in &record.params {
-                feed(param.to_bits());
-            }
-            feed(record.value.to_bits());
-            if let Some(cost) = record.cost {
-                feed(cost.to_bits());
-            }
-            match record.outcome {
-                TrialOutcome::Complete => {}
-                TrialOutcome::Pruned { step } => {
-                    feed(1);
-                    feed(step);
-                }
-                TrialOutcome::Paused { step } => {
-                    feed(2);
-                    feed(step);
-                }
-            }
-            match record.origin {
-                TrialOrigin::Fresh => {}
-                TrialOrigin::Fork { parent } => {
-                    feed(3);
-                    feed(parent);
-                }
-                TrialOrigin::Resume => feed(4),
-            }
+            feed_record(&mut hash, record);
         }
         hash
     }
@@ -358,25 +325,21 @@ impl Controller {
             }
             Err(error) => return self.fail(format!("asking for a trial failed: {error}")),
         };
-        let trial = Self::run_trial(
+        let (record, snapshot) = match asked_trial(
             &self.study,
             &self.config,
             self.evaluate,
             self.dehb.as_deref(),
             &mut self.paused,
             ctx,
-        );
-        let mut record = match trial {
-            Ok(record) => record,
+        ) {
+            Ok(result) => result,
             Err(message) => return self.fail(message),
         };
-        let snapshot = match self.study.snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(error) => return self.fail(format!("reading the study failed: {error}")),
-        };
-        if let Some(parent) = fork_parent(&snapshot, record.number) {
-            record.origin = TrialOrigin::Fork { parent };
-        }
+        self.commit_record(record, snapshot)
+    }
+
+    fn commit_record(&mut self, mut record: TrialRecord, snapshot: StudySnapshot) -> bool {
         let complete = record.outcome == TrialOutcome::Complete;
         if complete && self.best().is_none_or(|best| record.value < best.value) {
             record.best_so_far = Some(record.value);
@@ -397,10 +360,6 @@ impl Controller {
     /// Suggests, evaluates, trains if the run schedules, and tells. A failure
     /// after `ask` is told as a failed trial before it is reported, so the
     /// study records why the run stopped.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one transaction, read top to bottom; each exit tells the study"
-    )]
     fn run_trial(
         study: &Study,
         config: &RunConfig,
@@ -425,38 +384,16 @@ impl Controller {
         } else {
             TrialOrigin::Fresh
         };
-        // A test function is evaluated once up front: its value is the
-        // simulated curve's target. Cart-pole's value comes from training.
-        let mut trainer = if problem.is_learner() {
-            let [x, y] = params[..] else {
-                let message = format!("CartPole needs two parameters, got {params:?}");
+        let trainer = match initial_trainer(problem, evaluate, &params) {
+            Ok(trainer) => trainer,
+            Err(message) => {
                 let _ = study.tell_failed(ctx, &message);
                 return Err(message);
-            };
-            Trainer::Policy {
-                learner: Learner::new(),
-                hyper: Hyper::new(x, y),
-            }
-        } else {
-            let value = evaluate(problem, &params);
-            if !value.is_finite() {
-                let message = format!("the objective returned a non-finite value ({value})");
-                let _ = study.tell_failed(ctx, &message);
-                return Err(message);
-            }
-            Trainer::Simulated {
-                value,
-                start_loss: fresh_loss(problem, value),
-                start: 0,
             }
         };
         let cost = config.sampler.has_cost().then(|| cost_at(problem, &params));
         let objective_count = 1 + usize::from(cost.is_some());
-        let mut objective_values = [0.0; 2];
-        if let Some(cost) = cost {
-            objective_values[1] = cost;
-        }
-        let mut record = TrialRecord {
+        let record = TrialRecord {
             number,
             sampler_seed: meta.sampler_seed,
             params,
@@ -468,96 +405,95 @@ impl Controller {
             policy: None,
         };
         if !config.trains() {
-            let value = match &mut trainer {
-                Trainer::Simulated { value, .. } => *value,
-                Trainer::Policy { learner, hyper } => {
-                    for _ in 0..STEPS {
-                        let _ = learner.train_epoch(*hyper);
-                    }
-                    record.policy = Some(learner.weights);
-                    learner.value()
-                }
-            };
-            record.value = value;
-            objective_values[0] = value;
-            study
-                .tell(
-                    ctx,
-                    Outcome::from(objective_values[..objective_count].to_vec()),
-                )
-                .map_err(|error| format!("recording the trial failed: {error}"))?;
-            return Ok(record);
+            return Self::complete_unscheduled(study, ctx, trainer, record, objective_count);
         }
+        Self::complete_scheduled(ScheduledTrial {
+            study,
+            dehb,
+            paused,
+            resumed,
+            ctx,
+            trainer,
+            record,
+            objective_count,
+        })
+    }
 
-        let fidelity = match dehb {
-            Some(dehb) => match dehb.target_fidelity(number) {
-                Ok(Some(fidelity)) => fidelity,
-                Ok(None) => STEPS,
-                Err(error) => {
-                    let message = format!("reading DEHB fidelity failed: {error}");
-                    let _ = study.tell_failed(ctx, &message);
-                    return Err(message);
+    fn complete_unscheduled(
+        study: &Study,
+        ctx: TrialCtx<'_>,
+        mut trainer: Trainer,
+        mut record: TrialRecord,
+        objective_count: usize,
+    ) -> Result<TrialRecord, String> {
+        let value = match &mut trainer {
+            Trainer::Simulated { value, .. } => *value,
+            Trainer::Policy { learner, hyper } => {
+                for _ in 0..STEPS {
+                    let _ = learner.train_epoch(*hyper);
                 }
-            },
-            None => STEPS,
+                record.policy = Some(learner.weights);
+                learner.value()
+            }
         };
-        let restored =
-            if let (Some(text), Some(step)) = (ctx.parent_checkpoint(), ctx.parent_step()) {
-                if trainer.restore(text, step).is_none() {
-                    let message = format!("trial {number} has an unreadable checkpoint");
-                    let _ = study.tell_failed(ctx, &message);
-                    return Err(message);
-                }
-                Some(step)
-            } else {
-                None
-            };
-        let (start, segment) = plan_segment(restored, resumed, fidelity);
-        let mut reported = None;
-        for step in start + 1..=segment.end {
-            let (value, checkpoint) = trainer.train(segment.horizon, meta.sampler_seed, step);
-            reported = Some(value);
-            record.value = value;
-            record.policy = trainer.policy();
-            if let Err(error) = ctx.record_checkpoint(step, checkpoint) {
-                let message = format!("recording a checkpoint failed: {error}");
+        record.value = value;
+        let objectives = objective_values(value, record.cost);
+        study
+            .tell(ctx, Outcome::from(objectives[..objective_count].to_vec()))
+            .map_err(|error| format!("recording the trial failed: {error}"))?;
+        Ok(record)
+    }
+
+    fn complete_scheduled(trial: ScheduledTrial<'_>) -> Result<TrialRecord, String> {
+        let ScheduledTrial {
+            study,
+            dehb,
+            paused,
+            resumed,
+            ctx,
+            mut trainer,
+            record,
+            objective_count,
+        } = trial;
+        let number = record.number;
+        let fidelity = match training_fidelity(dehb, number) {
+            Ok(fidelity) => fidelity,
+            Err(message) => {
                 let _ = study.tell_failed(ctx, &message);
                 return Err(message);
             }
-            objective_values[0] = value;
-            match ctx.report(step, &objective_values[..objective_count]) {
-                Ok(()) => {}
-                Err(Error::TrialPruned) => {
-                    record.outcome = TrialOutcome::Pruned { step };
-                    study
-                        .tell_pruned(ctx)
-                        .map_err(|error| format!("recording a prune failed: {error}"))?;
-                    return Ok(record);
-                }
-                Err(Error::TrialPaused) => {
-                    record.outcome = TrialOutcome::Paused { step };
-                    study
-                        .tell_paused(ctx)
-                        .map_err(|error| format!("recording a pause failed: {error}"))?;
-                    paused.insert(number, segment);
-                    return Ok(record);
-                }
-                Err(error) => {
-                    let message = format!("reporting step {step} failed: {error}");
-                    let _ = study.tell_failed(ctx, &message);
-                    return Err(message);
-                }
+        };
+        let restored = match restored_step(&ctx, &mut trainer, number) {
+            Ok(restored) => restored,
+            Err(message) => {
+                let _ = study.tell_failed(ctx, &message);
+                return Err(message);
             }
-        }
+        };
+        let (start, segment) = plan_segment(restored, resumed, fidelity);
+        let (ctx, mut record, reported) = match run_segment(SegmentRun {
+            study,
+            ctx,
+            trainer: &mut trainer,
+            record,
+            paused,
+            segment,
+            start,
+            objective_count,
+        })? {
+            SegmentProgress::Continue {
+                ctx,
+                record,
+                reported,
+            } => (ctx, record, reported),
+            SegmentProgress::Finished(record) => return Ok(record),
+        };
         let value = reported.unwrap_or_else(|| trainer.current());
         record.value = value;
         record.policy = trainer.policy();
-        objective_values[0] = value;
+        let objectives = objective_values(value, record.cost);
         study
-            .tell(
-                ctx,
-                Outcome::from(objective_values[..objective_count].to_vec()),
-            )
+            .tell(*ctx, Outcome::from(objectives[..objective_count].to_vec()))
             .map_err(|error| format!("recording the trial failed: {error}"))?;
         Ok(record)
     }
@@ -566,6 +502,233 @@ impl Controller {
     pub(super) fn with_evaluate(mut self, evaluate: fn(&Problem, &[f64]) -> f64) -> Self {
         self.evaluate = evaluate;
         self
+    }
+}
+
+struct ScheduledTrial<'a> {
+    study: &'a Study,
+    dehb: Option<&'a Dehb>,
+    paused: &'a mut BTreeMap<u64, Segment>,
+    resumed: Option<Segment>,
+    ctx: TrialCtx<'a>,
+    trainer: Trainer,
+    record: TrialRecord,
+    objective_count: usize,
+}
+
+struct SegmentRun<'ctx, 'data> {
+    study: &'ctx Study,
+    ctx: TrialCtx<'ctx>,
+    trainer: &'data mut Trainer,
+    record: TrialRecord,
+    paused: &'data mut BTreeMap<u64, Segment>,
+    segment: Segment,
+    start: u64,
+    objective_count: usize,
+}
+
+enum SegmentProgress<'ctx> {
+    Continue {
+        ctx: Box<TrialCtx<'ctx>>,
+        record: TrialRecord,
+        reported: Option<f64>,
+    },
+    Finished(TrialRecord),
+}
+
+enum ReportProgress<'ctx> {
+    Continue(Box<TrialCtx<'ctx>>),
+    Finished,
+}
+
+fn run_segment<'ctx>(run: SegmentRun<'ctx, '_>) -> Result<SegmentProgress<'ctx>, String> {
+    let SegmentRun {
+        study,
+        ctx,
+        trainer,
+        mut record,
+        paused,
+        segment,
+        start,
+        objective_count,
+    } = run;
+    let mut ctx = Box::new(ctx);
+    let mut reported = None;
+    for step in start + 1..=segment.end {
+        let (value, checkpoint) = trainer.train(segment.horizon, record.sampler_seed, step);
+        reported = Some(value);
+        record.value = value;
+        record.policy = trainer.policy();
+        if let Err(error) = ctx.record_checkpoint(step, checkpoint) {
+            let message = format!("recording a checkpoint failed: {error}");
+            let _ = study.tell_failed(*ctx, &message);
+            return Err(message);
+        }
+        let objectives = objective_values(value, record.cost);
+        match report_step(
+            study,
+            ctx,
+            step,
+            &objectives[..objective_count],
+            &mut record,
+            paused,
+            segment,
+        )? {
+            ReportProgress::Continue(next_ctx) => ctx = next_ctx,
+            ReportProgress::Finished => return Ok(SegmentProgress::Finished(record)),
+        }
+    }
+    Ok(SegmentProgress::Continue {
+        ctx,
+        record,
+        reported,
+    })
+}
+
+fn report_step<'ctx>(
+    study: &'ctx Study,
+    mut ctx: Box<TrialCtx<'ctx>>,
+    step: u64,
+    objectives: &[f64],
+    record: &mut TrialRecord,
+    paused: &mut BTreeMap<u64, Segment>,
+    segment: Segment,
+) -> Result<ReportProgress<'ctx>, String> {
+    match ctx.report(step, objectives) {
+        Ok(()) => Ok(ReportProgress::Continue(ctx)),
+        Err(Error::TrialPruned) => {
+            record.outcome = TrialOutcome::Pruned { step };
+            study
+                .tell_pruned(*ctx)
+                .map_err(|error| format!("recording a prune failed: {error}"))?;
+            Ok(ReportProgress::Finished)
+        }
+        Err(Error::TrialPaused) => {
+            record.outcome = TrialOutcome::Paused { step };
+            study
+                .tell_paused(*ctx)
+                .map_err(|error| format!("recording a pause failed: {error}"))?;
+            paused.insert(record.number, segment);
+            Ok(ReportProgress::Finished)
+        }
+        Err(error) => {
+            let message = format!("reporting step {step} failed: {error}");
+            let _ = study.tell_failed(*ctx, &message);
+            Err(message)
+        }
+    }
+}
+
+fn initial_trainer(
+    problem: &Problem,
+    evaluate: fn(&Problem, &[f64]) -> f64,
+    params: &[f64],
+) -> Result<Trainer, String> {
+    if problem.is_learner() {
+        let [x, y] = params else {
+            return Err(format!("CartPole needs two parameters, got {params:?}"));
+        };
+        return Ok(Trainer::Policy {
+            learner: Learner::new(),
+            hyper: Hyper::new(*x, *y),
+        });
+    }
+    // A test function is evaluated once up front: its value is the
+    // simulated curve's target. Cart-pole's value comes from training.
+    let value = evaluate(problem, params);
+    if !value.is_finite() {
+        return Err(format!(
+            "the objective returned a non-finite value ({value})"
+        ));
+    }
+    Ok(Trainer::Simulated {
+        value,
+        start_loss: fresh_loss(problem, value),
+        start: 0,
+    })
+}
+
+fn asked_trial(
+    study: &Study,
+    config: &RunConfig,
+    evaluate: fn(&Problem, &[f64]) -> f64,
+    dehb: Option<&Dehb>,
+    paused: &mut BTreeMap<u64, Segment>,
+    ctx: TrialCtx<'_>,
+) -> Result<(TrialRecord, StudySnapshot), String> {
+    let mut record = Controller::run_trial(study, config, evaluate, dehb, paused, ctx)?;
+    let snapshot = study
+        .snapshot()
+        .map_err(|error| format!("reading the study failed: {error}"))?;
+    if let Some(parent) = fork_parent(&snapshot, record.number) {
+        record.origin = TrialOrigin::Fork { parent };
+    }
+    Ok((record, snapshot))
+}
+
+fn training_fidelity(dehb: Option<&Dehb>, number: u64) -> Result<u64, String> {
+    match dehb {
+        Some(dehb) => dehb
+            .target_fidelity(number)
+            .map(|fidelity| fidelity.unwrap_or(STEPS))
+            .map_err(|error| format!("reading DEHB fidelity failed: {error}")),
+        None => Ok(STEPS),
+    }
+}
+
+fn restored_step(
+    ctx: &TrialCtx<'_>,
+    trainer: &mut Trainer,
+    number: u64,
+) -> Result<Option<u64>, String> {
+    match (ctx.parent_checkpoint(), ctx.parent_step()) {
+        (Some(text), Some(step)) if trainer.restore(text, step).is_none() => {
+            Err(format!("trial {number} has an unreadable checkpoint"))
+        }
+        (Some(_), Some(step)) => Ok(Some(step)),
+        _ => Ok(None),
+    }
+}
+
+fn objective_values(value: f64, cost: Option<f64>) -> [f64; 2] {
+    [value, cost.unwrap_or_default()]
+}
+
+fn feed_record(hash: &mut u64, record: &TrialRecord) {
+    feed_word(hash, record.number);
+    feed_word(hash, record.sampler_seed);
+    for param in &record.params {
+        feed_word(hash, param.to_bits());
+    }
+    feed_word(hash, record.value.to_bits());
+    if let Some(cost) = record.cost {
+        feed_word(hash, cost.to_bits());
+    }
+    match record.outcome {
+        TrialOutcome::Complete => {}
+        TrialOutcome::Pruned { step } => {
+            feed_word(hash, 1);
+            feed_word(hash, step);
+        }
+        TrialOutcome::Paused { step } => {
+            feed_word(hash, 2);
+            feed_word(hash, step);
+        }
+    }
+    match record.origin {
+        TrialOrigin::Fresh => {}
+        TrialOrigin::Fork { parent } => {
+            feed_word(hash, 3);
+            feed_word(hash, parent);
+        }
+        TrialOrigin::Resume => feed_word(hash, 4),
+    }
+}
+
+fn feed_word(hash: &mut u64, word: u64) {
+    for byte in word.to_le_bytes() {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
 }
 

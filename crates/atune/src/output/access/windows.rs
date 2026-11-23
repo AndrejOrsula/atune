@@ -73,8 +73,16 @@ fn establish_private_access(temp: &mut NamedTempFile) -> Result<()> {
     )
     .map_err(|error| Error::Storage(format!("setting private staged DACL: {error}")))?;
 
+    verify_private_dacl(temp, &private_descriptor)
+}
+
+#[cfg(windows)]
+fn verify_private_dacl(
+    temp: &NamedTempFile,
+    private_descriptor: &SecurityDescriptor,
+) -> Result<()> {
     let expected = wrappers::ConvertSecurityDescriptorToStringSecurityDescriptor(
-        &private_descriptor,
+        private_descriptor,
         SecurityInformation::Dacl,
     )
     .map_err(|error| Error::Storage(format!("encoding private staged descriptor: {error}")))?;

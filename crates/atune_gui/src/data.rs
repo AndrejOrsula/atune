@@ -417,7 +417,7 @@ fn display_source(spec: &str) -> String {
 
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "system"))]
 mod tests {
-    use super::{StudyData, display_source};
+    use super::StudyData;
     use atune::id::TrialNumber;
     use atune::importance;
     use atune::space::{Open, Scale, SpacePolicy};
@@ -483,11 +483,11 @@ mod tests {
     #[test]
     fn source_display_redacts_url_userinfo() {
         assert_eq!(
-            display_source("atune://alice:secret@example.test:9000/study"),
+            super::display_source("atune://alice:secret@example.test:9000/study"),
             "storage `atune://<redacted>@example.test:9000/study`"
         );
         assert_eq!(
-            display_source("experiments/run.atj"),
+            super::display_source("experiments/run.atj"),
             "storage `experiments/run.atj`"
         );
     }
@@ -526,14 +526,14 @@ mod tests {
 
     #[test]
     fn native_loader_reads_the_canonical_single_snapshot_without_mutation() {
-        use super::test_support::copy_fixture;
+        use super::test_support;
         use atune::diagnose::Diagnosis;
         use atune_core::id::{StudyId, TrialNumber};
         use atune_core::storage::{JournalStorage, Storage};
         use atune_core::study::StudyReader;
         use atune_core::trial::TrialState;
 
-        let fixture = copy_fixture("single.atj");
+        let fixture = test_support::copy_fixture("single.atj");
         let source_before = fs::read(fixture.source()).expect("read source before load");
         let copied_before = fs::read(fixture.path()).expect("read copy before load");
         let data = StudyData::load(fixture.spec()).expect("load canonical single fixture");
@@ -630,13 +630,13 @@ mod tests {
 
     #[test]
     fn native_loader_keeps_explicit_empty_and_absent_constraints_undeclared() {
-        use super::test_support::copy_fixture;
+        use super::test_support;
         use atune_core::id::{StudyId, TrialId, TrialNumber};
         use atune_core::pareto::constraint::CONSTRAINT_BLOB_KIND;
         use atune_core::storage::{JournalStorage, SnapshotRequest, Storage};
         use atune_core::study::StudyReader;
 
-        let fixture = copy_fixture("single.atj");
+        let fixture = test_support::copy_fixture("single.atj");
         let data = StudyData::load(fixture.spec()).expect("load canonical single fixture");
         assert_eq!(
             data.view
@@ -687,11 +687,11 @@ mod tests {
 
     #[test]
     fn native_loader_reads_the_canonical_multi_front_and_malformed_trial_safely() {
-        use super::test_support::copy_fixture;
+        use super::test_support;
         use atune_core::id::TrialNumber;
         use atune_core::trial::TrialState;
 
-        let fixture = copy_fixture("multi.atj");
+        let fixture = test_support::copy_fixture("multi.atj");
         let data = StudyData::load(fixture.spec()).expect("load canonical multi fixture");
         assert_eq!(data.name, "canonical-multi");
         assert_eq!(data.view.len(), 8);

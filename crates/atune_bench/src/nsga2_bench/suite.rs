@@ -139,79 +139,16 @@ impl SuiteKind {
     /// Short vectors read missing coordinates as `NaN`, so a malformed point
     /// evaluates to `NaN` objectives rather than panicking.
     pub(super) fn evaluate(self, x: &[f64]) -> Vec<f64> {
-        let at = |index: usize| x.get(index).copied().unwrap_or(f64::NAN);
-        let tail = |from: usize| x.get(from..).unwrap_or(&[]);
         match self {
-            Self::Zdt3 => {
-                let f1 = at(0);
-                let g = super::mo_problem::zdt_g(x);
-                let ratio = f1 / g;
-                let h = ratio.mul_add(-(10.0 * PI * f1).sin(), 1.0 - ratio.sqrt());
-                vec![f1, g * h]
-            }
-            Self::Zdt4 => {
-                let f1 = at(0);
-                let rest = tail(1);
-                if rest.is_empty() {
-                    return vec![f1, f64::NAN];
-                }
-                let g = 1.0
-                    + rest
-                        .iter()
-                        .map(|v| v.mul_add(*v, 10.0 - 10.0 * (4.0 * PI * v).cos()))
-                        .sum::<f64>();
-                vec![f1, g * (1.0 - (f1 / g).sqrt())]
-            }
-            Self::Zdt6 => {
-                let x0 = at(0);
-                let rest = tail(1);
-                if rest.is_empty() {
-                    return vec![f64::NAN, f64::NAN];
-                }
-                let f1 = 1.0 - (-4.0 * x0).exp() * (6.0 * PI * x0).sin().powi(6);
-                let mean = rest.iter().sum::<f64>() / super::mo_problem::count(rest.len());
-                let g = 9.0f64.mul_add(mean.powf(0.25), 1.0);
-                let ratio = f1 / g;
-                vec![f1, g * ratio.mul_add(-ratio, 1.0)]
-            }
-            Self::Dtlz1 => {
-                let (x0, x1) = (at(0), at(1));
-                let half = 0.5 * (1.0 + multimodal_g(tail(2)));
-                vec![half * x0 * x1, half * x0 * (1.0 - x1), half * (1.0 - x0)]
-            }
-            Self::Dtlz3 => sphere(
-                at(0) * FRAC_PI_2,
-                at(1) * FRAC_PI_2,
-                1.0 + multimodal_g(tail(2)),
-            ),
-            Self::Dtlz4 => sphere(
-                at(0).powf(DTLZ4_ALPHA) * FRAC_PI_2,
-                at(1).powf(DTLZ4_ALPHA) * FRAC_PI_2,
-                1.0 + squared_g(tail(2)),
-            ),
-            Self::Dtlz5 | Self::Dtlz6 => {
-                let g = if self == Self::Dtlz5 {
-                    squared_g(tail(2))
-                } else {
-                    tail(2).iter().map(|v| v.powf(0.1)).sum()
-                };
-                // θ₁ = π/(4(1 + g))·(1 + 2g·x₁): exactly π/4 on the front (g = 0).
-                let theta1 = FRAC_PI_4 / (1.0 + g) * (2.0 * g).mul_add(at(1), 1.0);
-                sphere(at(0) * FRAC_PI_2, theta1, 1.0 + g)
-            }
-            Self::Dtlz7 => {
-                let (f1, f2) = (at(0), at(1));
-                let rest = tail(2);
-                if rest.is_empty() {
-                    return vec![f1, f2, f64::NAN];
-                }
-                let g = 9.0f64.mul_add(
-                    rest.iter().sum::<f64>() / super::mo_problem::count(rest.len()),
-                    1.0,
-                );
-                let h = 3.0 - (dtlz7_q(f1) + dtlz7_q(f2)) / (1.0 + g);
-                vec![f1, f2, (1.0 + g) * h]
-            }
+            Self::Zdt3 => evaluate_zdt3(x),
+            Self::Zdt4 => evaluate_zdt4(x),
+            Self::Zdt6 => evaluate_zdt6(x),
+            Self::Dtlz1 => evaluate_dtlz1(x),
+            Self::Dtlz3 => evaluate_dtlz3(x),
+            Self::Dtlz4 => evaluate_dtlz4(x),
+            Self::Dtlz5 => evaluate_dtlz5(x),
+            Self::Dtlz6 => evaluate_dtlz6(x),
+            Self::Dtlz7 => evaluate_dtlz7(x),
         }
     }
 
@@ -255,6 +192,99 @@ impl SuiteKind {
             Self::Dtlz7 => vec![1.1, 1.1, 33.0],
         }
     }
+}
+
+fn evaluate_zdt3(x: &[f64]) -> Vec<f64> {
+    let f1 = at(x, 0);
+    let g = super::mo_problem::zdt_g(x);
+    let ratio = f1 / g;
+    let h = ratio.mul_add(-(10.0 * PI * f1).sin(), 1.0 - ratio.sqrt());
+    vec![f1, g * h]
+}
+
+fn evaluate_zdt4(x: &[f64]) -> Vec<f64> {
+    let f1 = at(x, 0);
+    let rest = tail(x, 1);
+    if rest.is_empty() {
+        return vec![f1, f64::NAN];
+    }
+    let g = 1.0
+        + rest
+            .iter()
+            .map(|v| v.mul_add(*v, 10.0 - 10.0 * (4.0 * PI * v).cos()))
+            .sum::<f64>();
+    vec![f1, g * (1.0 - (f1 / g).sqrt())]
+}
+
+fn evaluate_zdt6(x: &[f64]) -> Vec<f64> {
+    let x0 = at(x, 0);
+    let rest = tail(x, 1);
+    if rest.is_empty() {
+        return vec![f64::NAN, f64::NAN];
+    }
+    let f1 = 1.0 - (-4.0 * x0).exp() * (6.0 * PI * x0).sin().powi(6);
+    let mean = rest.iter().sum::<f64>() / super::mo_problem::count(rest.len());
+    let g = 9.0f64.mul_add(mean.powf(0.25), 1.0);
+    let ratio = f1 / g;
+    vec![f1, g * ratio.mul_add(-ratio, 1.0)]
+}
+
+fn evaluate_dtlz1(x: &[f64]) -> Vec<f64> {
+    let (x0, x1) = (at(x, 0), at(x, 1));
+    let half = 0.5 * (1.0 + multimodal_g(tail(x, 2)));
+    vec![half * x0 * x1, half * x0 * (1.0 - x1), half * (1.0 - x0)]
+}
+
+fn evaluate_dtlz3(x: &[f64]) -> Vec<f64> {
+    sphere(
+        at(x, 0) * FRAC_PI_2,
+        at(x, 1) * FRAC_PI_2,
+        1.0 + multimodal_g(tail(x, 2)),
+    )
+}
+
+fn evaluate_dtlz4(x: &[f64]) -> Vec<f64> {
+    sphere(
+        at(x, 0).powf(DTLZ4_ALPHA) * FRAC_PI_2,
+        at(x, 1).powf(DTLZ4_ALPHA) * FRAC_PI_2,
+        1.0 + squared_g(tail(x, 2)),
+    )
+}
+
+fn evaluate_dtlz5(x: &[f64]) -> Vec<f64> {
+    evaluate_degenerate_dtlz(x, squared_g(tail(x, 2)))
+}
+
+fn evaluate_dtlz6(x: &[f64]) -> Vec<f64> {
+    evaluate_degenerate_dtlz(x, tail(x, 2).iter().map(|v| v.powf(0.1)).sum())
+}
+
+fn evaluate_degenerate_dtlz(x: &[f64], g: f64) -> Vec<f64> {
+    // θ₁ = π/(4(1 + g))·(1 + 2g·x₁): exactly π/4 on the front (g = 0).
+    let theta1 = FRAC_PI_4 / (1.0 + g) * (2.0 * g).mul_add(at(x, 1), 1.0);
+    sphere(at(x, 0) * FRAC_PI_2, theta1, 1.0 + g)
+}
+
+fn evaluate_dtlz7(x: &[f64]) -> Vec<f64> {
+    let (f1, f2) = (at(x, 0), at(x, 1));
+    let rest = tail(x, 2);
+    if rest.is_empty() {
+        return vec![f1, f2, f64::NAN];
+    }
+    let g = 9.0f64.mul_add(
+        rest.iter().sum::<f64>() / super::mo_problem::count(rest.len()),
+        1.0,
+    );
+    let h = 3.0 - (dtlz7_q(f1) + dtlz7_q(f2)) / (1.0 + g);
+    vec![f1, f2, (1.0 + g) * h]
+}
+
+fn at(x: &[f64], index: usize) -> f64 {
+    x.get(index).copied().unwrap_or(f64::NAN)
+}
+
+fn tail(x: &[f64], from: usize) -> &[f64] {
+    x.get(from..).unwrap_or(&[])
 }
 
 /// DTLZ1/DTLZ3's multimodal distance function,
@@ -802,7 +832,7 @@ mod tests {
     use crate::nsga2_bench;
     use crate::nsga2_bench::MoSearcher;
     use atune_core::space::{Assignment, Distribution, ParamValue};
-    use std::f64::consts::PI;
+    use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
 
     /// The assignment at problem coordinates `coords`.
     fn point(coords: &[f64]) -> Assignment {
@@ -1015,6 +1045,132 @@ mod tests {
         // A g = 1 point between the patches is dominated, so it is off the front.
         let between = dtlz7.eval(&point(&padded(&[0.45, 0.1], 0.0, 22)));
         assert!(dtlz7.distance_to_front(&between) > 1e-2, "{between:?}");
+    }
+
+    #[test]
+    fn zdt3_evaluation_uses_the_scaled_decision_ratio() {
+        // The standard ZDT3 equations give g = 5.5 and f₂ = 4.462556307448839
+        // for x = (0.35, 0.2, 0.8); these constants were evaluated separately.
+        let expected = [0.35, 4.462_556_307_448_839];
+        let problem = MoProblem::try_new_with_zdt3(3).expect("valid zdt3 dimension");
+        let actual = problem.eval(&point(&[0.35, 0.2, 0.8]));
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn zdt4_evaluation_uses_each_rastrigin_term_and_sums_them() {
+        // At x₁ = ±½ each cosine is cos(2π) = 1, so each Rastrigin
+        // contribution is ¼. Thus g = 3/2 and x₀/g = ¼, giving f₂ = ¾.
+        let expected = [0.375, 0.75];
+        let problem = MoProblem::try_new_with_zdt4(3).expect("valid zdt4 dimension");
+        let actual = problem.eval(&point(&[0.375, 0.5, -0.5]));
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-14, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn zdt6_evaluation_uses_the_mean_and_quarter_power() {
+        // x₀ = ¼ makes sin(6πx₀) = −1, hence f₁ = 1 − e⁻¹. The
+        // distance variables 0 and ⅛ have mean 1/16 and fourth root 1/2,
+        // hence g = 5.5; the standard equations give the pinned vector below.
+        let expected = [0.632_120_558_828_557_7, 5.427_349_745_292_05];
+        let problem = MoProblem::try_new_with_zdt6(3).expect("valid zdt6 dimension");
+        let actual = problem.eval(&point(&[0.25, 0.0, 0.125]));
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-14, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn dtlz1_evaluation_uses_both_position_coordinates() {
+        // With one distance variable x₂ = 0.4, its multimodal term is
+        // (−0.1)² − cos(−2π) + 1 = 0.01, so g = 1 and the radius is 1.
+        // The two position coordinates then give this simplex point.
+        let expected = [0.125, 0.125, 0.75];
+        let problem = MoProblem::try_new_with_dtlz1(3).expect("valid dtlz1 dimension");
+        let actual = problem.eval(&point(&[0.25, 0.5, 0.4]));
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-14, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn dtlz3_evaluation_uses_the_spherical_angles_and_radius() {
+        // As in the DTLZ1 witness, x₂ = 0.4 gives g = 1 and radius 2.
+        // Both position coordinates are ½, so each 45° spherical component
+        // evaluates to 1, 1, and √2 respectively.
+        let expected = [1.0, 1.0, SQRT_2];
+        let problem = MoProblem::try_new_with_dtlz3(3).expect("valid dtlz3 dimension");
+        let actual = problem.eval(&point(&[0.5, 0.5, 0.4]));
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-14, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn dtlz4_evaluation_applies_the_bias_before_the_spherical_map() {
+        // Independent evaluation of the DTLZ4 equations at (0.99, 0.97, 0.2)
+        // gives g = 0.09, angles π·0.99¹⁰⁰/2 and π·0.97¹⁰⁰/2, and this vector.
+        let expected = [
+            0.912_191_317_970_898,
+            0.068_263_411_793_123_88,
+            0.592_745_397_307_207,
+        ];
+        let problem = MoProblem::try_new_with_dtlz4(3).expect("valid dtlz4 dimension");
+        let actual = problem.eval(&point(&[0.99, 0.97, 0.2]));
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-14, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn dtlz5_and_dtlz6_evaluations_use_their_degenerate_angle() {
+        // DTLZ5 uses (x₀, x₁, x₂) = (½, ½, ½), so g = 0 and
+        // the 45° angles produce (½, ½, 1/√2). For DTLZ6, x₂ = 1/1024
+        // gives g = (2⁻¹⁰)^(1/10) = ½; x₁ = ½ keeps θ₁ = π/4, scaling
+        // that vector by the radius 3/2.
+        for (name, input, expected) in [
+            ("dtlz5", [0.5, 0.5, 0.5], [0.5, 0.5, FRAC_1_SQRT_2]),
+            (
+                "dtlz6",
+                [0.5, 0.5, 1.0 / 1024.0],
+                [0.75, 0.75, 1.5 * FRAC_1_SQRT_2],
+            ),
+        ] {
+            let problem = MoProblem::named(name, 3)
+                .expect("known DTLZ problem")
+                .expect("valid DTLZ dimension");
+            let actual = problem.eval(&point(&input));
+            assert_eq!(actual.len(), expected.len(), "{name}");
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 1e-14,
+                    "{name}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dtlz7_evaluation_averages_the_distance_variables() {
+        // The distance variables ¼ and ¾ average to ½, so g = 5.5.
+        // At f₁ = ⅙, q(f₁) = ⅓; at f₂ = ½, q(f₂) = 0. Thus
+        // f₃ = 3(1 + g) − ⅓ = 115/6.
+        let expected = [1.0 / 6.0, 0.5, 115.0 / 6.0];
+        let problem = MoProblem::try_new_with_dtlz7(4).expect("valid dtlz7 dimension");
+        let actual = problem.eval(&point(&[1.0 / 6.0, 0.5, 0.25, 0.75]));
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-14, "{actual} vs {expected}");
+        }
     }
 
     #[test]

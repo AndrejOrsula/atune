@@ -17,99 +17,24 @@ impl CmaesState {
     pub(super) fn advance_generation(&mut self) {
         let constants = self.constants();
         let dim = self.dim;
-        let mut ranked = mem::take(&mut self.population);
-        // A stable sort on a total order: equal losses keep arrival order, so a
-        // flat landscape ranks deterministically instead of by sort internals.
-        ranked.sort_by(|a, b| a.loss.total_cmp(&b.loss));
-
         // y_i = (x_i − m)/σ for the ranked offspring; y_w = Σ_{i<μ} w_i y_i.
         // Under margin the step is y_i = A⁻¹(x_i − m)/σ (Hamano et al. 2022,
         // Algorithm 1); off margin `A_i = 1` and `y / 1.0` is exactly `y`.
         let sigma = self.sigma;
-        let steps: Vec<Vec<f64>> = ranked
-            .iter()
-            .map(|member| {
-                (0..dim)
-                    .map(|i| {
-                        let x = member.x.get(i).copied().unwrap_or(0.5);
-                        let m = self.mean.get(i).copied().unwrap_or(0.5);
-                        (x - m) / sigma / self.axis_scale(i)
-                    })
-                    .collect()
-            })
-            .collect();
-        let mut y_w = vec![0.0; dim];
-        for (k, weight) in constants.weights.iter().enumerate() {
-            let Some(step) = steps.get(k) else { continue };
-            for i in 0..dim {
-                if let Some(slot) = y_w.get_mut(i) {
-                    *slot += weight * step.get(i).copied().unwrap_or(0.0);
-                }
-            }
-        }
-
-        // Mean: m ← m + c_m·σ·y_w with c_m = 1. Because Σw = 1 this is exactly
-        // Σ w_i x_i, a convex combination of in-box points.
-        for i in 0..dim {
-            let scaled_sigma = sigma * self.axis_scale(i);
-            if let Some(slot) = self.mean.get_mut(i) {
-                *slot = scaled_sigma.mul_add(y_w.get(i).copied().unwrap_or(0.0), *slot);
-            }
-        }
-
-        // Step-size path: p_σ ← (1−c_σ)p_σ + √(c_σ(2−c_σ)μ_eff)·C^(−1/2)·y_w.
-        let c_sigma = constants.c_sigma;
-        let sigma_gain = (c_sigma * (2.0 - c_sigma) * constants.mu_eff).sqrt();
-        let whitened = linalg::mat_vec(&self.inv_sqrt, dim, &y_w);
-        for i in 0..dim {
-            if let Some(slot) = self.p_sigma.get_mut(i) {
-                *slot = (1.0 - c_sigma)
-                    .mul_add(*slot, sigma_gain * whitened.get(i).copied().unwrap_or(0.0));
-            }
-        }
-        let p_sigma_norm = norm(&self.p_sigma);
-
-        // Heaviside step: is the path length what a converging search would show?
-        // The exponent is bounded so the conversion is total; past ~2^20 the
-        // correction factor is 1 to every last bit anyway.
-        // SepCMA increments its generation before testing h_sigma, so its
-        // first update uses exponent 4. Preserve the historical exponent 2
-        // unless the Optuna-compatible separable path is explicitly enabled.
-        let generation_offset =
-            u64::from(self.settings.optuna_init && self.settings.separable && self.dim > 1);
-        let exponent = self
-            .generation
-            .saturating_add(1)
-            .saturating_add(generation_offset)
-            .saturating_mul(2)
-            .min(1 << 20);
-        let exponent = i32::try_from(exponent).unwrap_or(i32::MAX);
-        let correction = (1.0 - (1.0 - c_sigma).powi(exponent)).sqrt();
-        let n = f64::from(u16::try_from(dim.max(1)).unwrap_or(u16::MAX));
-        let h_sigma = if correction > 0.0
-            && p_sigma_norm / correction < (1.4 + 2.0 / (n + 1.0)) * constants.chi_n
-        {
-            1.0
-        } else {
-            0.0
-        };
-
-        // Covariance path: p_c ← (1−c_c)p_c + h_σ·√(c_c(2−c_c)μ_eff)·y_w.
-        let c_c = constants.c_c;
-        let path_gain = h_sigma * (c_c * (2.0 - c_c) * constants.mu_eff).sqrt();
-        for i in 0..dim {
-            if let Some(slot) = self.p_c.get_mut(i) {
-                *slot = (1.0 - c_c).mul_add(*slot, path_gain * y_w.get(i).copied().unwrap_or(0.0));
-            }
-        }
-
+        let steps = self.ranked_steps(dim, sigma);
+        let y_w = weighted_step(&constants.weights, &steps, dim);
+        self.update_mean(&y_w, sigma, dim);
+        let (p_sigma_norm, h_sigma) = self.update_paths(&constants, &y_w, dim);
         // Covariance: rank-one + rank-μ, with the Heaviside variance restored.
-        let delta_h = (1.0 - h_sigma) * c_c * (2.0 - c_c);
-        self.cov = self.updated_covariance(&constants, &steps, delta_h);
-
+        self.cov = self.updated_covariance(
+            &constants,
+            &steps,
+            (1.0 - h_sigma) * constants.c_c * (2.0 - constants.c_c),
+        );
         // Cumulative step-size adaptation.
-        self.sigma *=
-            ((c_sigma / constants.d_sigma) * ((p_sigma_norm / constants.chi_n) - 1.0)).exp();
+        self.sigma *= ((constants.c_sigma / constants.d_sigma)
+            * ((p_sigma_norm / constants.chi_n) - 1.0))
+            .exp();
 
         self.generation = self.generation.saturating_add(1);
         self.sanitize();
@@ -120,6 +45,78 @@ impl CmaesState {
         if self.settings.margin {
             self.apply_margin();
         }
+    }
+
+    fn ranked_steps(&mut self, dim: usize, sigma: f64) -> Vec<Vec<f64>> {
+        let mut ranked = mem::take(&mut self.population);
+        // A stable sort on a total order: equal losses keep arrival order, so a
+        // flat landscape ranks deterministically instead of by sort internals.
+        ranked.sort_by(|a, b| a.loss.total_cmp(&b.loss));
+        // `y_i = (x_i − m) / σ`; under margin it is `A⁻¹(x_i − m) / σ`
+        // (Hamano et al. 2022, Algorithm 1). Off margin `A_i = 1`, so the
+        // division by one leaves the ordinary step unchanged.
+        ranked
+            .iter()
+            .map(|member| {
+                (0..dim)
+                    .map(|i| {
+                        let x = member.x.get(i).copied().unwrap_or(0.5);
+                        let m = self.mean.get(i).copied().unwrap_or(0.5);
+                        (x - m) / sigma / self.axis_scale(i)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn update_mean(&mut self, y_w: &[f64], sigma: f64, dim: usize) {
+        // Mean: m ← m + c_m·σ·y_w with c_m = 1. Because Σw = 1 this is exactly
+        // Σ w_i x_i, a convex combination of in-box points.
+        for i in 0..dim {
+            let scaled_sigma = sigma * self.axis_scale(i);
+            if let Some(slot) = self.mean.get_mut(i) {
+                *slot = scaled_sigma.mul_add(y_w.get(i).copied().unwrap_or(0.0), *slot);
+            }
+        }
+    }
+
+    fn update_paths(&mut self, constants: &Constants, y_w: &[f64], dim: usize) -> (f64, f64) {
+        // Step-size path: p_σ ← (1−c_σ)p_σ + √(c_σ(2−c_σ)μ_eff)·C^(−1/2)·y_w.
+        let c_sigma = constants.c_sigma;
+        let sigma_gain = (c_sigma * (2.0 - c_sigma) * constants.mu_eff).sqrt();
+        let whitened = linalg::mat_vec(&self.inv_sqrt, dim, y_w);
+        // `p_σ ← (1−c_σ)p_σ + √(c_σ(2−c_σ)μ_eff)·C^(−1/2)·y_w`.
+        for i in 0..dim {
+            if let Some(slot) = self.p_sigma.get_mut(i) {
+                *slot = (1.0 - c_sigma)
+                    .mul_add(*slot, sigma_gain * whitened.get(i).copied().unwrap_or(0.0));
+            }
+        }
+        let p_sigma_norm = norm(&self.p_sigma);
+        let h_sigma = calculate_h_sigma(
+            self.generation,
+            self.settings.optuna_init && self.settings.separable && dim > 1,
+            c_sigma,
+            p_sigma_norm,
+            dim,
+            constants.chi_n,
+        );
+        // Heaviside step: test whether the path length fits a converging
+        // search. The exponent is bounded, keeping conversion total; beyond
+        // ~2^20 the correction factor rounds to 1.0. SepCMA increments its
+        // generation before this test, so its first update uses exponent 4.
+        // Preserve exponent 2 otherwise; the offset is for the explicit
+        // Optuna-compatible separable path only.
+        // Covariance path: p_c ← (1−c_c)p_c + h_σ·√(c_c(2−c_c)μ_eff)·y_w.
+        let path_gain = h_sigma * (constants.c_c * (2.0 - constants.c_c) * constants.mu_eff).sqrt();
+        // `p_c ← (1−c_c)p_c + h_σ·√(c_c(2−c_c)μ_eff)·y_w`.
+        for i in 0..dim {
+            if let Some(slot) = self.p_c.get_mut(i) {
+                *slot = (1.0 - constants.c_c)
+                    .mul_add(*slot, path_gain * y_w.get(i).copied().unwrap_or(0.0));
+            }
+        }
+        (p_sigma_norm, h_sigma)
     }
 
     /// The covariance update `C ← decay·C + c₁·p_c p_cᵀ + c_μ·Σ wᵢ yᵢyᵢᵀ` for
@@ -136,6 +133,8 @@ impl CmaesState {
         steps: &[Vec<f64>],
         delta_h: f64,
     ) -> Vec<f64> {
+        // Rank-one plus rank-μ covariance update, with the Heaviside variance
+        // restored in the decay term below.
         let dim = self.dim;
         let n = f64::from(u16::try_from(dim.max(1)).unwrap_or(u16::MAX));
         let decay =
@@ -301,11 +300,23 @@ impl CmaesState {
     /// payload unreachable rather than unlikely.
     pub(super) fn sanitize(&mut self) {
         let dim = self.dim;
+        self.sanitize_sigma();
+        self.sanitize_mean(dim);
+        self.sanitize_paths(dim);
+        self.sanitize_covariance(dim);
+        self.sanitize_decomposition(dim);
+        self.population.retain(|member| member.loss.is_finite());
+        self.sanitize_margin(dim);
+    }
+
+    fn sanitize_sigma(&mut self) {
         if !self.sigma.is_finite() || self.sigma <= 0.0 {
             self.sigma = DEFAULT_INITIAL_SIGMA;
         }
         self.sigma = self.sigma.clamp(SIGMA_MIN, SIGMA_MAX);
+    }
 
+    fn sanitize_mean(&mut self, dim: usize) {
         for value in &mut self.mean {
             *value = if value.is_finite() {
                 value.clamp(0.0, 1.0)
@@ -316,13 +327,17 @@ impl CmaesState {
         if self.mean.len() != dim {
             self.mean.resize(dim, 0.5);
         }
+    }
 
+    fn sanitize_paths(&mut self, dim: usize) {
         for path in [&mut self.p_sigma, &mut self.p_c] {
             if path.len() != dim || !linalg::all_finite(path) {
                 *path = vec![0.0; dim];
             }
         }
+    }
 
+    fn sanitize_covariance(&mut self, dim: usize) {
         if self.cov.len() != dim.saturating_mul(dim) || !linalg::all_finite(&self.cov) {
             self.cov = linalg::identity(dim);
             self.basis = linalg::identity(dim);
@@ -330,6 +345,9 @@ impl CmaesState {
             self.inv_sqrt = linalg::identity(dim);
             self.resets = self.resets.saturating_add(1);
         }
+    }
+
+    fn sanitize_decomposition(&mut self, dim: usize) {
         if self.basis.len() != dim.saturating_mul(dim)
             || !linalg::all_finite(&self.basis)
             || self.scales.len() != dim
@@ -343,7 +361,9 @@ impl CmaesState {
         if self.inv_sqrt.len() != dim.saturating_mul(dim) || !linalg::all_finite(&self.inv_sqrt) {
             self.inv_sqrt = linalg::inv_sqrt(&self.basis, &self.scales, dim);
         }
-        self.population.retain(|member| member.loss.is_finite());
+    }
+
+    fn sanitize_margin(&mut self, dim: usize) {
         if self.settings.margin {
             if self.margin_scale.len() != dim {
                 self.margin_scale = vec![1.0; dim];
@@ -358,6 +378,51 @@ impl CmaesState {
         } else if !self.margin_scale.is_empty() {
             self.margin_scale.clear();
         }
+    }
+}
+
+fn weighted_step(weights: &[f64], steps: &[Vec<f64>], dim: usize) -> Vec<f64> {
+    let mut result = vec![0.0; dim];
+    for (k, weight) in weights.iter().enumerate() {
+        let Some(step) = steps.get(k) else { continue };
+        for i in 0..dim {
+            if let Some(slot) = result.get_mut(i) {
+                *slot += weight * step.get(i).copied().unwrap_or(0.0);
+            }
+        }
+    }
+    result
+}
+
+fn calculate_h_sigma(
+    generation: u64,
+    generation_offset: bool,
+    c_sigma: f64,
+    p_sigma_norm: f64,
+    dim: usize,
+    chi_n: f64,
+) -> f64 {
+    // Heaviside step: is the path length what a converging search would show?
+    // The exponent is bounded so the conversion is total; past ~2^20 the
+    // correction factor is 1 to every last bit anyway.
+    // SepCMA increments its generation before testing h_sigma, so its
+    // first update uses exponent 4. Preserve the historical exponent 2
+    // unless the Optuna-compatible separable path is explicitly enabled.
+    let offset = u64::from(generation_offset);
+    let exponent = generation
+        .saturating_add(1)
+        .saturating_add(offset)
+        .saturating_mul(2)
+        .min(1 << 20);
+    // Bound the exponent so conversion and `powi` are total; beyond 2^20 the
+    // correction rounds to 1.0 at f64 precision.
+    let exponent = i32::try_from(exponent).unwrap_or(i32::MAX);
+    let correction = (1.0 - (1.0 - c_sigma).powi(exponent)).sqrt();
+    let n = f64::from(u16::try_from(dim.max(1)).unwrap_or(u16::MAX));
+    if correction > 0.0 && p_sigma_norm / correction < (1.4 + 2.0 / (n + 1.0)) * chi_n {
+        1.0
+    } else {
+        0.0
     }
 }
 

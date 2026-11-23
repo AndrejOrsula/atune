@@ -150,7 +150,13 @@ pub(super) fn read(
     file.seek(SeekFrom::Start(pointer.offset))
         .map_err(corrupt)?;
     let mut reader = BufReader::new(file.take(pointer.len));
-    let (extent, header_len): (Extent, _) = read_metadata(&mut reader)?;
+    let extent = read_committed_extent_header(&mut reader, pointer)?;
+    let payload = read_extent_payload(&mut reader, &extent, limits)?;
+    Ok((extent, payload))
+}
+
+fn read_committed_extent_header<R: BufRead>(reader: &mut R, pointer: &Pointer) -> Result<Extent> {
+    let (extent, header_len): (Extent, _) = read_metadata(reader)?;
     if extent.magic != MAGIC
         || extent.first == 0
         || extent.last < extent.first
@@ -158,6 +164,14 @@ pub(super) fn read(
     {
         return Err(corrupt("invalid committed extent framing"));
     }
+    Ok(extent)
+}
+
+fn read_extent_payload<R: Read>(
+    reader: &mut R,
+    extent: &Extent,
+    limits: JournalLimits,
+) -> Result<Vec<u8>> {
     limits.check_u64_journal_bytes(extent.payload_len)?;
     let capacity = usize::try_from(extent.payload_len).map_err(corrupt)?;
     let mut payload = Vec::with_capacity(capacity);
@@ -165,7 +179,7 @@ pub(super) fn read(
     if payload.len() != capacity || checksum(&payload) != extent.checksum {
         return Err(corrupt("short or corrupt committed extent payload"));
     }
-    Ok((extent, payload))
+    Ok(payload)
 }
 
 impl DataWriter {
@@ -238,19 +252,28 @@ impl DataWriter {
         if FAIL_AFTER_HEADER.replace(false) {
             return Err(corrupt("injected failure after extent header write"));
         }
+        self.write_payload(payload)?;
+        self.sync_introduced_data_file(path)?;
+        self.offset = next;
+        Ok(pointer)
+    }
+
+    fn write_payload(&mut self, payload: &[u8]) -> Result<()> {
         self.file.write_all(payload).map_err(corrupt)?;
         #[cfg(test)]
         if FAIL_DATA_SYNC.replace(false) {
             return Err(corrupt("injected failure syncing complete extent"));
         }
-        self.file.sync_all().map_err(corrupt)?;
+        self.file.sync_all().map_err(corrupt)
+    }
+
+    fn sync_introduced_data_file(&mut self, path: &Path) -> Result<()> {
         if !self.introduced {
             durable_dir::sync_containing_dir(&super::sibling(path, ".d").join(&self.name))
                 .map_err(corrupt)?;
             durable_dir::sync_containing_dir(&super::sibling(path, ".d")).map_err(corrupt)?;
             self.introduced = true;
         }
-        self.offset = next;
-        Ok(pointer)
+        Ok(())
     }
 }

@@ -118,6 +118,9 @@ pub(crate) enum Request {
 
 impl Request {
     /// Stable operation name for tracing without serializing request payloads.
+    ///
+    /// Each request variant maps to its stable name, with versioned envelopes
+    /// delegating to their own tables.
     pub(crate) const fn method(&self) -> &'static str {
         match self {
             Self::CreateStudy { .. } => "create_study",
@@ -324,4 +327,62 @@ pub(crate) struct FrameSeq {
     pub(crate) seq: u64,
     #[serde(default)]
     pub(crate) request_id: u64,
+}
+
+#[cfg(test)]
+mod method_tests {
+    use super::{
+        LifecycleAttempt, LifecycleOperationId, LifecycleRequestEnvelope, Request, TrialId,
+    };
+    use crate::remote::wire::{
+        AtomicImportRequestEnvelope, AtomicImportV1Request, LifecycleV1Request,
+        LifecycleV1RequestEnvelope,
+    };
+    use atune_core::id::StudyId;
+    use atune_core::storage::Scope;
+    use atune_core::telemetry::OperationId;
+
+    #[test]
+    fn request_method_names_cover_direct_and_versioned_dispatch() {
+        assert_eq!(Request::CatalogList.method(), "catalog_list");
+        assert_eq!(
+            Request::GetState {
+                scope: Scope::Study(StudyId::new(1)),
+            }
+            .method(),
+            "get_state"
+        );
+        assert_eq!(
+            Request::SetError {
+                trial: TrialId::new(1),
+                message: "failure".to_owned(),
+            }
+            .method(),
+            "set_error"
+        );
+
+        let import = AtomicImportRequestEnvelope::new(
+            AtomicImportV1Request::Begin {
+                studies: 0,
+                trials: 0,
+            },
+            1,
+        );
+        assert_eq!(
+            Request::AtomicImport { request: import }.method(),
+            "atomic_import.begin"
+        );
+
+        let lifecycle_request = LifecycleV1Request::ListOutbox;
+        assert_eq!(lifecycle_request.method(), "lifecycle.list_outbox");
+        let lifecycle = Request::Lifecycle {
+            envelope: LifecycleRequestEnvelope::LifecycleV1(LifecycleV1RequestEnvelope {
+                operation_id: LifecycleOperationId::new(1, 1),
+                attempt: LifecycleAttempt::Initial,
+                correlation: OperationId::NONE,
+                request: lifecycle_request,
+            }),
+        };
+        assert_eq!(lifecycle.method(), "lifecycle.list_outbox");
+    }
 }

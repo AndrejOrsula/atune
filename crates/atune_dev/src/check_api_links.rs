@@ -373,29 +373,36 @@ fn collect_pages_with(
             .map_err(|error| page_tree_error(&directory, error))?;
         for entry in entries {
             let path = entry.map_err(|error| page_tree_error(&directory, error))?;
-            if tree
-                .is_dir(&path)
-                .map_err(|error| page_tree_error(&path, error))?
-            {
-                pending.push(path);
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let is_html = path
-                .extension()
-                .is_some_and(|extension| extension == "html");
-            let is_page = is_html
-                && (name == "index.html"
-                    || ITEM_PREFIXES.iter().any(|kind| name.starts_with(kind)));
-            if !is_page {
-                continue;
-            }
-            if let Ok(relative) = path.strip_prefix(doc) {
-                into.push(relative.to_string_lossy().replace('\\', "/"));
-            }
+            collect_page_entry(tree, path, doc, &mut pending, into)?;
         }
+    }
+    Ok(())
+}
+
+fn collect_page_entry(
+    tree: &impl PageTree,
+    path: PathBuf,
+    doc: &Path,
+    pending: &mut Vec<PathBuf>,
+    into: &mut Vec<String>,
+) -> Result<()> {
+    if tree
+        .is_dir(&path)
+        .map_err(|error| page_tree_error(&path, error))?
+    {
+        pending.push(path);
+        return Ok(());
+    }
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(());
+    };
+    let is_html = path
+        .extension()
+        .is_some_and(|extension| extension == "html");
+    let is_page = is_html
+        && (name == "index.html" || ITEM_PREFIXES.iter().any(|kind| name.starts_with(kind)));
+    if is_page && let Ok(relative) = path.strip_prefix(doc) {
+        into.push(relative.to_string_lossy().replace('\\', "/"));
     }
     Ok(())
 }
@@ -416,37 +423,48 @@ fn page_tree_error(path: &Path, error: io::Error) -> Error {
  * treating comments, script text, or attribute values as markup.
  */
 fn html_identifiers(text: &str) -> BTreeSet<String> {
-    let bytes = text.as_bytes();
     let mut identifiers = BTreeSet::new();
     let mut cursor = 0;
-    while cursor < bytes.len() {
-        if bytes[cursor..].starts_with(b"<!--") {
-            cursor = find_bytes(bytes, cursor + 4, b"-->").map_or(bytes.len(), |end| end + 3);
-            continue;
-        }
-        if bytes[cursor] != b'<' {
-            cursor += 1;
-            continue;
-        }
-        let Some((end, name, is_end, id)) = parse_html_tag(text, cursor) else {
-            if looks_like_html_tag(bytes, cursor) {
-                cursor = find_markup_tag_end(bytes, cursor + 1).map_or(bytes.len(), |end| end + 1);
-            } else {
-                cursor += 1;
-            }
-            continue;
-        };
-        if let Some(id) = id {
-            identifiers.insert(id);
-        }
-        cursor = end + 1;
-        if !is_end && name.eq_ignore_ascii_case("plaintext") {
-            cursor = bytes.len();
-        } else if !is_end && is_raw_text_element(name) {
-            cursor = find_raw_text_end(bytes, cursor, name).unwrap_or(bytes.len());
-        }
+    while cursor < text.len() {
+        cursor = scan_html_identifier(text, cursor, &mut identifiers);
     }
     identifiers
+}
+
+fn scan_html_identifier(text: &str, cursor: usize, identifiers: &mut BTreeSet<String>) -> usize {
+    let bytes = text.as_bytes();
+    if bytes[cursor..].starts_with(b"<!--") {
+        return find_bytes(bytes, cursor + 4, b"-->").map_or(bytes.len(), |end| end + 3);
+    }
+    if bytes[cursor] != b'<' {
+        return cursor + 1;
+    }
+    let Some((end, name, is_end, id)) = parse_html_tag(text, cursor) else {
+        return recover_html_tag(bytes, cursor);
+    };
+    if let Some(id) = id {
+        identifiers.insert(id);
+    }
+    advance_html_tag(bytes, end, name, is_end)
+}
+
+fn recover_html_tag(bytes: &[u8], cursor: usize) -> usize {
+    if looks_like_html_tag(bytes, cursor) {
+        find_markup_tag_end(bytes, cursor + 1).map_or(bytes.len(), |end| end + 1)
+    } else {
+        cursor + 1
+    }
+}
+
+fn advance_html_tag(bytes: &[u8], end: usize, name: &str, is_end: bool) -> usize {
+    let cursor = end + 1;
+    if !is_end && name.eq_ignore_ascii_case("plaintext") {
+        bytes.len()
+    } else if !is_end && is_raw_text_element(name) {
+        find_raw_text_end(bytes, cursor, name).unwrap_or(bytes.len())
+    } else {
+        cursor
+    }
 }
 
 fn parse_html_tag(text: &str, start: usize) -> Option<(usize, &str, bool, Option<String>)> {
@@ -470,6 +488,15 @@ fn parse_html_tag(text: &str, start: usize) -> Option<(usize, &str, bool, Option
         return find_tag_close(bytes, cursor).map(|end| (end, name, true, None));
     }
 
+    parse_html_start_tag(text, cursor, name)
+}
+
+fn parse_html_start_tag<'a>(
+    text: &'a str,
+    mut cursor: usize,
+    name: &'a str,
+) -> Option<(usize, &'a str, bool, Option<String>)> {
+    let bytes = text.as_bytes();
     let mut id = None;
     let mut id_seen = false;
     loop {
@@ -481,25 +508,7 @@ fn parse_html_tag(text: &str, start: usize) -> Option<(usize, &str, bool, Option
                 cursor += 1;
             }
             _ => {
-                let attr_start = cursor;
-                while bytes.get(cursor).is_some_and(|byte| {
-                    !byte.is_ascii_whitespace() && !matches!(*byte, b'=' | b'>' | b'/')
-                }) {
-                    cursor += 1;
-                }
-                if cursor == attr_start {
-                    cursor += 1;
-                    continue;
-                }
-                let is_id = text[attr_start..cursor].eq_ignore_ascii_case("id");
-                skip_html_space(bytes, &mut cursor);
-                let value = if bytes.get(cursor) == Some(&b'=') {
-                    cursor += 1;
-                    skip_html_space(bytes, &mut cursor);
-                    parse_html_attribute_value(text, &mut cursor)
-                } else {
-                    None
-                };
+                let (is_id, value) = parse_html_attribute(text, &mut cursor);
                 if is_id && !id_seen {
                     id_seen = true;
                     id = value;
@@ -507,6 +516,31 @@ fn parse_html_tag(text: &str, start: usize) -> Option<(usize, &str, bool, Option
             }
         }
     }
+}
+
+fn parse_html_attribute(text: &str, cursor: &mut usize) -> (bool, Option<String>) {
+    let bytes = text.as_bytes();
+    let attr_start = *cursor;
+    while bytes
+        .get(*cursor)
+        .is_some_and(|byte| !byte.is_ascii_whitespace() && !matches!(*byte, b'=' | b'>' | b'/'))
+    {
+        *cursor += 1;
+    }
+    if *cursor == attr_start {
+        *cursor += 1;
+        return (false, None);
+    }
+    let is_id = text[attr_start..*cursor].eq_ignore_ascii_case("id");
+    skip_html_space(bytes, cursor);
+    let value = if bytes.get(*cursor) == Some(&b'=') {
+        *cursor += 1;
+        skip_html_space(bytes, cursor);
+        parse_html_attribute_value(text, cursor)
+    } else {
+        None
+    };
+    (is_id, value)
 }
 
 fn parse_html_attribute_value(text: &str, cursor: &mut usize) -> Option<String> {
@@ -679,10 +713,7 @@ fn unclassifiable(detail: String) -> Error {
 mod tests {
     #[cfg(unix)]
     use super::FsPageTree;
-    use super::{
-        ITEM_PREFIXES, PageTree, check_anchors, check_rust_reverse_with, collect_pages,
-        parse_cargo_metadata, read_identifiers, rustdoc_tree,
-    };
+    use super::{ITEM_PREFIXES, PageTree};
     use crate::generators::api_links;
     use crate::generators::api_links::ApiMap;
     use std::collections::{BTreeMap, BTreeSet};
@@ -813,7 +844,7 @@ mod tests {
         let expected = PathBuf::from(r#"C:\workspace\atune "quoted" with spaces/Δ"#);
         let encoded = serde_json::to_string(expected.to_str().unwrap()).unwrap();
         let json = format!(r#"{{"packages":[],"target_directory":{encoded},"version":1}}"#);
-        let metadata = parse_cargo_metadata(json.as_bytes()).unwrap();
+        let metadata = super::parse_cargo_metadata(json.as_bytes()).unwrap();
         assert_eq!(metadata.target_directory, expected);
     }
 
@@ -827,7 +858,7 @@ mod tests {
             (r#"{"target_directory":""}"#, "is empty"),
             (r#"{"target_directory":"unterminated}"#, "invalid JSON"),
         ] {
-            let error = parse_cargo_metadata(json.as_bytes()).expect_err(json);
+            let error = super::parse_cargo_metadata(json.as_bytes()).expect_err(json);
             let message = error.to_string();
             assert!(message.contains(expected), "{json}: {message}");
         }
@@ -850,7 +881,7 @@ mod tests {
         );
 
         let mut pages = Vec::new();
-        collect_pages(&doc.join("atune"), &doc, &mut pages).unwrap();
+        super::collect_pages(&doc.join("atune"), &doc, &mut pages).unwrap();
         pages.sort_unstable();
         assert_eq!(
             pages,
@@ -913,7 +944,7 @@ mod tests {
             cli,
         };
 
-        let failures = check_anchors(&map, &site);
+        let failures = super::check_anchors(&map, &site);
         assert_eq!(failures.len(), 4, "{failures:?}");
         let report = failures
             .iter()
@@ -944,7 +975,7 @@ mod tests {
 <plaintext><div id="plaintext">"#,
         );
 
-        let ids = read_identifiers(&site, "api/page.md").unwrap();
+        let ids = super::read_identifiers(&site, "api/page.md").unwrap();
         assert_eq!(
             ids,
             BTreeSet::from(["double", "single", "unquoted", "phantom/"].map(str::to_owned))
@@ -955,8 +986,86 @@ mod tests {
             &site.join("api/malformed/index.html"),
             b"<div title='unterminated <span id=phantom></span>",
         );
-        let ids = read_identifiers(&site, "api/malformed.md").unwrap();
+        let ids = super::read_identifiers(&site, "api/malformed.md").unwrap();
         assert!(ids.is_empty(), "{ids:?}");
+    }
+
+    #[test]
+    fn anchor_gate_keeps_the_following_anchor_after_a_comment() {
+        let fixture = TempDir::new("comment-anchor");
+        let site = fixture.path().join("site");
+        write_file(
+            &site.join("api/page/index.html"),
+            b"<!-- <!--><div id=visible></div>",
+        );
+        let map = ApiMap {
+            crates: BTreeMap::new(),
+            rust: BTreeMap::new(),
+            python: BTreeMap::from([
+                (
+                    "python.missing".to_owned(),
+                    "api/page.md#missing".to_owned(),
+                ),
+                (
+                    "python.visible".to_owned(),
+                    "api/page.md#visible".to_owned(),
+                ),
+            ]),
+            cli: BTreeMap::new(),
+        };
+
+        let failures = super::check_anchors(&map, &site);
+        let [failure] = failures.as_slice() else {
+            panic!("expected only the missing anchor to fail, got: {failures:?}");
+        };
+        let diagnostic = failure.to_string();
+        assert!(diagnostic.contains("python.missing"), "{diagnostic}");
+        assert!(diagnostic.contains("#missing"), "{diagnostic}");
+    }
+
+    #[test]
+    fn malformed_tag_recovery_skips_quoted_markup_and_advances_past_non_tags() {
+        let text = "prefix '<div title=\"unterminated '><span id=hidden></span>";
+        let ids = super::html_identifiers(text);
+        assert!(ids.is_empty(), "malformed tag leaked ids: {ids:?}");
+
+        let ids = super::html_identifiers("<!doctype html><div id=visible></div>");
+        assert_eq!(ids, BTreeSet::from(["visible".to_owned()]));
+    }
+
+    #[test]
+    fn anchor_gate_does_not_parse_markup_inside_a_tag_attribute() {
+        let fixture = TempDir::new("attribute-anchor");
+        let site = fixture.path().join("site");
+        write_file(
+            &site.join("api/page/index.html"),
+            b"<div id=visible title='<b id=phantom>'></div>",
+        );
+        let map = ApiMap {
+            crates: BTreeMap::new(),
+            rust: BTreeMap::new(),
+            python: BTreeMap::from([
+                (
+                    "python.visible".to_owned(),
+                    "api/page.md#visible".to_owned(),
+                ),
+                (
+                    "python.phantom".to_owned(),
+                    "api/page.md#phantom".to_owned(),
+                ),
+            ]),
+            cli: BTreeMap::new(),
+        };
+
+        let failures = super::check_anchors(&map, &site);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].to_string().contains("python.phantom"));
+    }
+
+    #[test]
+    fn malformed_attribute_separator_does_not_hide_a_later_id() {
+        let ids = super::html_identifiers("<div = id=visible></div>");
+        assert_eq!(ids, BTreeSet::from(["visible".to_owned()]));
     }
 
     #[test]
@@ -981,7 +1090,7 @@ mod tests {
                 root: root.clone(),
                 failure,
             };
-            let failures = check_rust_reverse_with(&map, &doc, &tree);
+            let failures = super::check_rust_reverse_with(&map, &doc, &tree);
             let [failure] = failures.as_slice() else {
                 panic!("expected one failure, got: {failures:?}");
             };
@@ -992,13 +1101,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reverse_page_walk_fails_closed_on_directory_symlink_cycle() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix;
 
         let fixture = TempDir::new("walk-symlink-cycle");
         let doc = fixture.path().join("doc");
         let root = doc.join("atune");
         write_file(&root.join("index.html"), b"module");
-        symlink(&root, root.join("loop")).unwrap();
+        unix::fs::symlink(&root, root.join("loop")).unwrap();
         let map = ApiMap {
             crates: BTreeMap::new(),
             rust: BTreeMap::new(),
@@ -1006,7 +1115,7 @@ mod tests {
             cli: BTreeMap::new(),
         };
 
-        let failures = check_rust_reverse_with(&map, &doc, &FsPageTree);
+        let failures = super::check_rust_reverse_with(&map, &doc, &FsPageTree);
         let [failure] = failures.as_slice() else {
             panic!("expected one failure, got: {failures:?}");
         };
@@ -1020,7 +1129,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reverse_page_walk_fails_closed_on_dangling_module_index_symlink() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix;
 
         let fixture = TempDir::new("walk-dangling-index");
         let doc = fixture.path().join("doc");
@@ -1028,7 +1137,7 @@ mod tests {
         let module = root.join("module");
         write_file(&root.join("index.html"), b"module");
         write_file(&module.join("struct.Ghost.html"), b"unclaimed ghost page");
-        symlink(
+        unix::fs::symlink(
             module.join("missing-index-target"),
             module.join("index.html"),
         )
@@ -1040,7 +1149,7 @@ mod tests {
             cli: BTreeMap::new(),
         };
 
-        let failures = check_rust_reverse_with(&map, &doc, &FsPageTree);
+        let failures = super::check_rust_reverse_with(&map, &doc, &FsPageTree);
         let [failure] = failures.as_slice() else {
             panic!("expected one failure, got: {failures:?}");
         };
@@ -1050,7 +1159,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reverse_page_walk_fails_closed_on_nonfile_module_index_nodes() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix;
 
         for use_symlink in [false, true] {
             let fixture = TempDir::new("walk-nonfile-index");
@@ -1063,7 +1172,7 @@ mod tests {
             if use_symlink {
                 let target = module.join("index-target");
                 fs::create_dir(&target).unwrap();
-                symlink(target, &index).unwrap();
+                unix::fs::symlink(target, &index).unwrap();
             } else {
                 fs::create_dir(&index).unwrap();
             }
@@ -1074,7 +1183,7 @@ mod tests {
                 cli: BTreeMap::new(),
             };
 
-            let failures = check_rust_reverse_with(&map, &doc, &FsPageTree);
+            let failures = super::check_rust_reverse_with(&map, &doc, &FsPageTree);
             let [failure] = failures.as_slice() else {
                 panic!("symlink={use_symlink}: expected one failure, got: {failures:?}");
             };
@@ -1135,11 +1244,11 @@ mod tests {
         if let Ok(mode) = env::var(CHILD_MODE) {
             match mode.as_str() {
                 "target" => {
-                    let tree = rustdoc_tree().unwrap();
+                    let tree = super::rustdoc_tree().unwrap();
                     println!("{PROBE_PREFIX}target={}", tree.display());
                 }
                 "failure" => {
-                    let error = rustdoc_tree().expect_err("fake Cargo must fail");
+                    let error = super::rustdoc_tree().expect_err("fake Cargo must fail");
                     println!("{PROBE_PREFIX}failure={error}");
                 }
                 other => panic!("unknown metadata child mode: {other}"),

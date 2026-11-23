@@ -3386,7 +3386,10 @@ fn sqlite_atomic_import_rolls_back_a_late_failure() {
                     distribution: distribution.clone(),
                     value: ParamValue::F64(0.25),
                 }],
-                intermediates: vec![(1, vec![0.5])],
+                intermediates: vec![Intermediate {
+                    step: 1,
+                    values: vec![0.5],
+                }],
                 user_attrs: UserAttrs::new(),
                 constraints: Some(vec![-1.0]),
                 outcome: ImportOutcome::Complete(vec![0.25]),
@@ -3429,7 +3432,10 @@ fn sqlite_atomic_import_rolls_back_a_late_failure() {
                 distribution,
                 value: ParamValue::F64(0.5),
             }],
-            intermediates: vec![(2, vec![0.75])],
+            intermediates: vec![Intermediate {
+                step: 2,
+                values: vec![0.75],
+            }],
             user_attrs: UserAttrs::from([(String::from("note"), serde_json::json!("kept"))]),
             constraints: Some(vec![-1.0]),
             outcome: ImportOutcome::Complete(vec![0.5]),
@@ -3648,6 +3654,118 @@ fn sqlite_finalization_noop_replays_survive_activation() {
             .unwrap(),
         OutboxPhase::Done
     );
+}
+
+// Create a completed trial whose outbox has reached the Effects phase.
+fn sqlite_effects_outbox(storage: &SqliteStorage, study: StudyId) -> OutboxKey {
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = sqlite_reservation(storage, study, 1);
+    let token = sqlite_claim(storage, reservation);
+    let key = OutboxKey::from_token(token);
+    lifecycle
+        .terminal(TerminalRequest::new(
+            token,
+            TerminalOutcome::Complete(vec![1.0]),
+        ))
+        .unwrap();
+    for phase in [
+        OutboxPhase::Initial,
+        OutboxPhase::Sampler,
+        OutboxPhase::Scheduler,
+        OutboxPhase::Resume,
+    ] {
+        lifecycle
+            .advance_outbox(OutboxAdvanceRequest::new(key, phase))
+            .unwrap();
+    }
+    key
+}
+
+#[test]
+fn sqlite_effects_legacy_state_write_is_fenced_after_finalization_activation() {
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("sqlite-effects-legacy-fence"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let key = sqlite_effects_outbox(&storage, study);
+    let owner = lifecycle
+        .acquire_finalization(FinalizationAcquireRequest::new(study))
+        .unwrap();
+    lifecycle.release_finalization(owner).unwrap();
+    let before = storage.get_state(&Scope::Sampler(study)).unwrap();
+
+    assert!(matches!(
+        lifecycle.advance_outbox(
+            OutboxAdvanceRequest::new(key, OutboxPhase::Effects).with_sampler_state(
+                StateBlob::new("sampler", 1, serde_json::json!({"generation": 2}))
+            )
+        ),
+        Err(Error::LeaseLost)
+    ));
+    assert_eq!(storage.get_state(&Scope::Sampler(study)).unwrap(), before);
+    assert_eq!(
+        lifecycle.get_outbox(key).unwrap().unwrap().phase,
+        OutboxPhase::Effects
+    );
+}
+
+#[test]
+fn sqlite_done_outbox_replay_skips_invalid_requested_state_header() {
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("sqlite-done-outbox-corrupt-state"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let key = sqlite_effects_outbox(&storage, study);
+    assert_eq!(
+        lifecycle.get_outbox(key).unwrap().unwrap().phase,
+        OutboxPhase::Effects
+    );
+    assert_eq!(
+        lifecycle
+            .advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Effects))
+            .unwrap(),
+        OutboxPhase::Done
+    );
+    assert_eq!(
+        lifecycle.get_outbox(key).unwrap().unwrap().phase,
+        OutboxPhase::Done
+    );
+    storage
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO state(scope, owner, name, kind, version, data)
+             VALUES ('sampler', ?1, '', 'sampler', -1, '{}')",
+            [i64::try_from(study.get()).unwrap()],
+        )
+        .unwrap();
+    let state_header = || {
+        storage
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT kind, version FROM state WHERE scope = 'sampler' AND owner = ?1 AND name = ''",
+                [i64::try_from(study.get()).unwrap()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+    };
+    let before_header = state_header();
+    assert_eq!(before_header, ("sampler".to_owned(), -1));
+
+    assert_eq!(
+        lifecycle
+            .advance_outbox(
+                OutboxAdvanceRequest::new(key, OutboxPhase::Initial).with_sampler_state(
+                    StateBlob::new("sampler", 1, serde_json::json!({"generation": 1}))
+                )
+            )
+            .unwrap(),
+        OutboxPhase::Done
+    );
+    assert_eq!(state_header(), before_header);
 }
 
 #[test]

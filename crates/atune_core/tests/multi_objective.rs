@@ -18,6 +18,7 @@ use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, 
 use atune_core::storage::{MemStorage, Scope, Storage};
 use atune_core::study::{Budget, Direction, Study, StudyConfig};
 use atune_core::trial::{FrozenTrial, TrialTemplate};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The classic two-objective test problem on a unit square: minimise `x²+y²`
@@ -632,13 +633,7 @@ fn best_trial_prefers_a_feasible_configuration() {
 
     // Three enqueued configurations. `c` selects the shape; the objective is
     // minimised, so the *illegal* one looks best.
-    for c in 0..3_i64 {
-        let mut fixed = Assignment::new();
-        fixed.insert("c", ParamValue::I64(c));
-        study
-            .enqueue(TrialTemplate::new_with_fixed_params(fixed))
-            .unwrap();
-    }
+    enqueue_fixed_configurations(&study, 0..3);
     study
         .optimize(|ctx| {
             let c = ctx.suggest_int("c", 0..=2, Scale::Linear)?;
@@ -678,13 +673,7 @@ fn best_trial_prefers_a_feasible_configuration() {
         .budget(Budget::new_with_trials(2))
         .create(StudyConfig::new("all-infeasible").with_seed(12))
         .unwrap();
-    for c in 0..2_i64 {
-        let mut fixed = Assignment::new();
-        fixed.insert("c", ParamValue::I64(c));
-        hopeless
-            .enqueue(TrialTemplate::new_with_fixed_params(fixed))
-            .unwrap();
-    }
+    enqueue_fixed_configurations(&hopeless, 0..2);
     hopeless
         .optimize(|ctx| {
             let c = ctx.suggest_int("c", 0..=1, Scale::Linear)?;
@@ -704,6 +693,10 @@ fn best_trial_prefers_a_feasible_configuration() {
     );
 
     // An unconstrained study is untouched: the plain objective ranking.
+    assert_unconstrained_best_preserves_ranking();
+}
+
+fn assert_unconstrained_best_preserves_ranking() {
     let plain = Study::builder()
         .clock(Arc::new(ManualClock::new(0)))
         .budget(Budget::new_with_trials(6))
@@ -725,6 +718,16 @@ fn best_trial_prefers_a_feasible_configuration() {
             .single_objective_value(),
         Some(smallest)
     );
+}
+
+fn enqueue_fixed_configurations(study: &Study, values: Range<i64>) {
+    for c in values {
+        let mut fixed = Assignment::new();
+        fixed.insert("c", ParamValue::I64(c));
+        study
+            .enqueue(TrialTemplate::new_with_fixed_params(fixed))
+            .unwrap();
+    }
 }
 
 /// **A multi-seed fan's feasibility is the worst replicate's, not the last

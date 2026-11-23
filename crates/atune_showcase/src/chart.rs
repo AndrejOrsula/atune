@@ -7,6 +7,7 @@
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke};
 
 use crate::controller::{Controller, DEFAULT_BUDGET, TrialOutcome, TrialRecord};
+use crate::problem::Bound;
 use egui::StrokeKind;
 
 /// The smallest gap the log-scale chart resolves; smaller gaps (and a custom
@@ -70,10 +71,6 @@ pub struct Palette {
 ///
 /// Pruned and paused trials are hollow: their value is a partial report.
 /// Returns the plot rectangle, if it fits.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "chart coordinates fit f32 screen space"
-)]
 pub fn paint_gap(
     painter: &Painter,
     area: Rect,
@@ -83,43 +80,80 @@ pub fn paint_gap(
 ) -> Option<Rect> {
     let plot = inner(area, 46.0)?;
     let records = controller.records();
-    let gap = |value: f64| (value - reference).max(GAP_FLOOR);
-    let gaps = records.iter().map(|record| gap(record.value));
-    let (lo, hi) = gaps.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), g| {
-        (lo.min(g), hi.max(g))
-    });
-    let (mut low, mut high) = if lo <= hi {
-        (lo.log10().floor(), hi.log10().ceil())
-    } else {
-        (-2.0, 2.0)
-    };
-    if high - low < 2.0 {
-        high = low + 2.0;
-    }
-    low = low.max(GAP_FLOOR.log10());
-    let y = |g: f64| {
-        let t = ((g.log10() - low) / (high - low)).clamp(0.0, 1.0);
-        plot.bottom() - plot.height() * t as f32
-    };
+    let gap_plot = GapPlot::new(plot, records, reference);
     let x = trial_axis(controller, plot);
+    paint_gap_grid(painter, &gap_plot, palette);
+    frame(painter, plot, controller, palette);
+    paint_gap_trials(painter, records, &gap_plot, &x, palette);
+    Some(plot)
+}
+
+struct GapPlot {
+    rect: Rect,
+    reference: f64,
+    low: f64,
+    high: f64,
+    lowest: f64,
+}
+
+impl GapPlot {
+    fn new(rect: Rect, records: &[TrialRecord], reference: f64) -> Self {
+        let (lowest, highest) = records
+            .iter()
+            .map(|record| (record.value - reference).max(GAP_FLOOR))
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), gap| {
+                (low.min(gap), high.max(gap))
+            });
+        let (mut low, mut high) = if lowest <= highest {
+            (lowest.log10().floor(), highest.log10().ceil())
+        } else {
+            (-2.0, 2.0)
+        };
+        if high - low < 2.0 {
+            high = low + 2.0;
+        }
+        low = low.max(GAP_FLOOR.log10());
+        Self {
+            rect,
+            reference,
+            low,
+            high,
+            lowest,
+        }
+    }
+
+    fn y(&self, gap: f64) -> f32 {
+        let t = ((gap.log10() - self.low) / (self.high - self.low)).clamp(0.0, 1.0);
+        self.rect.bottom() - self.rect.height() * screen_fraction(t)
+    }
+
+    fn gap(&self, value: f64) -> f64 {
+        (value - self.reference).max(GAP_FLOOR)
+    }
+}
+
+fn paint_gap_grid(painter: &Painter, plot: &GapPlot, palette: Palette) {
     // Decade grid lines, labelled sparsely enough to stay legible.
-    let decades = (high - low).round().max(1.0);
+    let decades = (plot.high - plot.low).round().max(1.0);
     let every = (decades / 6.0).ceil().max(1.0);
-    let mut decade = low;
-    while decade <= high + 0.5 {
-        let at = y(10_f64.powf(decade));
+    let mut decade = plot.low;
+    while decade <= plot.high + 0.5 {
+        let at = plot.y(10_f64.powf(decade));
         painter.line_segment(
-            [egui::pos2(plot.left(), at), egui::pos2(plot.right(), at)],
+            [
+                egui::pos2(plot.rect.left(), at),
+                egui::pos2(plot.rect.right(), at),
+            ],
             Stroke::new(1.0, palette.grid),
         );
-        if ((decade - low) / every).fract().abs() < 1e-9 {
-            let label = if (decade - GAP_FLOOR.log10()).abs() < 1e-9 && lo <= GAP_FLOOR {
+        if ((decade - plot.low) / every).fract().abs() < 1e-9 {
+            let label = if (decade - GAP_FLOOR.log10()).abs() < 1e-9 && plot.lowest <= GAP_FLOOR {
                 format!("≤{}", decade_label(decade))
             } else {
                 decade_label(decade)
             };
             painter.text(
-                egui::pos2(plot.left() - 4.0, at),
+                egui::pos2(plot.rect.left() - 4.0, at),
                 Align2::RIGHT_CENTER,
                 label,
                 FontId::proportional(11.0),
@@ -128,11 +162,19 @@ pub fn paint_gap(
         }
         decade += 1.0;
     }
-    frame(painter, plot, controller, palette);
+}
+
+fn paint_gap_trials(
+    painter: &Painter,
+    records: &[TrialRecord],
+    plot: &GapPlot,
+    x: &impl Fn(&TrialRecord) -> f32,
+    palette: Palette,
+) {
     let mut best: Option<f64> = None;
     let mut line: Vec<Pos2> = Vec::new();
     for record in records {
-        let at = egui::pos2(x(record), y(gap(record.value)));
+        let at = egui::pos2(x(record), plot.y(plot.gap(record.value)));
         if record.outcome == TrialOutcome::Complete {
             painter.circle_filled(at, 2.5, palette.point);
             if best.is_none_or(|b| record.value < b) {
@@ -140,30 +182,28 @@ pub fn paint_gap(
                     line.push(egui::pos2(at.x, last.y));
                 }
                 best = Some(record.value);
-                line.push(egui::pos2(at.x, y(gap(record.value))));
+                line.push(egui::pos2(at.x, plot.y(plot.gap(record.value))));
             }
         } else {
             painter.circle_stroke(at, 2.5, Stroke::new(1.0, palette.point));
         }
     }
     if let (Some(last), Some(best)) = (line.last().copied(), best) {
-        line.push(egui::pos2(plot.right(), last.y));
+        line.push(egui::pos2(plot.rect.right(), last.y));
         painter.add(Shape::line(line, Stroke::new(2.0, palette.line)));
         painter.text(
-            egui::pos2(plot.right() - 2.0, y(gap(best)) - 3.0),
+            egui::pos2(plot.rect.right() - 2.0, plot.y(plot.gap(best)) - 3.0),
             Align2::RIGHT_BOTTOM,
-            format!("best gap {}", short_gap(gap(best))),
+            format!("best gap {}", short_gap(plot.gap(best))),
             FontId::proportional(11.0),
             palette.text,
         );
     }
-    Some(plot)
 }
 
 /// Paints each parameter against the trial number, one strip per parameter,
 /// with dashed lines at the minimizers' coordinates. Returns the strips.
 #[expect(
-    clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
     reason = "chart coordinates fit f32 screen space"
 )]
@@ -185,7 +225,6 @@ pub fn paint_params(
         return Vec::new();
     }
     let x = trial_axis(controller, plot);
-    let best = controller.best().map(|best| best.number);
     let mut strips = Vec::new();
     for (index, bound) in bounds.iter().enumerate() {
         let top = plot.top() + (strip_height + gap) * index as f32;
@@ -193,76 +232,126 @@ pub fn paint_params(
             egui::pos2(plot.left(), top),
             egui::vec2(plot.width(), strip_height),
         );
-        let y = |value: f64| {
-            let t = ((value - bound.low) / (bound.high - bound.low)).clamp(0.0, 1.0);
-            strip.bottom() - strip.height() * t as f32
-        };
-        painter.rect_stroke(
-            strip,
-            0.0,
-            Stroke::new(1.0, palette.grid),
-            StrokeKind::Inside,
-        );
-        for (value, align) in [
-            (bound.high, Align2::RIGHT_TOP),
-            (bound.low, Align2::RIGHT_BOTTOM),
-        ] {
-            painter.text(
-                egui::pos2(strip.left() - 4.0, y(value)),
-                align,
-                format!("{value}"),
-                FontId::proportional(11.0),
-                palette.weak,
-            );
-        }
-        painter.text(
-            egui::pos2(strip.left() - 22.0, strip.center().y),
-            Align2::CENTER_CENTER,
-            bound.name,
-            FontId::proportional(13.0),
-            palette.text,
-        );
-        if bound.label != bound.name {
-            // A named parameter (CartPole's) says what it is inside its strip.
-            painter.text(
-                egui::pos2(strip.left() + 4.0, strip.top() + 3.0),
-                Align2::LEFT_TOP,
-                bound.label,
-                FontId::proportional(11.0),
-                palette.weak,
-            );
-        }
-        for minimizer in minimizers {
-            if let Some(value) = minimizer.get(index) {
-                let at = y(*value);
-                painter.add(Shape::dashed_line(
-                    &[egui::pos2(strip.left(), at), egui::pos2(strip.right(), at)],
-                    Stroke::new(1.0, palette.reference),
-                    5.0,
-                    4.0,
-                ));
-            }
-        }
-        for record in controller.records() {
-            let Some(value) = record.params.get(index) else {
-                continue;
-            };
-            let at = egui::pos2(x(record), y(*value));
-            if record.outcome == TrialOutcome::Complete {
-                painter.circle_filled(at, 2.5, palette.point);
-            } else {
-                painter.circle_stroke(at, 2.5, Stroke::new(1.0, palette.point));
-            }
-            if Some(record.number) == best && record.outcome == TrialOutcome::Complete {
-                painter.circle_stroke(at, 5.5, Stroke::new(2.0, palette.best));
-            }
-        }
+        paint_param_strip(painter, strip, bound, index, controller, &x, palette);
+        paint_param_references(painter, strip, bound, index, minimizers, palette);
         strips.push(strip);
     }
     if let Some(last) = strips.last() {
         trial_ticks(painter, *last, controller, palette);
     }
     strips
+}
+
+fn paint_param_strip(
+    painter: &Painter,
+    strip: Rect,
+    bound: &Bound,
+    index: usize,
+    controller: &Controller,
+    x: &impl Fn(&TrialRecord) -> f32,
+    palette: Palette,
+) {
+    paint_param_axis(painter, strip, bound, palette);
+    paint_param_trials(painter, strip, bound, index, controller, x, palette);
+}
+
+fn parameter_y(value: f64, bound: &Bound, strip: Rect) -> f32 {
+    let t = ((value - bound.low) / (bound.high - bound.low)).clamp(0.0, 1.0);
+    strip.bottom() - strip.height() * screen_fraction(t)
+}
+
+/// A position in `[0, 1]` along an axis, in `f32` screen space.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "chart coordinates fit f32 screen space"
+)]
+fn screen_fraction(t: f64) -> f32 {
+    t as f32
+}
+
+fn paint_param_axis(painter: &Painter, strip: Rect, bound: &Bound, palette: Palette) {
+    painter.rect_stroke(
+        strip,
+        0.0,
+        Stroke::new(1.0, palette.grid),
+        StrokeKind::Inside,
+    );
+    for (value, align) in [
+        (bound.high, Align2::RIGHT_TOP),
+        (bound.low, Align2::RIGHT_BOTTOM),
+    ] {
+        painter.text(
+            egui::pos2(strip.left() - 4.0, parameter_y(value, bound, strip)),
+            align,
+            format!("{value}"),
+            FontId::proportional(11.0),
+            palette.weak,
+        );
+    }
+    painter.text(
+        egui::pos2(strip.left() - 22.0, strip.center().y),
+        Align2::CENTER_CENTER,
+        bound.name,
+        FontId::proportional(13.0),
+        palette.text,
+    );
+    if bound.label != bound.name {
+        // A named parameter (CartPole's) says what it is inside its strip.
+        painter.text(
+            egui::pos2(strip.left() + 4.0, strip.top() + 3.0),
+            Align2::LEFT_TOP,
+            bound.label,
+            FontId::proportional(11.0),
+            palette.weak,
+        );
+    }
+}
+
+fn paint_param_references(
+    painter: &Painter,
+    strip: Rect,
+    bound: &Bound,
+    index: usize,
+    minimizers: &[[f64; 2]],
+    palette: Palette,
+) {
+    for minimizer in minimizers {
+        if let Some(value) = minimizer.get(index) {
+            let at = parameter_y(*value, bound, strip);
+            painter.add(Shape::dashed_line(
+                &[egui::pos2(strip.left(), at), egui::pos2(strip.right(), at)],
+                Stroke::new(1.0, palette.reference),
+                5.0,
+                4.0,
+            ));
+        }
+    }
+}
+
+fn paint_param_trials(
+    painter: &Painter,
+    strip: Rect,
+    bound: &Bound,
+    index: usize,
+    controller: &Controller,
+    x: &impl Fn(&TrialRecord) -> f32,
+    palette: Palette,
+) {
+    let best = controller.best().map(|record| record.number);
+    for record in controller.records() {
+        let Some(value) = record.params.get(index) else {
+            continue;
+        };
+        let at = egui::pos2(x(record), parameter_y(*value, bound, strip));
+        if record.outcome == TrialOutcome::Complete {
+            painter.circle_filled(at, 2.5, palette.point);
+        } else {
+            painter.circle_stroke(at, 2.5, Stroke::new(1.0, palette.point));
+        }
+        if Some(record.number) == best && record.outcome == TrialOutcome::Complete {
+            painter.circle_stroke(at, 5.5, Stroke::new(2.0, palette.best));
+        }
+    }
 }
 
 /// The plot inside a chart area, leaving `left` points for the y labels and
@@ -368,7 +457,7 @@ fn short_gap(gap: f64) -> String {
 mod tests {
     use egui::{Context, RawInput, Rect};
 
-    use super::{ChartKind, Palette, axis_last, decade_label, paint_gap, paint_params, short_gap};
+    use super::{ChartKind, Palette};
     use crate::controller::{Controller, RunConfig, SamplerChoice, SchedulerChoice};
     use crate::problem::Problem;
 
@@ -384,14 +473,20 @@ mod tests {
             )
             .with_budget(budget)
         };
-        assert_eq!(axis_last(&Controller::try_new(config(24)).unwrap()), 23);
-        assert_eq!(axis_last(&Controller::try_new(config(100)).unwrap()), 99);
+        assert_eq!(
+            super::axis_last(&Controller::try_new(config(24)).unwrap()),
+            23
+        );
+        assert_eq!(
+            super::axis_last(&Controller::try_new(config(100)).unwrap()),
+            99
+        );
         let mut large = Controller::try_new(config(100_000)).unwrap();
-        assert_eq!(axis_last(&large), 99);
+        assert_eq!(super::axis_last(&large), 99);
         large.start();
         while large.records().len() < 150 && large.tick() {}
         assert_eq!(large.trials_created(), 150);
-        assert_eq!(axis_last(&large), 149);
+        assert_eq!(super::axis_last(&large), 149);
     }
 
     #[test]
@@ -404,15 +499,15 @@ mod tests {
 
     #[test]
     fn labels_read_naturally() {
-        assert_eq!(decade_label(-2.0), "0.01");
-        assert_eq!(decade_label(0.0), "1");
-        assert_eq!(decade_label(3.0), "1000");
-        assert_eq!(decade_label(-6.0), "1e-6");
-        assert_eq!(short_gap(1e-9), "≤1e-6");
-        assert_eq!(short_gap(0.012_34), "0.0123");
-        assert_eq!(short_gap(1.5), "1.50");
-        assert_eq!(short_gap(123.456), "123");
-        assert_eq!(short_gap(2e-4), "2.00e-4");
+        assert_eq!(super::decade_label(-2.0), "0.01");
+        assert_eq!(super::decade_label(0.0), "1");
+        assert_eq!(super::decade_label(3.0), "1000");
+        assert_eq!(super::decade_label(-6.0), "1e-6");
+        assert_eq!(super::short_gap(1e-9), "≤1e-6");
+        assert_eq!(super::short_gap(0.012_34), "0.0123");
+        assert_eq!(super::short_gap(1.5), "1.50");
+        assert_eq!(super::short_gap(123.456), "123");
+        assert_eq!(super::short_gap(2e-4), "2.00e-4");
     }
 
     #[test]
@@ -439,8 +534,9 @@ mod tests {
             let area = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(420.0, 300.0));
             let output = crate::run_headless(&ctx, RawInput::default(), |ui| {
                 let painter = ui.painter().clone();
-                assert!(paint_gap(&painter, area, &controller, 0.0, palette).is_some());
-                let strips = paint_params(&painter, area, &controller, &[[1.0, 1.0]], palette);
+                assert!(super::paint_gap(&painter, area, &controller, 0.0, palette).is_some());
+                let strips =
+                    super::paint_params(&painter, area, &controller, &[[1.0, 1.0]], palette);
                 let [first, second] = strips.as_slice() else {
                     panic!("expected two parameter strips");
                 };

@@ -248,10 +248,13 @@ fn fan(loss: f64) -> Vec<ReplicateResult> {
     (0..3u32)
         .map(|seed| {
             let factor = SEED_FACTOR[seed as usize];
-            let intermediates: Vec<(u64, Vec<f64>)> = (1..=5u64)
+            let intermediates: Vec<Intermediate> = (1..=5u64)
                 .map(|step| {
                     let gap = 1.6 * step_gap(step);
-                    (step, vec![loss + gap * factor])
+                    Intermediate {
+                        step,
+                        values: vec![loss + gap * factor],
+                    }
                 })
                 .collect();
             let mut rep = ReplicateResult::new(seed, 1000 + u64::from(seed), vec![loss]);
@@ -384,22 +387,22 @@ fn base_trial(study: StudyId, number: u64, parent: Option<u64>) -> FrozenTrial {
 #[cfg(test)]
 #[allow(clippy::float_cmp, reason = "the demo is built from exact constants")]
 mod tests {
-    use super::{PBT_TRIALS, demo_studies};
+    use super::PBT_TRIALS;
     use atune_core::space::Distribution;
     use atune_core::study::Direction;
 
     #[test]
     fn the_demo_is_deterministic() {
         assert_eq!(
-            demo_studies(),
-            demo_studies(),
+            super::demo_studies(),
+            super::demo_studies(),
             "constants only — byte-identical"
         );
     }
 
     #[test]
     fn the_bundled_studies_have_the_expected_shape() {
-        let studies = demo_studies();
+        let studies = super::demo_studies();
         let [pbt, pareto, grown] = studies.as_slice() else {
             panic!("expected three demo studies");
         };
@@ -443,7 +446,7 @@ mod tests {
 
     #[test]
     fn importances_sum_to_one_and_rank_lr_first() {
-        let pbt = &demo_studies()[0];
+        let pbt = &super::demo_studies()[0];
         let total: f64 = pbt.importances.iter().map(|(_, v)| v).sum();
         assert!(
             (total - 1.0).abs() < 1e-9,

@@ -137,7 +137,8 @@ mod tests {
     use crate::storage::{MemStorage, Scope, StateBlob, Storage};
     use crate::study::StudyConfig;
 
-    const FAN: TrialStateSpec = TrialStateSpec::new("atune.fan", 1, true);
+    const FAN: TrialStateSpec =
+        TrialStateSpec::new("atune.fan", 1, /* legacy_shared_scope */ true);
 
     #[test]
     fn canonical_kind_and_version_mismatches_are_incompatible() {

@@ -1,9 +1,8 @@
 use atune_core::id::{StudyId, TrialId};
 use atune_core::storage::{Cursor, StudyCreateOutcome, StudyLoadOutcome, SyncPage};
 use atune_core::trial::{FrozenTrial, Intermediate, TrialDelta};
-use serde::de::{self, Visitor};
 use serde::ser::{SerializeSeq, SerializeTuple};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use std::io::{self, Write};
 
 use super::conversions::{FrozenTrialRepr, TrialDeltaRepr};
@@ -11,8 +10,7 @@ use super::{
     DEFAULT_PAGE_BYTES, DEFAULT_PAGE_INTERMEDIATES, DEFAULT_PAGE_TRIALS, MAX_FRAME_BYTES,
     PageToken, Payload,
 };
-use core::fmt::Formatter;
-use core::{fmt, mem};
+use core::mem;
 
 /// The floor a byte budget is clamped to, so a hostile or clumsy peer cannot
 /// ask for pages too small to carry one trial head and make progress.
@@ -26,88 +24,12 @@ pub(super) const FRAME_RESERVE: usize = 1024 * 1024;
 // floats
 // =========================================================================
 
-/// An `f64` that survives JSON, non-finite values included.
-///
-/// Finite values serialize as JSON numbers (`float_roundtrip` makes the parse
-/// bit-exact); `NaN`, `inf` and `-inf` become the strings `"NaN"`, `"Infinity"`
-/// and `"-Infinity"`. Mirrors the journal's `JsonF64` and the seed protocol's
-/// `SafeF64` — both unreachable from here (they are `pub(super)`/private inside
-/// `cfg`-gated modules), so the mechanism is re-implemented rather than shared.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct WireF64(pub(crate) f64);
-
-impl WireF64 {
-    /// Wraps a slice of raw values for the wire.
-    pub(crate) fn wrap_all(values: &[f64]) -> Vec<Self> {
-        values.iter().copied().map(Self).collect()
-    }
-
-    /// Unwraps a slice that came off the wire.
-    pub(crate) fn unwrap_all(values: &[Self]) -> Vec<f64> {
-        values.iter().map(|value| value.0).collect()
-    }
-}
-
-impl Serialize for WireF64 {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.0.is_finite() {
-            serializer.serialize_f64(self.0)
-        } else if self.0.is_nan() {
-            serializer.serialize_str("NaN")
-        } else if self.0.is_sign_positive() {
-            serializer.serialize_str("Infinity")
-        } else {
-            serializer.serialize_str("-Infinity")
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for WireF64 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        /// Accepts a JSON number or one of the three non-finite spellings.
-        struct AnyFloat;
-
-        impl Visitor<'_> for AnyFloat {
-            type Value = WireF64;
-
-            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-                formatter.write_str(r#"a number, or "NaN", "Infinity" or "-Infinity""#)
-            }
-
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<WireF64, E> {
-                Ok(WireF64(v))
-            }
-
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "a JSON integer this large is already beyond f64's exact range; reading it \
-                          as closely as f64 allows beats refusing it"
-            )]
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<WireF64, E> {
-                Ok(WireF64(v as f64))
-            }
-
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "see visit_i64: read as closely as f64 allows"
-            )]
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<WireF64, E> {
-                Ok(WireF64(v as f64))
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<WireF64, E> {
-                match v {
-                    "NaN" => Ok(WireF64(f64::NAN)),
-                    "Infinity" => Ok(WireF64(f64::INFINITY)),
-                    "-Infinity" => Ok(WireF64(f64::NEG_INFINITY)),
-                    other => Err(E::custom(format!("not a wire float: {other:?}"))),
-                }
-            }
-        }
-
-        deserializer.deserialize_any(AnyFloat)
-    }
-}
+/// An `f64` that survives JSON, non-finite values included: finite values
+/// are JSON numbers (`float_roundtrip` makes the parse bit-exact), and `NaN`,
+/// `inf` and `-inf` are the strings `"NaN"`, `"Infinity"` and `"-Infinity"`.
+/// The wire uses `atune_core`'s codec, which the journal, staged imports and
+/// replicate fans share, so the encodings cannot drift apart.
+pub(crate) use atune_core::storage::SafeF64 as WireF64;
 
 // =========================================================================
 // paging
@@ -465,28 +387,14 @@ pub(crate) fn chunk_sync_page(page: SyncPage, limit: PageLimit) -> io::Result<Pa
         // `spent` is the honest signal: a chunk that had to be truncated used up
         // whatever was left, and comparing bytes alone would miss it by the
         // width of one report — the loop stops just *below* the budget.
-        if !deltas.is_empty() && (spent || used >= budget) {
-            // Stop before this delta and leave the cursor behind it.
+        if let Some(cursor) =
+            append_sync_delta(&delta, limit, budget, &mut deltas, &mut used, &mut spent)?
+        {
+            last = cursor;
+        } else {
             dropped = true;
             break;
         }
-        let seq = delta.seq;
-        let (chunk, bytes) = match chunk_trial(&delta.trial, 0, limit, budget) {
-            Ok(result) => result,
-            Err(error) if !deltas.is_empty() && super::framing::is_page_item_too_large(&error) => {
-                dropped = true;
-                break;
-            }
-            Err(error) => return Err(error),
-        };
-        if !deltas.is_empty() && used.saturating_add(bytes) > budget {
-            dropped = true;
-            break;
-        }
-        used = used.saturating_add(bytes);
-        spent = !chunk.is_complete();
-        last = Cursor::new(seq);
-        deltas.push(TrialDeltaChunkRepr { seq, chunk });
     }
 
     Ok(Payload::Sync {
@@ -496,6 +404,46 @@ pub(crate) fn chunk_sync_page(page: SyncPage, limit: PageLimit) -> io::Result<Pa
         more: page.more || dropped,
         session: None,
     })
+}
+
+/// Adds one delta when its chunk fits, returning the new cursor; `None` leaves
+/// the delta uncovered so the caller can return a progressing partial page.
+fn append_sync_delta(
+    delta: &TrialDelta,
+    limit: PageLimit,
+    budget: usize,
+    deltas: &mut Vec<TrialDeltaChunkRepr>,
+    used: &mut usize,
+    spent: &mut bool,
+) -> io::Result<Option<Cursor>> {
+    if !deltas.is_empty() && (*spent || *used >= budget) {
+        return Ok(None);
+    }
+    let seq = delta.seq;
+    // Stop before this delta and leave the cursor behind it.
+    let Some((chunk, bytes)) = try_sync_chunk(delta, limit, budget, !deltas.is_empty())? else {
+        return Ok(None);
+    };
+    if !deltas.is_empty() && used.saturating_add(bytes) > budget {
+        return Ok(None);
+    }
+    *used = used.saturating_add(bytes);
+    *spent = !chunk.is_complete();
+    deltas.push(TrialDeltaChunkRepr { seq, chunk });
+    Ok(Some(Cursor::new(seq)))
+}
+
+fn try_sync_chunk(
+    delta: &TrialDelta,
+    limit: PageLimit,
+    budget: usize,
+    has_previous: bool,
+) -> io::Result<Option<(TrialChunkRepr, usize)>> {
+    match chunk_trial(&delta.trial, 0, limit, budget) {
+        Ok((chunk, bytes)) => Ok(Some((chunk, bytes))),
+        Err(error) if has_previous && super::framing::is_page_item_too_large(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 // =========================================================================

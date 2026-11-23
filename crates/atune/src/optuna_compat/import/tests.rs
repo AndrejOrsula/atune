@@ -2,8 +2,7 @@
 use super::input::{self, JSON_MAX_FRAMES, JsonEntryScanner, JsonScanError};
 use super::{
     DEFAULT_IMPORT_MAX_LINE_BYTES, DEFAULT_IMPORT_MAX_MODEL_ENTRIES, DEFAULT_IMPORT_MAX_OPERATIONS,
-    DEFAULT_IMPORT_MAX_SOURCE_BYTES, ImportOptions, ImportReport, import_journal,
-    import_journal_with_options,
+    DEFAULT_IMPORT_MAX_SOURCE_BYTES, ImportOptions, ImportReport,
 };
 use crate::optuna_compat;
 use crate::optuna_compat::ExportTrial;
@@ -18,7 +17,7 @@ use atune_core::storage::{
     FencedMutation, FencedMutationRequest, FinalizationIntent, ImportBatch, ImportBatchResult,
     ImportOutcome as BatchOutcome, ImportStudy, ImportTrial, ImportTrialOutcome, LeaseObservation,
     MemStorage, OutboxAdvanceRequest, OutboxKey, OutboxPhase, ParamWrite, RenewRequest,
-    ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, SyncPage,
+    ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, StudyCatalog, SyncPage,
     TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
 };
 #[cfg(feature = "system")]
@@ -40,8 +39,50 @@ use std::sync::{Arc, Mutex};
 /// report.
 fn import(text: &str) -> (MemStorage, ImportReport) {
     let storage = MemStorage::new();
-    let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+    let report = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
     (storage, report)
+}
+
+/// `0,1,...,count-1` as a JSON array body, to pad a journal line with
+/// model entries.
+fn integer_list(count: usize) -> String {
+    (0..count)
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Imports `line` as a one-line journal whose source and line limits are
+/// exactly its size, with one operation and `model_entries` entries allowed,
+/// and checks the one study it creates.
+fn assert_single_line_import<R: BufRead>(
+    line: &str,
+    model_entries: usize,
+    expected_name: &str,
+    reader: R,
+) -> ImportReport {
+    let text = format!("{line}\n");
+    let options = bounded_options(text.len(), line.len(), 1, model_entries);
+    let storage = MemStorage::new();
+    let report = super::import_journal_with_options(reader, &storage, options).unwrap();
+
+    assert_eq!(report.studies, 1);
+    assert_eq!(storage.study_count().unwrap(), 1);
+    let studies = storage.list_studies().unwrap();
+    assert_eq!(studies.len(), 1);
+    assert_eq!(studies[0].name, expected_name);
+    report
+}
+
+/// [`assert_single_line_import`] reading `line` and its newline in one piece.
+fn assert_whole_line_import(line: &str, model_entries: usize, expected_name: &str) {
+    let text = format!("{line}\n");
+    assert_single_line_import(
+        line,
+        model_entries,
+        expected_name,
+        Cursor::new(text.as_bytes()),
+    );
 }
 
 fn bounded_options(
@@ -73,7 +114,7 @@ fn interpreter_batch(trials: Vec<ImportTrial>) -> ImportBatch {
 
 fn interpreter_trial(
     params: Vec<ParamWrite>,
-    intermediates: Vec<(u64, Vec<f64>)>,
+    intermediates: Vec<Intermediate>,
     constraints: Option<Vec<f64>>,
     outcome: BatchOutcome,
 ) -> ImportTrial {
@@ -122,51 +163,124 @@ fn import_defaults_are_finite_and_documented() {
 
 #[test]
 fn exact_line_and_source_boundaries_import() {
-    let line = r#"{"op_code":0,"study_name":"exact","directions":[1]}"#;
-    let text = format!("{line}\n");
-    let storage = MemStorage::new();
-    let report = import_journal_with_options(
-        Cursor::new(text.as_bytes()),
-        &storage,
-        bounded_options(text.len(), line.len(), 1, 8),
-    )
-    .unwrap();
-    assert_eq!(report.studies, 1);
-    assert_eq!(storage.study_count().unwrap(), 1);
+    // Source and line limits equal the bytes read: both bounds are inclusive.
+    assert_whole_line_import(
+        r#"{"op_code":0,"study_name":"exact","directions":[1]}"#,
+        8,
+        "exact",
+    );
 }
 
 #[test]
-fn over_line_and_source_are_typed_limits_before_destination_mutation() {
-    let line = r#"{"op_code":0,"study_name":"over","directions":[1]}"#;
+fn exact_line_boundary_survives_fragmented_reads_and_retains_imported_study() {
+    let line = r#"{"op_code":0,"study_name":"fragmented-exact","directions":[1]}"#;
     let text = format!("{line}\n");
-    let storage = MemStorage::new();
-    let error = import_journal_with_options(
-        Cursor::new(text.as_bytes()),
-        &storage,
-        bounded_options(text.len(), line.len() - 1, 1, 8),
-    )
-    .unwrap_err();
-    assert!(matches!(error, Error::ResourceLimit { .. }));
-    assert_eq!(storage.study_count().unwrap(), 0);
+    let report = assert_single_line_import(
+        line,
+        6,
+        "fragmented-exact",
+        io::BufReader::with_capacity(1, Cursor::new(text.as_bytes())),
+    );
+    assert_eq!(report.trials, 0);
 
-    let extra = format!("{line}\n\n");
-    let error = import_journal_with_options(
-        Cursor::new(extra.as_bytes()),
+    let oversized = format!("{line} ");
+    let storage = MemStorage::new();
+    assert_resource_limit_rejected(
+        io::BufReader::with_capacity(1, Cursor::new(oversized.as_bytes())),
         &storage,
-        bounded_options(text.len(), line.len(), 2, 8),
+        bounded_options(oversized.len(), line.len(), 1, 6),
+        super::importer::IMPORT_LINE_BYTES_RESOURCE,
+    );
+}
+
+#[test]
+fn tied_source_and_line_overrun_reports_the_line_limit() {
+    let line = r#"{"op_code":0,"study_name":"tie","directions":[1]}"#;
+    let storage = MemStorage::new();
+    let error = super::import_journal_with_options(
+        Cursor::new(line.as_bytes()),
+        &storage,
+        bounded_options(line.len(), line.len() - 1, 1, 6),
     )
     .unwrap_err();
-    assert!(matches!(error, Error::ResourceLimit { .. }));
-    assert_eq!(storage.study_count().unwrap(), 0);
+
+    assert!(matches!(error, Error::ResourceLimit { resource, .. }
+        if resource == super::importer::IMPORT_LINE_BYTES_RESOURCE));
+    assert_destination_untouched(&storage);
+}
+
+fn assert_limit_error_consumes_bytes(
+    text: &[u8],
+    source_bytes: usize,
+    line_bytes: usize,
+    expected_position: u64,
+    expected_resource: &str,
+) {
+    let mut reader = Cursor::new(text);
+    let error = super::import_journal_with_options(
+        &mut reader,
+        &MemStorage::new(),
+        bounded_options(source_bytes, line_bytes, 1, 6),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(error, Error::ResourceLimit { resource, .. } if resource == expected_resource)
+    );
+    assert_eq!(reader.position(), expected_position);
+}
+
+#[test]
+fn source_limit_error_consumes_only_the_overrun_byte() {
+    assert_limit_error_consumes_bytes(
+        b"ab",
+        1,
+        1,
+        2,
+        super::importer::IMPORT_SOURCE_BYTES_RESOURCE,
+    );
+}
+
+#[test]
+fn line_limit_error_consumes_through_the_overrun_byte() {
+    assert_limit_error_consumes_bytes(b"ab", 2, 1, 2, super::importer::IMPORT_LINE_BYTES_RESOURCE);
 }
 
 /// Imports `text` under a model-entry limit alone.
 fn import_with_model_entries(text: &str, model_entries: usize) -> Result<ImportReport> {
-    import_journal_with_options(
+    super::import_journal_with_options(
         Cursor::new(text.as_bytes()),
         &MemStorage::new(),
         ImportOptions::new().max_model_entries(model_entries),
     )
+}
+
+/// Imports `line` as a one-line journal under exact source and line limits,
+/// one operation and eight model entries, and checks the model-entry limit
+/// refuses it before anything reaches the destination.
+fn assert_line_entry_limit_rejected(line: &str) {
+    let text = format!("{line}\n");
+    let storage = MemStorage::new();
+    assert_resource_limit_rejected(
+        Cursor::new(text.as_bytes()),
+        &storage,
+        bounded_options(text.len(), line.len(), 1, 8),
+        super::importer::IMPORT_MODEL_ENTRIES_RESOURCE,
+    );
+}
+
+/// Rejects a journal for the named resource limit and verifies that import
+/// leaves the destination without published studies, trials, or constraint state.
+fn assert_resource_limit_rejected<R: BufRead>(
+    reader: R,
+    storage: &MemStorage,
+    options: ImportOptions,
+    expected_resource: &str,
+) {
+    let error = super::import_journal_with_options(reader, storage, options).unwrap_err();
+    assert!(matches!(error, Error::ResourceLimit { resource, .. }
+        if resource == expected_resource));
+    assert_destination_untouched(storage);
 }
 
 #[test]
@@ -232,7 +346,7 @@ fn operation_and_model_entry_limits_reject_many_small_records() {
         "\n",
     );
     let storage = MemStorage::new();
-    let error = import_journal_with_options(
+    let error = super::import_journal_with_options(
         Cursor::new(text.as_bytes()),
         &storage,
         bounded_options(text.len(), 256, 1, 8),
@@ -241,7 +355,7 @@ fn operation_and_model_entry_limits_reject_many_small_records() {
     assert!(matches!(error, Error::ResourceLimit { .. }));
     assert_eq!(storage.study_count().unwrap(), 0);
 
-    let error = import_journal_with_options(
+    let error = super::import_journal_with_options(
         Cursor::new(text.as_bytes()),
         &storage,
         bounded_options(text.len(), 256, 2, 2),
@@ -252,34 +366,52 @@ fn operation_and_model_entry_limits_reject_many_small_records() {
 }
 
 #[test]
-fn ignored_json_entries_are_admitted_before_value_decode() {
-    let ignored = (0..32)
-        .map(|value| value.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let line = format!(
-        r#"{{"op_code":0,"study_name":"preflight","directions":[1],"ignored":[{ignored}]}}"#
-    );
+fn exact_model_entry_boundary_imports_and_retains_the_study() {
+    let line = r#"{"op_code":0,"study_name":"entry-boundary","directions":[1],"ignored":[1,2,3]}"#;
     let text = format!("{line}\n");
     let storage = MemStorage::new();
-
-    let error = import_journal_with_options(
+    assert_resource_limit_rejected(
         Cursor::new(text.as_bytes()),
         &storage,
-        bounded_options(text.len(), line.len(), 1, 8),
-    )
-    .unwrap_err();
+        bounded_options(text.len(), line.len(), 1, 7),
+        super::importer::IMPORT_MODEL_ENTRIES_RESOURCE,
+    );
+    assert_whole_line_import(line, 8, "entry-boundary");
+}
 
-    assert!(matches!(error, Error::ResourceLimit { .. }));
-    assert_eq!(storage.study_count().unwrap(), 0);
+#[test]
+fn exact_model_entry_boundary_counts_object_keys_without_counting_values() {
+    // Six entries: four top-level keys, one direction, one nested key; the
+    // nested value is not an entry.
+    assert_whole_line_import(
+        r#"{"op_code":0,"study_name":"object-values","directions":[1],"ignored":{"nested":1}}"#,
+        6,
+        "object-values",
+    );
+}
+
+#[test]
+fn ignored_entries_count_against_the_limit_before_value_decode() {
+    for line in [
+        // Thirty-two ignored array values exceed the eight-entry limit.
+        format!(
+            r#"{{"op_code":0,"study_name":"preflight","directions":[1],"ignored":[{}]}}"#,
+            integer_list(32)
+        ),
+        // A closed nested object leaves room, so only the later padding can
+        // trip the limit: the count continues after the object closes.
+        format!(
+            r#"{{"op_code":0,"study_name":"closed-object","directions":[1],"ignored":{{"nested":0}},"padding":[{}]}}"#,
+            integer_list(16)
+        ),
+    ] {
+        assert_line_entry_limit_rejected(&line);
+    }
 }
 
 #[test]
 fn nested_distribution_entries_are_admitted_before_value_decode() {
-    let ignored = (0..64)
-        .map(|value| value.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
+    let ignored = integer_list(64);
     let distribution = format!(
         r#"{{"name":"FloatDistribution","attributes":{{"low":0.0,"high":2.0,"log":false,"step":null,"ignored":[{ignored}]}}}}"#
     );
@@ -287,15 +419,12 @@ fn nested_distribution_entries_are_admitted_before_value_decode() {
     let line_bytes = text.lines().map(str::len).max().unwrap();
     let storage = MemStorage::new();
 
-    let error = import_journal_with_options(
+    assert_resource_limit_rejected(
         Cursor::new(text.as_bytes()),
         &storage,
         bounded_options(text.len(), line_bytes, 2, 64),
-    )
-    .unwrap_err();
-
-    assert!(matches!(error, Error::ResourceLimit { .. }));
-    assert_eq!(storage.study_count().unwrap(), 0);
+        super::importer::IMPORT_MODEL_ENTRIES_RESOURCE,
+    );
 }
 
 #[test]
@@ -327,7 +456,7 @@ fn deep_json_uses_serde_recursion_error_without_growing_admission_stack() {
     let text = format!("{line}\n");
     let storage = MemStorage::new();
 
-    let error = import_journal_with_options(
+    let error = super::import_journal_with_options(
         Cursor::new(text.as_bytes()),
         &storage,
         bounded_options(text.len(), line.len(), 1, depth + 16),
@@ -341,7 +470,7 @@ fn deep_json_uses_serde_recursion_error_without_growing_admission_stack() {
 #[test]
 fn invalid_json_and_utf8_are_source_errors_before_destination_mutation() {
     let storage = MemStorage::new();
-    let error = import_journal_with_options(
+    let error = super::import_journal_with_options(
         Cursor::new(br#"{"op_code":0,"study_name":"bad"}"#),
         &storage,
         bounded_options(128, 128, 4, 8),
@@ -351,7 +480,7 @@ fn invalid_json_and_utf8_are_source_errors_before_destination_mutation() {
     assert_eq!(storage.study_count().unwrap(), 0);
 
     let invalid_utf8 = b"{\xff}\n";
-    let error = import_journal_with_options(
+    let error = super::import_journal_with_options(
         Cursor::new(invalid_utf8.as_slice()),
         &storage,
         bounded_options(128, 128, 4, 8),
@@ -369,7 +498,7 @@ fn explicit_larger_finite_limits_accept_a_larger_line() {
     );
     let text = format!("{line}\n");
     let storage = MemStorage::new();
-    let error = import_journal_with_options(
+    let error = super::import_journal_with_options(
         Cursor::new(text.as_bytes()),
         &storage,
         bounded_options(text.len(), 32, 1, 8),
@@ -377,7 +506,7 @@ fn explicit_larger_finite_limits_accept_a_larger_line() {
     .unwrap_err();
     assert!(matches!(error, Error::ResourceLimit { .. }));
 
-    let report = import_journal_with_options(
+    let report = super::import_journal_with_options(
         Cursor::new(text.as_bytes()),
         &storage,
         bounded_options(text.len(), line.len(), 1, 8),
@@ -425,7 +554,8 @@ fn source_read_failure_leaves_destination_unchanged() {
     };
     let storage = MemStorage::new();
     let error =
-        import_journal_with_options(reader, &storage, bounded_options(256, 256, 4, 8)).unwrap_err();
+        super::import_journal_with_options(reader, &storage, bounded_options(256, 256, 4, 8))
+            .unwrap_err();
     assert!(matches!(error, Error::Storage(reason) if reason.contains("injected source")));
     assert_eq!(storage.study_count().unwrap(), 0);
 }
@@ -474,7 +604,7 @@ fn exported_user_attrs_import_back_without_entering_the_reserved_namespace() {
     .unwrap();
 
     let storage = MemStorage::new();
-    let report = import_journal(Cursor::new(journal), &storage).unwrap();
+    let report = super::import_journal(Cursor::new(journal), &storage).unwrap();
     assert_eq!(report.committed, 1);
     assert_eq!(
         storage.study_user_attrs(StudyId::new(0)).unwrap()["dataset"],
@@ -502,7 +632,7 @@ fn exported_constraints_import_as_typed_trial_state() {
         "\n",
     );
     let storage = Arc::new(MemStorage::new());
-    let report = import_journal(Cursor::new(text.as_bytes()), storage.as_ref()).unwrap();
+    let report = super::import_journal(Cursor::new(text.as_bytes()), storage.as_ref()).unwrap();
     assert_eq!(report.committed, 1);
     assert_eq!(report.incompatible, 0);
 
@@ -546,7 +676,7 @@ fn public_export_import_snapshot_preserves_constraints_best_and_front() {
     optuna_compat::export_study(&source, &mut journal).unwrap();
 
     let destination_storage = Arc::new(MemStorage::new());
-    let report = import_journal(Cursor::new(journal), destination_storage.as_ref()).unwrap();
+    let report = super::import_journal(Cursor::new(journal), destination_storage.as_ref()).unwrap();
     assert_eq!(report.committed, 2);
     let destination = StudyReader::try_new(destination_storage, StudyId::new(0)).unwrap();
     let imported_snapshot = destination.snapshot();
@@ -580,7 +710,7 @@ fn empty_constraint_vector_remains_undeclared() {
         "\n",
     );
     let storage = MemStorage::new();
-    let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+    let report = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
 
     assert_eq!(report.committed, 1);
     assert_eq!(
@@ -607,7 +737,7 @@ fn non_finite_constraint_is_rejected_before_destination_mutation() {
         ),
     );
     let storage = MemStorage::new();
-    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+    let error = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
 
     assert!(matches!(error, Error::Storage(reason) if reason.contains("non-finite")));
     assert_destination_untouched(&storage);
@@ -624,7 +754,7 @@ fn ragged_constraint_widths_abort_before_destination_mutation() {
         "\n",
     );
     let storage = MemStorage::new();
-    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+    let error = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
 
     assert!(matches!(error, Error::Incompatible { reason, .. } if reason.contains("constraint")));
     assert_destination_untouched(&storage);
@@ -650,7 +780,7 @@ fn incompatible_and_accepted_ragged_rows_abort_before_destination_mutation() {
         template_trial_line("2.0", "{}", "{}", r#"{"atune:constraints":[0.25,0.75]}"#,),
     );
     let storage = MemStorage::new();
-    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+    let error = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
 
     assert!(
         matches!(error, Error::Incompatible { reason, .. } if reason.contains("ragged constraint widths"))
@@ -683,7 +813,7 @@ fn two_incompatible_ragged_rows_abort_before_destination_mutation() {
         ),
     );
     let storage = MemStorage::new();
-    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+    let error = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
 
     assert!(
         matches!(error, Error::Incompatible { reason, .. } if reason.contains("ragged constraint widths"))
@@ -702,7 +832,7 @@ fn malformed_trial_wins_over_a_later_ragged_constraint_width() {
         "\n",
     );
     let storage = MemStorage::new();
-    let error = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
+    let error = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap_err();
 
     assert!(matches!(error, Error::Storage(reason) if reason.contains("complete trial 1")));
     assert_eq!(storage.study_count().unwrap(), 0);
@@ -722,7 +852,7 @@ fn constraint_widths_are_independent_between_source_studies() {
         "\n",
     );
     let storage = MemStorage::new();
-    let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+    let report = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
 
     assert_eq!(report.studies, 2);
     assert_eq!(report.committed, 2);
@@ -770,7 +900,7 @@ fn deleted_study_skips_constraint_metadata_and_width_validation() {
         template_trial_line_for_study(1, "4.0", "{}", "{}", r#"{"atune:constraints":[-1.0]}"#,),
     );
     let storage = MemStorage::new();
-    let report = import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
+    let report = super::import_journal(Cursor::new(text.as_bytes()), &storage).unwrap();
 
     assert_eq!(report.parsed, 4);
     assert_eq!(report.studies, 1);
@@ -1150,10 +1280,36 @@ fn study_system_attrs_and_unknown_op_codes_are_counted_skips() {
         ),
         (r#"{"study_id":0}"#, "operation has no integer op_code"),
     ] {
-        let error = import_journal(Cursor::new(text.as_bytes()), &MemStorage::new()).unwrap_err();
+        let error =
+            super::import_journal(Cursor::new(text.as_bytes()), &MemStorage::new()).unwrap_err();
         assert!(
             matches!(&error, Error::Storage(message) if message.contains(expected)),
             "{text}: {error}"
         );
     }
+}
+
+#[test]
+fn over_line_and_source_are_typed_limits_before_destination_mutation() {
+    let line = r#"{"op_code":0,"study_name":"over","directions":[1]}"#;
+    let text = format!("{line}\n");
+    let storage = MemStorage::new();
+    let error = super::import_journal_with_options(
+        Cursor::new(text.as_bytes()),
+        &storage,
+        bounded_options(text.len(), line.len() - 1, 1, 8),
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::ResourceLimit { .. }));
+    assert_eq!(storage.study_count().unwrap(), 0);
+
+    let extra = format!("{line}\n\n");
+    let error = super::import_journal_with_options(
+        Cursor::new(extra.as_bytes()),
+        &storage,
+        bounded_options(text.len(), line.len(), 2, 8),
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::ResourceLimit { .. }));
+    assert_eq!(storage.study_count().unwrap(), 0);
 }

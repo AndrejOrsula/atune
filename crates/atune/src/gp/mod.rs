@@ -177,12 +177,12 @@ pub use logei::{
 };
 pub use mle::HyperFit;
 use model::GpKernel;
-#[cfg(test)]
-use model::heuristic_lengthscale;
-#[cfg(feature = "pb2")]
-pub(crate) use model::standardize_labeled;
 pub use model::{Gp, MAX_TRAIN, Posterior};
 pub(crate) use model::{NOISE_FRACTION, SIGNAL_VARIANCE};
+#[cfg(feature = "pb2")]
+pub(crate) use model::{Standardized, finite_targets_frame, standardize_labeled};
+#[cfg(any(test, feature = "pb2"))]
+pub(crate) use model::{heuristic_lengthscale, posterior_weights};
 
 #[cfg(test)]
 use atune_core::error::Error;

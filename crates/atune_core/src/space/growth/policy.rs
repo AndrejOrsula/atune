@@ -528,7 +528,15 @@ impl Open {
     pub fn validate(&self) -> Result<()> {
         self.seed.validate()?;
         let (low, high) = growable_bounds(&self.seed)?;
+        self.validate_factor()?;
+        self.validate_expansions()?;
+        self.validate_finite_limits()?;
+        self.validate_seed_limits(low, high)?;
+        self.validate_movable_limits()?;
+        Ok(())
+    }
 
+    fn validate_factor(&self) -> Result<()> {
         if !self.factor.is_finite() || self.factor <= 1.0 {
             return Err(Error::InvalidSpace(format!(
                 "a policy's `factor` must be finite and strictly greater than 1.0, got {}: \
@@ -537,14 +545,20 @@ impl Open {
                 self.factor
             )));
         }
+        Ok(())
+    }
 
+    fn validate_expansions(&self) -> Result<()> {
         if self.max_expansions > MAX_MAX_EXPANSIONS {
             return Err(Error::InvalidSpace(format!(
                 "a policy's `max_expansions` must be at most {MAX_MAX_EXPANSIONS}, got {}",
                 self.max_expansions
             )));
         }
+        Ok(())
+    }
 
+    fn validate_finite_limits(&self) -> Result<()> {
         for bound in [self.limit.low, self.limit.high] {
             if bound.is_some_and(|v| !v.is_finite()) {
                 return Err(Error::InvalidSpace(
@@ -554,7 +568,10 @@ impl Open {
                 ));
             }
         }
+        Ok(())
+    }
 
+    fn validate_seed_limits(&self, low: f64, high: f64) -> Result<()> {
         if let Some(floor) = self.limit.low
             && floor > low
         {
@@ -571,7 +588,10 @@ impl Open {
                  be tighter than the range it is meant to bound"
             )));
         }
+        Ok(())
+    }
 
+    fn validate_movable_limits(&self) -> Result<()> {
         if self.limit.low.is_some() && matches!(self.sides, Sides::Up) {
             return Err(Error::InvalidSpace(
                 "a `limit` is set on the low side, but `sides` (Sides::Up) only permits the \

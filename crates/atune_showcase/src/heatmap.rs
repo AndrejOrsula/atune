@@ -124,29 +124,8 @@ impl Field {
             let source = values.clone();
             for row in 0..n {
                 for col in 0..n {
-                    if !source[row * n + col].is_finite() {
-                        continue;
-                    }
-                    let (mut sum, mut weight) = (0.0, 0.0);
-                    for (dr, wr) in [(-1_isize, 1.0), (0, 2.0), (1, 1.0)] {
-                        for (dc, wc) in [(-1_isize, 1.0), (0, 2.0), (1, 1.0)] {
-                            let (Some(r), Some(c)) =
-                                (row.checked_add_signed(dr), col.checked_add_signed(dc))
-                            else {
-                                continue;
-                            };
-                            if r >= n || c >= n {
-                                continue;
-                            }
-                            let value = source[r * n + c];
-                            if value.is_finite() {
-                                sum += wr * wc * value;
-                                weight += wr * wc;
-                            }
-                        }
-                    }
-                    if weight > 0.0 {
-                        values[row * n + col] = sum / weight;
+                    if let Some(value) = smooth_cell(&source, n, row, col) {
+                        values[row * n + col] = value;
                     }
                 }
             }
@@ -173,10 +152,6 @@ impl Field {
     /// marching squares between pixel centres. A saddle cell is resolved by
     /// its centre value.
     #[must_use]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "grid indices are at most a few hundred"
-    )]
     pub fn contours(&self, levels: &[f64]) -> Vec<[[f64; 2]; 2]> {
         let n = self.size;
         let mut segments = Vec::new();
@@ -184,8 +159,6 @@ impl Field {
             return segments;
         }
         let at = |row: usize, col: usize| self.values[row * n + col];
-        let size = n as f64;
-        let unit = |row: f64, col: f64| [(col + 0.5) / size, 1.0 - (row + 0.5) / size];
         for &level in levels {
             for row in 0..n - 1 {
                 for col in 0..n - 1 {
@@ -199,54 +172,110 @@ impl Field {
                     if corners.iter().any(|v| !v.is_finite()) {
                         continue;
                     }
-                    let case = corners
-                        .iter()
-                        .enumerate()
-                        .fold(0_u8, |case, (bit, v)| case | (u8::from(*v > level) << bit));
-                    if case == 0 || case == 15 {
-                        continue;
-                    }
-                    let (r, c) = (row as f64, col as f64);
-                    let cross = |a: f64, b: f64| {
-                        let t = (level - a) / (b - a);
-                        if t.is_finite() {
-                            t.clamp(0.0, 1.0)
-                        } else {
-                            0.5
-                        }
-                    };
-                    let top = unit(r, c + cross(corners[0], corners[1]));
-                    let right = unit(r + cross(corners[1], corners[2]), c + 1.0);
-                    let bottom = unit(r + 1.0, c + cross(corners[3], corners[2]));
-                    let left = unit(r + cross(corners[0], corners[3]), c);
-                    match case {
-                        1 | 14 => segments.push([left, top]),
-                        2 | 13 => segments.push([top, right]),
-                        3 | 12 => segments.push([left, right]),
-                        4 | 11 => segments.push([right, bottom]),
-                        6 | 9 => segments.push([top, bottom]),
-                        7 | 8 => segments.push([left, bottom]),
-                        // Saddles: two opposite corners above the level. If
-                        // the centre sides with them, the region above joins
-                        // across the cell and each line cuts off one of the
-                        // corners below.
-                        _ => {
-                            let centre_above = corners.iter().sum::<f64>() / 4.0 > level;
-                            // Case 5: top left and bottom right above.
-                            if (case == 5) == centre_above {
-                                segments.push([top, right]);
-                                segments.push([left, bottom]);
-                            } else {
-                                segments.push([left, top]);
-                                segments.push([right, bottom]);
-                            }
-                        }
-                    }
+                    append_contour_cell(n, row, col, level, corners, &mut segments);
                 }
             }
         }
         segments
     }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "grid indices are at most a few hundred"
+)]
+fn append_contour_cell(
+    size: usize,
+    row: usize,
+    col: usize,
+    level: f64,
+    corners: [f64; 4],
+    segments: &mut Vec<[[f64; 2]; 2]>,
+) {
+    let case = corners.iter().enumerate().fold(0_u8, |case, (bit, value)| {
+        case | (u8::from(*value > level) << bit)
+    });
+    if case == 0 || case == 15 {
+        return;
+    }
+    let size = size as f64;
+    let (row, col) = (row as f64, col as f64);
+    let unit = |row: f64, col: f64| [(col + 0.5) / size, 1.0 - (row + 0.5) / size];
+    let cross = |a: f64, b: f64| {
+        let t = (level - a) / (b - a);
+        if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.5
+        }
+    };
+    let top = unit(row, col + cross(corners[0], corners[1]));
+    let right = unit(row + cross(corners[1], corners[2]), col + 1.0);
+    let bottom = unit(row + 1.0, col + cross(corners[3], corners[2]));
+    let left = unit(row + cross(corners[0], corners[3]), col);
+    let centre_above = matches!(case, 5 | 10) && corners.iter().sum::<f64>() / 4.0 > level;
+    append_contour_segments(case, [top, right, bottom, left], centre_above, segments);
+}
+
+fn append_contour_segments(
+    case: u8,
+    [top, right, bottom, left]: [[f64; 2]; 4],
+    centre_above: bool,
+    segments: &mut Vec<[[f64; 2]; 2]>,
+) {
+    // Saddles: two opposite corners above the level. If
+    // the centre sides with them, the region above joins
+    // across the cell and each line cuts off one of the
+    // corners below.
+    match case {
+        1 | 14 => segments.push([left, top]),
+        2 | 13 => segments.push([top, right]),
+        3 | 12 => segments.push([left, right]),
+        4 | 11 => segments.push([right, bottom]),
+        6 | 9 => segments.push([top, bottom]),
+        7 | 8 => segments.push([left, bottom]),
+        _ => append_saddle(case, [top, right, bottom, left], centre_above, segments),
+    }
+}
+
+fn append_saddle(
+    case: u8,
+    [top, right, bottom, left]: [[f64; 2]; 4],
+    centre_above: bool,
+    segments: &mut Vec<[[f64; 2]; 2]>,
+) {
+    // Case 5: top left and bottom right above.
+    if (case == 5) == centre_above {
+        segments.push([top, right]);
+        segments.push([left, bottom]);
+    } else {
+        segments.push([left, top]);
+        segments.push([right, bottom]);
+    }
+}
+
+fn smooth_cell(source: &[f64], size: usize, row: usize, col: usize) -> Option<f64> {
+    if !source[row * size + col].is_finite() {
+        return None;
+    }
+    let (mut sum, mut weight) = (0.0, 0.0);
+    for (dr, wr) in [(-1_isize, 1.0), (0, 2.0), (1, 1.0)] {
+        for (dc, wc) in [(-1_isize, 1.0), (0, 2.0), (1, 1.0)] {
+            let (Some(r), Some(c)) = (row.checked_add_signed(dr), col.checked_add_signed(dc))
+            else {
+                continue;
+            };
+            if r >= size || c >= size {
+                continue;
+            }
+            let value = source[r * size + c];
+            if value.is_finite() {
+                sum += wr * wc * value;
+                weight += wr * wc;
+            }
+        }
+    }
+    (weight > 0.0).then_some(sum / weight)
 }
 
 /// [`CONTOURS`] levels evenly spaced strictly between `low` and `high`.
@@ -521,10 +550,7 @@ fn unlerp(bound: Bound, value: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CONTOURS, Field, GRID, LEARNER_GRID, Ramp, Sampling, contour_levels, lerp, param_point,
-        raster, shaded, unit_point,
-    };
+    use super::{CONTOURS, Field, GRID, LEARNER_GRID, Ramp, Sampling};
     use crate::cartpole;
     use crate::problem::Problem;
 
@@ -579,14 +605,14 @@ mod tests {
 
     #[test]
     fn contour_levels_are_evenly_inside_the_range() {
-        let levels = contour_levels(0.0, 10.0);
+        let levels = super::contour_levels(0.0, 10.0);
         assert_eq!(levels.len(), CONTOURS);
         assert!((levels[0] - 1.0).abs() < 1e-12 && (levels[CONTOURS - 1] - 9.0).abs() < 1e-12);
     }
 
     #[test]
     fn the_shaded_function_keeps_its_raw_range() {
-        let shaded = shaded(&Problem::Rastrigin, 32).unwrap();
+        let shaded = super::shaded(&Problem::Rastrigin, 32).unwrap();
         // Pixel centres miss the origin, so the lowest sample is a little
         // above the minimum.
         assert!(
@@ -613,7 +639,7 @@ mod tests {
 
     #[test]
     fn rastrigin_raster_is_darkest_at_the_centre() {
-        let raster = raster(&Problem::Rastrigin, GRID);
+        let raster = super::raster(&Problem::Rastrigin, GRID);
         assert_eq!(raster.size, GRID);
         assert_eq!(raster.pixels.len(), GRID * GRID);
         let brightness = |p: [u8; 3]| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]);
@@ -641,7 +667,7 @@ mod tests {
     fn every_shown_raster_is_darkest_next_to_a_minimizer() {
         let brightness = |p: [u8; 3]| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]);
         for problem in Problem::SHOWN {
-            let raster = raster(&problem, GRID);
+            let raster = super::raster(&problem, GRID);
             assert_eq!(raster.pixels.len(), GRID * GRID);
             let darkest = brightness(
                 raster
@@ -654,7 +680,7 @@ mod tests {
             assert_eq!(darkest, brightness(super::color(0.0)), "{problem:?}");
             // Every minimizer's pixel is within a few shades of the darkest.
             for minimizer in problem.minimizers() {
-                let [u, v] = unit_point(&problem, minimizer).unwrap_or_default();
+                let [u, v] = super::unit_point(&problem, minimizer).unwrap_or_default();
                 let col = ((u * GRID as f64) as usize).min(GRID - 1);
                 let row = (((1.0 - v) * GRID as f64) as usize).min(GRID - 1);
                 let shade = brightness(raster.pixels[row * GRID + col]);
@@ -669,10 +695,10 @@ mod tests {
     #[test]
     fn a_one_dimensional_problem_has_no_raster() {
         assert_eq!(
-            raster(&Problem::ShiftedQuadratic, 8).pixels,
+            super::raster(&Problem::ShiftedQuadratic, 8).pixels,
             Vec::<[u8; 3]>::new()
         );
-        assert_eq!(unit_point(&Problem::ShiftedQuadratic, &[0.0]), None);
+        assert_eq!(super::unit_point(&Problem::ShiftedQuadratic, &[0.0]), None);
     }
 
     #[test]
@@ -726,12 +752,13 @@ mod tests {
         let &[bx, by] = problem.bounds() else {
             panic!("two-dimensional");
         };
-        let value = cartpole::objective(lerp(bx, 0.5 / 3.0), lerp(by, 1.0 - 0.5 / 3.0));
+        let value =
+            cartpole::objective(super::lerp(bx, 0.5 / 3.0), super::lerp(by, 1.0 - 0.5 / 3.0));
         assert_eq!(partial.values[0].to_bits(), problem.shade(value).to_bits());
         assert_eq!(sampling.clone().finish(), None);
         while sampling.step() {}
         assert!(!sampling.step());
-        assert_eq!(sampling.finish(), shaded(&problem, 3));
+        assert_eq!(sampling.finish(), super::shaded(&problem, 3));
         assert_eq!(Sampling::new(&Problem::ShiftedQuadratic, 3), None);
     }
 
@@ -739,26 +766,29 @@ mod tests {
     fn param_point_inverts_unit_point() {
         let problem = Problem::Rosenbrock;
         for point in [[-2.0, -1.0], [2.0, 3.0], [0.5, 1.25]] {
-            let unit = unit_point(&problem, &point).unwrap();
-            let back = param_point(&problem, unit).unwrap();
+            let unit = super::unit_point(&problem, &point).unwrap();
+            let back = super::param_point(&problem, unit).unwrap();
             assert!((back[0] - point[0]).abs() < 1e-12 && (back[1] - point[1]).abs() < 1e-12);
         }
-        assert_eq!(param_point(&problem, [-1.0, 2.0]), Some([-2.0, 3.0]));
-        assert_eq!(param_point(&Problem::ShiftedQuadratic, [0.5, 0.5]), None);
+        assert_eq!(super::param_point(&problem, [-1.0, 2.0]), Some([-2.0, 3.0]));
+        assert_eq!(
+            super::param_point(&Problem::ShiftedQuadratic, [0.5, 0.5]),
+            None
+        );
     }
 
     #[test]
     fn unit_point_maps_the_box_corners() {
         assert_eq!(
-            unit_point(&Problem::Rastrigin, &[-5.12, -5.12]),
+            super::unit_point(&Problem::Rastrigin, &[-5.12, -5.12]),
             Some([0.0, 0.0])
         );
         assert_eq!(
-            unit_point(&Problem::Rastrigin, &[5.12, 5.12]),
+            super::unit_point(&Problem::Rastrigin, &[5.12, 5.12]),
             Some([1.0, 1.0])
         );
         assert_eq!(
-            unit_point(&Problem::Rastrigin, &[0.0, 0.0]),
+            super::unit_point(&Problem::Rastrigin, &[0.0, 0.0]),
             Some([0.5, 0.5])
         );
     }

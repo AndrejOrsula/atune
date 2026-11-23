@@ -10,11 +10,11 @@ use syn::visit::{self, Visit};
 use syn::{Attribute, Item, Meta, Token};
 
 /// Maximum number of `#[expect(...)]` attributes.
-const EXPECT_CEILING: usize = 425;
+const EXPECT_CEILING: usize = 415;
 /// Maximum number of `too_many_lines` expectations.
-const TOO_MANY_LINES_CEILING: usize = 54;
+const TOO_MANY_LINES_CEILING: usize = 50;
 /// Maximum production `too_many_lines` expectations.
-const PRODUCTION_TOO_MANY_LINES_CEILING: usize = 25;
+const PRODUCTION_TOO_MANY_LINES_CEILING: usize = 21;
 
 /// A ceiling's constant name, the count it bounds, and its value.
 type Ceiling = (&'static str, fn(&Counts) -> usize, usize);
@@ -150,25 +150,41 @@ fn count_sources(sources: Vec<(PathBuf, String)>) -> Result<BTreeMap<PathBuf, Co
 /// transitively. A declaration is test code when it or an enclosing inline
 /// module is `#[cfg(test)]`, or when its file is test code.
 fn test_files(files: &BTreeMap<PathBuf, syn::File>) -> BTreeSet<PathBuf> {
-    let children: BTreeMap<&PathBuf, Vec<(PathBuf, bool)>> = files
-        .iter()
-        .map(|(path, file)| {
-            let mut out = Vec::new();
-            module_files(path, &[], &file.items, false, &mut out);
-            (path, out)
-        })
-        .collect();
-    let mut tests: BTreeSet<PathBuf> = files
+    let children = module_children(files);
+    let mut tests = initial_test_files(files);
+    let mut queue: Vec<PathBuf> = tests.iter().cloned().collect();
+    add_test_declared_children(files, &children, &mut tests, &mut queue);
+    expand_test_children(files, &children, &mut tests, &mut queue);
+    tests
+}
+
+fn initial_test_files(files: &BTreeMap<PathBuf, syn::File>) -> BTreeSet<PathBuf> {
+    files
         .iter()
         .filter(|(path, file)| test_path(path) || cfg_test(&file.attrs))
         .map(|(path, _)| path.clone())
-        .collect();
-    let mut queue: Vec<PathBuf> = tests.iter().cloned().collect();
+        .collect()
+}
+
+fn add_test_declared_children(
+    files: &BTreeMap<PathBuf, syn::File>,
+    children: &BTreeMap<&PathBuf, Vec<(PathBuf, bool)>>,
+    tests: &mut BTreeSet<PathBuf>,
+    queue: &mut Vec<PathBuf>,
+) {
     for (child, declared_in_test) in children.values().flatten() {
         if *declared_in_test && files.contains_key(child) && tests.insert(child.clone()) {
             queue.push(child.clone());
         }
     }
+}
+
+fn expand_test_children(
+    files: &BTreeMap<PathBuf, syn::File>,
+    children: &BTreeMap<&PathBuf, Vec<(PathBuf, bool)>>,
+    tests: &mut BTreeSet<PathBuf>,
+    queue: &mut Vec<PathBuf>,
+) {
     while let Some(path) = queue.pop() {
         for (child, _) in children.get(&path).into_iter().flatten() {
             if files.contains_key(child) && tests.insert(child.clone()) {
@@ -176,7 +192,19 @@ fn test_files(files: &BTreeMap<PathBuf, syn::File>) -> BTreeSet<PathBuf> {
             }
         }
     }
-    tests
+}
+
+fn module_children(
+    files: &BTreeMap<PathBuf, syn::File>,
+) -> BTreeMap<&PathBuf, Vec<(PathBuf, bool)>> {
+    files
+        .iter()
+        .map(|(path, file)| {
+            let mut out = Vec::new();
+            module_files(path, &[], &file.items, false, &mut out);
+            (path, out)
+        })
+        .collect()
 }
 
 /// Collects the candidate files of each out-of-line `mod` in `items`, with
@@ -212,36 +240,48 @@ fn module_files(
     base.extend(inline);
     for item in items {
         let Item::Mod(module) = item else { continue };
-        let test = in_test || cfg_test(&module.attrs);
-        let name = module.ident.to_string();
-        if let Some((_, content)) = &module.content {
-            let mut nested = inline.to_vec();
-            nested.push(name);
-            module_files(path, &nested, content, test, out);
-            continue;
-        }
-        let explicit = module.attrs.iter().find_map(|attr| match &attr.meta {
-            Meta::NameValue(value) if attr.path().is_ident("path") => match &value.value {
-                syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(literal),
-                    ..
-                }) => Some(literal.value()),
-                _ => None,
-            },
-            _ => None,
-        });
-        if let Some(explicit) = explicit {
-            let from = if inline.is_empty() {
-                dir
-            } else {
-                base.as_path()
-            };
-            out.push((normalize(&from.join(explicit)), test));
-        } else {
-            out.push((base.join(format!("{name}.rs")), test));
-            out.push((base.join(&name).join("mod.rs"), test));
-        }
+        module_candidates(path, inline, &base, dir, in_test, module, out);
     }
+}
+
+fn module_candidates(
+    path: &Path,
+    inline: &[String],
+    base: &Path,
+    dir: &Path,
+    in_test: bool,
+    module: &syn::ItemMod,
+    out: &mut Vec<(PathBuf, bool)>,
+) {
+    let test = in_test || cfg_test(&module.attrs);
+    let name = module.ident.to_string();
+    if let Some((_, content)) = &module.content {
+        let mut nested = inline.to_vec();
+        nested.push(name);
+        module_files(path, &nested, content, test, out);
+        return;
+    }
+    let explicit = module_path(module);
+    if let Some(explicit) = explicit {
+        let from = if inline.is_empty() { dir } else { base };
+        out.push((normalize(&from.join(explicit)), test));
+    } else {
+        out.push((base.join(format!("{name}.rs")), test));
+        out.push((base.join(&name).join("mod.rs"), test));
+    }
+}
+
+fn module_path(module: &syn::ItemMod) -> Option<String> {
+    module.attrs.iter().find_map(|attr| match &attr.meta {
+        Meta::NameValue(value) if attr.path().is_ident("path") => match &value.value {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(literal),
+                ..
+            }) => Some(literal.value()),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 /// Resolves `.` and `..` components lexically.
@@ -306,34 +346,14 @@ impl Counter {
         if !attr.path().is_ident("expect") {
             return;
         }
-        let Meta::List(list) = &attr.meta else {
-            self.errors
-                .push("`expect` arguments are not a lint list".into());
-            return;
-        };
-        let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
-        let metas = match parser.parse2(list.tokens.clone()) {
+        let metas = match expect_metas(attr) {
             Ok(metas) => metas,
             Err(error) => {
-                self.errors
-                    .push(format!("`expect` arguments are not a lint list: {error}"));
+                self.errors.push(error);
                 return;
             }
         };
-        let has_lint = metas.iter().any(|meta| matches!(meta, Meta::Path(_)));
-        let valid_reason = metas.iter().all(|meta| match meta {
-            Meta::Path(_) => true,
-            Meta::NameValue(value) => {
-                value.path.is_ident("reason")
-                    && matches!(
-                        &value.value,
-                        syn::Expr::Lit(expression)
-                            if matches!(&expression.lit, syn::Lit::Str(_))
-                    )
-            }
-            Meta::List(_) => false,
-        });
-        if !has_lint || !valid_reason {
+        if !valid_expect_metas(&metas) {
             self.errors
                 .push("`expect` arguments are not a lint list".into());
             return;
@@ -358,30 +378,38 @@ impl Counter {
         self.nested_test = old;
     }
 }
+
+fn expect_metas(attr: &Attribute) -> Result<Punctuated<Meta, Token![,]>, String> {
+    let Meta::List(list) = &attr.meta else {
+        return Err("`expect` arguments are not a lint list".into());
+    };
+    let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
+    parser
+        .parse2(list.tokens.clone())
+        .map_err(|error| format!("`expect` arguments are not a lint list: {error}"))
+}
+
+fn valid_expect_metas(metas: &Punctuated<Meta, Token![,]>) -> bool {
+    metas.iter().any(|meta| matches!(meta, Meta::Path(_)))
+        && metas.iter().all(|meta| match meta {
+            Meta::Path(_) => true,
+            Meta::NameValue(value) => {
+                value.path.is_ident("reason")
+                    && matches!(
+                        &value.value,
+                        syn::Expr::Lit(expression)
+                            if matches!(&expression.lit, syn::Lit::Str(_))
+                    )
+            }
+            Meta::List(_) => false,
+        })
+}
 impl<'ast> Visit<'ast> for Counter {
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
         self.attr(attr);
     }
     fn visit_item(&mut self, item: &'ast Item) {
-        let attrs: &[Attribute] = match item {
-            Item::Const(x) => &x.attrs,
-            Item::Enum(x) => &x.attrs,
-            Item::ExternCrate(x) => &x.attrs,
-            Item::Fn(x) => &x.attrs,
-            Item::ForeignMod(x) => &x.attrs,
-            Item::Impl(x) => &x.attrs,
-            Item::Macro(x) => &x.attrs,
-            Item::Mod(x) => &x.attrs,
-            Item::Static(x) => &x.attrs,
-            Item::Struct(x) => &x.attrs,
-            Item::Trait(x) => &x.attrs,
-            Item::TraitAlias(x) => &x.attrs,
-            Item::Type(x) => &x.attrs,
-            Item::Union(x) => &x.attrs,
-            Item::Use(x) => &x.attrs,
-            _ => &[],
-        };
-        self.with_attrs(attrs, |this| visit::visit_item(this, item));
+        self.with_attrs(item_attrs(item), |this| visit::visit_item(this, item));
     }
     fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
         let attrs: &[Attribute] = match item {
@@ -414,6 +442,27 @@ impl<'ast> Visit<'ast> for Counter {
         self.with_attrs(attrs, |this| visit::visit_foreign_item(this, item));
     }
 }
+
+fn item_attrs(item: &Item) -> &[Attribute] {
+    match item {
+        Item::Const(x) => &x.attrs,
+        Item::Enum(x) => &x.attrs,
+        Item::ExternCrate(x) => &x.attrs,
+        Item::Fn(x) => &x.attrs,
+        Item::ForeignMod(x) => &x.attrs,
+        Item::Impl(x) => &x.attrs,
+        Item::Macro(x) => &x.attrs,
+        Item::Mod(x) => &x.attrs,
+        Item::Static(x) => &x.attrs,
+        Item::Struct(x) => &x.attrs,
+        Item::Trait(x) => &x.attrs,
+        Item::TraitAlias(x) => &x.attrs,
+        Item::Type(x) => &x.attrs,
+        Item::Union(x) => &x.attrs,
+        Item::Use(x) => &x.attrs,
+        _ => &[],
+    }
+}
 fn count_file(file: &syn::File, test_file: bool) -> Result<Counts, String> {
     let mut counter = Counter {
         counts: Counts::default(),
@@ -433,7 +482,6 @@ fn count_file(file: &syn::File, test_file: bool) -> Result<Counts, String> {
 mod tests {
     use super::{
         Counts, EXPECT_CEILING, PRODUCTION_TOO_MANY_LINES_CEILING, TOO_MANY_LINES_CEILING,
-        check_sources, count_sources,
     };
     use std::path::{Path, PathBuf};
     fn pair(path: &str, text: &str) -> (PathBuf, String) {
@@ -441,8 +489,8 @@ mod tests {
     }
     /// Counts one file on its own.
     fn count_source(path: &Path, source: &str) -> Result<Counts, String> {
-        let mut files =
-            count_sources(vec![(path.to_path_buf(), source.to_owned())]).map_err(|errors| {
+        let mut files = super::count_sources(vec![(path.to_path_buf(), source.to_owned())])
+            .map_err(|errors| {
                 errors
                     .iter()
                     .map(ToString::to_string)
@@ -459,7 +507,7 @@ mod tests {
             .repeat(TOO_MANY_LINES_CEILING - PRODUCTION_TOO_MANY_LINES_CEILING)
             + &"#[expect(unused)] fn b() {}\n".repeat(EXPECT_CEILING - TOO_MANY_LINES_CEILING);
         assert!(
-            check_sources(vec![
+            super::check_sources(vec![
                 pair("src/lib.rs", &production),
                 pair("src/tests.rs", &tests)
             ])
@@ -471,7 +519,7 @@ mod tests {
     fn added_suppression_fails() {
         let text = "#[expect(unused)] fn a() {}\n".repeat(EXPECT_CEILING + 1);
         assert!(
-            check_sources(vec![pair("src/lib.rs", &text)]).unwrap_err()[0]
+            super::check_sources(vec![pair("src/lib.rs", &text)]).unwrap_err()[0]
                 .to_string()
                 .contains("EXPECT_CEILING")
         );
@@ -532,9 +580,26 @@ mod tests {
         );
     }
     #[test]
+    fn expectation_attributes_on_less_common_items_count() {
+        let source = "#[expect(unused)] extern crate core;\n\
+            #[expect(unused)] extern \"C\" {}\n\
+            #[expect(unused)] trait Alias = Send;\n\
+            #[expect(unused)] union U { field: u8 }";
+        let counts = count_source(Path::new("src/lib.rs"), source).unwrap();
+        assert_eq!(counts.expects, 4);
+
+        let opaque = syn::File {
+            shebang: None,
+            frontmatter: None,
+            attrs: Vec::new(),
+            items: vec![syn::Item::Verbatim("#[expect(unused)]".parse().unwrap())],
+        };
+        assert_eq!(super::count_file(&opaque, false).unwrap().expects, 0);
+    }
+    #[test]
     fn files_behind_a_test_module_declaration_are_test_code() {
         let tma = "#[expect(clippy::too_many_lines)] fn a() {}";
-        let files = count_sources(vec![
+        let files = super::count_sources(vec![
             pair(
                 "src/lib.rs",
                 "#[cfg(test)] mod checks; mod live; #[cfg(test)] #[path = \"../support/help.rs\"] mod help; \

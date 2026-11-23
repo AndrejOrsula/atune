@@ -140,17 +140,17 @@ fn error_kind(error: &atune_facade::Error) -> &'static str {
     match error {
         Error::TrialPruned => "trial_pruned",
         Error::TrialPaused => "trial_paused",
+        Error::LostRace => "lost_race",
+        Error::LeaseLost => "lease_lost",
+        Error::OutcomeUncertain(_) => "outcome_uncertain",
         Error::Incompatible { .. } => "incompatible",
         Error::UnknownParam(_) => "unknown_param",
         Error::OutOfRange { .. } => "out_of_range",
         Error::InvalidSpace(_) => "invalid_space",
         Error::SpaceExhausted => "space_exhausted",
-        Error::LostRace => "lost_race",
         Error::Backpressure(_) => "backpressure",
         Error::ResourceLimit { .. } => "resource_limit",
         Error::Unsupported(_) => "unsupported",
-        Error::LeaseLost => "lease_lost",
-        Error::OutcomeUncertain(_) => "outcome_uncertain",
         Error::Conflict(_) => "conflict",
         Error::NotFound(_) => "not_found",
         Error::Storage(_) => "storage",
@@ -277,6 +277,20 @@ impl ParkedTrial {
         &self,
         f: impl FnOnce(&mut TrialCtx<'static>) -> PyResult<R>,
     ) -> PyResult<R> {
+        let ctx = self.enter_ctx()?;
+        let mut frame = ParkedFrame {
+            owner: self,
+            ctx: Some(ctx),
+        };
+        let result = match frame.ctx.as_deref_mut() {
+            Some(ctx) => f(ctx),
+            None => Err(super::expired_trial()),
+        };
+        drop(frame);
+        result
+    }
+
+    fn enter_ctx(&self) -> PyResult<Box<TrialCtx<'static>>> {
         if thread::current().id() != self.owner_thread {
             return Err(super::wrong_thread("Trial"));
         }
@@ -310,16 +324,7 @@ impl ParkedTrial {
                 super::expired_trial()
             }
         })?;
-        let mut frame = ParkedFrame {
-            owner: self,
-            ctx: Some(ctx),
-        };
-        let result = match frame.ctx.as_deref_mut() {
-            Some(ctx) => f(ctx),
-            None => Err(super::expired_trial()),
-        };
-        drop(frame);
-        result
+        Ok(ctx)
     }
 
     /// Reads the durable attrs for the still-live trial represented by this

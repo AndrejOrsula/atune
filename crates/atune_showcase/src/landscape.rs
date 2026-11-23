@@ -295,10 +295,7 @@ pub fn short(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        BrushKind, BrushSize, DEFAULT_FORMULA, HIGH, LOW, Landscape, MAX_STROKE, round_significant,
-        short,
-    };
+    use super::{BrushKind, BrushSize, DEFAULT_FORMULA, HIGH, LOW, Landscape, MAX_STROKE};
 
     #[test]
     fn the_default_has_its_well_near_two_minus_one() {
@@ -393,14 +390,17 @@ mod tests {
 
     #[test]
     fn rounding_and_messages() {
-        assert_eq!(round_significant(1234.5, 2).to_bits(), 1200.0_f64.to_bits());
         assert_eq!(
-            round_significant(0.012_34, 2).to_bits(),
+            super::round_significant(1234.5, 2).to_bits(),
+            1200.0_f64.to_bits()
+        );
+        assert_eq!(
+            super::round_significant(0.012_34, 2).to_bits(),
             0.012_f64.to_bits()
         );
-        assert_eq!(short(0.0), "0");
-        assert_eq!(short(-0.000_01), "0");
-        assert_eq!(short(-4.921_88), "-4.9219");
-        assert_eq!(short(2.5), "2.5");
+        assert_eq!(super::short(0.0), "0");
+        assert_eq!(super::short(-0.000_01), "0");
+        assert_eq!(super::short(-4.921_88), "-4.9219");
+        assert_eq!(super::short(2.5), "2.5");
     }
 }

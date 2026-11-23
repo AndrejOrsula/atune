@@ -98,7 +98,9 @@ full.
   and `last_intermediate` returns `Option<&Intermediate>`; replace tuple
   construction and `.0`/`.1` access with the named fields. Its serde form is
   still the `(step, values)` tuple, so journal, SQLite and wire bytes do not
-  change. `FinalizationObservation::new` takes a `FinalizationHold` (`Held` or
+  change. `ImportTrial::intermediates` and `ReplicateResult::intermediates`
+  hold `Intermediate` too, and their import-batch and state-blob serde is
+  still the tuple. `FinalizationObservation::new` takes a `FinalizationHold` (`Held` or
   `Vacant`) instead of `held: bool`; `held()` still returns a `bool`, and the
   serialized field is still a bool. `Gp::posterior`, `TvGp::posterior`, and
   `TvGp::posterior_standardized` return `Posterior { mean, variance }`

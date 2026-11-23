@@ -62,7 +62,6 @@
 //! [`TEST_REPLICATE_OFFSET`].
 
 mod aggregate;
-mod json_safe;
 mod protocol;
 mod replicate_fan;
 
@@ -73,8 +72,8 @@ pub use aggregate::Aggregate;
 pub use protocol::{
     MAX_FAN_WIDTH, PAIRED_TRIAL_SLOT, Pairing, SeedProtocol, TEST_REPLICATE_OFFSET,
 };
-pub(crate) use replicate_fan::FAN_STATE;
 pub use replicate_fan::{
     FAN_BLOB_KIND, FAN_BLOB_VERSION, ReplicateFan, ReplicateResult, aggregate_columns, fan_scope,
     overfit_gap,
 };
+pub(crate) use replicate_fan::{FAN_STATE, is_finite_row};

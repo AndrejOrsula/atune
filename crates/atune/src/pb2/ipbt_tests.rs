@@ -3,8 +3,7 @@
 
 use super::{
     Action, Assignment, Best, Direction, Distribution, Error, Feasibility, Ipbt, ProposalModel,
-    Round, Snapshot, SpaceSchema, StateBlob, Stream, TrainingRow, improvement_means, rounded_count,
-    sample_standardize,
+    Report, Round, Snapshot, SpaceSchema, StateBlob, Stream, TrainingRow,
 };
 use crate::gp::{Posterior, linalg};
 use atune_core::seed;
@@ -413,14 +412,14 @@ fn copula_and_sample_standardization_hand_checked() {
     ]) {
         assert!((got - want).abs() < 1e-12);
     }
-    for (got, expected) in sample_standardize(&[1.0, 2.0, 3.0])
+    for (got, expected) in super::sample_standardize(&[1.0, 2.0, 3.0])
         .iter()
         .zip([-1.0, 0.0, 1.0])
     {
         assert!((got - expected).abs() < 1e-14);
     }
-    assert_eq!(sample_standardize(&[7.0, 7.0]), [0.0, 0.0]);
-    let huge = sample_standardize(&[-1e308, 0.0, 1e308]);
+    assert_eq!(super::sample_standardize(&[7.0, 7.0]), [0.0, 0.0]);
+    let huge = super::sample_standardize(&[-1e308, 0.0, 1e308]);
     assert_eq!(huge, [-1.0, 0.0, 1.0]);
 }
 
@@ -447,12 +446,12 @@ fn improvement_gp_matches_independent_two_point_likelihood() {
             }
         }
     }
-    let (before, after) = improvement_means(&[-a, a]).unwrap();
+    let (before, after) = super::improvement_means(&[-a, a]).unwrap();
     assert!((before + best.1).abs() < 1e-12);
     assert!((after - best.1).abs() < 1e-12);
     assert!(after > before);
-    assert_eq!(improvement_means(&[0.0, 0.0]), Some((0.0, 0.0)));
-    let reversed = improvement_means(&[a, -a]).unwrap();
+    assert_eq!(super::improvement_means(&[0.0, 0.0]), Some((0.0, 0.0)));
+    let reversed = super::improvement_means(&[a, -a]).unwrap();
     assert!(reversed.1 < reversed.0);
 }
 
@@ -646,7 +645,6 @@ fn snapshots_reproduce_actions_including_partial_reports_and_restart() {
     let first = a.active()[0];
     a.report_start(first, f64::NAN).unwrap();
     b.restore(&a.snapshot().unwrap()).unwrap();
-    assert_eq!(a.state, b.state);
     for slot in a.active() {
         if slot != first {
             a.report_start(slot, 0.0).unwrap();
@@ -666,7 +664,7 @@ fn snapshot_rejects_wrong_kind_version_configuration_and_corruption_atomically()
     let mut p = population();
     drive(&mut p, 1.0);
     let blob = p.snapshot().unwrap();
-    let original = p.state.clone();
+    let original = blob.clone();
     let mut wrong = blob.clone();
     wrong.kind = "elsewhere".into();
     let _ = p.restore(&wrong).unwrap_err();
@@ -691,14 +689,14 @@ fn snapshot_rejects_wrong_kind_version_configuration_and_corruption_atomically()
     let _ = p
         .restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
         .unwrap_err();
-    assert_eq!(p.state, original);
+    assert_eq!(p.snapshot().unwrap(), original);
     let mut decoded: Snapshot = blob.decode().unwrap();
     decoded.state.rows[0].source = usize::MAX;
 
     let _ = p
         .restore(&StateBlob::encode("atune.ipbt", 1, &decoded).unwrap())
         .unwrap_err();
-    assert_eq!(p.state, original);
+    assert_eq!(p.snapshot().unwrap(), original);
     let mut decoded: Snapshot = blob.decode().unwrap();
     decoded.state.members[15].theta[0] = -1.0;
 
@@ -715,7 +713,7 @@ fn snapshot_with_maximal_restart_is_refused_without_overflow() {
     let mut p = population();
     drive(&mut p, 1.0);
     let blob = p.snapshot().unwrap();
-    let original = p.state.clone();
+    let original = blob.clone();
     let mut decoded: Snapshot = blob.decode().unwrap();
     decoded.state.restart = u32::MAX;
     // Leave the round check satisfied so only the span count can refuse it.
@@ -727,7 +725,7 @@ fn snapshot_with_maximal_restart_is_refused_without_overflow() {
         matches!(&err, Error::Storage(msg) if msg == "ipbt: malformed snapshot state"),
         "unexpected error: {err:?}"
     );
-    assert_eq!(p.state, original);
+    assert_eq!(p.snapshot().unwrap(), original);
 }
 
 /// The span-count invariant on its own: a snapshot whose last span is split
@@ -739,7 +737,7 @@ fn snapshot_with_a_span_count_off_its_restart_count_is_refused() {
     let mut p = population();
     drive(&mut p, 1.0);
     let blob = p.snapshot().unwrap();
-    let original = p.state.clone();
+    let original = blob.clone();
     let mut decoded: Snapshot = blob.decode().unwrap();
     assert_eq!(
         decoded.state.spans.len(),
@@ -755,7 +753,143 @@ fn snapshot_with_a_span_count_off_its_restart_count_is_refused() {
         matches!(&err, Error::Storage(msg) if msg == "ipbt: malformed snapshot state"),
         "unexpected error: {err:?}"
     );
-    assert_eq!(p.state, original);
+    assert_eq!(p.snapshot().unwrap(), original);
+}
+
+#[test]
+fn snapshot_rejects_each_malformed_state_family_atomically() {
+    let mut p = population();
+    for _ in 0..4 {
+        drive(&mut p, 1.0);
+    }
+    drive(&mut p, 1.0);
+    let blob = p.snapshot().unwrap();
+    let original = blob.clone();
+
+    let mutations: [fn(&mut Snapshot); 26] = [
+        |s| s.state.clock = s.config.budget + 1.0,
+        |s| s.state.step = 0.0,
+        |s| s.state.tr_length = 1.1,
+        |s| s.state.successes = 3,
+        |s| s.state.tr_failures = 10,
+        |s| s.state.round = u64::MAX,
+        |s| s.state.next_trial = u64::MAX,
+        |s| s.state.round = 0,
+        |s| {
+            s.state.members.pop();
+        },
+        |s| {
+            s.state
+                .members
+                .iter_mut()
+                .find(|member| member.active)
+                .unwrap()
+                .active = false;
+        },
+        |s| s.state.members[0].theta[0] = -1.0,
+        |s| {
+            s.state.members[0].params.insert("x", ParamValue::F64(2.0));
+        },
+        |s| {
+            let source_count = s.state.sources.len();
+            let member = s
+                .state
+                .members
+                .iter_mut()
+                .find(|member| member.active)
+                .unwrap();
+            member.source = Some(source_count);
+        },
+        |s| s.state.spans[0].0 = 1.0,
+        |s| {
+            let span = &mut s.state.spans[1];
+            span.0 = span.1 - 0.25;
+        },
+        |s| s.state.spans.last_mut().unwrap().1 -= 1.0,
+        |s| {
+            let span = &mut s.state.spans[1];
+            span.1 = span.0 - 1.0;
+        },
+        |s| s.state.sources[0].restart = s.state.restart + 1,
+        |s| s.state.sources[0].theta[0] = 2.0,
+        |s| s.state.rows[0].time = 0.0,
+        |s| s.state.rows[0].trial = s.state.next_trial,
+        |s| s.state.rows[0].source = s.state.sources.len(),
+        |s| s.state.archives[0].0 = s.state.restart,
+        |s| {
+            let member = s
+                .state
+                .members
+                .iter_mut()
+                .find(|member| !member.active)
+                .unwrap();
+            member.final_report = Some(Report::Valid(0.0));
+        },
+        |s| {
+            let next_trial = s.state.next_trial;
+            let member = s
+                .state
+                .members
+                .iter_mut()
+                .find(|member| member.active)
+                .unwrap();
+            member.trial = next_trial;
+        },
+        |s| s.state.spans[0].0 = -1.0,
+    ];
+    for (index, mutate) in mutations.into_iter().enumerate() {
+        let mut decoded: Snapshot = blob.decode().unwrap();
+        mutate(&mut decoded);
+        let malformed = StateBlob::encode("atune.ipbt", 1, &decoded).unwrap();
+        let Err(error) = p.restore(&malformed) else {
+            panic!("mutation {index} was accepted");
+        };
+        assert!(
+            matches!(&error, Error::Storage(message) if message == "ipbt: malformed snapshot state"),
+            "mutation {index}: unexpected error: {error:?}"
+        );
+        assert_eq!(p.snapshot().unwrap(), original);
+    }
+}
+
+#[test]
+fn initial_snapshot_is_valid_and_boundary_builder_settings_are_accepted() {
+    let initial = population();
+    let blob = initial.snapshot().unwrap();
+    let mut restored = population();
+    drive(&mut restored, 1.0);
+    restored.restore(&blob).unwrap();
+    assert_eq!(restored.clock(), initial.clock());
+    assert_eq!(restored.snapshot().unwrap(), blob);
+
+    assert_eq!(
+        Ipbt::builder(space(), 1024, 1000.0, 1.0)
+            .oversample(1)
+            .build()
+            .unwrap()
+            .members(),
+        1024
+    );
+    assert_eq!(
+        Ipbt::builder(space(), 2, 1000.0, 1.0)
+            .step_multiplier(1.0)
+            .build()
+            .unwrap()
+            .members(),
+        2
+    );
+}
+
+#[test]
+fn snapshot_rejects_a_start_report_outside_a_start_evaluation() {
+    let mut p = population();
+    drive(&mut p, 1.0);
+    let blob = p.snapshot().unwrap();
+    let mut decoded: Snapshot = blob.decode().unwrap();
+    decoded.state.members[p.active()[0]].start = Some(Report::Valid(0.0));
+    let malformed = StateBlob::encode("atune.ipbt", 1, &decoded).unwrap();
+    assert!(p.restore(&malformed).is_err());
+    assert_eq!(p.snapshot().unwrap(), blob);
 }
 
 #[test]
@@ -808,6 +942,10 @@ fn fractional_and_oversampled_terminal_budgets_terminate_exactly() {
 
 #[test]
 fn end_to_end_synthetic_learners_spend_budget_and_keep_best_checkpoint() {
+    assert_synthetic_learners_spend_budget_and_keep_best_checkpoint();
+}
+
+fn assert_synthetic_learners_spend_budget_and_keep_best_checkpoint() {
     let mut p = Ipbt::builder(space(), 4, 50.0, 1.0)
         .seed(11)
         .history(12)
@@ -817,29 +955,7 @@ fn end_to_end_synthetic_learners_spend_budget_and_keep_best_checkpoint() {
     let mut archived = Vec::new();
     let mut charged = 0.0;
     while let Some(round) = p.round() {
-        charged += round.step * linalg::count_as_f64(round.slots.len())
-            / linalg::count_as_f64(p.members());
-        for &slot in &round.slots {
-            if round.evaluate_start {
-                p.report_start(slot, weights[slot]).unwrap();
-            }
-            let x = p.params(slot).unwrap().get("x").unwrap().as_f64().unwrap();
-            weights[slot] += round.step * (1.0 - (x - 0.37).powi(2));
-            p.report(slot, weights[slot], Feasibility::Feasible)
-                .unwrap();
-        }
-        for action in p.decide().unwrap() {
-            match action {
-                Action::Copy { recipient, donor } => weights[recipient] = weights[donor],
-                Action::Reinit {
-                    slot,
-                    shrink,
-                    perturb,
-                } => weights[slot] = shrink * weights[slot] + perturb * 0.01,
-                Action::Archive { slot, restart } => archived.push((restart, weights[slot])),
-                Action::Retire { .. } => {}
-            }
-        }
+        apply_synthetic_round(&mut p, &round, &mut weights, &mut archived, &mut charged);
     }
     assert_eq!(charged, 50.0);
     assert_eq!(p.clock(), 50.0);
@@ -849,6 +965,52 @@ fn end_to_end_synthetic_learners_spend_budget_and_keep_best_checkpoint() {
             assert!(archived.iter().all(|&(_, f)| f <= fitness));
         }
         Best::Archived { restart, fitness } => assert!(archived.contains(&(restart, fitness))),
+    }
+}
+
+fn apply_synthetic_round(
+    p: &mut Ipbt,
+    round: &Round,
+    weights: &mut [f64],
+    archived: &mut Vec<(u32, f64)>,
+    charged: &mut f64,
+) {
+    *charged +=
+        round.step * linalg::count_as_f64(round.slots.len()) / linalg::count_as_f64(p.members());
+    for &slot in &round.slots {
+        update_synthetic_learner(p, round, slot, weights);
+    }
+    apply_synthetic_actions(p.decide().unwrap(), weights, archived);
+}
+
+fn update_synthetic_learner(p: &mut Ipbt, round: &Round, slot: usize, weights: &mut [f64]) {
+    if round.evaluate_start {
+        p.report_start(slot, weights[slot]).unwrap();
+    }
+    let x = p.params(slot).unwrap().get("x").unwrap().as_f64().unwrap();
+    weights[slot] += round.step * (1.0 - (x - 0.37).powi(2));
+    p.report(slot, weights[slot], Feasibility::Feasible)
+        .unwrap();
+}
+
+fn apply_synthetic_actions(
+    actions: Vec<Action>,
+    weights: &mut [f64],
+    archived: &mut Vec<(u32, f64)>,
+) {
+    for action in actions {
+        match action {
+            Action::Copy { recipient, donor } => weights[recipient] = weights[donor],
+            Action::Reinit {
+                slot,
+                shrink,
+                perturb,
+            } => {
+                weights[slot] = shrink * weights[slot] + perturb * 0.01;
+            }
+            Action::Archive { slot, restart } => archived.push((restart, weights[slot])),
+            Action::Retire { .. } => {}
+        }
     }
 }
 
@@ -879,7 +1041,7 @@ fn default_restart_has_exact_uniform_prefix_and_bo_box() {
 }
 
 #[test]
-fn no_improvement_rows_use_uniform_fallback_and_random_labels() {
+fn no_improvement_uses_the_uniform_fallback_and_restores_its_snapshot() {
     let mut p = population();
     for i in 0..16 {
         p.report_start(i, f64::NAN).unwrap();
@@ -894,18 +1056,18 @@ fn no_improvement_rows_use_uniform_fallback_and_random_labels() {
             .count(),
         2
     );
-    assert_eq!(p.training_rows().len(), 0);
-    assert_eq!(p.state.rows.iter().filter(|r| !r.bo).count(), 2);
-    assert_eq!(p.state.rows.iter().filter(|r| r.bo).count(), 8);
+    let blob = p.snapshot().unwrap();
     let mut restored = population();
-    restored.restore(&p.snapshot().unwrap()).unwrap();
-    assert_eq!(p.state, restored.state);
+    restored.restore(&blob).unwrap();
+    assert_eq!(restored.snapshot().unwrap(), blob);
+    assert_eq!(drive(&mut p, 1.0), drive(&mut restored, 1.0));
+    assert_eq!(p.snapshot().unwrap(), restored.snapshot().unwrap());
 }
 
 #[test]
 fn small_populations_retain_python_zero_top_slice_and_ties_even() {
-    assert_eq!(rounded_count(0.25, 2), 0);
-    assert_eq!(rounded_count(0.25, 6), 2);
+    assert_eq!(super::rounded_count(0.25, 2), 0);
+    assert_eq!(super::rounded_count(0.25, 6), 2);
     let mut p = Ipbt::builder(space(), 2, 100.0, 1.0)
         .oversample(1)
         .patience(1)
@@ -1015,4 +1177,28 @@ fn snapshot_bytes_match_an_owned_copy_of_the_state() {
     };
     let expected = StateBlob::encode("atune.ipbt", 1, &owned).unwrap();
     assert_eq!(p.snapshot().unwrap(), expected);
+}
+
+#[test]
+fn no_improvement_rows_use_uniform_fallback_and_random_labels() {
+    let mut p = population();
+    for i in 0..16 {
+        p.report_start(i, f64::NAN).unwrap();
+        p.report(i, linalg::count_as_f64(i), Feasibility::Feasible)
+            .unwrap();
+    }
+    let actions = p.decide().unwrap();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::Copy { .. }))
+            .count(),
+        2
+    );
+    assert_eq!(p.training_rows().len(), 0);
+    assert_eq!(p.state.rows.iter().filter(|r| !r.bo).count(), 2);
+    assert_eq!(p.state.rows.iter().filter(|r| r.bo).count(), 8);
+    let mut restored = population();
+    restored.restore(&p.snapshot().unwrap()).unwrap();
+    assert_eq!(p.state, restored.state);
 }

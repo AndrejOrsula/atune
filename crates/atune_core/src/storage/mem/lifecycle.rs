@@ -19,35 +19,13 @@ use crate::storage::{
     FencedMutationRequest, FinalizationIntent, FinalizedStateRequest, LeaseObservation,
     OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxEffectIntent,
     OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase, OutboxRecord,
-    ParamWrite, RenewRequest, ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest,
-    Scope, StateBlob, TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
-    TrialReservation, outbox, outbox_page,
+    ParamWrite, RenewRequest, ReplacementOutcome, ReplacementSpec, ReservationOutcome,
+    ReserveAndCreateRequest, Scope, StateBlob, TerminalOutcome, TerminalRequest,
+    TrialLifecycleStorage, TrialOwnerToken, TrialReservation, outbox, outbox_page,
 };
 use crate::telemetry::OperationId;
 use crate::trial::{FrozenTrial, Intermediate, TrialState, TrialTemplate};
 use std::collections::BTreeMap;
-
-fn canonical_state_scope(scope: &Scope) -> Option<StudyId> {
-    match scope {
-        Scope::Sampler(study) | Scope::Scheduler(study) => Some(*study),
-        Scope::Study(_) | Scope::Trial(_) | Scope::Named(_, _) => None,
-    }
-}
-
-fn mutation_replaces_canonical_state(mutation: &FencedMutation) -> bool {
-    match mutation {
-        FencedMutation::PutState { scope, .. } => canonical_state_scope(scope).is_some(),
-        FencedMutation::PauseWithState {
-            sampler_state,
-            scheduler_state,
-        } => sampler_state.is_some() || scheduler_state.is_some(),
-        FencedMutation::WriteParams(_)
-        | FencedMutation::Report { .. }
-        | FencedMutation::SetUserAttr { .. }
-        | FencedMutation::PutConstraints { .. }
-        | FencedMutation::Pause => false,
-    }
-}
 
 fn apply_param_batch(
     trial: &mut FrozenTrial,
@@ -102,23 +80,48 @@ fn apply_fenced_mutation(
             states.insert(scope, blob);
             false
         }
-        FencedMutation::Pause => {
-            updated.state = TrialState::Paused;
-            true
-        }
         FencedMutation::PauseWithState {
             sampler_state,
             scheduler_state,
-        } => {
-            if let Some(state) = sampler_state {
-                states.insert(Scope::Sampler(study_id), state);
-            }
-            if let Some(state) = scheduler_state {
-                states.insert(Scope::Scheduler(study_id), state);
-            }
-            updated.state = TrialState::Paused;
-            true
+        } => apply_pause_mutation(states, study_id, updated, sampler_state, scheduler_state),
+        FencedMutation::Pause => apply_pause_mutation(states, study_id, updated, None, None),
+    }
+}
+
+fn apply_pause_mutation(
+    states: &mut BTreeMap<Scope, StateBlob>,
+    study_id: StudyId,
+    updated: &mut FrozenTrial,
+    sampler_state: Option<StateBlob>,
+    scheduler_state: Option<StateBlob>,
+) -> bool {
+    if let Some(state) = sampler_state {
+        states.insert(Scope::Sampler(study_id), state);
+    }
+    if let Some(state) = scheduler_state {
+        states.insert(Scope::Scheduler(study_id), state);
+    }
+    updated.state = TrialState::Paused;
+    true
+}
+
+impl MemStorage {
+    /// Replaces `study`'s finalization claim with the blob `plan` derives from
+    /// the current one, under one write lock; a refused plan writes nothing.
+    fn update_finalization<R, T>(
+        &self,
+        study: StudyId,
+        input: R,
+        plan: impl FnOnce(Option<&StateBlob>, R) -> Result<(StateBlob, T)>,
+    ) -> Result<T> {
+        let mut guard = self.write()?;
+        if !guard.studies.contains_key(&study) {
+            return Err(super::no_study(study));
         }
+        let scope = finalization::finalization_scope(study);
+        let (blob, outcome) = plan(guard.states.get(&scope), input)?;
+        guard.states.insert(scope, blob);
+        Ok(outcome)
     }
 }
 
@@ -247,20 +250,14 @@ impl Inner {
         &self,
         effects: &[OutboxEffectIntent],
     ) -> Vec<LifecycleEffectTarget> {
-        effects
-            .iter()
-            .filter_map(|effect| {
-                let OutboxEffect::Resume { trial } = &effect.effect else {
-                    return None;
-                };
-                let entry = self.trials.get(trial)?;
-                Some(LifecycleEffectTarget::new(
-                    *trial,
-                    entry.study,
-                    entry.trial.state,
-                ))
-            })
-            .collect()
+        lifecycle::resume_targets(effects, |trial| {
+            let entry = self.trials.get(&trial)?;
+            Some(LifecycleEffectTarget::new(
+                trial,
+                entry.study,
+                entry.trial.state,
+            ))
+        })
     }
 
     fn reserve_lifecycle_trial(
@@ -358,55 +355,31 @@ fn apply_fenced_mutation_with_owner(
         .get(&trial_id)
         .ok_or_else(|| super::no_trial(trial_id))?
         .study;
-    if finalization_owner.is_some() {
-        super::validate_finalization_access(
-            inner,
-            study_id,
-            finalization_owner,
-            FinalizationWriteKind::Owned,
-        )?;
-    } else if mutation_replaces_canonical_state(&request.mutation) {
-        super::validate_finalization_access(
-            inner,
-            study_id,
-            None,
-            FinalizationWriteKind::CanonicalStateReplacement,
-        )?;
-    }
-    let scopes = match &request.mutation {
-        FencedMutation::PutState { scope, .. } | FencedMutation::PutConstraints { scope, .. } => {
-            vec![scope.clone()]
-        }
-        FencedMutation::PauseWithState {
-            sampler_state,
-            scheduler_state,
-        } => {
-            let mut scopes = Vec::new();
-            if sampler_state.is_some() {
-                scopes.push(Scope::Sampler(study_id));
-            }
-            if scheduler_state.is_some() {
-                scopes.push(Scope::Scheduler(study_id));
-            }
-            scopes
-        }
-        FencedMutation::WriteParams(_)
-        | FencedMutation::Report { .. }
-        | FencedMutation::SetUserAttr { .. }
-        | FencedMutation::Pause => Vec::new(),
-    };
+    lifecycle::validate_fenced_access(finalization_owner, &request.mutation, |owner, kind| {
+        super::validate_finalization_access(inner, study_id, owner, kind)
+    })?;
+    let scopes = request.mutation.lifecycle_scopes(study_id);
     let states = inner.lifecycle_states(scopes);
-    let plan = {
-        let facts = inner.lifecycle_facts(trial_id, &states, None, &[])?;
-        lifecycle::plan_lifecycle(&facts, LifecycleRequest::Fenced(&request))?
-    };
-    let LifecyclePlan::Fenced {
+    let (pause, planned_constraint_arity) =
+        plan_fenced_mutation(inner, trial_id, &states, &request)?;
+    commit_fenced_mutation(
+        inner,
+        trial_id,
+        study_id,
+        request.mutation,
         pause,
-        constraint_arity: planned_constraint_arity,
-    } = plan
-    else {
-        return Err(Error::Storage("fenced planner returned wrong plan".into()));
-    };
+        planned_constraint_arity,
+    )
+}
+
+fn commit_fenced_mutation(
+    inner: &mut Inner,
+    trial_id: TrialId,
+    study_id: StudyId,
+    mutation: FencedMutation,
+    pause: bool,
+    planned_constraint_arity: Option<u32>,
+) -> Result<()> {
     let next_seq = inner.next_seq_for(trial_id)?;
     let mut updated = inner
         .trials
@@ -429,7 +402,7 @@ fn apply_fenced_mutation_with_owner(
         &mut updated,
         &mut study.seen,
         &mut constraint_arity,
-        request.mutation,
+        mutation,
     );
     debug_assert_eq!(
         pause, applied_pause,
@@ -444,6 +417,42 @@ fn apply_fenced_mutation_with_owner(
     }
     study.constraint_arity = constraint_arity;
     inner.commit_trial_at(trial_id, updated, next_seq)
+}
+
+/// The trial a renewal rewrites and the heartbeat sequence it advances to.
+fn renewal_basis(inner: &Inner, trial_id: TrialId) -> Result<(FrozenTrial, u64)> {
+    let current = inner
+        .trials
+        .get(&trial_id)
+        .ok_or_else(|| super::no_trial(trial_id))?;
+    let life = inner
+        .lifecycle
+        .get(&trial_id)
+        .copied()
+        .ok_or_else(|| super::unsupported("renew"))?;
+    let next_heartbeat_seq = life
+        .heartbeat_seq
+        .checked_add(1)
+        .ok_or_else(|| super::overflow("heartbeat sequence"))?;
+    Ok((current.trial.clone(), next_heartbeat_seq))
+}
+
+fn plan_fenced_mutation(
+    inner: &Inner,
+    trial_id: TrialId,
+    states: &BTreeMap<Scope, StateBlob>,
+    request: &FencedMutationRequest,
+) -> Result<(bool, Option<u32>)> {
+    let facts = inner.lifecycle_facts(trial_id, states, None, &[])?;
+    let plan = lifecycle::plan_lifecycle(&facts, LifecycleRequest::Fenced(request))?;
+    let LifecyclePlan::Fenced {
+        pause,
+        constraint_arity: planned_constraint_arity,
+    } = plan
+    else {
+        return Err(Error::Storage("fenced planner returned wrong plan".into()));
+    };
+    Ok((pause, planned_constraint_arity))
 }
 
 /// Checks that a terminal write may touch the study's finalization state:
@@ -530,6 +539,18 @@ fn terminal_with_intent_and_owner(
             "terminal planner returned wrong plan".into(),
         ));
     };
+    commit_terminal(inner, request, intent, study_id, key, now)
+}
+
+fn commit_terminal(
+    inner: &mut Inner,
+    request: TerminalRequest,
+    intent: FinalizationIntent,
+    study_id: StudyId,
+    key: OutboxKey,
+    now: u64,
+) -> Result<OutboxKey> {
+    let trial_id = request.token.trial_id();
     let current_trial = inner
         .trials
         .get(&trial_id)
@@ -582,62 +603,87 @@ fn advance_outbox_with_owner(
             FinalizationWriteKind::Owned,
         )?;
     }
-    let targets = inner.lifecycle_effect_targets(&request.effects);
-    let mut scopes = Vec::new();
-    if request.sampler_state.is_some() {
-        scopes.push(Scope::Sampler(trial_study));
-    }
-    if request.scheduler_state.is_some() {
-        scopes.push(Scope::Scheduler(trial_study));
-    }
-    let states = inner.lifecycle_states(scopes);
-    let plan = {
-        let facts = inner.lifecycle_facts(
-            request.key.trial_id(),
-            &states,
-            inner.outboxes.get(&request.key),
-            &targets,
-        )?;
-        lifecycle::plan_lifecycle(&facts, LifecycleRequest::AdvanceOutbox(&request))?
-    };
-    let LifecyclePlan::AdvanceOutbox { phase, changed } = plan else {
-        return Err(Error::Storage("outbox planner returned wrong plan".into()));
-    };
+    let (phase, changed) = plan_outbox_advance(inner, trial_study, &request)?;
     if !changed {
         return Ok(phase);
     }
-    if finalization_owner.is_none() {
-        if request.sampler_state.is_some() || request.scheduler_state.is_some() {
-            super::validate_finalization_access(
-                inner,
-                trial_study,
-                None,
-                FinalizationWriteKind::OutboxAdvance,
-            )?;
-        } else if matches!(request.phase, OutboxPhase::Initial | OutboxPhase::Sampler) {
-            super::validate_finalization_access(
-                inner,
-                trial_study,
-                None,
-                FinalizationWriteKind::InitialSamplerAdvance,
-            )?;
-        }
-    }
+    validate_advance_state_access(inner, trial_study, finalization_owner, &request)?;
     let mut record = inner
         .outboxes
         .get(&request.key)
         .cloned()
         .ok_or_else(|| inner.missing_outbox(request.key))?;
+    merge_advance_intent(inner, trial_study, &mut record, request);
+    record.phase = phase;
+    inner.outboxes.insert(trial_study, record);
+    Ok(phase)
+}
+
+fn plan_outbox_advance(
+    inner: &Inner,
+    study: StudyId,
+    request: &OutboxAdvanceRequest,
+) -> Result<(OutboxPhase, bool)> {
+    let targets = inner.lifecycle_effect_targets(&request.effects);
+    let scopes = [
+        request
+            .sampler_state
+            .is_some()
+            .then_some(Scope::Sampler(study)),
+        request
+            .scheduler_state
+            .is_some()
+            .then_some(Scope::Scheduler(study)),
+    ]
+    .into_iter()
+    .flatten();
+    let states = inner.lifecycle_states(scopes);
+    let facts = inner.lifecycle_facts(
+        request.key.trial_id(),
+        &states,
+        inner.outboxes.get(&request.key),
+        &targets,
+    )?;
+    match lifecycle::plan_lifecycle(&facts, LifecycleRequest::AdvanceOutbox(request))? {
+        LifecyclePlan::AdvanceOutbox { phase, changed } => Ok((phase, changed)),
+        _ => Err(Error::Storage("outbox planner returned wrong plan".into())),
+    }
+}
+
+fn validate_advance_state_access(
+    inner: &Inner,
+    study: StudyId,
+    owner: Option<FinalizationToken>,
+    request: &OutboxAdvanceRequest,
+) -> Result<()> {
+    if owner.is_some() {
+        return Ok(());
+    }
+    let kind = if request.sampler_state.is_some() || request.scheduler_state.is_some() {
+        Some(FinalizationWriteKind::OutboxAdvance)
+    } else if matches!(request.phase, OutboxPhase::Initial | OutboxPhase::Sampler) {
+        Some(FinalizationWriteKind::InitialSamplerAdvance)
+    } else {
+        None
+    };
+    if let Some(kind) = kind {
+        super::validate_finalization_access(inner, study, None, kind)?;
+    }
+    Ok(())
+}
+
+fn merge_advance_intent(
+    inner: &mut Inner,
+    study: StudyId,
+    record: &mut OutboxRecord,
+    request: OutboxAdvanceRequest,
+) {
     if let Some(state) = request.sampler_state {
-        inner
-            .states
-            .insert(Scope::Sampler(trial_study), state.clone());
+        inner.states.insert(Scope::Sampler(study), state.clone());
         record.intent.sampler_state = Some(state);
     }
     if let Some(state) = request.scheduler_state {
-        inner
-            .states
-            .insert(Scope::Scheduler(trial_study), state.clone());
+        inner.states.insert(Scope::Scheduler(study), state.clone());
         record.intent.scheduler_state = Some(state);
     }
     for effect in request.effects {
@@ -650,9 +696,78 @@ fn advance_outbox_with_owner(
             record.intent.effects.push(effect);
         }
     }
-    record.phase = phase;
-    inner.outboxes.insert(trial_study, record);
-    Ok(phase)
+}
+
+fn plan_stale_failure(
+    inner: &Inner,
+    study: StudyId,
+    request: &FailStaleRequest,
+) -> Result<Option<OutboxKey>> {
+    let trial_id = request.observation.trial_id();
+    let observed_key = request
+        .observation
+        .owner()
+        .map(|owner| OutboxKey::new(trial_id, owner, request.observation.epoch()));
+    let existing_outbox = observed_key.and_then(|key| inner.outboxes.get(&key));
+    let targets = inner.lifecycle_effect_targets(&request.intent.effects);
+    let scopes = intent_scopes(study, &request.intent);
+    let states = inner.lifecycle_states(scopes);
+    let facts = inner.lifecycle_facts(trial_id, &states, existing_outbox, &targets)?;
+    match lifecycle::plan_lifecycle(&facts, LifecycleRequest::FailStale(request))? {
+        LifecyclePlan::StaleRaceLost => Ok(None),
+        LifecyclePlan::StaleWon { key } => Ok(Some(key)),
+        _ => Err(Error::Storage("stale planner returned wrong plan".into())),
+    }
+}
+
+fn commit_stale_failure(
+    inner: &mut Inner,
+    study: StudyId,
+    request: FailStaleRequest,
+    key: OutboxKey,
+    now: u64,
+) -> Result<()> {
+    if !intent_scopes(study, &request.intent).is_empty() {
+        super::validate_finalization_access(
+            inner,
+            study,
+            None,
+            FinalizationWriteKind::CanonicalStateReplacement,
+        )?;
+    }
+    let trial_id = request.observation.trial_id();
+    let current = inner
+        .trials
+        .get(&trial_id)
+        .ok_or_else(|| super::no_trial(trial_id))?;
+    let next_seq = inner.next_seq_for(trial_id)?;
+    let terminal = TerminalOutcome::Failed(request.reason);
+    let mut updated = current.trial.clone();
+    if let TerminalOutcome::Failed(reason) = &terminal {
+        updated.error = Some(reason.clone());
+        updated.state = TrialState::Failed;
+    }
+    updated.finished_at_millis = Some(now);
+    for (scope, state) in intent_states(study, &request.intent) {
+        inner.states.insert(scope, state.clone());
+    }
+    inner
+        .lifecycle
+        .get_mut(&trial_id)
+        .ok_or_else(|| super::unsupported("fail_stale"))?
+        .owner = None;
+    inner.commit_trial_at(trial_id, updated, next_seq)?;
+    inner.outboxes.insert(
+        study,
+        OutboxRecord {
+            key,
+            terminal,
+            phase: OutboxPhase::Initial,
+            intent: request.intent,
+            completed_effects: Vec::new(),
+        },
+    );
+    Ok(())
 }
 
 impl TrialLifecycleStorage for MemStorage {
@@ -705,108 +820,28 @@ impl TrialLifecycleStorage for MemStorage {
         &self,
         request: FinalizationAcquireRequest,
     ) -> Result<FinalizationToken> {
-        let mut guard = self.write()?;
-        if !guard.studies.contains_key(&request.study) {
-            return Err(super::no_study(request.study));
-        }
-        let scope = finalization::finalization_scope(request.study);
-        let (blob, token) = {
-            let current = guard.states.get(&scope);
-            finalization::plan_finalization_acquire(current, request)?
-        };
-        guard.states.insert(scope, blob);
-        Ok(token)
+        self.update_finalization(
+            request.study,
+            request,
+            finalization::plan_finalization_acquire,
+        )
     }
 
     fn renew_finalization(&self, token: FinalizationToken) -> Result<FinalizationObservation> {
-        let mut guard = self.write()?;
-        if !guard.studies.contains_key(&token.study()) {
-            return Err(super::no_study(token.study()));
-        }
-        let scope = finalization::finalization_scope(token.study());
-        let (blob, observation) = {
-            let current = guard.states.get(&scope);
-            finalization::plan_finalization_renew(current, token)?
-        };
-        guard.states.insert(scope, blob);
-        Ok(observation)
+        self.update_finalization(token.study(), token, finalization::plan_finalization_renew)
     }
 
     fn release_finalization(&self, token: FinalizationToken) -> Result<()> {
-        let mut guard = self.write()?;
-        if !guard.studies.contains_key(&token.study()) {
-            return Err(super::no_study(token.study()));
-        }
-        let scope = finalization::finalization_scope(token.study());
-        let (blob, result) = {
-            let current = guard.states.get(&scope);
-            finalization::plan_finalization_release(current, token)?
-        };
-        guard.states.insert(scope, blob);
-        Ok(result)
+        self.update_finalization(
+            token.study(),
+            token,
+            finalization::plan_finalization_release,
+        )
     }
 
     fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
-        let trial_id = match request.target {
-            ClaimTarget::Reservation(reservation) => reservation.trial_id(),
-            ClaimTarget::Paused(trial) => trial,
-        };
         let mut guard = self.write()?;
-        let inner = &mut *guard;
-        let states = request
-            .state
-            .as_ref()
-            .map_or_else(BTreeMap::new, |(scope, _)| {
-                inner.lifecycle_states([scope.clone()])
-            });
-        let plan = {
-            let facts = inner.lifecycle_facts(trial_id, &states, None, &[])?;
-            lifecycle::plan_lifecycle(&facts, LifecycleRequest::Claim(&request))?
-        };
-        let LifecyclePlan::Claim {
-            epoch,
-            heartbeat_seq,
-            ..
-        } = plan
-        else {
-            return Err(Error::Storage("claim planner returned wrong plan".into()));
-        };
-        let next_seq = inner.next_seq_for(trial_id)?;
-        // Every lookup that can fail runs before the first write, and the
-        // study's `seen` map is extended in place rather than cloned and
-        // written back on every claim.
-        let Inner {
-            trials,
-            studies,
-            states,
-            lifecycle,
-            ..
-        } = &mut *inner;
-        let current = trials
-            .get(&trial_id)
-            .ok_or_else(|| super::no_trial(trial_id))?;
-        let study_id = current.study;
-        let mut updated = current.trial.clone();
-        let study = studies
-            .get_mut(&study_id)
-            .ok_or_else(|| super::no_study(study_id))?;
-        let life = lifecycle
-            .get_mut(&trial_id)
-            .ok_or_else(|| super::unsupported("claim"))?;
-
-        apply_param_batch(&mut updated, &mut study.seen, &request.params);
-        updated.state = TrialState::Running;
-        updated.worker = Some(request.worker);
-        updated.heartbeat_millis = Some(request.heartbeat_millis);
-        if let Some((scope, blob)) = request.state {
-            states.insert(scope, blob);
-        }
-        life.owner = Some(request.worker);
-        life.epoch = epoch;
-        life.heartbeat_seq = heartbeat_seq;
-        inner.commit_trial_at(trial_id, updated, next_seq)?;
-
-        Ok(TrialOwnerToken::new(trial_id, request.worker, epoch))
+        claim_trial(&mut guard, request)
     }
 
     fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
@@ -816,21 +851,8 @@ impl TrialLifecycleStorage for MemStorage {
             return Err(Error::LeaseLost);
         }
         let trial_id = request.token.trial_id();
-        let current = inner
-            .trials
-            .get(&trial_id)
-            .ok_or_else(|| super::no_trial(trial_id))?;
-        let life = inner
-            .lifecycle
-            .get(&trial_id)
-            .copied()
-            .ok_or_else(|| super::unsupported("renew"))?;
-        let next_heartbeat_seq = life
-            .heartbeat_seq
-            .checked_add(1)
-            .ok_or_else(|| super::overflow("heartbeat sequence"))?;
+        let (mut updated, next_heartbeat_seq) = renewal_basis(inner, trial_id)?;
         let next_seq = inner.next_seq_for(trial_id)?;
-        let mut updated = current.trial.clone();
         updated.heartbeat_millis = Some(request.heartbeat_millis);
         inner
             .lifecycle
@@ -859,73 +881,10 @@ impl TrialLifecycleStorage for MemStorage {
             .get(&trial_id)
             .ok_or_else(|| super::no_trial(trial_id))?
             .study;
-        let observed_key = request
-            .observation
-            .owner()
-            .map(|owner| OutboxKey::new(trial_id, owner, request.observation.epoch()));
-        let existing_outbox = observed_key.and_then(|key| inner.outboxes.get(&key));
-        let targets = inner.lifecycle_effect_targets(&request.intent.effects);
-        let mut scopes = Vec::new();
-        if request.intent.sampler_state.is_some() {
-            scopes.push(Scope::Sampler(study_id));
-        }
-        if request.intent.scheduler_state.is_some() {
-            scopes.push(Scope::Scheduler(study_id));
-        }
-        let states = inner.lifecycle_states(scopes);
-        let plan = {
-            let facts = inner.lifecycle_facts(trial_id, &states, existing_outbox, &targets)?;
-            lifecycle::plan_lifecycle(&facts, LifecycleRequest::FailStale(&request))?
+        let Some(key) = plan_stale_failure(inner, study_id, &request)? else {
+            return Ok(false);
         };
-        let key = match plan {
-            LifecyclePlan::StaleRaceLost => return Ok(false),
-            LifecyclePlan::StaleWon { key } => key,
-            _ => return Err(Error::Storage("stale planner returned wrong plan".into())),
-        };
-        if request.intent.sampler_state.is_some() || request.intent.scheduler_state.is_some() {
-            super::validate_finalization_access(
-                inner,
-                study_id,
-                None,
-                FinalizationWriteKind::CanonicalStateReplacement,
-            )?;
-        }
-        let current = inner
-            .trials
-            .get(&trial_id)
-            .ok_or_else(|| super::no_trial(trial_id))?;
-        let next_seq = inner.next_seq_for(trial_id)?;
-        let terminal = TerminalOutcome::Failed(request.reason);
-        let mut updated = current.trial.clone();
-        if let TerminalOutcome::Failed(reason) = &terminal {
-            updated.error = Some(reason.clone());
-            updated.state = TrialState::Failed;
-        }
-        updated.finished_at_millis = Some(now);
-        if let Some(state) = &request.intent.sampler_state {
-            inner.states.insert(Scope::Sampler(study_id), state.clone());
-        }
-        if let Some(state) = &request.intent.scheduler_state {
-            inner
-                .states
-                .insert(Scope::Scheduler(study_id), state.clone());
-        }
-        inner
-            .lifecycle
-            .get_mut(&trial_id)
-            .ok_or_else(|| super::unsupported("fail_stale"))?
-            .owner = None;
-        inner.commit_trial_at(trial_id, updated, next_seq)?;
-        inner.outboxes.insert(
-            study_id,
-            OutboxRecord {
-                key,
-                terminal,
-                phase: OutboxPhase::Initial,
-                intent: request.intent,
-                completed_effects: Vec::new(),
-            },
-        );
+        commit_stale_failure(inner, study_id, request, key, now)?;
         Ok(true)
     }
 
@@ -981,8 +940,6 @@ impl TrialLifecycleStorage for MemStorage {
     }
 
     fn list_outbox_page(&self, request: OutboxPageRequest) -> Result<OutboxPage> {
-        use crate::storage::outbox_page::BorrowedOutboxRecord;
-
         let guard = self.read()?;
         let inner = &*guard;
         request.validate()?;
@@ -991,43 +948,7 @@ impl TrialLifecycleStorage for MemStorage {
             .studies
             .get(&study_id)
             .ok_or_else(|| super::no_study(study_id))?;
-        let horizon = if let Some(cursor) = request.after() {
-            if cursor.study() != study_id {
-                return Err(Error::Conflict(
-                    "outbox page cursor belongs to another study".into(),
-                ));
-            }
-            if cursor.horizon() > study.seq {
-                return Err(Error::Conflict(
-                    "outbox page cursor is beyond the current study history".into(),
-                ));
-            }
-            let record = inner.outboxes.get(&cursor.key()).ok_or_else(|| {
-                Error::Conflict("outbox page cursor anchor is no longer present".into())
-            })?;
-            let trial = inner.trials.get(&cursor.key().trial_id()).ok_or_else(|| {
-                Error::Conflict("outbox page cursor anchor trial is no longer present".into())
-            })?;
-            if trial.study != study_id {
-                return Err(Error::Conflict(
-                    "outbox page cursor anchor belongs to another study".into(),
-                ));
-            }
-            if trial.seq != cursor.position() || trial.seq > cursor.horizon() {
-                return Err(Error::Conflict(
-                    "outbox page cursor anchor has an incompatible terminal sequence".into(),
-                ));
-            }
-            if !trial.trial.state.is_finished() {
-                return Err(Error::Conflict(
-                    "outbox page cursor anchor trial is not terminal".into(),
-                ));
-            }
-            lifecycle::validate_outbox_terminal("outbox", cursor.key(), record, trial.trial.state)?;
-            cursor.horizon()
-        } else {
-            study.seq
-        };
+        let horizon = page_horizon(inner, study_id, study.seq, &request)?;
 
         // The study's trials are read in sequence order from the cursor's
         // position, each with its own outboxes, so a page visits the records
@@ -1044,34 +965,7 @@ impl TrialLifecycleStorage for MemStorage {
             .take_while(|&(&seq, _)| seq <= horizon)
             .flat_map(|(_, &trial_id)| inner.outboxes.of_trial(trial_id));
         let candidates = records.filter_map(|(key, record)| {
-            let trial = inner.trials.get(&key.trial_id())?;
-            if trial.study != study_id || trial.seq > horizon {
-                // An unrelated corrupt record cannot make another study's
-                // traversal fail. A cursor pointing at it is rejected above,
-                // where the requested study is known. Records created after
-                // the first page's horizon belong to a later traversal.
-                return None;
-            }
-            if after.is_some_and(|after| (trial.seq, *key) <= after) {
-                return None;
-            }
-            if !trial.trial.state.is_finished() {
-                return Some(Err(Error::Conflict(format!(
-                    "outbox {}:{} belongs to nonterminal trial {}",
-                    key.trial_id(),
-                    key.epoch(),
-                    key.trial_id()
-                ))));
-            }
-            Some(
-                lifecycle::validate_outbox_terminal("outbox", *key, record, trial.trial.state).map(
-                    |()| BorrowedOutboxRecord {
-                        terminal_seq: trial.seq,
-                        key: *key,
-                        record,
-                    },
-                ),
-            )
+            page_candidate(inner, study_id, horizon, after, (key, record))
         });
         let candidates = candidates.take(request.max_records().saturating_add(1));
 
@@ -1125,92 +1019,7 @@ impl TrialLifecycleStorage for MemStorage {
     fn create_replacement(&self, effect_key: OutboxEffectKey) -> Result<ReplacementOutcome> {
         let now = self.clock.now_millis();
         let mut guard = self.write()?;
-        let inner = &mut *guard;
-        let record = inner
-            .outboxes
-            .get(&effect_key.outbox())
-            .ok_or_else(|| inner.missing_outbox(effect_key.outbox()))?;
-        let effect = record
-            .intent
-            .effects
-            .iter()
-            .find(|effect| effect.id == effect_key.effect_id())
-            .cloned()
-            .ok_or_else(|| {
-                Error::NotFound(format!(
-                    "outbox effect {}:{}",
-                    effect_key.outbox().trial_id(),
-                    effect_key.effect_id()
-                ))
-            })?;
-        if let Some(reservation) = inner.replacement_effects.get(&effect_key) {
-            return Ok(ReplacementOutcome::AlreadyCreated(*reservation));
-        }
-        let OutboxEffect::CreateReplacement(replacement) = effect.effect else {
-            return Err(Error::Conflict(
-                "outbox effect is not replacement creation".into(),
-            ));
-        };
-        let source_study = inner
-            .trials
-            .get(&effect_key.outbox().trial_id())
-            .ok_or_else(|| super::no_trial(effect_key.outbox().trial_id()))?
-            .study;
-        let targets = inner.lifecycle_effect_targets(&record.intent.effects);
-        let next_scope = outbox::replacement_scope(source_study, TrialId::new(inner.next_trial));
-        let states = inner.lifecycle_states([next_scope]);
-        let plan = {
-            let facts = inner.lifecycle_facts(
-                effect_key.outbox().trial_id(),
-                &states,
-                Some(record),
-                &targets,
-            )?;
-            lifecycle::plan_lifecycle(&facts, LifecycleRequest::CreateReplacement(effect_key))?
-        };
-        let (next_trial, metadata) = match plan {
-            LifecyclePlan::ReplacementExhausted => return Ok(ReplacementOutcome::Exhausted),
-            LifecyclePlan::CreateReplacement {
-                trial: next_trial,
-                metadata,
-                ..
-            } => (next_trial, metadata),
-            _ => {
-                return Err(Error::Storage(
-                    "replacement planner returned wrong plan".into(),
-                ));
-            }
-        };
-        let next_scope = outbox::replacement_scope(source_study, next_trial);
-        let outcome = inner.reserve_lifecycle_trial(
-            source_study,
-            replacement.max_trials,
-            Some(replacement.template),
-            replacement.attempt,
-            now,
-        )?;
-        let ReservationOutcome::Created(reservation) = outcome else {
-            return Ok(ReplacementOutcome::Exhausted);
-        };
-        debug_assert_eq!(
-            reservation.trial_id(),
-            next_trial,
-            "the reservation must create the trial the replacement was planned for"
-        );
-        inner.states.insert(next_scope, metadata);
-        inner.replacement_effects.insert(effect_key, reservation);
-        let record = inner
-            .outboxes
-            .get_mut(&effect_key.outbox())
-            .ok_or_else(|| {
-                Error::NotFound(format!(
-                    "outbox {}:{}",
-                    effect_key.outbox().trial_id(),
-                    effect_key.outbox().epoch()
-                ))
-            })?;
-        record.completed_effects.push(effect_key);
-        Ok(ReplacementOutcome::Created(reservation))
+        create_replacement(&mut guard, effect_key, now)
     }
 
     fn put_finalized_state(&self, request: FinalizedStateRequest) -> Result<()> {
@@ -1228,4 +1037,289 @@ impl TrialLifecycleStorage for MemStorage {
         inner.states.insert(request.scope, request.blob);
         Ok(())
     }
+}
+
+fn page_candidate<'record>(
+    inner: &'record Inner,
+    study_id: StudyId,
+    horizon: u64,
+    after: Option<(u64, OutboxKey)>,
+    (key, record): (&'record OutboxKey, &'record OutboxRecord),
+) -> Option<Result<outbox_page::BorrowedOutboxRecord<'record>>> {
+    let trial = inner.trials.get(&key.trial_id())?;
+    if trial.study != study_id || trial.seq > horizon {
+        // An unrelated corrupt record cannot make another study's
+        // traversal fail. A cursor pointing at it is rejected above,
+        // where the requested study is known. Records created after
+        // the first page's horizon belong to a later traversal.
+        return None;
+    }
+    if after.is_some_and(|after| (trial.seq, *key) <= after) {
+        return None;
+    }
+    if !trial.trial.state.is_finished() {
+        return Some(Err(Error::Conflict(format!(
+            "outbox {}:{} belongs to nonterminal trial {}",
+            key.trial_id(),
+            key.epoch(),
+            key.trial_id()
+        ))));
+    }
+    Some(
+        lifecycle::validate_outbox_terminal("outbox", *key, record, trial.trial.state).map(|()| {
+            outbox_page::BorrowedOutboxRecord {
+                terminal_seq: trial.seq,
+                key: *key,
+                record,
+            }
+        }),
+    )
+}
+
+fn claim_trial(inner: &mut Inner, request: ClaimRequest) -> Result<TrialOwnerToken> {
+    let trial_id = match request.target {
+        ClaimTarget::Reservation(reservation) => reservation.trial_id(),
+        ClaimTarget::Paused(trial) => trial,
+    };
+    let states = request
+        .state
+        .as_ref()
+        .map_or_else(BTreeMap::new, |(scope, _)| {
+            inner.lifecycle_states([scope.clone()])
+        });
+    let facts = inner.lifecycle_facts(trial_id, &states, None, &[])?;
+    let plan = lifecycle::plan_lifecycle(&facts, LifecycleRequest::Claim(&request))?;
+    let LifecyclePlan::Claim {
+        epoch,
+        heartbeat_seq,
+        ..
+    } = plan
+    else {
+        return Err(Error::Storage("claim planner returned wrong plan".into()));
+    };
+    let next_seq = inner.next_seq_for(trial_id)?;
+    apply_claim(inner, request, trial_id, epoch, heartbeat_seq, next_seq)
+}
+
+fn apply_claim(
+    inner: &mut Inner,
+    request: ClaimRequest,
+    trial_id: TrialId,
+    epoch: u64,
+    heartbeat_seq: u64,
+    next_seq: u64,
+) -> Result<TrialOwnerToken> {
+    // Every lookup that can fail runs before the first write, and the
+    // study's `seen` map is extended in place rather than cloned and
+    // written back on every claim.
+    let Inner {
+        trials,
+        studies,
+        states,
+        lifecycle,
+        ..
+    } = inner;
+    let current = trials
+        .get(&trial_id)
+        .ok_or_else(|| super::no_trial(trial_id))?;
+    let study_id = current.study;
+    let mut updated = current.trial.clone();
+    let study = studies
+        .get_mut(&study_id)
+        .ok_or_else(|| super::no_study(study_id))?;
+    let life = lifecycle
+        .get_mut(&trial_id)
+        .ok_or_else(|| super::unsupported("claim"))?;
+    apply_param_batch(&mut updated, &mut study.seen, &request.params);
+    updated.state = TrialState::Running;
+    updated.worker = Some(request.worker);
+    updated.heartbeat_millis = Some(request.heartbeat_millis);
+    if let Some((scope, blob)) = request.state {
+        states.insert(scope, blob);
+    }
+    life.owner = Some(request.worker);
+    life.epoch = epoch;
+    life.heartbeat_seq = heartbeat_seq;
+    inner.commit_trial_at(trial_id, updated, next_seq)?;
+    Ok(TrialOwnerToken::new(trial_id, request.worker, epoch))
+}
+
+fn page_horizon(
+    inner: &Inner,
+    study_id: StudyId,
+    study_seq: u64,
+    request: &OutboxPageRequest,
+) -> Result<u64> {
+    let Some(cursor) = request.after() else {
+        return Ok(study_seq);
+    };
+    if cursor.study() != study_id {
+        return Err(Error::Conflict(
+            "outbox page cursor belongs to another study".into(),
+        ));
+    }
+    if cursor.horizon() > study_seq {
+        return Err(Error::Conflict(
+            "outbox page cursor is beyond the current study history".into(),
+        ));
+    }
+    let record = inner
+        .outboxes
+        .get(&cursor.key())
+        .ok_or_else(|| Error::Conflict("outbox page cursor anchor is no longer present".into()))?;
+    let trial = inner.trials.get(&cursor.key().trial_id()).ok_or_else(|| {
+        Error::Conflict("outbox page cursor anchor trial is no longer present".into())
+    })?;
+    validate_page_anchor(
+        study_id,
+        cursor.position(),
+        cursor.horizon(),
+        cursor.key(),
+        record,
+        trial,
+    )?;
+    Ok(cursor.horizon())
+}
+
+fn validate_page_anchor(
+    study_id: StudyId,
+    position: u64,
+    horizon: u64,
+    key: OutboxKey,
+    record: &OutboxRecord,
+    trial: &TrialEntry,
+) -> Result<()> {
+    if trial.study != study_id {
+        return Err(Error::Conflict(
+            "outbox page cursor anchor belongs to another study".into(),
+        ));
+    }
+    if trial.seq != position || trial.seq > horizon {
+        return Err(Error::Conflict(
+            "outbox page cursor anchor has an incompatible terminal sequence".into(),
+        ));
+    }
+    if !trial.trial.state.is_finished() {
+        return Err(Error::Conflict(
+            "outbox page cursor anchor trial is not terminal".into(),
+        ));
+    }
+    lifecycle::validate_outbox_terminal("outbox", key, record, trial.trial.state)
+}
+
+fn create_replacement(
+    inner: &mut Inner,
+    effect_key: OutboxEffectKey,
+    now: u64,
+) -> Result<ReplacementOutcome> {
+    let record = inner
+        .outboxes
+        .get(&effect_key.outbox())
+        .ok_or_else(|| inner.missing_outbox(effect_key.outbox()))?;
+    let effect = record
+        .intent
+        .effects
+        .iter()
+        .find(|effect| effect.id == effect_key.effect_id())
+        .cloned()
+        .ok_or_else(|| {
+            Error::NotFound(format!(
+                "outbox effect {}:{}",
+                effect_key.outbox().trial_id(),
+                effect_key.effect_id()
+            ))
+        })?;
+    if let Some(reservation) = inner.replacement_effects.get(&effect_key) {
+        return Ok(ReplacementOutcome::AlreadyCreated(*reservation));
+    }
+    let OutboxEffect::CreateReplacement(replacement) = effect.effect else {
+        return Err(Error::Conflict(
+            "outbox effect is not replacement creation".into(),
+        ));
+    };
+    let source_study = inner
+        .trials
+        .get(&effect_key.outbox().trial_id())
+        .ok_or_else(|| super::no_trial(effect_key.outbox().trial_id()))?
+        .study;
+    let Some((next_trial, metadata)) = plan_replacement(inner, effect_key, source_study, record)?
+    else {
+        return Ok(ReplacementOutcome::Exhausted);
+    };
+    create_planned_replacement(
+        inner,
+        effect_key,
+        source_study,
+        replacement,
+        next_trial,
+        metadata,
+        now,
+    )
+}
+
+fn plan_replacement(
+    inner: &Inner,
+    effect_key: OutboxEffectKey,
+    source_study: StudyId,
+    record: &OutboxRecord,
+) -> Result<Option<(TrialId, StateBlob)>> {
+    let targets = inner.lifecycle_effect_targets(&record.intent.effects);
+    let next_scope = outbox::replacement_scope(source_study, TrialId::new(inner.next_trial));
+    let states = inner.lifecycle_states([next_scope]);
+    let facts = inner.lifecycle_facts(
+        effect_key.outbox().trial_id(),
+        &states,
+        Some(record),
+        &targets,
+    )?;
+    match lifecycle::plan_lifecycle(&facts, LifecycleRequest::CreateReplacement(effect_key))? {
+        LifecyclePlan::ReplacementExhausted => Ok(None),
+        LifecyclePlan::CreateReplacement {
+            trial, metadata, ..
+        } => Ok(Some((trial, metadata))),
+        _ => Err(Error::Storage(
+            "replacement planner returned wrong plan".into(),
+        )),
+    }
+}
+
+fn create_planned_replacement(
+    inner: &mut Inner,
+    effect_key: OutboxEffectKey,
+    source_study: StudyId,
+    replacement: ReplacementSpec,
+    next_trial: TrialId,
+    metadata: StateBlob,
+    now: u64,
+) -> Result<ReplacementOutcome> {
+    let next_scope = outbox::replacement_scope(source_study, next_trial);
+    let outcome = inner.reserve_lifecycle_trial(
+        source_study,
+        replacement.max_trials,
+        Some(replacement.template),
+        replacement.attempt,
+        now,
+    )?;
+    let ReservationOutcome::Created(reservation) = outcome else {
+        return Ok(ReplacementOutcome::Exhausted);
+    };
+    debug_assert_eq!(
+        reservation.trial_id(),
+        next_trial,
+        "the reservation must create the trial the replacement was planned for"
+    );
+    inner.states.insert(next_scope, metadata);
+    inner.replacement_effects.insert(effect_key, reservation);
+    let record = inner
+        .outboxes
+        .get_mut(&effect_key.outbox())
+        .ok_or_else(|| {
+            Error::NotFound(format!(
+                "outbox {}:{}",
+                effect_key.outbox().trial_id(),
+                effect_key.outbox().epoch()
+            ))
+        })?;
+    record.completed_effects.push(effect_key);
+    Ok(ReplacementOutcome::Created(reservation))
 }

@@ -406,16 +406,8 @@ impl TrialCtx<'_> {
 
         // 1. Replay. A name suggested twice in one trial keeps its value; only
         //    the compatibility of the two distributions is checked.
-        if let Some(previous) = self.run.recorded.get(name) {
-            if !previous.is_compatible_with(dist) {
-                return Err(Error::Incompatible {
-                    param: name.to_owned(),
-                    reason: format!("suggested as {previous:?}, then as {dist:?}"),
-                });
-            }
-            if let Some(value) = self.run.resolved.get(name) {
-                return Ok(*value);
-            }
+        if let Some(value) = self.replay(name, dist)? {
+            return Ok(value);
         }
 
         // A closed suggest on an open parameter is refused, and the
@@ -425,19 +417,21 @@ impl TrialCtx<'_> {
         // `suggest_open_*` take the study's own range and cannot contradict
         // it. On a fresh study the slot is empty and a closed suggest simply
         // declares the parameter closed, so this cannot misfire.
-        if matches!(owner, RangeOwner::Caller)
-            && !self.run.params_are_settled()
-            && self.open_policy(name)?.is_some()
-        {
-            return Err(Error::Incompatible {
-                param: name.to_owned(),
-                reason: format!(
-                    "parameter `{name}` is declared open by this study's space policy, so its range lives in the policy and not at the call site. Replace the closed `suggest` with `suggest_open_*` and pass the same seed the policy was declared with"
-                ),
-            });
-        }
+        self.refuse_closed_policy_suggest(name, owner)?;
 
         let (value, already_persisted) = self.resolve(name, dist)?;
+        self.persist_and_record(name, dist, value, already_persisted)?;
+        Ok(value)
+    }
+
+    /// Persists a live value once, then updates both per-trial replay caches.
+    fn persist_and_record(
+        &mut self,
+        name: &str,
+        dist: &Distribution,
+        value: ParamValue,
+        already_persisted: bool,
+    ) -> Result<()> {
         // The re-evaluation stage replays a finished trial's fixed configuration
         // and must not write to that immutable record, so a read-only context
         // resolves the value without persisting it.
@@ -451,7 +445,35 @@ impl TrialCtx<'_> {
         }
         self.run.resolved.insert(name, value);
         self.run.recorded.insert(name.to_owned(), dist.clone());
-        Ok(value)
+        Ok(())
+    }
+
+    fn replay(&self, name: &str, dist: &Distribution) -> Result<Option<ParamValue>> {
+        if let Some(previous) = self.run.recorded.get(name) {
+            if !previous.is_compatible_with(dist) {
+                return Err(Error::Incompatible {
+                    param: name.to_owned(),
+                    reason: format!("suggested as {previous:?}, then as {dist:?}"),
+                });
+            }
+            return Ok(self.run.resolved.get(name).copied());
+        }
+        Ok(None)
+    }
+
+    fn refuse_closed_policy_suggest(&mut self, name: &str, owner: RangeOwner) -> Result<()> {
+        if matches!(owner, RangeOwner::Caller)
+            && !self.run.params_are_settled()
+            && self.open_policy(name)?.is_some()
+        {
+            return Err(Error::Incompatible {
+                param: name.to_owned(),
+                reason: format!(
+                    "parameter `{name}` is declared open by this study's space policy, so its range lives in the policy and not at the call site. Replace the closed `suggest` with `suggest_open_*` and pass the same seed the policy was declared with"
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Steps 2–5 of the priority chain.
@@ -478,39 +500,8 @@ impl TrialCtx<'_> {
         }
 
         // 4. The joint sample drawn at ask time.
-        if let Some(value) = self.run.relative.get(name)
-            && let Some(declared) = self.run.space.distribution(name)
-        {
-            if !declared.is_compatible_with(dist) {
-                return Err(Error::Incompatible {
-                    param: name.to_owned(),
-                    reason: format!("the relative space declares {declared:?}, suggested {dist:?}"),
-                });
-            }
-            // The joint draw is accepted only if it was made under **exactly**
-            // the distribution the objective is now asking for.
-            //
-            // Compatibility is not enough, and this is the determinism-critical
-            // line of the whole chain. A relative draw is
-            // `from_unit(u)` of the *declared* support; the same `u` through a
-            // different support is a different value, so accepting a merely
-            // compatible draw (numeric bound drift is compatible) would make
-            // the returned value a function of which distribution the inferred
-            // space happened to carry. For a define-by-run study that space is
-            // the intersection of the **completed** trials, which under
-            // `parallelism(n)` is empty for the first `n` trials and populated
-            // afterwards — so the value of trial `n` would depend on thread
-            // interleaving, breaking the determinism contract
-            // (`docs/concepts/determinism.md`).
-            //
-            // Everything else falls through to step 5, which is keyed on
-            // `(sampler seed, name, dist)` and is therefore a pure function of
-            // inputs the trial number determines. For `Random` the two agree
-            // whenever `declared == dist`, so a declared-space study still
-            // costs exactly one parameter write.
-            if declared == dist && dist.contains(value) {
-                return Ok((*value, true));
-            }
+        if let Some(relative) = self.relative_value(name, dist)? {
+            return Ok(relative);
         }
 
         // 5. Anything the relative space did not cover.
@@ -524,6 +515,51 @@ impl TrialCtx<'_> {
             )));
         }
         Ok((value, false))
+    }
+
+    /// Checks whether the ask-time joint draw was made under this exact distribution.
+    fn relative_value(
+        &self,
+        name: &str,
+        dist: &Distribution,
+    ) -> Result<Option<(ParamValue, bool)>> {
+        let Some(value) = self.run.relative.get(name) else {
+            return Ok(None);
+        };
+        let Some(declared) = self.run.space.distribution(name) else {
+            return Ok(None);
+        };
+        if !declared.is_compatible_with(dist) {
+            return Err(Error::Incompatible {
+                param: name.to_owned(),
+                reason: format!("the relative space declares {declared:?}, suggested {dist:?}"),
+            });
+        }
+        // The joint draw is accepted only if it was made under **exactly**
+        // the distribution the objective is now asking for.
+        //
+        // Compatibility is not enough, and this is the determinism-critical
+        // line of the whole chain. A relative draw is
+        // `from_unit(u)` of the *declared* support; the same `u` through a
+        // different support is a different value, so accepting a merely
+        // compatible draw (numeric bound drift is compatible) would make
+        // the returned value a function of which distribution the inferred
+        // space happened to carry. For a define-by-run study that space is
+        // the intersection of the **completed** trials, which under
+        // `parallelism(n)` is empty for the first `n` trials and populated
+        // afterwards — so the value of trial `n` would depend on thread
+        // interleaving, breaking the determinism contract
+        // (`docs/concepts/determinism.md`).
+        //
+        // Everything else falls through to step 5, which is keyed on
+        // `(sampler seed, name, dist)` and is therefore a pure function of
+        // inputs the trial number determines. For `Random` the two agree
+        // whenever `declared == dist`, so a declared-space study still
+        // costs exactly one parameter write.
+        if declared == dist && dist.contains(value) {
+            return Ok(Some((*value, true)));
+        }
+        Ok(None)
     }
 }
 
@@ -547,7 +583,7 @@ mod tests {
     use crate::sampler::Random;
     use crate::space::Distribution;
     use crate::study::{Budget, Study, StudyConfig};
-    use std::iter::empty;
+    use std::iter;
     use std::sync::Arc;
 
     fn study() -> Study {
@@ -601,7 +637,7 @@ mod tests {
         let study = study();
         let mut ctx = study.ask().unwrap().unwrap();
         assert!(matches!(
-            ctx.suggest_cat("empty", empty::<&str>()),
+            ctx.suggest_cat("empty", iter::empty::<&str>()),
             Err(Error::InvalidSpace(_))
         ));
         assert!(matches!(

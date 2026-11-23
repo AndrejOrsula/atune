@@ -52,19 +52,7 @@ pub fn run(mode: Mode) -> Result<(), Vec<Error>> {
     let generators = generators();
 
     for doc in &generators {
-        match generated_doc::run_one(doc.as_ref(), mode) {
-            Ok(Outcome::Unchanged) => {
-                if mode == Mode::Write {
-                    println!("unchanged  {}", doc.path());
-                }
-            }
-            Ok(Outcome::Updated) => {
-                updated += 1;
-                println!("written    {}", doc.path());
-            }
-            Ok(Outcome::Printed) => {}
-            Err(failure) => failures.push(failure),
-        }
+        record_outcome(doc.as_ref(), mode, &mut updated, &mut failures);
     }
 
     if !failures.is_empty() {
@@ -78,14 +66,61 @@ pub fn run(mode: Mode) -> Result<(), Vec<Error>> {
     Ok(())
 }
 
+fn record_outcome(
+    doc: &dyn GeneratedDoc,
+    mode: Mode,
+    updated: &mut usize,
+    failures: &mut Vec<Error>,
+) {
+    match generated_doc::run_one(doc, mode) {
+        Ok(Outcome::Unchanged) => {
+            if mode == Mode::Write {
+                println!("unchanged  {}", doc.path());
+            }
+        }
+        Ok(Outcome::Updated) => {
+            *updated += 1;
+            println!("written    {}", doc.path());
+        }
+        Ok(Outcome::Printed) => {}
+        Err(failure) => failures.push(failure),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::generators;
     use std::collections::BTreeSet;
+    use std::{env, fs, process, thread};
+
+    use crate::error::Result;
+    use crate::generated_doc::{Framing, GeneratedDoc};
+
+    struct WholeFile {
+        path: &'static str,
+        content: &'static str,
+    }
+
+    impl GeneratedDoc for WholeFile {
+        fn path(&self) -> &'static str {
+            self.path
+        }
+
+        fn label(&self) -> &'static str {
+            "generate-all-test"
+        }
+
+        fn framing(&self) -> Framing {
+            Framing::WholeFile
+        }
+
+        fn render(&self) -> Result<String> {
+            Ok(self.content.to_owned())
+        }
+    }
 
     #[test]
     fn generated_paths_are_unique_and_ordered() {
-        let paths: Vec<&str> = generators()
+        let paths: Vec<&str> = super::generators()
             .iter()
             .map(|generator| generator.path())
             .collect();
@@ -109,5 +144,56 @@ mod tests {
             ]
         );
         assert_eq!(paths.len(), unique.len());
+    }
+
+    #[test]
+    fn record_outcome_tracks_updates_unchanged_pages_prints_and_failures() {
+        use crate::error::Error;
+        use crate::generated_doc::Mode;
+
+        let path = env::temp_dir().join(format!(
+            "atune-generate-all-{}-{}.txt",
+            process::id(),
+            thread::current().name().unwrap_or("test")
+        ));
+        let doc = WholeFile {
+            path: Box::leak(path.to_string_lossy().into_owned().into_boxed_str()),
+            content: "known generated content",
+        };
+        let mut updated = 0;
+        let mut failures = Vec::new();
+
+        super::record_outcome(&doc, Mode::Write, &mut updated, &mut failures);
+        assert_eq!(updated, 1);
+        assert!(failures.is_empty());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "known generated content\n"
+        );
+
+        super::record_outcome(&doc, Mode::Write, &mut updated, &mut failures);
+        assert_eq!(updated, 1, "an unchanged page is not counted as rewritten");
+        assert!(failures.is_empty());
+
+        super::record_outcome(&doc, Mode::DryRun, &mut updated, &mut failures);
+        assert_eq!(updated, 1);
+        assert!(failures.is_empty());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "known generated content\n"
+        );
+
+        let drift = WholeFile {
+            path: doc.path,
+            content: "different generated content",
+        };
+        super::record_outcome(&drift, Mode::Check, &mut updated, &mut failures);
+        assert_eq!(updated, 1);
+        assert!(matches!(
+            failures.as_slice(),
+            [Error::Drift { line: 1, .. }]
+        ));
+
+        fs::remove_file(path).unwrap();
     }
 }

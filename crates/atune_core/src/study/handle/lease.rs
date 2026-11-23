@@ -1,15 +1,90 @@
 use super::{
     Assignment, BTreeMap, ClaimRequest, ClaimTarget, Clock, Command, Error, FencedMutation,
-    FrozenTrial, LeaseGuard, Ordering, PendingReplacement, Queued, RETRY_STATE, ReservationOutcome,
-    ReserveAndCreateRequest, Result, RetryRecord, SpaceSchema, StartTrial, Study, StudyEvent,
-    StudyView, TerminalOutcome, TrialCtx, TrialId, TrialLifecycleStorage, TrialMeta,
-    TrialOwnerToken, TrialRuntime, TrialState, TrialTemplate, WriteScope,
+    FrozenTrial, LeaseGuard, Ordering, PendingReplacement, Queued, RETRY_STATE, ReplacementRestart,
+    ReservationOutcome, ReserveAndCreateRequest, Result, RetryRecord, SpaceSchema, StartTrial,
+    Study, StudyEvent, StudyView, TerminalOutcome, TrialCtx, TrialId, TrialLifecycleStorage,
+    TrialMeta, TrialNumber, TrialOwnerToken, TrialReservation, TrialRuntime, TrialState,
+    TrialTemplate, WriteScope,
 };
 use crate::seed::Stream;
-use crate::storage::{FencedMutationRequest, ParamWrite};
+use crate::storage::{FencedMutationRequest, ParamWrite, Scope, StateBlob};
 use crate::study::{ForkOrigin, Restart, lineage, runtime};
 use crate::telemetry::{Metric, OperationId, Outcome};
 use crate::{seed, telemetry};
+use std::mem;
+use std::result::Result as StdResult;
+
+type PreparedSideState = Option<(Scope, StateBlob)>;
+type ParentCheckpoint = (Option<String>, Option<u64>, BTreeMap<u32, (u64, String)>);
+type PreparedLineage = (Option<ForkOrigin>, PreparedSideState);
+
+struct TrialStartPlan {
+    trial: TrialId,
+    template: Option<TrialTemplate>,
+    restart: Option<ReplacementRestart>,
+}
+
+#[derive(Clone, Copy)]
+struct LineageStart {
+    is_retry: bool,
+    restart: Option<ReplacementRestart>,
+    parent: Option<TrialId>,
+    parent_step: Option<u64>,
+    trial: TrialId,
+    number: TrialNumber,
+}
+
+struct TrialStartReservation {
+    reservation: TrialReservation,
+    template: Option<TrialTemplate>,
+    attempt: u32,
+    retry_of: Option<TrialId>,
+    durable_replacement: bool,
+    restart: Option<ReplacementRestart>,
+}
+
+enum TrialStartAdmission {
+    Ready(TrialStartReservation),
+    Exhausted,
+    ReplacementUnavailable,
+}
+
+enum TrialClaim {
+    Owned(TrialOwnerToken),
+    ReplacementUnavailable,
+}
+
+impl TrialClaim {
+    fn into_owned(self) -> Option<TrialOwnerToken> {
+        match self {
+            Self::Owned(token) => Some(token),
+            Self::ReplacementUnavailable => None,
+        }
+    }
+}
+
+struct PreparedTrialStart {
+    trial: TrialId,
+    meta: TrialMeta,
+    parent_checkpoint: Option<String>,
+    parent_step: Option<u64>,
+    replicate_parents: BTreeMap<u32, (u64, String)>,
+    origin: Option<ForkOrigin>,
+    fixed: Assignment,
+    space: SpaceSchema,
+    relative: Assignment,
+    batch: Vec<ParamWrite>,
+    retry_state: PreparedSideState,
+    lineage_state: PreparedSideState,
+}
+
+#[derive(Clone, Copy)]
+struct ReservationContext<'a> {
+    lifecycle: &'a dyn TrialLifecycleStorage,
+    reservation: TrialReservation,
+    durable_replacement: bool,
+    operation: OperationId,
+}
 
 impl Study {
     // ---------------------------------------------------------------- ask/tell
@@ -103,23 +178,12 @@ impl Study {
         // ---- 1a‴. an opt-in target value, met by a feasible best -----------
         // After admission, so an ask refused with backpressure (and retried by
         // the loop) costs no snapshot read.
-        if self.target_reached()? {
+        let (should_start_fresh, ctx) = self.try_pre_sync_work(now)?;
+        if let Some(ctx) = ctx {
+            return Ok(Some(ctx));
+        }
+        if !should_start_fresh {
             return Ok(None);
-        }
-        // ---- 1a′. a paused trial already queued to resume outranks new work -
-        // A resume wakes an *existing* trial from its checkpoint, so it neither
-        // claims a fresh `max_trials` slot nor is blocked by a spent one: the
-        // trial was counted when it was first created. It does respect the
-        // deadline, which is why it sits just below that check. This drains the
-        // queue `on_trial_end` populated on a terminal completion.
-        if let Some(ctx) = self.try_resume(now)? {
-            return Ok(Some(ctx));
-        }
-        // Outbox-created replacements already consumed their durable record
-        // budget, so they must be claimable even when the fresh-trial budget
-        // is exactly spent.
-        if let Some(ctx) = self.try_replacement(now)? {
-            return Ok(Some(ctx));
         }
         // A spent trial budget is visible without touching storage, and saying
         // so here is what keeps the *last* ask of a study from costing a sync.
@@ -133,9 +197,36 @@ impl Study {
             return Ok(None);
         }
 
-        // ---- 2. the single sync of this decision point ---------------------
-        let view = self.view()?;
+        self.start_fresh_trial(now)
+    }
 
+    fn try_pre_sync_work(&self, now: u64) -> Result<(bool, Option<TrialCtx<'_>>)> {
+        if self.target_reached()? {
+            return Ok((false, None));
+        }
+        // ---- 1a′. a paused trial already queued to resume outranks new work -
+        // A resume wakes an *existing* trial from its checkpoint, so it neither
+        // claims a fresh `max_trials` slot nor is blocked by a spent one: the
+        // trial was counted when it was first created. It does respect the
+        // deadline, which is why it sits just below that check. This drains the
+        // queue `on_trial_end` populated on a terminal completion.
+        if let Some(ctx) = self.try_resume(now)? {
+            return Ok((true, Some(ctx)));
+        }
+        // Outbox-created replacements already consumed their durable record
+        // budget, so they must be claimable even when the fresh-trial budget
+        // is exactly spent.
+        if let Some(ctx) = self.try_replacement(now)? {
+            return Ok((true, Some(ctx)));
+        }
+        Ok((true, None))
+    }
+
+    fn start_fresh_trial(&self, now: u64) -> Result<Option<TrialCtx<'_>>> {
+        // ---- 2. the single sync of this decision point ---------------------
+        // One sync feeds both the maintained fidelity tally and the slot-driven
+        // resume decision below.
+        let view = self.view()?;
         // ---- 1a″. a slot-driven resume precedes creating a brand-new trial ---
         // The budget allows new work, but the scheduler may hold a paused trial
         // worth this freed slot that no terminal completion will ever thaw —
@@ -149,19 +240,20 @@ impl Study {
         if let Some(ctx) = self.try_scheduler_resume(&view, now)? {
             return Ok(Some(ctx));
         }
-
         // ---- 1b. fidelity, from the maintained tally -----------------------
         if let Some(limit) = self.budget.max_fidelity_units
             && self.fidelity_used()? >= limit
         {
             return Ok(None);
         }
-
         // ---- 1c. claim a trial slot ---------------------------------------
         if !self.claim_trial_slot() {
             return Ok(None);
         }
+        self.create_claimed_trial(view, now)
+    }
 
+    fn create_claimed_trial(&self, view: StudyView, now: u64) -> Result<Option<TrialCtx<'_>>> {
         // ---- 3. take the queued template, under a restore guard ------------
         // The queue is only truly consumed once the trial is *owned* (step 7).
         // Until then any failure hands the template straight back, in order.
@@ -215,10 +307,6 @@ impl Study {
     /// Split out so that [`ask`](Study::ask) can hold the queued template
     /// across *every* failure path in one place rather than remembering to
     /// restore it at seven separate `return`s.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the ask sequence is one contract; splitting it further would hide the order"
-    )]
     pub(super) fn start_trial(
         &self,
         view: StudyView,
@@ -227,335 +315,103 @@ impl Study {
         now: u64,
     ) -> Result<StartTrial<'_>> {
         let lifecycle = self.lifecycle()?;
+        // ---- 3. reserve and create the trial atomically -------------------
+        // Reserve and create together so storage assigns the contiguous,
+        // race-safe trial number under the authoritative budget check.
         // The whole ask is one operation, including the abandonment of a
         // reservation it fails to claim: minting the id here rather than at the
         // emit sites is what makes the trial's start and its terminal
         // transition correlate.
         let operation = OperationId::next();
 
-        // ---- 3. reserve and create the trial atomically -------------------
-        let (reservation, template, attempt, retry_of, durable_replacement, restart) =
-            if let Some(pending) = pending {
-                let record = self.storage.get_trial(pending.reservation.trial_id())?;
-                if record.state != TrialState::Waiting {
-                    return Ok(StartTrial::ReplacementUnavailable);
-                }
-                (
-                    pending.reservation,
-                    Some(TrialTemplate {
-                        fixed: record.params,
-                        parent: record.parent,
-                    }),
-                    pending.attempt,
-                    pending.retry_of,
-                    true,
-                    pending.restart,
-                )
-            } else {
-                let (template, attempt, retry_of) = queued.map_or((None, 0, None), |queued| {
-                    (Some(queued.template), queued.attempt, queued.retry_of)
-                });
-                let mut reservation_request =
-                    ReserveAndCreateRequest::new(self.id, self.budget.max_trials)
-                        .with_operation(operation);
-                if let Some(template) = template.clone() {
-                    reservation_request = reservation_request.with_template(template);
-                }
-                let reservation =
-                    match lifecycle.reserve_and_create_if_budget(reservation_request)? {
-                        ReservationOutcome::Created(reservation) => reservation,
-                        ReservationOutcome::Exhausted => return Ok(StartTrial::BudgetExhausted),
-                    };
-                (reservation, template, attempt, retry_of, false, None)
-            };
+        let reservation = match self.reserve_start_trial(lifecycle, queued, pending, operation)? {
+            Ok(reservation) => reservation,
+            Err(outcome) => return Ok(outcome),
+        };
+        let TrialStartReservation {
+            reservation,
+            template,
+            attempt,
+            retry_of,
+            durable_replacement,
+            restart,
+        } = reservation;
         let trial = reservation.trial_id();
-        let record = match self.storage.get_trial(trial) {
-            Ok(record) => record,
-            Err(error) => {
-                return Err(self.reservation_failure(
-                    lifecycle,
-                    reservation,
-                    None,
-                    error,
-                    durable_replacement,
-                    operation,
-                ));
-            }
-        };
-
-        let retry_state = if let Some(retry_of) = retry_of.filter(|_| !durable_replacement) {
-            let prepared = match RETRY_STATE.prepare_write(
-                self.storage.as_ref(),
-                self.id,
-                trial,
-                &RetryRecord { attempt, retry_of },
-            ) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    return Err(self.reservation_failure(
-                        lifecycle,
-                        reservation,
-                        Some(record.number),
-                        error,
-                        durable_replacement,
-                        operation,
-                    ));
-                }
-            };
-            Some(prepared)
-        } else {
-            None
-        };
-
-        // ---- 4. the trial's seeds, derived from the *number* ---------------
-        let meta = TrialMeta::new_with_study_seed(trial, record.number, self.config.seed());
-
-        // A forked child starts from its parent's latest checkpoint reference
-        // (`docs/extending/objective-and-executor.md`): resolve it now so the objective (and the subprocess it
-        // launches) can restore from it, and keep the *step* it was recorded at
-        // so a resuming objective can continue the resource axis rather than
-        // restart it at zero (`TrialCtx::parent_step`). Both `None` for an
-        // ordinary trial.
-        // A fanned parent also hands each replicate its own latest reference.
-        let (parent_checkpoint, parent_step, replicate_parents) =
-            match template.as_ref().and_then(|t| t.parent) {
-                Some(parent) => match self.checkpoint_origin(parent) {
-                    Ok(origin) => match origin.latest {
-                        Some(checkpoint) => (
-                            Some(checkpoint.reference),
-                            Some(checkpoint.step),
-                            origin.replicates,
-                        ),
-                        None => (None, None, origin.replicates),
-                    },
-                    Err(error) => {
-                        return Err(self.reservation_failure(
-                            lifecycle,
-                            reservation,
-                            Some(record.number),
-                            error,
-                            durable_replacement,
-                            operation,
-                        ));
-                    }
-                },
-                None => (None, None, BTreeMap::new()),
-            };
-
-        // A fork or restart child records its provenance — the donor, the step
-        // of the checkpoint it starts from, and any restart mode and seed — in
-        // its `atune.lineage` record, written atomically with the claim below.
-        // A retry carries its own claim state and is never a fork.
-        let origin = if retry_state.is_some() {
-            None
-        } else {
-            match (restart, template.as_ref().and_then(|t| t.parent)) {
-                (Some(restart), _) => Some(ForkOrigin::new(
-                    restart.donor,
-                    parent_step,
-                    Some(Restart::new(
-                        restart.mode,
-                        seed::seed_for(self.config.seed(), record.number.get(), Stream::Restart),
-                    )),
-                )),
-                (None, Some(parent)) => Some(ForkOrigin::new(parent, parent_step, None)),
-                (None, None) => None,
-            }
-        };
-        let lineage_state = match origin
-            .as_ref()
-            .map(|origin| {
-                lineage::LINEAGE_STATE.prepare_write(self.storage.as_ref(), self.id, trial, origin)
-            })
-            .transpose()
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                return Err(self.reservation_failure(
-                    lifecycle,
-                    reservation,
-                    Some(record.number),
-                    error,
-                    durable_replacement,
-                    operation,
-                ));
-            }
-        };
-
-        // ---- 5. infer and sample the relative space ------------------------
-        let fixed = template.map(|t| t.fixed).unwrap_or_default();
-        let space = match self.seam_call(|| self.sampler.infer_relative_space(&view)) {
-            Ok(space) => space,
-            Err(error) => {
-                return Err(self.reservation_failure(
-                    lifecycle,
-                    reservation,
-                    Some(record.number),
-                    error,
-                    durable_replacement,
-                    operation,
-                ));
-            }
-        };
-        // The ask-time space with growth applied — a
-        // no-op returning `space` untouched for every study without an open
-        // parameter.
-        let space = match self.widened_space(&view, space, operation) {
-            Ok(space) => space,
-            Err(error) => {
-                return Err(self.reservation_failure(
-                    lifecycle,
-                    reservation,
-                    Some(record.number),
-                    error,
-                    durable_replacement,
-                    operation,
-                ));
-            }
-        };
-        let drawn = match self.seam_call(|| self.sampler.sample_relative(&view, &meta, &space)) {
-            Ok(assignment) => assignment,
-            Err(error) => {
-                return Err(self.reservation_failure(
-                    lifecycle,
-                    reservation,
-                    Some(record.number),
-                    error,
-                    durable_replacement,
-                    operation,
-                ));
-            }
-        };
-
-        // A fixed parameter is not sampled, and a single-valued one is
-        // assigned rather than sampled — priority steps 2 and 3, applied here
-        // so that they hold whatever a sampler chose to return.
-        let mut relative = Assignment::new();
-        let mut batch = Vec::with_capacity(space.len());
-        for spec in &space {
-            let (name, dist) = (spec.name(), spec.distribution());
-            if fixed.contains(name) {
-                continue;
-            }
-            let value = if dist.is_single_valued() {
-                match runtime::sole_value(dist) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return Err(self.reservation_failure(
-                            lifecycle,
-                            reservation,
-                            Some(record.number),
-                            error,
-                            durable_replacement,
-                            operation,
-                        ));
-                    }
-                }
-            } else if let Some(value) = drawn.get(name) {
-                *value
-            } else {
-                // A sampler that bound fewer names than the space declares
-                // leaves those to the independent path at suggest time.
-                continue;
-            };
-            if !dist.contains(&value) {
-                let err = Error::Sampler(format!(
-                    "sampled {value:?} for `{name}`, which is outside {dist:?}"
-                ));
-                return Err(self.reservation_failure(
-                    lifecycle,
-                    reservation,
-                    Some(record.number),
-                    err,
-                    durable_replacement,
-                    operation,
-                ));
-            }
-            relative.insert(name, value);
-            batch.push(ParamWrite {
-                name: name.to_owned(),
-                distribution: dist.clone(),
-                value,
-            });
-        }
-
-        // ---- 6/7. parameters, side state, owner and heartbeat are one claim -
-        let mut claim = ClaimRequest::new(ClaimTarget::Reservation(reservation), self.worker, now)
-            .with_operation(operation)
-            .with_params(batch);
-        if let Some((scope, blob)) = retry_state.or(lineage_state) {
-            claim = claim.with_state(scope, blob);
-        }
-        let claimed = lifecycle.claim(claim);
-        // Study-clock milliseconds, not wall clock: the lease this measures is
-        // itself denominated in the study's clock, so a metric on a different
-        // time base could not be compared with the grace period it competes
-        // against. Under a manual clock it reads zero, which is the honest
-        // answer for a clock that did not move.
-        telemetry::record(
-            Metric::ClaimLatency,
-            match &claimed {
-                Ok(_) => Outcome::Ok,
-                Err(Error::LeaseLost) => Outcome::Lost,
-                Err(_) => Outcome::Failed,
-            },
-            self.clock.now_millis().saturating_sub(now),
+        let reservation_context = ReservationContext {
+            lifecycle,
+            reservation,
+            durable_replacement,
             operation,
-        );
-        let token = match claimed {
-            Ok(token) => token,
-            Err(error) => {
-                if let Some(token) = self.recover_ambiguous_claim(lifecycle, trial, &error)? {
-                    token
-                } else if durable_replacement && matches!(error, Error::LeaseLost) {
-                    return Ok(StartTrial::ReplacementUnavailable);
-                } else {
-                    return Err(self.reservation_failure(
-                        lifecycle,
-                        reservation,
-                        Some(record.number),
-                        error,
-                        durable_replacement,
-                        operation,
-                    ));
-                }
-            }
         };
-        let mut lease = match LeaseGuard::start(&self.storage, &self.renewals, token, operation) {
-            Ok(lease) => lease,
-            Err(error) => {
-                // This thread still holds the ask's seam scope, so a
-                // finalization admission could never be granted here.
-                let cleanup = self.fail_unstarted_state_free(
-                    lifecycle,
-                    token,
-                    meta.number,
-                    &error,
-                    operation,
-                );
-                return Err(match cleanup {
-                    Ok(()) => error,
-                    Err(cleanup) => super::coordination::combine_errors(
-                        "trial startup failed and durable terminal cleanup failed",
-                        &error,
-                        &cleanup,
-                    ),
-                });
-            }
+        let (record, retry_state) =
+            self.load_reserved_trial(reservation_context, trial, retry_of, attempt)?;
+
+        let mut prepared = self.prepare_trial_start(
+            &view,
+            TrialStartPlan {
+                trial,
+                template,
+                restart,
+            },
+            &record,
+            retry_state,
+            reservation_context,
+        )?;
+
+        let claim = self.claim_trial(
+            reservation_context,
+            trial,
+            prepared.meta.number,
+            now,
+            mem::take(&mut prepared.batch),
+            prepared
+                .retry_state
+                .take()
+                .or_else(|| prepared.lineage_state.take()),
+        )?;
+        let Some(token) = claim.into_owned() else {
+            return Ok(StartTrial::ReplacementUnavailable);
         };
-        if let Err(error) = self.begin_trial_operation(trial, operation) {
-            lease.stop();
-            let cleanup =
-                self.fail_unstarted_state_free(lifecycle, token, meta.number, &error, operation);
-            return Err(match cleanup {
-                Ok(()) => error,
-                Err(cleanup) => super::coordination::combine_errors(
-                    "operation registration failed and durable terminal cleanup failed",
-                    &error,
-                    &cleanup,
-                ),
-            });
-        }
+        let lease =
+            self.start_owned_trial(lifecycle, token, trial, prepared.meta.number, operation)?;
+        Ok(self.finish_started_trial(prepared, attempt, operation, lease, view))
+    }
+
+    fn reserve_start_trial(
+        &self,
+        lifecycle: &dyn TrialLifecycleStorage,
+        queued: Option<Queued>,
+        pending: Option<PendingReplacement>,
+        operation: OperationId,
+    ) -> Result<StdResult<TrialStartReservation, StartTrial<'_>>> {
+        let admission = self.reserve_trial(lifecycle, queued, pending, operation)?;
+        Ok(match admission {
+            TrialStartAdmission::Ready(reservation) => Ok(reservation),
+            TrialStartAdmission::Exhausted => Err(StartTrial::BudgetExhausted),
+            TrialStartAdmission::ReplacementUnavailable => Err(StartTrial::ReplacementUnavailable),
+        })
+    }
+
+    fn finish_started_trial(
+        &self,
+        prepared: PreparedTrialStart,
+        attempt: u32,
+        operation: OperationId,
+        lease: LeaseGuard,
+        view: StudyView,
+    ) -> StartTrial<'_> {
+        let PreparedTrialStart {
+            trial,
+            meta,
+            parent_checkpoint,
+            parent_step,
+            replicate_parents,
+            origin,
+            fixed,
+            space,
+            relative,
+            ..
+        } = prepared;
         self.emit(StudyEvent::TrialStateChanged {
             study: self.id,
             trial,
@@ -565,7 +421,7 @@ impl Study {
             to: TrialState::Running,
             operation,
         });
-        Ok(StartTrial::Started(TrialCtx::new(
+        StartTrial::Started(TrialCtx::new(
             meta,
             self.config.seed(),
             &self.budget,
@@ -597,7 +453,7 @@ impl Study {
                 fan: None,
                 writes: WriteScope::Full,
             },
-        )))
+        ))
     }
 
     /// Queues a paused trial to be resumed — the execution of a terminal-path
@@ -722,6 +578,12 @@ impl Study {
     ///
     /// An unbounded budget still counts (the claim was still made), so the two
     /// stay balanced whether or not `max_trials` is set.
+    ///
+    /// The local claim is released on every path that does not return a started
+    /// trial. This only reopens the cheap per-handle gate: the lifecycle backend
+    /// remains authoritative and still counts any trial record it durably
+    /// created, including a record made terminal after a post-create start
+    /// failure.
     fn release_trial_slot(&self) {
         let mut current = self.reserved.load(Ordering::SeqCst);
         while current > 0 {
@@ -735,6 +597,460 @@ impl Study {
                 Err(observed) => current = observed,
             }
         }
+    }
+
+    fn prepare_trial_start(
+        &self,
+        view: &StudyView,
+        plan: TrialStartPlan,
+        record: &FrozenTrial,
+        retry_state: Option<(Scope, StateBlob)>,
+        context: ReservationContext<'_>,
+    ) -> Result<PreparedTrialStart> {
+        let TrialStartPlan {
+            trial,
+            template,
+            restart,
+        } = plan;
+        // ---- 4. the trial's seeds, derived from the number -----------------
+        // Sampler and objective streams derive from the durable trial number,
+        // so parallel asks keep a stable seed assignment.
+        // ---- 4. the trial's seeds, derived from the *number* ---------------
+        let meta = TrialMeta::new_with_study_seed(trial, record.number, self.config.seed());
+        let parent = template.as_ref().and_then(|template| template.parent);
+        // A forked child starts from its parent's latest checkpoint reference
+        // (`docs/extending/objective-and-executor.md`): resolve it now so the objective (and the subprocess it
+        // launches) can restore from it, and keep the *step* it was recorded at
+        // so a resuming objective can continue the resource axis rather than
+        // restart it at zero (`TrialCtx::parent_step`). Both `None` for an
+        // ordinary trial.
+        // A fanned parent also hands each replicate its own latest reference.
+        let (parent_checkpoint, parent_step, replicate_parents) = self.resolve_parent_checkpoint(
+            parent,
+            context.lifecycle,
+            context.reservation,
+            record.number,
+            context.durable_replacement,
+            context.operation,
+        )?;
+        // A fork or restart child records its provenance — the donor, the step
+        // of the checkpoint it starts from, and any restart mode and seed — in
+        // its `atune.lineage` record, written atomically with the claim below.
+        // A retry carries its own claim state and is never a fork.
+        let (origin, lineage_state) = self.prepare_lineage_state(
+            LineageStart {
+                is_retry: retry_state.is_some(),
+                restart,
+                parent,
+                parent_step,
+                trial,
+                number: record.number,
+            },
+            context,
+        )?;
+        // ---- 5. infer and sample the relative space ------------------------
+        let fixed = template.map_or_else(Assignment::new, |template| template.fixed);
+        let (space, relative, batch) =
+            self.sample_trial_space(view, &meta, &fixed, record, context)?;
+        Ok(PreparedTrialStart {
+            trial,
+            meta,
+            parent_checkpoint,
+            parent_step,
+            replicate_parents,
+            origin,
+            fixed,
+            space,
+            relative,
+            batch,
+            retry_state,
+            lineage_state,
+        })
+    }
+
+    fn reserve_trial(
+        &self,
+        lifecycle: &dyn TrialLifecycleStorage,
+        queued: Option<Queued>,
+        pending: Option<PendingReplacement>,
+        operation: OperationId,
+    ) -> Result<TrialStartAdmission> {
+        if let Some(pending) = pending {
+            let record = self.storage.get_trial(pending.reservation.trial_id())?;
+            if record.state != TrialState::Waiting {
+                return Ok(TrialStartAdmission::ReplacementUnavailable);
+            }
+            return Ok(TrialStartAdmission::Ready(TrialStartReservation {
+                reservation: pending.reservation,
+                template: Some(TrialTemplate {
+                    fixed: record.params,
+                    parent: record.parent,
+                }),
+                attempt: pending.attempt,
+                retry_of: pending.retry_of,
+                durable_replacement: true,
+                restart: pending.restart,
+            }));
+        }
+        let (template, attempt, retry_of) = queued.map_or((None, 0, None), |queued| {
+            (Some(queued.template), queued.attempt, queued.retry_of)
+        });
+        let mut request =
+            ReserveAndCreateRequest::new(self.id, self.budget.max_trials).with_operation(operation);
+        if let Some(template) = template.clone() {
+            request = request.with_template(template);
+        }
+        let reservation = match lifecycle.reserve_and_create_if_budget(request)? {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => return Ok(TrialStartAdmission::Exhausted),
+        };
+        Ok(TrialStartAdmission::Ready(TrialStartReservation {
+            reservation,
+            template,
+            attempt,
+            retry_of,
+            durable_replacement: false,
+            restart: None,
+        }))
+    }
+
+    fn load_reserved_trial(
+        &self,
+        context: ReservationContext<'_>,
+        trial: TrialId,
+        retry_of: Option<TrialId>,
+        attempt: u32,
+    ) -> Result<(FrozenTrial, Option<(Scope, StateBlob)>)> {
+        let record = self.storage.get_trial(trial).map_err(|error| {
+            self.reservation_failure(
+                context.lifecycle,
+                context.reservation,
+                None,
+                error,
+                context.durable_replacement,
+                context.operation,
+            )
+        })?;
+        let retry_of = retry_of.filter(|_| !context.durable_replacement);
+        let retry_state = retry_of
+            .map(|retry_of| {
+                RETRY_STATE.prepare_write(
+                    self.storage.as_ref(),
+                    self.id,
+                    trial,
+                    &RetryRecord { attempt, retry_of },
+                )
+            })
+            .transpose()
+            .map_err(|error| {
+                self.reservation_failure(
+                    context.lifecycle,
+                    context.reservation,
+                    Some(record.number),
+                    error,
+                    context.durable_replacement,
+                    context.operation,
+                )
+            })?;
+        Ok((record, retry_state))
+    }
+
+    fn claim_trial(
+        &self,
+        context: ReservationContext<'_>,
+        trial: TrialId,
+        number: TrialNumber,
+        now: u64,
+        batch: Vec<ParamWrite>,
+        state: Option<(Scope, StateBlob)>,
+    ) -> Result<TrialClaim> {
+        // ---- 6/7. parameters, side state, owner and heartbeat are one claim -
+        // Parameters, retry/lineage state, ownership, and heartbeat begin in
+        // one atomic claim, so no partially prepared trial becomes visible.
+        let mut claim = ClaimRequest::new(
+            ClaimTarget::Reservation(context.reservation),
+            self.worker,
+            now,
+        )
+        .with_operation(context.operation)
+        .with_params(batch);
+        if let Some((scope, blob)) = state {
+            claim = claim.with_state(scope, blob);
+        }
+        let claimed = context.lifecycle.claim(claim);
+        // Study-clock milliseconds, not wall clock: the lease this measures is
+        // itself denominated in the study's clock, so a metric on a different
+        // time base could not be compared with the grace period it competes
+        // against. Under a manual clock it reads zero, which is the honest
+        // answer for a clock that did not move.
+        record_claim_latency(
+            &claimed,
+            self.clock.now_millis().saturating_sub(now),
+            context.operation,
+        );
+        match claimed {
+            Ok(token) => Ok(TrialClaim::Owned(token)),
+            Err(error) => {
+                if let Some(token) =
+                    self.recover_ambiguous_claim(context.lifecycle, trial, &error)?
+                {
+                    return Ok(TrialClaim::Owned(token));
+                }
+                if context.durable_replacement && matches!(error, Error::LeaseLost) {
+                    return Ok(TrialClaim::ReplacementUnavailable);
+                }
+                Err(self.reservation_failure(
+                    context.lifecycle,
+                    context.reservation,
+                    Some(number),
+                    error,
+                    context.durable_replacement,
+                    context.operation,
+                ))
+            }
+        }
+    }
+
+    fn start_owned_trial(
+        &self,
+        lifecycle: &dyn TrialLifecycleStorage,
+        token: TrialOwnerToken,
+        trial: TrialId,
+        number: TrialNumber,
+        operation: OperationId,
+    ) -> Result<LeaseGuard> {
+        let mut lease = match LeaseGuard::start(&self.storage, &self.renewals, token, operation) {
+            Ok(lease) => lease,
+            Err(error) => {
+                // This thread still holds the ask's seam scope, so a
+                // finalization admission could never be granted here.
+                let cleanup =
+                    self.fail_unstarted_state_free(lifecycle, token, number, &error, operation);
+                return Err(match cleanup {
+                    Ok(()) => error,
+                    Err(cleanup) => super::coordination::combine_errors(
+                        "trial startup failed and durable terminal cleanup failed",
+                        &error,
+                        &cleanup,
+                    ),
+                });
+            }
+        };
+        if let Err(error) = self.begin_trial_operation(trial, operation) {
+            lease.stop();
+            let cleanup =
+                self.fail_unstarted_state_free(lifecycle, token, number, &error, operation);
+            return Err(match cleanup {
+                Ok(()) => error,
+                Err(cleanup) => super::coordination::combine_errors(
+                    "operation registration failed and durable terminal cleanup failed",
+                    &error,
+                    &cleanup,
+                ),
+            });
+        }
+        Ok(lease)
+    }
+
+    fn prepare_lineage_state(
+        &self,
+        start: LineageStart,
+        context: ReservationContext<'_>,
+    ) -> Result<PreparedLineage> {
+        let LineageStart {
+            is_retry,
+            restart,
+            parent,
+            parent_step,
+            trial,
+            number,
+        } = start;
+        if is_retry {
+            return Ok((None, None));
+        }
+        let origin = match (restart, parent) {
+            (Some(restart), _) => Some(ForkOrigin::new(
+                restart.donor,
+                parent_step,
+                Some(Restart::new(
+                    restart.mode,
+                    seed::seed_for(self.config.seed(), number.get(), Stream::Restart),
+                )),
+            )),
+            (None, Some(parent)) => Some(ForkOrigin::new(parent, parent_step, None)),
+            (None, None) => None,
+        };
+        let prepared = origin
+            .as_ref()
+            .map(|origin| {
+                lineage::LINEAGE_STATE.prepare_write(self.storage.as_ref(), self.id, trial, origin)
+            })
+            .transpose();
+        let lineage_state = self.reservation_result(
+            context.lifecycle,
+            context.reservation,
+            Some(number),
+            context.durable_replacement,
+            context.operation,
+            prepared,
+        )?;
+        Ok((origin, lineage_state))
+    }
+
+    fn resolve_parent_checkpoint(
+        &self,
+        parent: Option<TrialId>,
+        lifecycle: &dyn TrialLifecycleStorage,
+        reservation: TrialReservation,
+        number: TrialNumber,
+        durable_replacement: bool,
+        operation: OperationId,
+    ) -> Result<ParentCheckpoint> {
+        let Some(parent) = parent else {
+            return Ok((None, None, BTreeMap::new()));
+        };
+        let origin = self.reservation_result(
+            lifecycle,
+            reservation,
+            Some(number),
+            durable_replacement,
+            operation,
+            self.checkpoint_origin(parent),
+        )?;
+        Ok(match origin.latest {
+            Some(checkpoint) => (
+                Some(checkpoint.reference),
+                Some(checkpoint.step),
+                origin.replicates,
+            ),
+            None => (None, None, origin.replicates),
+        })
+    }
+
+    fn sample_trial_space(
+        &self,
+        view: &StudyView,
+        meta: &TrialMeta,
+        fixed: &Assignment,
+        record: &FrozenTrial,
+        context: ReservationContext<'_>,
+    ) -> Result<(SpaceSchema, Assignment, Vec<ParamWrite>)> {
+        // ---- 5. infer and sample the relative space -----------------------
+        // Infer the ask-time space, then apply open-space growth. With no open
+        // parameters, growth is a no-op and returns the inferred space unchanged.
+        let space = self.reservation_result(
+            context.lifecycle,
+            context.reservation,
+            Some(record.number),
+            context.durable_replacement,
+            context.operation,
+            self.seam_call(|| self.sampler.infer_relative_space(view)),
+        )?;
+        // The ask-time space with growth applied — a
+        // no-op returning `space` untouched for every study without an open
+        // parameter.
+        let space = self.reservation_result(
+            context.lifecycle,
+            context.reservation,
+            Some(record.number),
+            context.durable_replacement,
+            context.operation,
+            self.widened_space(view, space, context.operation),
+        )?;
+        let drawn = self.reservation_result(
+            context.lifecycle,
+            context.reservation,
+            Some(record.number),
+            context.durable_replacement,
+            context.operation,
+            self.seam_call(|| self.sampler.sample_relative(view, meta, &space)),
+        )?;
+        let (relative, batch) =
+            self.assign_relative_values(&space, fixed, &drawn, record, context)?;
+        Ok((space, relative, batch))
+    }
+
+    fn assign_relative_values(
+        &self,
+        space: &SpaceSchema,
+        fixed: &Assignment,
+        drawn: &Assignment,
+        record: &FrozenTrial,
+        context: ReservationContext<'_>,
+    ) -> Result<(Assignment, Vec<ParamWrite>)> {
+        // A fixed parameter is not sampled, and a single-valued one is
+        // assigned rather than sampled — priority steps 2 and 3, applied here
+        // so that they hold whatever a sampler chose to return.
+        let mut relative = Assignment::new();
+        let mut batch = Vec::with_capacity(space.len());
+        for spec in space {
+            let (name, dist) = (spec.name(), spec.distribution());
+            if fixed.contains(name) {
+                // Fixed template values are not sampled.
+                continue;
+            }
+            let value = if dist.is_single_valued() {
+                // Assign a sole supported value directly; do not ask the
+                // sampler to choose from a one-value distribution.
+                self.reservation_result(
+                    context.lifecycle,
+                    context.reservation,
+                    Some(record.number),
+                    context.durable_replacement,
+                    context.operation,
+                    runtime::sole_value(dist),
+                )?
+            } else if let Some(value) = drawn.get(name) {
+                *value
+            } else {
+                // A sampler may omit names from its relative space; suggest
+                // resolves those independently when the objective asks.
+                // A sampler that bound fewer names than the space declares
+                // leaves those to the independent path at suggest time.
+                continue;
+            };
+            if !dist.contains(&value) {
+                let error = Error::Sampler(format!(
+                    "sampled {value:?} for `{name}`, which is outside {dist:?}"
+                ));
+                return Err(self.reservation_failure(
+                    context.lifecycle,
+                    context.reservation,
+                    Some(record.number),
+                    error,
+                    context.durable_replacement,
+                    context.operation,
+                ));
+            }
+            relative.insert(name, value);
+            batch.push(ParamWrite {
+                name: name.to_owned(),
+                distribution: dist.clone(),
+                value,
+            });
+        }
+        Ok((relative, batch))
+    }
+
+    fn reservation_result<T>(
+        &self,
+        lifecycle: &dyn TrialLifecycleStorage,
+        reservation: TrialReservation,
+        number: Option<TrialNumber>,
+        durable_replacement: bool,
+        operation: OperationId,
+        result: Result<T>,
+    ) -> Result<T> {
+        result.map_err(|error| {
+            self.reservation_failure(
+                lifecycle,
+                reservation,
+                number,
+                error,
+                durable_replacement,
+                operation,
+            )
+        })
     }
 
     /// Resumes a paused trial from its checkpoint, if one is queued.
@@ -778,71 +1094,80 @@ impl Study {
             let Some((lifecycle, token)) = self.claim_resume_target(target, operation, now)? else {
                 continue;
             };
+            return self.resume_claimed(target, record, lifecycle, token, operation);
+        }
+    }
 
-            let lease = match LeaseGuard::start(&self.storage, &self.renewals, token, operation) {
-                Ok(lease) => lease,
-                Err(error) => {
-                    let rollback = self.rollback_resumed_claim(lifecycle, target, token, &error);
-                    return Err(match rollback {
-                        Ok(()) => error,
-                        Err(cleanup) => super::coordination::combine_errors(
-                            "resume setup failed and rollback cleanup failed",
-                            &error,
-                            &cleanup,
-                        ),
-                    });
-                }
-            };
-            let mut ctx = match self.build_resume_ctx(record, lease, operation) {
-                Ok(ctx) => ctx,
-                Err(error) => {
-                    let rollback = self.rollback_resumed_claim(lifecycle, target, token, &error);
-                    return Err(match rollback {
-                        Ok(()) => error,
-                        Err(cleanup) => super::coordination::combine_errors(
-                            "resume setup failed and rollback cleanup failed",
-                            &error,
-                            &cleanup,
-                        ),
-                    });
-                }
-            };
-            if let Err(error) = self.begin_trial_operation(target, operation) {
-                ctx.stop_lease();
-                let pause = lifecycle
-                    .fenced_mutate(FencedMutationRequest::new(token, FencedMutation::Pause));
-                let queue = self.lock_resume_queue().map(|mut queue| {
-                    queue.push_front(target);
-                });
-                let cleanup = match (pause, queue) {
-                    (Ok(()), Ok(())) => Ok(()),
-                    (Err(pause), Ok(())) => Err(pause),
-                    (Ok(()), Err(queue)) => Err(queue),
-                    (Err(pause), Err(queue)) => Err(super::coordination::combine_errors(
-                        "resume rollback and queue restoration both failed",
-                        &pause,
-                        &queue,
-                    )),
-                };
-                return Err(match cleanup {
-                    Ok(()) => error,
-                    Err(cleanup) => super::coordination::combine_errors(
-                        "operation registration failed and resume rollback failed",
-                        &error,
-                        &cleanup,
-                    ),
-                });
-            }
-            self.emit(StudyEvent::TrialStateChanged {
-                study: self.id,
-                trial: target,
-                number: ctx.meta().number,
-                worker: self.worker,
-                from: TrialState::Paused,
-                to: TrialState::Running,
-                operation,
-            });
-            return Ok(Some(ctx));
+    fn resume_claimed(
+        &self,
+        target: TrialId,
+        record: FrozenTrial,
+        lifecycle: &dyn TrialLifecycleStorage,
+        token: TrialOwnerToken,
+        operation: OperationId,
+    ) -> Result<Option<TrialCtx<'_>>> {
+        let lease = LeaseGuard::start(&self.storage, &self.renewals, token, operation)
+            .map_err(|error| self.rollback_resume_error(lifecycle, target, token, error))?;
+        let mut ctx = match self.build_resume_ctx(record, lease, operation) {
+            Ok(ctx) => ctx,
+            Err(error) => return Err(self.rollback_resume_error(lifecycle, target, token, error)),
+        };
+        if let Err(error) = self.begin_trial_operation(target, operation) {
+            return Err(
+                self.rollback_resume_registration(&mut ctx, lifecycle, target, token, error)
+            );
+        }
+        self.emit(StudyEvent::TrialStateChanged {
+            study: self.id,
+            trial: target,
+            number: ctx.meta().number,
+            worker: self.worker,
+            from: TrialState::Paused,
+            to: TrialState::Running,
+            operation,
+        });
+        Ok(Some(ctx))
+    }
+
+    fn rollback_resume_error(
+        &self,
+        lifecycle: &dyn TrialLifecycleStorage,
+        target: TrialId,
+        token: TrialOwnerToken,
+        error: Error,
+    ) -> Error {
+        match self.rollback_resumed_claim(lifecycle, target, token, &error) {
+            Ok(()) => error,
+            Err(cleanup) => super::coordination::combine_errors(
+                "resume setup failed and rollback cleanup failed",
+                &error,
+                &cleanup,
+            ),
+        }
+    }
+
+    fn rollback_resume_registration(
+        &self,
+        ctx: &mut TrialCtx<'_>,
+        lifecycle: &dyn TrialLifecycleStorage,
+        target: TrialId,
+        token: TrialOwnerToken,
+        error: Error,
+    ) -> Error {
+        ctx.stop_lease();
+        let pause =
+            lifecycle.fenced_mutate(FencedMutationRequest::new(token, FencedMutation::Pause));
+        let queue = self
+            .lock_resume_queue()
+            .map(|mut queue| queue.push_front(target));
+        let cleanup = combine_resume_cleanup(pause, queue);
+        match cleanup {
+            Ok(()) => error,
+            Err(cleanup) => super::coordination::combine_errors(
+                "operation registration failed and resume rollback failed",
+                &error,
+                &cleanup,
+            ),
         }
     }
 
@@ -866,28 +1191,38 @@ impl Study {
         let token = match lifecycle.claim(claim) {
             Ok(token) => token,
             Err(Error::LeaseLost) => return Ok(None),
-            Err(error) => {
-                let observation = match lifecycle.observe(target) {
-                    Ok(observation) => observation,
-                    Err(observe) => {
-                        self.lock_resume_queue()?.push_front(target);
-                        return Err(observe);
-                    }
-                };
-                if observation.state() == TrialState::Running
-                    && observation.owner() == Some(self.worker)
-                    && observation.epoch() > 0
-                {
-                    TrialOwnerToken::new(target, self.worker, observation.epoch())
-                } else if observation.state() == TrialState::Paused {
-                    self.lock_resume_queue()?.push_front(target);
-                    return Err(error);
-                } else {
-                    return Ok(None);
-                }
-            }
+            Err(error) => return self.recover_resume_claim(lifecycle, target, error),
         };
         Ok(Some((lifecycle, token)))
+    }
+
+    fn recover_resume_claim<'storage>(
+        &self,
+        lifecycle: &'storage dyn TrialLifecycleStorage,
+        target: TrialId,
+        claim_error: Error,
+    ) -> Result<Option<(&'storage dyn TrialLifecycleStorage, TrialOwnerToken)>> {
+        let observation = match lifecycle.observe(target) {
+            Ok(observation) => observation,
+            Err(observe_error) => {
+                self.lock_resume_queue()?.push_front(target);
+                return Err(observe_error);
+            }
+        };
+        if observation.state() == TrialState::Running
+            && observation.owner() == Some(self.worker)
+            && observation.epoch() > 0
+        {
+            return Ok(Some((
+                lifecycle,
+                TrialOwnerToken::new(target, self.worker, observation.epoch()),
+            )));
+        }
+        if observation.state() == TrialState::Paused {
+            self.lock_resume_queue()?.push_front(target);
+            return Err(claim_error);
+        }
+        Ok(None)
     }
 
     /// Returns a claimed resume to `Paused`; if that atomic rollback itself
@@ -999,5 +1334,237 @@ impl Study {
                 writes: WriteScope::ParamsSettled,
             },
         ))
+    }
+}
+
+fn combine_resume_cleanup(pause: Result<()>, queue: Result<()>) -> Result<()> {
+    match (pause, queue) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(pause), Err(queue)) => Err(super::coordination::combine_errors(
+            "resume rollback and queue restoration both failed",
+            &pause,
+            &queue,
+        )),
+    }
+}
+
+fn record_claim_latency(
+    claim: &Result<TrialOwnerToken>,
+    elapsed_millis: u64,
+    operation: OperationId,
+) {
+    let outcome = match claim {
+        Ok(_) => Outcome::Ok,
+        Err(Error::LeaseLost) => Outcome::Lost,
+        Err(_) => Outcome::Failed,
+    };
+    telemetry::record(Metric::ClaimLatency, outcome, elapsed_millis, operation);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Study, combine_resume_cleanup};
+    use crate::clock::ManualClock;
+    use crate::error::Error;
+    use crate::id::{TrialId, WorkerId};
+    use crate::space::Assignment;
+    use crate::storage::{ClaimRequest, ClaimTarget};
+    use crate::study::{Budget, StudyConfig};
+    use crate::telemetry::OperationId;
+    use crate::trial::{TrialState, TrialTemplate};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+
+    fn study(name: &str) -> Study {
+        Study::builder()
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::new_with_trials(2))
+            .create(StudyConfig::new(name))
+            .unwrap()
+    }
+
+    #[test]
+    fn failed_resume_claim_recovers_only_a_matching_live_owner() {
+        let owned_study = study("recover-resume-owner");
+        let ctx = owned_study.ask().unwrap().expect("fresh trial");
+        let target = ctx.meta().id;
+        owned_study.tell_paused(ctx).unwrap();
+        let lifecycle = owned_study.lifecycle().unwrap();
+        let operation = OperationId::next();
+        let owner = lifecycle
+            .claim(
+                ClaimRequest::new(ClaimTarget::new_with_paused(target), owned_study.worker, 0)
+                    .with_operation(operation),
+            )
+            .unwrap();
+
+        let recovered = owned_study
+            .recover_resume_claim(
+                lifecycle,
+                target,
+                Error::Storage("ambiguous claim result".into()),
+            )
+            .unwrap()
+            .expect("matching running owner is recovered");
+        assert_eq!(recovered.1, owner);
+
+        let paused_study = study("recover-resume-paused");
+        let ctx = paused_study.ask().unwrap().expect("fresh trial");
+        let paused = ctx.meta().id;
+        paused_study.tell_paused(ctx).unwrap();
+        let lifecycle = paused_study.lifecycle().unwrap();
+        let Err(error) = paused_study.recover_resume_claim(
+            lifecycle,
+            paused,
+            Error::Storage("claim failed".into()),
+        ) else {
+            panic!("paused claim failure must be returned");
+        };
+        assert!(matches!(error, Error::Storage(message) if message == "claim failed"));
+        assert_eq!(*paused_study.lock_resume_queue().unwrap(), [paused]);
+
+        let other_owner_study = study("recover-resume-other-owner");
+        let ctx = other_owner_study.ask().unwrap().expect("fresh trial");
+        let other_owned = ctx.meta().id;
+        other_owner_study.tell_paused(ctx).unwrap();
+        let lifecycle = other_owner_study.lifecycle().unwrap();
+        lifecycle
+            .claim(
+                ClaimRequest::new(
+                    ClaimTarget::new_with_paused(other_owned),
+                    WorkerId::new(9),
+                    0,
+                )
+                .with_operation(OperationId::next()),
+            )
+            .unwrap();
+        assert!(
+            other_owner_study
+                .recover_resume_claim(
+                    lifecycle,
+                    other_owned,
+                    Error::Storage("claim failed".into()),
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        let completed_study = study("recover-resume-completed");
+        let ctx = completed_study.ask().unwrap().expect("fresh trial");
+        let completed = ctx.meta().id;
+        completed_study.tell(ctx, 1.0.into()).unwrap();
+        assert!(
+            completed_study
+                .recover_resume_claim(
+                    completed_study.lifecycle().unwrap(),
+                    completed,
+                    Error::Storage("claim failed".into()),
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resume_cleanup_combines_both_failures_and_preserves_single_failures() {
+        combine_resume_cleanup(Ok(()), Ok(())).unwrap();
+
+        let pause_error =
+            combine_resume_cleanup(Err(Error::Storage("pause failed".into())), Ok(())).unwrap_err();
+        assert!(matches!(pause_error, Error::Storage(message) if message == "pause failed"));
+
+        let queue_error =
+            combine_resume_cleanup(Ok(()), Err(Error::Storage("queue failed".into()))).unwrap_err();
+        assert!(matches!(queue_error, Error::Storage(message) if message == "queue failed"));
+
+        let combined = combine_resume_cleanup(
+            Err(Error::Storage("pause failed".into())),
+            Err(Error::Storage("queue failed".into())),
+        )
+        .unwrap_err();
+        assert!(matches!(combined, Error::Storage(message)
+            if message.contains("pause failed") && message.contains("queue failed")));
+    }
+
+    #[test]
+    fn fresh_trial_start_failure_restores_queue_and_releases_local_slot() {
+        let study = study("fresh-start-cleanup");
+        study
+            .enqueue(TrialTemplate::new_with_fixed_params(Assignment::new()))
+            .unwrap();
+
+        thread::scope(|scope| {
+            assert!(
+                scope
+                    .spawn(|| {
+                        let _guard = study.operations.lock().unwrap();
+                        panic!("poison the operation map");
+                    })
+                    .join()
+                    .is_err()
+            );
+        });
+
+        let Err(error) = study.ask() else {
+            panic!("poisoned operation map must refuse startup");
+        };
+        assert!(matches!(error, Error::Storage(_)));
+        assert_eq!(study.reserved.load(Ordering::SeqCst), 0);
+        assert_eq!(study.queue.lock().unwrap().len(), 1);
+        let trial = study.storage.get_trial(TrialId::new(0)).unwrap();
+        assert_eq!(trial.state, TrialState::Failed);
+    }
+
+    #[test]
+    fn poisoned_template_queue_releases_the_claimed_slot() {
+        let study = study("fresh-queue-cleanup");
+        thread::scope(|scope| {
+            assert!(
+                scope
+                    .spawn(|| {
+                        let _guard = study.queue.lock().unwrap();
+                        panic!("poison the template queue");
+                    })
+                    .join()
+                    .is_err()
+            );
+        });
+
+        let Err(error) = study.ask() else {
+            panic!("poisoned template queue must refuse startup");
+        };
+        assert!(matches!(error, Error::Storage(_)));
+        assert_eq!(study.reserved.load(Ordering::SeqCst), 0);
+        assert_eq!(study.trial_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn failed_resume_registration_pauses_and_requeues_trial() {
+        let study = study("resume-registration-cleanup");
+        let ctx = study.ask().unwrap().expect("fresh trial");
+        let target = ctx.meta().id;
+        study.tell_paused(ctx).unwrap();
+        study.resume_command(target).unwrap();
+
+        thread::scope(|scope| {
+            assert!(
+                scope
+                    .spawn(|| {
+                        let _guard = study.operations.lock().unwrap();
+                        panic!("poison the operation map");
+                    })
+                    .join()
+                    .is_err()
+            );
+        });
+
+        assert!(matches!(study.try_resume(0), Err(Error::Storage(_))));
+        assert_eq!(
+            study.storage.get_trial(target).unwrap().state,
+            TrialState::Paused
+        );
+        assert_eq!(*study.lock_resume_queue().unwrap(), [target]);
     }
 }

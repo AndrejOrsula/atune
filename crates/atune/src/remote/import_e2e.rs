@@ -72,7 +72,10 @@ fn budget_spanning_batch() -> ImportBatch {
         .enumerate()
     {
         let mut trial = trial(index % 3, ImportOutcome::Complete(vec![value]));
-        trial.intermediates = vec![(0, vec![value * 2.0])];
+        trial.intermediates = vec![Intermediate {
+            step: 0,
+            values: vec![value * 2.0],
+        }];
         trial.user_attrs.insert(
             "payload".to_owned(),
             serde_json::Value::String(format!("{index}").repeat(1024 * 1024)),
@@ -115,82 +118,8 @@ impl FrameProxy {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
-        let handle = thread::spawn(move || {
-            let accept_deadline = Instant::now() + PROXY_ACCEPT_TIMEOUT;
-            let (client, _) = loop {
-                match listener.accept() {
-                    Ok(accepted) => break accepted,
-                    Err(error)
-                        if error.kind() == ErrorKind::WouldBlock
-                            && Instant::now() < accept_deadline =>
-                    {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(error) => panic!("proxy accepts client before deadline: {error}"),
-                }
-            };
-            // Windows and the BSDs (macOS) hand the accepted socket the listener's
-            // nonblocking mode; Linux does not (accept(2)).
-            client
-                .set_nonblocking(false)
-                .expect("accepted client socket uses blocking mode");
-            let server = TcpStream::connect_timeout(&upstream, PROXY_IO_TIMEOUT)
-                .expect("proxy connects to real server before deadline");
-            client
-                .set_read_timeout(Some(PROXY_IO_TIMEOUT))
-                .expect("client read timeout is configured");
-            client
-                .set_write_timeout(Some(PROXY_IO_TIMEOUT))
-                .expect("client write timeout is configured");
-            server
-                .set_read_timeout(Some(PROXY_IO_TIMEOUT))
-                .expect("server read timeout is configured");
-            server
-                .set_write_timeout(Some(PROXY_IO_TIMEOUT))
-                .expect("server write timeout is configured");
-            client
-                .set_nodelay(true)
-                .expect("client socket uses nodelay");
-            server
-                .set_nodelay(true)
-                .expect("server socket uses nodelay");
-            let mut client_reader = BufReader::new(client.try_clone().expect("clone client"));
-            let mut server_reader = BufReader::new(server.try_clone().expect("clone server"));
-            let mut counts = ProxyCounts::default();
-
-            let hello = super::wire::read_frame(&mut client_reader, MAX_FRAME_BYTES)
-                .expect("client hello frame reads")
-                .expect("client hello exists");
-            let hello = legacy_import_hello(hello, version);
-            write_raw_frame(&server, &hello).expect("hello forwards upstream");
-            let response = super::wire::read_frame(&mut server_reader, MAX_FRAME_BYTES)
-                .expect("server hello response reads")
-                .expect("server hello response exists");
-            write_raw_frame(&client, &response).expect("hello response forwards downstream");
-
-            while let Some(frame) = super::wire::read_frame(&mut client_reader, MAX_FRAME_BYTES)
-                .expect("client request frame reads")
-            {
-                let request: RequestEnvelope =
-                    serde_json::from_slice(&frame).expect("request envelope decodes");
-                let method = request.request.method();
-                let is_chunk = method == "atomic_import.chunk";
-                let is_commit = method == "atomic_import.commit";
-                counts.atomic_requests +=
-                    usize::from(matches!(&request.request, Request::AtomicImport { .. }));
-                counts.chunks += usize::from(is_chunk);
-                counts.commits += usize::from(is_commit);
-                write_raw_frame(&server, &frame).expect("request forwards upstream");
-                let response = super::wire::read_frame(&mut server_reader, MAX_FRAME_BYTES)
-                    .expect("server response frame reads")
-                    .expect("server response exists");
-                if drop_commit_response && is_commit {
-                    break;
-                }
-                write_raw_frame(&client, &response).expect("response forwards downstream");
-            }
-            counts
-        });
+        let handle =
+            thread::spawn(move || run_proxy(&listener, upstream, drop_commit_response, version));
         Ok(Self {
             addr,
             handle: Some(handle),
@@ -204,6 +133,137 @@ impl FrameProxy {
             .join()
             .expect("proxy thread joins")
     }
+}
+
+fn run_proxy(
+    listener: &TcpListener,
+    upstream: SocketAddr,
+    drop_commit_response: bool,
+    version: ImportPeer,
+) -> ProxyCounts {
+    let client = accept_proxy_client(listener);
+    let server = TcpStream::connect_timeout(&upstream, PROXY_IO_TIMEOUT)
+        .expect("proxy connects to real server before deadline");
+    configure_proxy_timeouts(&client, true);
+    configure_proxy_timeouts(&server, false);
+    configure_proxy_nodelay(&client, true);
+    configure_proxy_nodelay(&server, false);
+    let mut client_reader = BufReader::new(client.try_clone().expect("clone client"));
+    let mut server_reader = BufReader::new(server.try_clone().expect("clone server"));
+    forward_proxy_handshake(
+        &client,
+        &server,
+        &mut client_reader,
+        &mut server_reader,
+        version,
+    );
+    relay_proxy_requests(
+        &client,
+        &server,
+        &mut client_reader,
+        &mut server_reader,
+        drop_commit_response,
+    )
+}
+
+fn accept_proxy_client(listener: &TcpListener) -> TcpStream {
+    let accept_deadline = Instant::now() + PROXY_ACCEPT_TIMEOUT;
+    let (client, _) = loop {
+        match listener.accept() {
+            Ok(accepted) => break accepted,
+            Err(error)
+                if error.kind() == ErrorKind::WouldBlock && Instant::now() < accept_deadline =>
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("proxy accepts client before deadline: {error}"),
+        }
+    };
+    // Windows and the BSDs (macOS) hand the accepted socket the listener's
+    // nonblocking mode; Linux does not (accept(2)).
+    client
+        .set_nonblocking(false)
+        .expect("accepted client socket uses blocking mode");
+    client
+}
+
+fn configure_proxy_timeouts(stream: &TcpStream, client: bool) {
+    let (read_timeout, write_timeout) = if client {
+        (
+            "client read timeout is configured",
+            "client write timeout is configured",
+        )
+    } else {
+        (
+            "server read timeout is configured",
+            "server write timeout is configured",
+        )
+    };
+    stream
+        .set_read_timeout(Some(PROXY_IO_TIMEOUT))
+        .expect(read_timeout);
+    stream
+        .set_write_timeout(Some(PROXY_IO_TIMEOUT))
+        .expect(write_timeout);
+}
+
+fn configure_proxy_nodelay(stream: &TcpStream, client: bool) {
+    let message = if client {
+        "client socket uses nodelay"
+    } else {
+        "server socket uses nodelay"
+    };
+    stream.set_nodelay(true).expect(message);
+}
+
+fn forward_proxy_handshake(
+    client: &TcpStream,
+    server: &TcpStream,
+    client_reader: &mut BufReader<TcpStream>,
+    server_reader: &mut BufReader<TcpStream>,
+    version: ImportPeer,
+) {
+    let hello = super::wire::read_frame(client_reader, MAX_FRAME_BYTES)
+        .expect("client hello frame reads")
+        .expect("client hello exists");
+    let hello = legacy_import_hello(hello, version);
+    write_raw_frame(server, &hello).expect("hello forwards upstream");
+    let response = super::wire::read_frame(server_reader, MAX_FRAME_BYTES)
+        .expect("server hello response reads")
+        .expect("server hello response exists");
+    write_raw_frame(client, &response).expect("hello response forwards downstream");
+}
+
+fn relay_proxy_requests(
+    client: &TcpStream,
+    server: &TcpStream,
+    client_reader: &mut BufReader<TcpStream>,
+    server_reader: &mut BufReader<TcpStream>,
+    drop_commit_response: bool,
+) -> ProxyCounts {
+    let mut counts = ProxyCounts::default();
+    while let Some(frame) =
+        super::wire::read_frame(client_reader, MAX_FRAME_BYTES).expect("client request frame reads")
+    {
+        let request: RequestEnvelope =
+            serde_json::from_slice(&frame).expect("request envelope decodes");
+        let method = request.request.method();
+        let is_chunk = method == "atomic_import.chunk";
+        let is_commit = method == "atomic_import.commit";
+        counts.atomic_requests +=
+            usize::from(matches!(&request.request, Request::AtomicImport { .. }));
+        counts.chunks += usize::from(is_chunk);
+        counts.commits += usize::from(is_commit);
+        write_raw_frame(server, &frame).expect("request forwards upstream");
+        let response = super::wire::read_frame(server_reader, MAX_FRAME_BYTES)
+            .expect("server response frame reads")
+            .expect("server response exists");
+        if drop_commit_response && is_commit {
+            break;
+        }
+        write_raw_frame(client, &response).expect("response forwards downstream");
+    }
+    counts
 }
 
 impl Drop for FrameProxy {
@@ -253,7 +313,8 @@ fn remote_batch_publishes_packed_chunks_once_in_source_order() {
     let backend = Arc::new(MemStorage::new());
     let server =
         EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
-    let proxy = FrameProxy::spawn(server.addr(), false).expect("frame proxy starts");
+    let proxy = FrameProxy::spawn(server.addr(), /* drop_commit_response */ false)
+        .expect("frame proxy starts");
     let remote = RemoteStorage::try_new(proxy.addr).expect("remote connects through proxy");
     let batch = small_multi_study_batch();
 
@@ -304,7 +365,8 @@ fn packed_chunks_round_trip_a_budget_spanning_batch_like_a_direct_import() {
     let backend = Arc::new(MemStorage::new());
     let server =
         EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
-    let proxy = FrameProxy::spawn(server.addr(), false).expect("frame proxy starts");
+    let proxy = FrameProxy::spawn(server.addr(), /* drop_commit_response */ false)
+        .expect("frame proxy starts");
     let remote = RemoteStorage::try_new(proxy.addr).expect("remote connects through proxy");
     let result = remote
         .atomic_import()
@@ -603,7 +665,8 @@ fn dropped_commit_ack_is_ambiguous_and_client_does_not_resubmit() {
     let backend = Arc::new(MemStorage::new());
     let server =
         EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).expect("loopback server starts");
-    let proxy = FrameProxy::spawn(server.addr(), true).expect("commit-ack proxy starts");
+    let proxy = FrameProxy::spawn(server.addr(), /* drop_commit_response */ true)
+        .expect("commit-ack proxy starts");
     let remote = RemoteStorage::try_new(proxy.addr).expect("remote connects through proxy");
     let batch = small_multi_study_batch();
 
@@ -689,7 +752,8 @@ impl Storage for UnsupportedImportStorage {
 fn unsupported_remote_backend_rejects_before_any_mutation() {
     let server = EmbeddedServer::spawn(Arc::new(UnsupportedImportStorage))
         .expect("unsupported-backend server starts");
-    let proxy = FrameProxy::spawn(server.addr(), false).expect("request-counting proxy starts");
+    let proxy = FrameProxy::spawn(server.addr(), /* drop_commit_response */ false)
+        .expect("request-counting proxy starts");
     let remote = RemoteStorage::try_new(proxy.addr).expect("remote connects");
 
     assert!(remote.atomic_import().is_none());
@@ -755,7 +819,10 @@ fn assert_pruned_values_round_trip<S: Storage + 'static>(backend: &Arc<S>) {
         .unwrap();
     let plain = trial(0, ImportOutcome::Pruned(Some(vec![0.7, 3.0])));
     let mut reported = plain.clone();
-    reported.intermediates = vec![(2, vec![0.55, 4.0])];
+    reported.intermediates = vec![Intermediate {
+        step: 2,
+        values: vec![0.55, 4.0],
+    }];
     let batch = ImportBatch {
         studies: vec![source_study],
         trials: vec![plain, reported],
@@ -779,15 +846,7 @@ fn assert_pruned_values_round_trip<S: Storage + 'static>(backend: &Arc<S>) {
         ] {
             assert_eq!(actual.state, TrialState::Pruned);
             assert_eq!(actual.values, Some(vec![0.7, 3.0]));
-            assert_eq!(
-                actual.intermediates,
-                source
-                    .intermediates
-                    .iter()
-                    .cloned()
-                    .map(Intermediate::from)
-                    .collect::<Vec<_>>()
-            );
+            assert_eq!(actual.intermediates, source.intermediates);
         }
     }
 }
@@ -858,7 +917,12 @@ fn value_bearing_pruned_import_refuses_v1_and_missing_capabilities_atomically() 
     for version in [ImportPeer::V1, ImportPeer::Missing] {
         let backend = Arc::new(MemStorage::new());
         let server = EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).unwrap();
-        let proxy = FrameProxy::spawn_with_version(server.addr(), false, version).unwrap();
+        let proxy = FrameProxy::spawn_with_version(
+            server.addr(),
+            /* drop_commit_response */ false,
+            version,
+        )
+        .unwrap();
         let remote = RemoteStorage::try_new(proxy.addr).unwrap();
         let mut batch = small_multi_study_batch();
         batch
@@ -892,7 +956,12 @@ fn value_bearing_pruned_import_refuses_v1_and_missing_capabilities_atomically() 
 fn v1_only_peer_keeps_all_legacy_import_outcomes() {
     let backend = Arc::new(MemStorage::new());
     let server = EmbeddedServer::spawn(Arc::<MemStorage>::clone(&backend)).unwrap();
-    let proxy = FrameProxy::spawn_with_version(server.addr(), false, ImportPeer::V1).unwrap();
+    let proxy = FrameProxy::spawn_with_version(
+        server.addr(),
+        /* drop_commit_response */ false,
+        ImportPeer::V1,
+    )
+    .unwrap();
     let remote = RemoteStorage::try_new(proxy.addr).unwrap();
     let batch = ImportBatch {
         studies: vec![study("legacy-v1")],

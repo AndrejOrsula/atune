@@ -27,7 +27,6 @@ pub(crate) fn rastrigin(n: f64, x: &[f64]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{rastrigin, sphere};
     use crate::cmaes_bench::Landscape;
     use crate::problem::Problem;
     use atune_core::space::{Assignment, ParamValue};
@@ -56,7 +55,7 @@ mod tests {
     fn kernels_match_the_formulas_they_replaced_bit_for_bit() {
         for x in points().into_iter().chain([Vec::new()]) {
             let sphere_ref: f64 = x.iter().map(|v| v * v).sum();
-            assert_eq!(sphere(&x).to_bits(), sphere_ref.to_bits(), "{x:?}");
+            assert_eq!(super::sphere(&x).to_bits(), sphere_ref.to_bits(), "{x:?}");
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "the test dimensions are tiny; casting to f64 is exact"
@@ -66,10 +65,14 @@ mod tests {
                 + x.iter()
                     .map(|v| v.mul_add(*v, -10.0 * (2.0 * consts::PI * v).cos()))
                     .sum::<f64>();
-            assert_eq!(rastrigin(n, &x).to_bits(), rastrigin_ref.to_bits(), "{x:?}");
+            assert_eq!(
+                super::rastrigin(n, &x).to_bits(),
+                rastrigin_ref.to_bits(),
+                "{x:?}"
+            );
         }
         // The empty point keeps each caller's own dimension term.
-        assert_eq!(rastrigin(1.0, &[]).to_bits(), 10.0_f64.to_bits());
+        assert_eq!(super::rastrigin(1.0, &[]).to_bits(), 10.0_f64.to_bits());
     }
 
     #[test]
@@ -87,11 +90,11 @@ mod tests {
             let at = assignment(&x);
             assert_eq!(
                 Problem::new_with_sphere(dim).eval(&at).to_bits(),
-                sphere(&x).to_bits()
+                super::sphere(&x).to_bits()
             );
             assert_eq!(
                 Problem::new_with_rastrigin(dim).eval(&at).to_bits(),
-                rastrigin(n, &x).to_bits()
+                super::rastrigin(n, &x).to_bits()
             );
             // The landscapes shift their minimizer: evaluate at `shift + x`, so
             // the kernel sees `x` back up to the subtraction's rounding.
@@ -103,10 +106,13 @@ mod tests {
             };
             let landscape = Landscape::try_new_with_sphere(dim).unwrap();
             let (at, y) = frame(&landscape);
-            assert_eq!(landscape.eval(&at).to_bits(), sphere(&y).to_bits());
+            assert_eq!(landscape.eval(&at).to_bits(), super::sphere(&y).to_bits());
             let landscape = Landscape::try_new_with_rastrigin(dim).unwrap();
             let (at, y) = frame(&landscape);
-            assert_eq!(landscape.eval(&at).to_bits(), rastrigin(n, &y).to_bits());
+            assert_eq!(
+                landscape.eval(&at).to_bits(),
+                super::rastrigin(n, &y).to_bits()
+            );
         }
     }
 }

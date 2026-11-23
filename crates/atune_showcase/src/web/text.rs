@@ -10,41 +10,16 @@ use crate::chart::ChartKind;
 use crate::controller::{
     Controller, PauseReason, RunConfig, SamplerChoice, SchedulerChoice, Status, TrialRecord,
 };
+use crate::problem::Problem;
 use crate::{cartpole, landscape};
 
 /// The canvas's text alternative for what it currently shows.
 pub(super) fn canvas_label(session: &Session) -> String {
     let config = session.controller.config();
     let problem = &config.problem;
-    let function = if problem.landscape().is_some() {
-        "your custom function".to_owned()
-    } else if problem.is_learner() {
-        format!(
-            "the {} landscape, each cell the value of one full training run,",
-            problem.label()
-        )
-    } else {
-        format!("the {} function", problem.label())
-    };
-    let model = match session.view.map {
-        ModelMap::Off => String::new(),
-        ModelMap::Mean => {
-            ", a map of the values a Gaussian process fitted to the trials predicts".to_owned()
-        }
-        ModelMap::Deviation => ", a map of that model's uncertainty".to_owned(),
-        ModelMap::Improvement => ", a map of that model's expected improvement".to_owned(),
-    };
-    let chart = match session.view.chart {
-        ChartKind::Values if config.sampler.has_cost() => {
-            "a chart of each trial's value against its cost with the Pareto front"
-        }
-        ChartKind::Values => "a chart of each trial's value with the best value so far",
-        ChartKind::Gap => "a log-scale chart of each trial's gap to the minimum",
-        ChartKind::Params if problem.is_learner() => {
-            "a chart of each trial's log10 step size and log10 noise"
-        }
-        ChartKind::Params => "a chart of each trial's x and y",
-    };
+    let function = canvas_function(problem);
+    let model = canvas_model(session.view.map);
+    let chart = canvas_chart(session);
     let policy = if problem.is_learner() {
         ", and an animation of the best completed trial's policy balancing the pole"
     } else {
@@ -60,10 +35,57 @@ pub(super) fn canvas_label(session: &Session) -> String {
     )
 }
 
+fn canvas_function(problem: &Problem) -> String {
+    if problem.landscape().is_some() {
+        "your custom function".to_owned()
+    } else if problem.is_learner() {
+        format!(
+            "the {} landscape, each cell the value of one full training run,",
+            problem.label()
+        )
+    } else {
+        format!("the {} function", problem.label())
+    }
+}
+
+fn canvas_model(map: ModelMap) -> String {
+    match map {
+        ModelMap::Off => String::new(),
+        ModelMap::Mean => {
+            ", a map of the values a Gaussian process fitted to the trials predicts".to_owned()
+        }
+        ModelMap::Deviation => ", a map of that model's uncertainty".to_owned(),
+        ModelMap::Improvement => ", a map of that model's expected improvement".to_owned(),
+    }
+}
+
+fn canvas_chart(session: &Session) -> &'static str {
+    let config = session.controller.config();
+    let problem = &config.problem;
+    match session.view.chart {
+        ChartKind::Values if config.sampler.has_cost() => {
+            "a chart of each trial's value against its cost with the Pareto front"
+        }
+        ChartKind::Values => "a chart of each trial's value with the best value so far",
+        ChartKind::Gap => "a log-scale chart of each trial's gap to the minimum",
+        ChartKind::Params if problem.is_learner() => {
+            "a chart of each trial's log10 step size and log10 noise"
+        }
+        ChartKind::Params => "a chart of each trial's x and y",
+    }
+}
+
 /// What the model map and the sampler overlays show for this run.
 pub(super) fn model_note(config: &RunConfig, map: ModelMap) -> String {
     let sampler = config.sampler.label();
-    let mut note = match map {
+    let mut note = model_base(config, map, sampler);
+    note.push_str(model_overlay(config, map));
+    append_sampler_note(config, map, &mut note);
+    note
+}
+
+fn model_base(config: &RunConfig, map: ModelMap, sampler: &str) -> String {
+    match map {
         ModelMap::Off => "The model map is off.".to_owned(),
         _ if config.sampler == SamplerChoice::GpEi => format!(
             "The model map is the Gaussian process GP-EI fits to the completed trials: once {} have completed, GP-EI proposes each next point from it.",
@@ -72,8 +94,11 @@ pub(super) fn model_note(config: &RunConfig, map: ModelMap) -> String {
         _ => format!(
             "The model map fits atune's Gaussian process, the model behind GP-EI, to this run's completed trials. {sampler} does not use it; the map shows what that model infers from {sampler}'s points."
         ),
-    };
-    note.push_str(match map {
+    }
+}
+
+fn model_overlay(config: &RunConfig, map: ModelMap) -> &'static str {
+    match map {
         ModelMap::Off => "",
         ModelMap::Mean => {
             if config.problem.is_learner() {
@@ -88,7 +113,10 @@ pub(super) fn model_note(config: &RunConfig, map: ModelMap) -> String {
         ModelMap::Improvement => {
             " It shows the expected improvement over the lowest completed value, on a log scale; the diamond marks its highest point."
         }
-    });
+    }
+}
+
+fn append_sampler_note(config: &RunConfig, map: ModelMap, note: &mut String) {
     if map != ModelMap::Off && config.sampler.has_cost() {
         note.push_str(" For CARBS the model fits the value, not the cost.");
     }
@@ -112,7 +140,6 @@ pub(super) fn model_note(config: &RunConfig, map: ModelMap) -> String {
             " Pink ellipses trace CMA-ES's search distribution one (solid) and two (dashed) standard deviations around its mean (the pink dot).",
         );
     }
-    note
 }
 
 /// One trial table row, matching the native binary's `--trials` line.

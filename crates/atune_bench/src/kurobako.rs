@@ -290,81 +290,12 @@ impl SolverArgs {
     ///
     /// A message naming the bad flag or value, or [`USAGE`] for `--help`.
     pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Self, String> {
-        let mut args = args.into_iter();
-        let mut kind = SamplerKind::Tpe;
-        let mut budget = DEFAULT_BUDGET_TRIALS;
-        let mut opt_ins = Vec::new();
-        let mut opt_outs = Vec::new();
-        let mut gp_cost_budget = None;
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--sampler" | "-s" => {
-                    let value = args
-                        .next()
-                        .ok_or_else(|| "--sampler needs a value".to_owned())?;
-                    kind = value.parse::<SamplerKind>().map_err(|bad| {
-                        format!("unknown sampler `{bad}` (want random|sobol|qmc|tpe|gp|cmaes|auto)")
-                    })?;
-                }
-                "--budget" | "-b" => {
-                    let value = args
-                        .next()
-                        .ok_or_else(|| "--budget needs a value".to_owned())?;
-                    let trials: u64 = value
-                        .parse()
-                        .map_err(|_| format!("invalid budget `{value}` (want a trial count)"))?;
-                    // A zero budget describes a study that runs no trials,
-                    // which no recipe means; rejecting it keeps `auto`'s rule
-                    // ladder from being handed a shape that cannot occur.
-                    if trials == 0 {
-                        return Err("--budget must be at least 1".to_owned());
-                    }
-                    budget = trials;
-                }
-                "--opt-in" => {
-                    let value = args
-                        .next()
-                        .ok_or_else(|| "--opt-in needs a value".to_owned())?;
-                    opt_ins.push(value.parse::<OptIn>()?);
-                }
-                "--opt-out" => {
-                    let value = args
-                        .next()
-                        .ok_or_else(|| "--opt-out needs a value".to_owned())?;
-                    opt_outs.push(
-                        value
-                            .parse::<OptIn>()
-                            .map_err(|e| e.replacen("opt-in", "opt-out", 1))?,
-                    );
-                }
-                "--gp-cost-budget" => {
-                    let value = args
-                        .next()
-                        .ok_or_else(|| "--gp-cost-budget needs a value".to_owned())?;
-                    gp_cost_budget = Some(value.parse::<u64>().map_err(|_| {
-                        format!("invalid GP cost budget `{value}` (want a non-negative integer)")
-                    })?);
-                }
-                "--help" | "-h" => return Err(USAGE.to_owned()),
-                other => return Err(format!("unexpected argument `{other}`")),
-            }
-        }
-        if let Some(both) = opt_ins.iter().find(|opt| opt_outs.contains(opt)) {
-            return Err(SamplerConfig::conflict(*both));
-        }
-        let mut config = SamplerConfig::new(kind);
-        for opt_in in opt_ins {
-            config = config.with_opt_in(opt_in)?;
-        }
-        for opt_out in opt_outs {
-            config = config.with_opt_out(opt_out)?;
-        }
-        if let Some(units) = gp_cost_budget {
-            config = config
-                .with_gp_cost_budget(units)
-                .map_err(|_| "--gp-cost-budget applies to --sampler auto only".to_owned())?;
-        }
-        Ok(Self { config, budget })
+        let flags = SolverFlags::parse(args)?;
+        let budget = flags.budget;
+        Ok(Self {
+            config: flags.into_config()?,
+            budget,
+        })
     }
 
     /// The adapter these flags describe.
@@ -373,6 +304,147 @@ impl SolverArgs {
         Adapter::new_with_config(self.config.clone())
             .with_budget(Budget::new_with_trials(self.budget))
     }
+}
+
+/// The solver flags as given, before they are checked against each other.
+struct SolverFlags {
+    kind: SamplerKind,
+    budget: u64,
+    opt_ins: Vec<OptIn>,
+    opt_outs: Vec<OptIn>,
+    gp_cost_budget: Option<u64>,
+}
+
+impl SolverFlags {
+    /// Reads every flag, failing on the first malformed one.
+    fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Self, String> {
+        let mut args = args.into_iter();
+        let mut flags = Self {
+            kind: SamplerKind::Tpe,
+            budget: DEFAULT_BUDGET_TRIALS,
+            opt_ins: Vec::new(),
+            opt_outs: Vec::new(),
+            gp_cost_budget: None,
+        };
+        while let Some(arg) = args.next() {
+            flags.parse_flag(&arg, &mut args)?;
+        }
+        Ok(flags)
+    }
+
+    /// Reads one flag and its value, failing before the next flag is read.
+    fn parse_flag(
+        &mut self,
+        arg: &str,
+        args: &mut impl Iterator<Item = String>,
+    ) -> Result<(), String> {
+        match arg {
+            "--sampler" | "-s" => self.parse_sampler_flag(args),
+            "--budget" | "-b" => self.parse_budget_flag(args),
+            "--opt-in" => self.parse_opt_in_flag(args),
+            "--opt-out" => self.parse_opt_out_flag(args),
+            "--gp-cost-budget" => self.parse_gp_cost_budget_flag(args),
+            "--help" | "-h" => Err(USAGE.to_owned()),
+            other => Err(format!("unexpected argument `{other}`")),
+        }
+    }
+
+    fn parse_sampler_flag(
+        &mut self,
+        args: &mut impl Iterator<Item = String>,
+    ) -> Result<(), String> {
+        self.kind = parse_sampler_kind(&flag_value(args, "--sampler")?)?;
+        Ok(())
+    }
+
+    fn parse_budget_flag(&mut self, args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+        self.budget = parse_trial_budget(&flag_value(args, "--budget")?)?;
+        Ok(())
+    }
+
+    fn parse_opt_in_flag(&mut self, args: &mut impl Iterator<Item = String>) -> Result<(), String> {
+        self.opt_ins
+            .push(flag_value(args, "--opt-in")?.parse::<OptIn>()?);
+        Ok(())
+    }
+
+    fn parse_opt_out_flag(
+        &mut self,
+        args: &mut impl Iterator<Item = String>,
+    ) -> Result<(), String> {
+        self.opt_outs
+            .push(parse_opt_out(&flag_value(args, "--opt-out")?)?);
+        Ok(())
+    }
+
+    fn parse_gp_cost_budget_flag(
+        &mut self,
+        args: &mut impl Iterator<Item = String>,
+    ) -> Result<(), String> {
+        self.gp_cost_budget = Some(parse_gp_cost_budget(&flag_value(
+            args,
+            "--gp-cost-budget",
+        )?)?);
+        Ok(())
+    }
+
+    /// The sampler configuration the flags describe, refusing a setting both
+    /// opted in and out, and settings the sampler does not take.
+    fn into_config(self) -> Result<SamplerConfig, String> {
+        if let Some(both) = self.opt_ins.iter().find(|opt| self.opt_outs.contains(opt)) {
+            return Err(SamplerConfig::conflict(*both));
+        }
+        let mut config = SamplerConfig::new(self.kind);
+        for opt_in in self.opt_ins {
+            config = config.with_opt_in(opt_in)?;
+        }
+        for opt_out in self.opt_outs {
+            config = config.with_opt_out(opt_out)?;
+        }
+        if let Some(units) = self.gp_cost_budget {
+            config = config
+                .with_gp_cost_budget(units)
+                .map_err(|_| "--gp-cost-budget applies to --sampler auto only".to_owned())?;
+        }
+        Ok(config)
+    }
+}
+
+/// The value after `flag`, which must be there.
+fn flag_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+    args.next().ok_or_else(|| format!("{flag} needs a value"))
+}
+
+fn parse_sampler_kind(value: &str) -> Result<SamplerKind, String> {
+    value
+        .parse::<SamplerKind>()
+        .map_err(|bad| format!("unknown sampler `{bad}` (want random|sobol|qmc|tpe|gp|cmaes|auto)"))
+}
+
+/// An opt-out names the same settings as an opt-in; its error says which.
+fn parse_opt_out(value: &str) -> Result<OptIn, String> {
+    value
+        .parse::<OptIn>()
+        .map_err(|error: String| error.replacen("opt-in", "opt-out", 1))
+}
+
+fn parse_gp_cost_budget(value: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("invalid GP cost budget `{value}` (want a non-negative integer)"))
+}
+
+fn parse_trial_budget(value: &str) -> Result<u64, String> {
+    let trials: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid budget `{value}` (want a trial count)"))?;
+    // A zero budget describes a study that runs no trials,
+    // which no recipe means; rejecting it keeps `auto`'s rule
+    // ladder from being handed a shape that cannot occur.
+    if trials == 0 {
+        return Err("--budget must be at least 1".to_owned());
+    }
+    Ok(trials)
 }
 
 // ---------------------------------------------------------------- wire format
@@ -1132,7 +1204,7 @@ mod tests {
     use super::{
         Adapter, Capability, DEFAULT_BUDGET_TRIALS, Domain, EvaluatedTrial, KurobakoDistribution,
         NextTrial, NullableF64Vec, ProblemSpec, Range, Session, SolverArgs, SolverMessage, Steps,
-        Variable, translate,
+        Variable,
     };
     use crate::sampler::{OptIn, SamplerConfig, SamplerKind};
     use atune::auto_sampler;
@@ -1243,7 +1315,7 @@ mod tests {
     fn an_unbounded_continuous_range_is_rejected() {
         let json = r#"[{"name":"x","range":{"type":"CONTINUOUS"},"distribution":"UNIFORM"}]"#;
         let domain: Domain = serde_json::from_str(json).unwrap();
-        translate(&domain).expect_err("±∞ bounds cannot be sampled");
+        super::translate(&domain).expect_err("±∞ bounds cannot be sampled");
     }
 
     // ----------------------------------------------------- domain translation
@@ -1275,7 +1347,7 @@ mod tests {
                 KurobakoDistribution::Uniform,
             ),
         ]);
-        let (schema, encodings) = translate(&domain).unwrap();
+        let (schema, encodings) = super::translate(&domain).unwrap();
         assert_eq!(schema.len(), 5);
         assert_eq!(encodings.len(), 5);
         // The half-open discrete range [0, 8) maps to the inclusive int(0, 7).
@@ -1308,12 +1380,12 @@ mod tests {
         };
 
         // The half-open [-2^53, 2^53 + 1) is the inclusive int(-2^53, 2^53).
-        let (schema, _) = translate(&discrete(-EDGE, EDGE + 1, Uniform)).unwrap();
+        let (schema, _) = super::translate(&discrete(-EDGE, EDGE + 1, Uniform)).unwrap();
         assert_eq!(
             schema.distribution("n"),
             Some(&Distribution::try_new_with_int(-EDGE, EDGE).unwrap())
         );
-        translate(&discrete(1, EDGE + 1, LogUniform)).unwrap();
+        super::translate(&discrete(1, EDGE + 1, LogUniform)).unwrap();
 
         for (low, high, distribution) in [
             (-EDGE - 1, 0, Uniform),
@@ -1322,7 +1394,7 @@ mod tests {
             (EDGE + 1, EDGE + 5, Uniform),
             (1, EDGE + 2, LogUniform),
         ] {
-            let err = translate(&discrete(low, high, distribution))
+            let err = super::translate(&discrete(low, high, distribution))
                 .expect_err("a bound beyond ±2^53 must be refused");
             assert!(err.contains("±2^53") && err.contains("`n`"), "{err}");
         }

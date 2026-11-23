@@ -79,6 +79,37 @@ pub fn hypervolume(
     reference: &[f64],
     directions: &[Direction],
 ) -> Result<f64> {
+    validate_hypervolume_input(reference, directions)?;
+    let dim = directions.len();
+
+    let (reference, minimised) = minimise(points, reference, directions);
+    if minimised.is_empty() {
+        return Ok(0.0);
+    }
+
+    Ok(compute_volume(&minimised, &reference, dim))
+}
+
+fn compute_volume(minimised: &[Vec<f64>], reference: &[f64], dim: usize) -> f64 {
+    let ordinary: f64 = match dim {
+        1 => hv_1d::<f64>(minimised, reference),
+        2 => hv_2d::<f64>(minimised, reference),
+        _ => hv_3d::<f64>(minimised, reference),
+    };
+    let rows = minimised.iter().map(Vec::as_slice);
+    if !ordinary.is_finite() || super::arithmetic::needs_scaling(&rows, reference) {
+        let scaled = match dim {
+            1 => hv_1d::<super::arithmetic::Scaled>(minimised, reference),
+            2 => hv_2d::<super::arithmetic::Scaled>(minimised, reference),
+            _ => hv_3d::<super::arithmetic::Scaled>(minimised, reference),
+        };
+        super::arithmetic::Volume::to_f64(scaled)
+    } else {
+        ordinary
+    }
+}
+
+fn validate_hypervolume_input(reference: &[f64], directions: &[Direction]) -> Result<()> {
     let dim = directions.len();
     if dim == 0 {
         return Err(Error::InvalidSpace(
@@ -92,39 +123,27 @@ pub fn hypervolume(
              so this refuses rather than quietly taking exponential time"
         )));
     }
+    validate_reference(reference, directions, "hypervolume")
+}
+
+pub(super) fn validate_reference(
+    reference: &[f64],
+    directions: &[Direction],
+    operation: &str,
+) -> Result<()> {
+    let dim = directions.len();
     if reference.len() != dim {
         return Err(Error::InvalidSpace(format!(
-            "hypervolume reference point has {} coordinates for {dim} objectives",
+            "{operation} reference point has {} coordinates for {dim} objectives",
             reference.len()
         )));
     }
     if reference.iter().any(|value| !value.is_finite()) {
-        return Err(Error::InvalidSpace(
-            "hypervolume reference point must be finite".into(),
-        ));
+        return Err(Error::InvalidSpace(format!(
+            "{operation} reference point must be finite"
+        )));
     }
-
-    let (reference, minimised) = minimise(points, reference, directions);
-    if minimised.is_empty() {
-        return Ok(0.0);
-    }
-
-    let ordinary: f64 = match dim {
-        1 => hv_1d::<f64>(&minimised, &reference),
-        2 => hv_2d::<f64>(&minimised, &reference),
-        _ => hv_3d::<f64>(&minimised, &reference),
-    };
-    let rows = minimised.iter().map(Vec::as_slice);
-    if !ordinary.is_finite() || super::arithmetic::needs_scaling(&rows, &reference) {
-        let scaled = match dim {
-            1 => hv_1d::<super::arithmetic::Scaled>(&minimised, &reference),
-            2 => hv_2d::<super::arithmetic::Scaled>(&minimised, &reference),
-            _ => hv_3d::<super::arithmetic::Scaled>(&minimised, &reference),
-        };
-        Ok(super::arithmetic::Volume::to_f64(scaled))
-    } else {
-        Ok(ordinary)
-    }
+    Ok(())
 }
 
 /// The **nadir point** of a set of objective vectors: the componentwise worst
@@ -161,20 +180,23 @@ pub fn nadir_point(points: &[Vec<f64>], directions: &[Direction]) -> Option<Vec<
         match nadir.as_mut() {
             None => nadir = Some(point.clone()),
             Some(worst) => {
-                let objective_values = worst.iter_mut().zip(point).zip(directions);
-                for ((slot, value), direction) in objective_values {
-                    let is_worse = match direction {
-                        Direction::Minimize => *value > *slot,
-                        Direction::Maximize => *value < *slot,
-                    };
-                    if is_worse {
-                        *slot = *value;
-                    }
-                }
+                update_nadir(worst, point, directions);
             }
         }
     }
     nadir
+}
+
+fn update_nadir(nadir: &mut [f64], point: &[f64], directions: &[Direction]) {
+    for ((slot, value), direction) in nadir.iter_mut().zip(point).zip(directions) {
+        let is_worse = match direction {
+            Direction::Minimize => *value > *slot,
+            Direction::Maximize => *value < *slot,
+        };
+        if is_worse {
+            *slot = *value;
+        }
+    }
 }
 
 /// Maps `reference` and every point that encloses volume into minimisation

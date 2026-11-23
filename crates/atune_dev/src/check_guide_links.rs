@@ -216,57 +216,17 @@ pub fn run() -> result::Result<(), Vec<Error>> {
     }
     files.sort();
 
-    let mut failures: Vec<Error> = Vec::new();
-    let mut resolved = 0_usize;
-    let mut scanned = 0_usize;
-    let mut corpus_debt: BTreeMap<String, usize> = BTreeMap::new();
+    let mut report = ScanReport::default();
     for path in &files {
-        let Some(relative) = relative_to_root(root, path) else {
-            continue;
-        };
-        let Some(text) = read_scanned_file(path, &relative, &mut failures) else {
-            continue;
-        };
-        scanned += 1;
-        let registry = REGISTRY_CRATES.iter().any(|src| relative.starts_with(src));
-        let crate_name = crate_of(&relative);
-        for (number, line) in text.lines().enumerate() {
-            let line_number = number + 1;
-            failures.extend(check_repository_form(&relative, line_number, line));
-            match (registry, &crate_name) {
-                (true, _) => {
-                    failures.extend(check_internal_corpus(&relative, line_number, line));
-                }
-                // Not gated, counted: the published `/api/rust/` tree carries these and
-                // the number belongs on every run rather than in a note nobody re-reads.
-                (false, Some(name)) if cites_corpus(line) => {
-                    *corpus_debt.entry(name.clone()).or_default() += 1;
-                }
-                _ => {}
-            }
-            for (segment, citation) in site_citations(line) {
-                // Any version segment is found; only `latest` is a citation this
-                // tree may write. Reported before the page test, because
-                // `/dev/concepts/storage/` names a page that *does* exist and would
-                // otherwise pass.
-                if segment != markdown::SITE_VERSION {
-                    if !VERSION_EXEMPT.iter().any(|(path, _)| *path == relative) {
-                        failures.push(wrong_version(&relative, line_number, segment, citation));
-                    }
-                    continue;
-                }
-                if NOT_A_PAGE.iter().any(|tree| citation.starts_with(tree)) {
-                    continue;
-                }
-                resolved += 1;
-                failures.extend(check_page_exists(root, &relative, line_number, citation));
-            }
-        }
+        scan_file(root, path, &mut report);
     }
-    failures.extend(check_generated_pages(root));
+    report.failures.extend(check_generated_pages(root));
 
-    if failures.is_empty() {
-        println!("{resolved} guide citation(s) in {scanned} file(s) resolve to a page that exists");
+    if report.failures.is_empty() {
+        println!(
+            "{} guide citation(s) in {} file(s) resolve to a page that exists",
+            report.resolved, report.scanned
+        );
         println!(
             "  not checked by design: a site URL under {} — copied into the site rather than \
              published from a `docs/**.md` page",
@@ -278,10 +238,100 @@ pub fn run() -> result::Result<(), Vec<Error>> {
                 markdown::SITE_VERSION
             );
         }
-        report_internal_corpus(&corpus_debt);
+        report_internal_corpus(&report.corpus_debt);
         return Ok(());
     }
-    Err(failures)
+    Err(report.failures)
+}
+
+#[derive(Default)]
+struct ScanReport {
+    failures: Vec<Error>,
+    resolved: usize,
+    scanned: usize,
+    corpus_debt: BTreeMap<String, usize>,
+}
+
+fn scan_file(root: &Path, path: &Path, report: &mut ScanReport) {
+    let Some(relative) = relative_to_root(root, path) else {
+        return;
+    };
+    let Some(text) = read_scanned_file(path, &relative, &mut report.failures) else {
+        return;
+    };
+    report.scanned += 1;
+    let registry = REGISTRY_CRATES.iter().any(|src| relative.starts_with(src));
+    let crate_name = crate_of(&relative);
+    for (number, line) in text.lines().enumerate() {
+        scan_line(
+            root,
+            &relative,
+            number + 1,
+            line,
+            registry,
+            crate_name.as_deref(),
+            report,
+        );
+    }
+}
+
+fn scan_line(
+    root: &Path,
+    relative: &str,
+    line_number: usize,
+    line: &str,
+    registry: bool,
+    crate_name: Option<&str>,
+    report: &mut ScanReport,
+) {
+    report
+        .failures
+        .extend(check_repository_form(relative, line_number, line));
+    match (registry, crate_name) {
+        (true, _) => {
+            report
+                .failures
+                .extend(check_internal_corpus(relative, line_number, line));
+        }
+        // Not gated, counted: the published `/api/rust/` tree carries these and
+        // the number belongs on every run rather than in a note nobody re-reads.
+        (false, Some(name)) if cites_corpus(line) => {
+            *report.corpus_debt.entry(name.to_owned()).or_default() += 1;
+        }
+        _ => {}
+    }
+    for (segment, citation) in site_citations(line) {
+        scan_citation(root, relative, line_number, segment, citation, report);
+    }
+}
+
+fn scan_citation(
+    root: &Path,
+    relative: &str,
+    line_number: usize,
+    segment: &str,
+    citation: &str,
+    report: &mut ScanReport,
+) {
+    // Any version segment is found; only `latest` is a citation this
+    // tree may write. Reported before the page test, because
+    // `/dev/concepts/storage/` names a page that *does* exist and would
+    // otherwise pass.
+    if segment != markdown::SITE_VERSION {
+        if !VERSION_EXEMPT.iter().any(|(path, _)| *path == relative) {
+            report
+                .failures
+                .push(wrong_version(relative, line_number, segment, citation));
+        }
+        return;
+    }
+    if NOT_A_PAGE.iter().any(|tree| citation.starts_with(tree)) {
+        return;
+    }
+    report.resolved += 1;
+    report
+        .failures
+        .extend(check_page_exists(root, relative, line_number, citation));
 }
 
 /// Check 1: no repository form appears anywhere.
@@ -341,51 +391,11 @@ fn heading_ids(text: &str) -> BTreeSet<String> {
     let mut counts = BTreeMap::<String, usize>::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut fence: Option<(char, usize)> = None;
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        let marker = trimmed.chars().next().filter(|ch| matches!(ch, '`' | '~'));
-        let marker_len = marker.map_or(0, |ch| trimmed.chars().take_while(|at| *at == ch).count());
-        if let Some((fence_char, fence_len)) = fence {
-            if marker == Some(fence_char) && marker_len >= fence_len {
-                fence = None;
-            }
+    for index in 0..lines.len() {
+        let Some(content) = heading_content(&lines, index, &mut fence) else {
             continue;
-        }
-        if marker_len >= 3 {
-            fence = Some((marker.unwrap_or('`'), marker_len));
-            continue;
-        }
-        let heading = trimmed
-            .trim_start_matches('#')
-            .strip_prefix(' ')
-            .filter(|_| trimmed.starts_with('#'));
-        let setext = index > 0
-            && (trimmed.chars().all(|ch| ch == '=') || trimmed.chars().all(|ch| ch == '-'))
-            && !trimmed.is_empty();
-        let (content, is_heading) = if let Some(content) = heading {
-            (content.trim_end_matches('#').trim(), true)
-        } else if setext {
-            (lines[index - 1].trim(), true)
-        } else {
-            ("", false)
         };
-        if !is_heading {
-            continue;
-        }
-        let plain = strip_heading_markup(content);
-        let mut slug = String::new();
-        let mut separator = false;
-        for ch in plain.chars().flat_map(char::to_lowercase) {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                if separator && !slug.is_empty() {
-                    slug.push('-');
-                }
-                separator = false;
-                slug.push(ch);
-            } else if ch.is_whitespace() || ch == '-' || !ch.is_ascii() {
-                separator = true;
-            }
-        }
+        let mut slug = heading_slug(content);
         if !slug.is_empty() {
             let count = counts.entry(slug.clone()).or_default();
             if *count > 0 {
@@ -399,6 +409,62 @@ fn heading_ids(text: &str) -> BTreeSet<String> {
     ids
 }
 
+fn is_fenced_line(trimmed: &str, fence: &mut Option<(char, usize)>) -> bool {
+    let marker = trimmed.chars().next().filter(|ch| matches!(ch, '`' | '~'));
+    let marker_len = marker.map_or(0, |ch| trimmed.chars().take_while(|at| *at == ch).count());
+    if let Some((fence_char, fence_len)) = *fence {
+        if marker == Some(fence_char) && marker_len >= fence_len {
+            *fence = None;
+        }
+        return true;
+    }
+    if marker_len >= 3 {
+        *fence = Some((marker.unwrap_or('`'), marker_len));
+        return true;
+    }
+    false
+}
+
+fn heading_content<'a>(
+    lines: &[&'a str],
+    index: usize,
+    fence: &mut Option<(char, usize)>,
+) -> Option<&'a str> {
+    let trimmed = lines[index].trim();
+    if is_fenced_line(trimmed, fence) {
+        return None;
+    }
+    let heading = trimmed
+        .trim_start_matches('#')
+        .strip_prefix(' ')
+        .filter(|_| trimmed.starts_with('#'));
+    if let Some(content) = heading {
+        return Some(content.trim_end_matches('#').trim());
+    }
+    let setext = index > 0
+        && (trimmed.chars().all(|ch| ch == '=') || trimmed.chars().all(|ch| ch == '-'))
+        && !trimmed.is_empty();
+    setext.then(|| lines[index - 1].trim())
+}
+
+fn heading_slug(content: &str) -> String {
+    let plain = strip_heading_markup(content);
+    let mut slug = String::new();
+    let mut separator = false;
+    for ch in plain.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if separator && !slug.is_empty() {
+                slug.push('-');
+            }
+            separator = false;
+            slug.push(ch);
+        } else if ch.is_whitespace() || ch == '-' || !ch.is_ascii() {
+            separator = true;
+        }
+    }
+    slug
+}
+
 /// Removes Markdown link destinations and inline formatting before slugging.
 ///
 /// A run of underscores between two alphanumeric characters (`foo_bar`,
@@ -407,21 +473,71 @@ fn heading_ids(text: &str) -> BTreeSet<String> {
 fn strip_heading_markup(content: &str) -> String {
     let chars: Vec<char> = content.chars().collect();
     let mut plain = String::new();
-    let mut in_link_target = false;
-    let mut in_html_tag = false;
+    let mut markup = HeadingMarkup::default();
     for (index, &ch) in chars.iter().enumerate() {
-        match ch {
-            '(' if plain.ends_with(']') => in_link_target = true,
-            ')' if in_link_target => in_link_target = false,
-            '<' => in_html_tag = true,
-            '>' if in_html_tag => in_html_tag = false,
-            _ if in_link_target || in_html_tag => {}
-            '_' if is_intraword_underscore(&chars, index) => plain.push(ch),
-            '*' | '_' | '`' | '~' | '[' | ']' | '!' => {}
-            _ => plain.push(ch),
+        if let Some(visible) = heading_markup_char(ch, index, &chars, &plain, &mut markup) {
+            plain.push(visible);
         }
     }
     plain
+}
+
+#[derive(Default)]
+struct HeadingMarkup {
+    in_link_target: bool,
+    in_html_tag: bool,
+}
+
+/// Returns a heading character after consuming Markdown syntax and destinations.
+fn heading_markup_char(
+    ch: char,
+    index: usize,
+    chars: &[char],
+    plain: &str,
+    markup: &mut HeadingMarkup,
+) -> Option<char> {
+    if consume_link_boundary(ch, plain, markup) || consume_html_boundary(ch, markup) {
+        return None;
+    }
+    if markup.in_link_target || markup.in_html_tag {
+        return None;
+    }
+    visible_heading_char(ch, index, chars)
+}
+
+/// Consumes a link destination delimiter while preserving the visible label.
+fn consume_link_boundary(ch: char, plain: &str, markup: &mut HeadingMarkup) -> bool {
+    if ch == '(' && plain.ends_with(']') {
+        markup.in_link_target = true;
+        true
+    } else if ch == ')' && markup.in_link_target {
+        markup.in_link_target = false;
+        true
+    } else {
+        false
+    }
+}
+
+/// Consumes an HTML tag delimiter while preserving text outside the tag.
+fn consume_html_boundary(ch: char, markup: &mut HeadingMarkup) -> bool {
+    if ch == '<' {
+        markup.in_html_tag = true;
+        true
+    } else if ch == '>' && markup.in_html_tag {
+        markup.in_html_tag = false;
+        true
+    } else {
+        false
+    }
+}
+
+/// Removes Markdown formatting punctuation while retaining visible characters.
+fn visible_heading_char(ch: char, index: usize, chars: &[char]) -> Option<char> {
+    match ch {
+        '_' if is_intraword_underscore(chars, index) => Some(ch),
+        '*' | '_' | '`' | '~' | '[' | ']' | '!' => None,
+        _ => Some(ch),
+    }
 }
 
 /// Whether the underscore run holding `chars[index]` has an alphanumeric
@@ -638,44 +754,59 @@ fn collect_files(
     let entries = fs::read_dir(directory).map_err(|io| Error::io(directory, io))?;
     for entry in entries {
         let entry = entry.map_err(|io| Error::io(directory, io))?;
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if SKIPPED.contains(&name.as_str()) {
-            continue;
-        }
-        // `metadata` follows the link; `file_type` would not. A broken link resolves
-        // to nothing and is silently dropped, which is the one case that costs
-        // nothing: it carries no text and names no file.
-        let kind = match fs::metadata(&path) {
-            Ok(kind) => kind,
-            // A dangling symlink has no target to scan. `DirEntry::file_type` does not
-            // follow the link, so a regular file deleted mid-walk is not mistaken for
-            // one. Every other metadata error means the walk is incomplete and is
-            // reported with its repo-relative path.
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    && entry.file_type().is_ok_and(|kind| kind.is_symlink()) =>
-            {
-                continue;
-            }
-            Err(error) => {
-                let relative = relative_to_root(generated_doc::repo_root(), &path)
-                    .unwrap_or_else(|| path.display().to_string());
-                return Err(Error::io(Path::new(&relative), error));
-            }
-        };
-        if kind.is_dir() {
-            // Cargo tags every target directory it creates, whatever
-            // `CARGO_TARGET_DIR` names it (CI uses `target-docs-build/` and others).
-            if path.join("CACHEDIR.TAG").is_file() {
-                continue;
-            }
-            collect_files(&path, into, visited)?;
-        } else if kind.is_file() {
-            into.push(path);
-        }
+        collect_entry(&entry, into, visited)?;
     }
     Ok(())
+}
+
+fn collect_entry(
+    entry: &fs::DirEntry,
+    into: &mut Vec<PathBuf>,
+    visited: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    let path = entry.path();
+    let name = entry.file_name().to_string_lossy().into_owned();
+    if SKIPPED.contains(&name.as_str()) {
+        return Ok(());
+    }
+    let Some(kind) = entry_metadata(entry, &path)? else {
+        return Ok(());
+    };
+    if kind.is_dir() {
+        // Cargo tags every target directory it creates, whatever
+        // `CARGO_TARGET_DIR` names it (CI uses `target-docs-build/` and others).
+        if path.join("CACHEDIR.TAG").is_file() {
+            return Ok(());
+        }
+        collect_files(&path, into, visited)?;
+    } else if kind.is_file() {
+        into.push(path);
+    }
+    Ok(())
+}
+
+fn entry_metadata(entry: &fs::DirEntry, path: &Path) -> Result<Option<fs::Metadata>> {
+    // `metadata` follows the link; `file_type` would not. A broken link resolves
+    // to nothing and is silently dropped, which is the one case that costs
+    // nothing: it carries no text and names no file.
+    match fs::metadata(path) {
+        Ok(kind) => Ok(Some(kind)),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && entry.file_type().is_ok_and(|kind| kind.is_symlink()) =>
+        {
+            Ok(None)
+        }
+        // A dangling symlink has no target to scan. `DirEntry::file_type` does not
+        // follow the link, so a regular file deleted mid-walk is not mistaken for
+        // one. Every other metadata error means the walk is incomplete and is
+        // reported with its repo-relative path.
+        Err(error) => {
+            let relative = relative_to_root(generated_doc::repo_root(), path)
+                .unwrap_or_else(|| path.display().to_string());
+            Err(Error::io(Path::new(&relative), error))
+        }
+    }
 }
 
 /// The directories [`collect_files`] treats as already walked: the active Cargo
@@ -727,18 +858,15 @@ fn unclassifiable(detail: String) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        NOT_A_PAGE, REPOSITORY_DOCS_PREFIXES, SITE_PAGE_PREFIX, VERSION_EXEMPT, check_page_exists,
-        check_repository_form, heading_ids, page_source, site_citations,
-    };
+    use super::{NOT_A_PAGE, REPOSITORY_DOCS_PREFIXES, SITE_PAGE_PREFIX, VERSION_EXEMPT};
     use crate::test_support::TempDir;
     use crate::{generated_doc, markdown};
     use std::collections::BTreeSet;
-    use std::fs;
     #[cfg(unix)]
     use std::fs::Permissions;
     #[cfg(unix)]
     use std::slice;
+    use std::{fs, iter};
 
     /// The file form, which is the one the sweep met and the tests quote.
     const REPOSITORY_DOCS_PREFIX: &str = REPOSITORY_DOCS_PREFIXES[0].1;
@@ -746,7 +874,7 @@ mod tests {
     /// The page paths of one line's citations, dropping the version segment the
     /// scan now also returns.
     fn pages(text: &str) -> Vec<&str> {
-        site_citations(text)
+        super::site_citations(text)
             .into_iter()
             .map(|(_, page)| page)
             .collect()
@@ -770,7 +898,7 @@ mod tests {
     #[test]
     fn the_repository_form_is_rejected_with_the_site_form_to_use() {
         let line = format!("//! see [storage]({REPOSITORY_DOCS_PREFIX}concepts/storage.md)");
-        let failures = check_repository_form("crates/atune/src/lib.rs", 12, &line);
+        let failures = super::check_repository_form("crates/atune/src/lib.rs", 12, &line);
         let [failure] = failures.as_slice() else {
             panic!("expected one failure, got: {failures:?}");
         };
@@ -787,7 +915,10 @@ mod tests {
         let line = format!(
             "[a]({REPOSITORY_DOCS_PREFIX}concepts/storage.md) [b]({REPOSITORY_DOCS_PREFIX}concepts/determinism.md)"
         );
-        assert_eq!(check_repository_form("docs/index.md", 1, &line).len(), 2);
+        assert_eq!(
+            super::check_repository_form("docs/index.md", 1, &line).len(),
+            2
+        );
     }
 
     #[test]
@@ -798,7 +929,7 @@ mod tests {
         let (form, prefix) = REPOSITORY_DOCS_PREFIXES[1];
         assert_eq!(form, "tree/main");
         let line = format!("//! the how-tos live at <{prefix}howto/>");
-        let failures = check_repository_form("crates/atune/src/lib.rs", 3, &line);
+        let failures = super::check_repository_form("crates/atune/src/lib.rs", 3, &line);
         let [failure] = failures.as_slice() else {
             panic!("expected one failure, got: {failures:?}");
         };
@@ -822,21 +953,24 @@ mod tests {
         // not exist.
         let dev = format!("{}dev/concepts/nonexistent/", markdown::SITE_ROOT);
         assert_eq!(
-            site_citations(&format!("see [x]({dev})")),
+            super::site_citations(&format!("see [x]({dev})")),
             vec![("dev", "concepts/nonexistent/")]
         );
         let pinned = format!("{}0.1.0/concepts/storage/", markdown::SITE_ROOT);
         assert_eq!(
-            site_citations(&format!("see [x]({pinned})")),
+            super::site_citations(&format!("see [x]({pinned})")),
             vec![("0.1.0", "concepts/storage/")]
         );
         // `latest` is the one that passes through to the page test.
         assert_eq!(
-            site_citations(&format!("[x]({SITE_PAGE_PREFIX}concepts/storage/)")),
+            super::site_citations(&format!("[x]({SITE_PAGE_PREFIX}concepts/storage/)")),
             vec![("latest", "concepts/storage/")]
         );
         // The site's own address is not a citation: no segment to check.
-        assert_eq!(site_citations(markdown::SITE_ROOT), [] as [(&str, &str); 0]);
+        assert_eq!(
+            super::site_citations(markdown::SITE_ROOT),
+            [] as [(&str, &str); 0]
+        );
 
         let message =
             super::wrong_version("crates/atune/src/lib.rs", 9, "dev", "concepts/storage/")
@@ -926,7 +1060,7 @@ mod tests {
         let text = fs::read_to_string(generated_doc::repo_root().join(path)).unwrap();
         let has_offending = text
             .lines()
-            .flat_map(site_citations)
+            .flat_map(super::site_citations)
             .any(|(segment, _)| segment != markdown::SITE_VERSION);
         assert!(has_offending, "{path} no longer needs its exemption");
     }
@@ -940,7 +1074,10 @@ mod tests {
         // delimiters those were; both are `markdown::url_slug` now.
         let prose = format!("See {SITE_PAGE_PREFIX}concepts/storage/.");
         assert_eq!(pages(&prose), vec!["concepts/storage/"]);
-        assert_eq!(page_source("concepts/storage/"), "docs/concepts/storage.md");
+        assert_eq!(
+            super::page_source("concepts/storage/"),
+            "docs/concepts/storage.md"
+        );
         let quoted = format!("'{SITE_PAGE_PREFIX}concepts/storage/'");
         assert_eq!(pages(&quoted), vec!["concepts/storage/"]);
         let listed = format!("{SITE_PAGE_PREFIX}concepts/storage/; and");
@@ -948,7 +1085,7 @@ mod tests {
         // …while a `.` *inside* the path is still part of it: the repository form
         // carries `.md`, and the rustdoc tree carries `trait.Storage.html`.
         let file = format!("[x]({REPOSITORY_DOCS_PREFIX}concepts/storage.md)");
-        let message = check_repository_form("docs/index.md", 1, &file)[0].to_string();
+        let message = super::check_repository_form("docs/index.md", 1, &file)[0].to_string();
         assert!(message.contains("concepts/storage.md"), "{message}");
         let rustdoc = format!("{SITE_PAGE_PREFIX}api/rust/atune/trait.Storage.html");
         assert_eq!(pages(&rustdoc), vec!["api/rust/atune/trait.Storage.html"]);
@@ -967,7 +1104,9 @@ mod tests {
             // Without the skip the check would demand this, which nothing writes.
             assert!(
                 !generated_doc::repo_root()
-                    .join(page_source(&format!("{tree}atune/trait.Storage.html")))
+                    .join(super::page_source(&format!(
+                        "{tree}atune/trait.Storage.html"
+                    )))
                     .is_file()
             );
         }
@@ -977,10 +1116,11 @@ mod tests {
     fn a_citation_of_a_missing_page_names_the_file_it_looked_for() {
         let root = generated_doc::repo_root();
         assert!(
-            check_page_exists(root, "crates/atune/src/lib.rs", 7, "concepts/storage/").is_none()
+            super::check_page_exists(root, "crates/atune/src/lib.rs", 7, "concepts/storage/")
+                .is_none()
         );
         let error =
-            check_page_exists(root, "crates/atune/src/lib.rs", 7, "concepts/gone/").unwrap();
+            super::check_page_exists(root, "crates/atune/src/lib.rs", 7, "concepts/gone/").unwrap();
         let message = error.to_string();
         assert!(message.contains("docs/concepts/gone.md"), "{message}");
         assert!(message.contains("crates/atune/src/lib.rs:7"), "{message}");
@@ -998,7 +1138,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            check_page_exists(
+            super::check_page_exists(
                 fixture.path(),
                 "crates/atune_dev/src/check_guide_links.rs",
                 17,
@@ -1007,7 +1147,7 @@ mod tests {
             .is_none()
         );
         assert!(
-            check_page_exists(
+            super::check_page_exists(
                 fixture.path(),
                 "crates/atune_dev/src/check_guide_links.rs",
                 18,
@@ -1018,7 +1158,7 @@ mod tests {
         // Without `attr_list`, `{#stable-anchor}` renders as heading text, so
         // the site has no `#stable-anchor` fragment.
         assert!(
-            check_page_exists(
+            super::check_page_exists(
                 fixture.path(),
                 "crates/atune_dev/src/check_guide_links.rs",
                 18,
@@ -1027,7 +1167,7 @@ mod tests {
             .is_some()
         );
 
-        let error = check_page_exists(
+        let error = super::check_page_exists(
             fixture.path(),
             "crates/atune_dev/src/check_guide_links.rs",
             19,
@@ -1049,7 +1189,7 @@ mod tests {
     #[test]
     fn toc_ids_follow_the_configured_slug_and_duplicate_rules() {
         assert_eq!(
-            heading_ids(
+            super::heading_ids(
                 "# First heading\n# First heading\n# A {#custom-id}\n# foo_bar\n# _emphasis_ \
                  and __init__\n# a.b\n"
             ),
@@ -1068,8 +1208,94 @@ mod tests {
     }
 
     #[test]
+    fn toc_heading_reader_handles_fences_setext_and_inline_markup() {
+        assert_eq!(
+            super::heading_ids(
+                "# Before\n\n````rust\n# Hidden\n```\n# Still hidden\n````\n\
+                 # After\n\n~~~\n# Also hidden\n~~~\n"
+            ),
+            ["before", "after"].into_iter().map(str::to_owned).collect()
+        );
+        assert_eq!(
+            super::heading_ids("Setext title\n===========\n\nSecond title\n----------\n"),
+            ["setext-title", "second-title"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+        assert_eq!(
+            super::heading_ids("# <em>Text</em> _emphasis_ foo_bar\n"),
+            iter::once("text-emphasis-foo_bar".to_owned()).collect()
+        );
+    }
+
+    #[test]
+    fn cited_heading_anchors_follow_link_and_html_markup() {
+        let fixture = TempDir::new("guide-link-markup-anchors");
+        let page = fixture.path().join("docs/reference/example.md");
+        fs::create_dir_all(page.parent().unwrap()).unwrap();
+        let text = "# <a href=\"https://example.invalid/destination\">Linked label</a>\n\
+                    # <em>HTML heading</em>\n";
+        fs::write(&page, text).unwrap();
+
+        assert_eq!(
+            super::heading_ids(text),
+            ["linked-label", "html-heading"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+
+        for (line, anchor) in [(17, "linked-label"), (18, "html-heading")] {
+            let result = super::check_page_exists(
+                fixture.path(),
+                "crates/atune_dev/src/check_guide_links.rs",
+                line,
+                &format!("reference/example/#{anchor}"),
+            );
+            assert!(
+                result.is_none(),
+                "expected cited anchor #{anchor} to exist; got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_first_line_setext_marker_leaves_same_page_anchors_available() {
+        let fixture = TempDir::new("guide-link-first-setext-marker");
+        let page = fixture.path().join("docs/reference/example.md");
+        fs::create_dir_all(page.parent().unwrap()).unwrap();
+        fs::write(&page, "===\n# Existing heading\n").unwrap();
+
+        let result = super::check_page_exists(
+            fixture.path(),
+            "crates/atune_dev/src/check_guide_links.rs",
+            20,
+            "reference/example/#existing-heading",
+        );
+        assert!(
+            result.is_none(),
+            "expected existing same-page anchor to resolve; got {result:?}"
+        );
+
+        let error = super::check_page_exists(
+            fixture.path(),
+            "crates/atune_dev/src/check_guide_links.rs",
+            21,
+            "reference/example/#missing-heading",
+        )
+        .expect("a missing same-page anchor must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("crates/atune_dev/src/check_guide_links.rs:21"),
+            "{message}"
+        );
+        assert!(message.contains("missing-heading"), "{message}");
+    }
+
+    #[test]
     fn a_parent_path_citation_is_rejected() {
-        let error = check_page_exists(
+        let error = super::check_page_exists(
             generated_doc::repo_root(),
             "crates/atune/src/lib.rs",
             12,
@@ -1108,6 +1334,16 @@ mod tests {
         };
         let message = failure.to_string();
         assert!(message.contains("docs/unreadable.md"), "{message}");
+    }
+
+    #[test]
+    fn a_missing_regular_entry_is_not_mistaken_for_a_broken_symlink() {
+        let dir = TempDir::new("guide-links-vanished-entry");
+        let path = dir.path().join("vanished.md");
+        fs::write(&path, "content\n").unwrap();
+        let entry = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
+        fs::remove_file(&path).unwrap();
+        let _ = super::entry_metadata(&entry, &path).unwrap_err();
     }
 
     #[test]
@@ -1223,13 +1459,19 @@ mod tests {
 
     #[test]
     fn a_url_maps_back_to_the_page_that_publishes_it() {
-        assert_eq!(page_source("concepts/storage/"), "docs/concepts/storage.md");
-        // mkdocs' directory URLs mean the trailing slash is optional in practice.
-        assert_eq!(page_source("concepts/storage"), "docs/concepts/storage.md");
         assert_eq!(
-            page_source("concepts/storage/#backends"),
+            super::page_source("concepts/storage/"),
             "docs/concepts/storage.md"
         );
-        assert_eq!(page_source(""), "docs/index.md");
+        // mkdocs' directory URLs mean the trailing slash is optional in practice.
+        assert_eq!(
+            super::page_source("concepts/storage"),
+            "docs/concepts/storage.md"
+        );
+        assert_eq!(
+            super::page_source("concepts/storage/#backends"),
+            "docs/concepts/storage.md"
+        );
+        assert_eq!(super::page_source(""), "docs/index.md");
     }
 }

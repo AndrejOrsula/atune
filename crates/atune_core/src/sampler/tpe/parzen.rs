@@ -490,9 +490,7 @@ impl CategoricalParzen {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Bandwidth, CategoricalParzen, NumericParzen, PRIOR_SIGMA, optuna_sigmas, sharpened_sigmas,
-    };
+    use super::{Bandwidth, CategoricalParzen, NumericParzen, PRIOR_SIGMA};
     use rand_chacha::ChaCha8Rng;
 
     fn rng(seed: u64) -> ChaCha8Rng {
@@ -685,26 +683,26 @@ mod tests {
         let cluster = [0.5, 0.51, 0.52];
         // Five kernels' spacing: 0.08/5 in one dimension, 0.08·5^(−1/8) in
         // eight, both under the magic clip 1/5.
-        close(sharpened_sigmas(&cluster, 0.0, 1.0, 1), &[0.016; 3]);
+        close(super::sharpened_sigmas(&cluster, 0.0, 1.0, 1), &[0.016; 3]);
         let eight = 0.08 * 5.0_f64.powf(-1.0 / 8.0);
-        close(sharpened_sigmas(&cluster, 0.0, 1.0, 8), &[eight; 3]);
+        close(super::sharpened_sigmas(&cluster, 0.0, 1.0, 8), &[eight; 3]);
         // Wide gaps are Optuna's, untouched.
         close(
-            sharpened_sigmas(&[0.9, 0.2, 0.5], 0.0, 1.0, 2),
-            &optuna_sigmas(&[0.9, 0.2, 0.5], 0.0, 1.0),
+            super::sharpened_sigmas(&[0.9, 0.2, 0.5], 0.0, 1.0, 2),
+            &super::optuna_sigmas(&[0.9, 0.2, 0.5], 0.0, 1.0),
         );
         // Where the clip is lower (98 observations, eight dimensions), the
         // rule is Optuna's exactly; a zero dimension count reads as one.
         let many: Vec<f64> = (0..98).map(|i| f64::from(i) / 97.0).collect();
         assert_eq!(
-            sharpened_sigmas(&many, 0.0, 1.0, 8),
-            optuna_sigmas(&many, 0.0, 1.0)
+            super::sharpened_sigmas(&many, 0.0, 1.0, 8),
+            super::optuna_sigmas(&many, 0.0, 1.0)
         );
         assert_eq!(
-            sharpened_sigmas(&cluster, 0.0, 1.0, 0),
-            sharpened_sigmas(&cluster, 0.0, 1.0, 1)
+            super::sharpened_sigmas(&cluster, 0.0, 1.0, 0),
+            super::sharpened_sigmas(&cluster, 0.0, 1.0, 1)
         );
-        assert_eq!(sharpened_sigmas(&[], 0.0, 1.0, 3), Vec::<f64>::new());
+        assert_eq!(super::sharpened_sigmas(&[], 0.0, 1.0, 3), Vec::<f64>::new());
         // The 1-D estimator takes the same sigmas.
         let obs = [(0.5, 1.0), (0.51, 1.0), (0.52, 1.0)];
         let sharp = NumericParzen::new(&obs, 1.0, Bandwidth::Sharpened(1));
@@ -724,18 +722,24 @@ mod tests {
                 assert!((g - w).abs() < 1e-12, "{got:?} vs {want:?}");
             }
         };
-        close(optuna_sigmas(&[0.9, 0.2, 0.5], 0.0, 1.0), &[0.4, 0.3, 0.4]);
-        close(optuna_sigmas(&[0.7], 0.0, 1.0), &[0.7]);
-        close(optuna_sigmas(&[0.5, 0.51, 0.52], 0.0, 1.0), &[0.2; 3]);
         close(
-            optuna_sigmas(&[0.0, 1.0, 0.3, 0.31], 0.0, 1.0),
+            super::optuna_sigmas(&[0.9, 0.2, 0.5], 0.0, 1.0),
+            &[0.4, 0.3, 0.4],
+        );
+        close(super::optuna_sigmas(&[0.7], 0.0, 1.0), &[0.7]);
+        close(
+            super::optuna_sigmas(&[0.5, 0.51, 0.52], 0.0, 1.0),
+            &[0.2; 3],
+        );
+        close(
+            super::optuna_sigmas(&[0.0, 1.0, 0.3, 0.31], 0.0, 1.0),
             &[0.3, 0.69, 0.3, 0.69],
         );
         close(
-            optuna_sigmas(&[0.2, 0.6, 0.8], -0.1, 1.1),
+            super::optuna_sigmas(&[0.2, 0.6, 0.8], -0.1, 1.1),
             &[2.0 / 6.0 * 1.2, 2.0 / 6.0 * 1.2, 1.2 / 6.0 * 1.2],
         );
-        assert_eq!(optuna_sigmas(&[], 0.0, 1.0), Vec::<f64>::new());
+        assert_eq!(super::optuna_sigmas(&[], 0.0, 1.0), Vec::<f64>::new());
     }
 
     /// The Optuna rule ignores the prior's mean and sets each estimator's

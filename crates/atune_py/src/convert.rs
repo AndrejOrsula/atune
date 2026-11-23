@@ -6,7 +6,8 @@ use atune_facade::study::Direction;
 use atune_facade::trial::TrialState;
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::{
-    Bound, PyAnyMethods, PyDictMethods, PyListMethods, PyResult, PyTypeMethods, Python,
+    Bound, IntoPyObject, PyAnyMethods, PyDictMethods, PyListMethods, PyResult, PyTypeMethods,
+    Python,
 };
 use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 
@@ -141,8 +142,7 @@ pub(crate) const STATE_LABELS: [&str; 6] = [
 ///
 /// The inverse of [`TrialState::as_str`], for `Study.get_trials(states=…)`. An unknown
 /// label is an error naming every valid one rather than a filter that matches
-/// nothing: a silently empty result from a typo is the kind of quiet
-/// wrong-meaning forbids.
+/// nothing: a typo should not quietly produce an empty result.
 ///
 /// # Errors
 ///
@@ -236,44 +236,57 @@ pub(crate) fn distribution_dict<'py>(
             high,
             log,
             step,
-        } => {
-            dict.set_item("kind", "float")?;
-            dict.set_item("low", *low)?;
-            dict.set_item("high", *high)?;
-            dict.set_item("log", *log)?;
-            dict.set_item("step", *step)?;
-        }
+        } => numeric_distribution_dict(&dict, "float", *low, *high, *log, step.as_ref())?,
         Distribution::Int {
             low,
             high,
             log,
             step,
-        } => {
-            dict.set_item("kind", "int")?;
-            dict.set_item("low", *low)?;
-            dict.set_item("high", *high)?;
-            dict.set_item("log", *log)?;
-            dict.set_item("step", *step)?;
-        }
-        Distribution::Cat { choices } => {
-            dict.set_item("kind", "categorical")?;
-            let list = PyList::empty(py);
-            for index in 0..u32::try_from(choices.as_slice().len()).unwrap_or(u32::MAX) {
-                match categorical_value(py, choices, index)? {
-                    Some(value) => list.append(value)?,
-                    // Unreachable while `index` walks the choice set's own
-                    // length; written as a fallback rather than an `unwrap` so a
-                    // future change degrades to the index instead of panicking.
-                    None => list.append(index)?,
-                }
-            }
-            dict.set_item("choices", list)?;
-        }
-        Distribution::Bool => {
-            dict.set_item("kind", "bool")?;
-        }
+        } => numeric_distribution_dict(&dict, "int", *low, *high, *log, *step)?,
+        Distribution::Cat { choices } => categorical_distribution_dict(py, &dict, choices)?,
+        Distribution::Bool => dict.set_item("kind", "bool")?,
     }
     Ok(dict)
+}
+
+fn numeric_distribution_dict<'py, L, H, S>(
+    dict: &Bound<'py, PyDict>,
+    kind: &'py str,
+    low: L,
+    high: H,
+    log: bool,
+    step: S,
+) -> PyResult<()>
+where
+    L: IntoPyObject<'py>,
+    H: IntoPyObject<'py>,
+    S: IntoPyObject<'py>,
+{
+    dict.set_item("kind", kind)?;
+    dict.set_item("low", low)?;
+    dict.set_item("high", high)?;
+    dict.set_item("log", log)?;
+    dict.set_item("step", step)?;
+    Ok(())
+}
+
+fn categorical_distribution_dict<'py>(
+    py: Python<'py>,
+    dict: &Bound<'py, PyDict>,
+    choices: &CatChoices,
+) -> PyResult<()> {
+    dict.set_item("kind", "categorical")?;
+    let list = PyList::empty(py);
+    for index in 0..u32::try_from(choices.as_slice().len()).unwrap_or(u32::MAX) {
+        match categorical_value(py, choices, index)? {
+            Some(value) => list.append(value)?,
+            // `index` walks the choice set's own length; this fallback keeps a
+            // future representation change readable without a panic.
+            None => list.append(index)?,
+        }
+    }
+    dict.set_item("choices", list)?;
+    Ok(())
 }
 
 /// The canonical string label of a categorical choice.
@@ -310,34 +323,53 @@ pub(crate) fn choice_label(value: &Bound<'_, PyAny>) -> PyResult<String> {
 /// succeeded for every choice.
 pub(crate) fn categorical_choice(value: &Bound<'_, PyAny>) -> PyResult<(String, CatChoiceValue)> {
     let label = choice_label(value)?;
-    let payload = if value.is_instance_of::<PyBool>() {
-        CatChoiceValue::Bool(value.extract::<bool>()?)
-    } else if value.is_instance_of::<PyInt>() {
-        CatChoiceValue::I64(value.extract::<i64>().map_err(|_| {
-            AtuneError::new_err(format!(
-                "categorical integer choice {label:?} is outside the supported i64 range"
-            ))
-        })?)
-    } else if value.is_instance_of::<PyFloat>() {
-        let number = value.extract::<f64>()?;
-        if !number.is_finite() {
-            return Err(AtuneError::new_err(format!(
-                "categorical float choice {label:?} must be finite"
-            )));
-        }
-        CatChoiceValue::F64(number)
-    } else if value.is_instance_of::<PyString>() {
-        CatChoiceValue::String(value.extract::<String>()?)
-    } else {
+    let payload = categorical_payload(value, &label)?;
+    Ok((label, payload))
+}
+
+fn categorical_payload(value: &Bound<'_, PyAny>, label: &str) -> PyResult<CatChoiceValue> {
+    if value.is_instance_of::<PyBool>() {
+        return Ok(CatChoiceValue::Bool(value.extract::<bool>()?));
+    }
+    if value.is_instance_of::<PyInt>() {
+        return categorical_integer_payload(value, label);
+    }
+    if value.is_instance_of::<PyFloat>() {
+        return categorical_float_payload(value, label);
+    }
+    if value.is_instance_of::<PyString>() {
+        return Ok(CatChoiceValue::String(value.extract::<String>()?));
+    }
+    {
         let kind = value
             .get_type()
             .name()
             .map_or_else(|_| "value".to_owned(), |name| name.to_string());
-        return Err(AtuneError::new_err(format!(
+        Err(AtuneError::new_err(format!(
             "categorical choices must be bool, int, finite float, or str; got {kind}"
+        )))
+    }
+}
+
+fn categorical_integer_payload(value: &Bound<'_, PyAny>, label: &str) -> PyResult<CatChoiceValue> {
+    value
+        .extract::<i64>()
+        .map(CatChoiceValue::I64)
+        .map_err(|_| {
+            AtuneError::new_err(format!(
+                "categorical integer choice {label:?} is outside the supported i64 range"
+            ))
+        })
+}
+
+fn categorical_float_payload(value: &Bound<'_, PyAny>, label: &str) -> PyResult<CatChoiceValue> {
+    let number = value.extract::<f64>()?;
+    if !number.is_finite() {
+        return Err(AtuneError::new_err(format!(
+            "categorical float choice {label:?} must be finite"
         )));
-    };
-    Ok((label, payload))
+    }
+    Ok(CatChoiceValue::F64(number))
 }
 
 /// Resolves the categorical choice at `index` from its recorded scalar payload.

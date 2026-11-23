@@ -128,7 +128,6 @@ fn continuation(
 
 #[cfg(test)]
 mod tests {
-    use super::{continuation, next_position, pin_horizon};
     use crate::error;
     use crate::error::Error;
     use crate::id::{StudyId, TrialId, WorkerId};
@@ -170,28 +169,33 @@ mod tests {
     #[test]
     fn the_first_page_pins_the_horizon_and_a_later_one_must_match() {
         let mut pinned = None;
-        pin_horizon(&mut pinned, 7).expect("the first page pins");
-        pin_horizon(&mut pinned, 7).expect("the same horizon");
+        super::pin_horizon(&mut pinned, 7).expect("the first page pins");
+        super::pin_horizon(&mut pinned, 7).expect("the same horizon");
         assert_eq!(pinned, Some(7));
-        assert!(refusal(pin_horizon(&mut pinned, 8)).contains("horizon changed"));
+        assert!(refusal(super::pin_horizon(&mut pinned, 8)).contains("horizon changed"));
     }
 
     #[test]
     fn an_item_must_be_scoped_keyed_and_ahead_of_the_last() {
-        let first = next_position(STUDY, 7, None, &item(cursor(7, 3, 4), 4));
+        let first = super::next_position(STUDY, 7, None, &item(cursor(7, 3, 4), 4));
         assert_eq!(first.expect("in scope"), (3, key(4)));
-        let after = next_position(STUDY, 7, Some((3, key(4))), &item(cursor(7, 5, 2), 2));
+        let after = super::next_position(STUDY, 7, Some((3, key(4))), &item(cursor(7, 5, 2), 2));
         assert_eq!(after.expect("ahead"), (5, key(2)));
 
         let foreign = OutboxCursor::new(StudyId::new(2), 7, 3, key(4));
         for wrong in [foreign, cursor(8, 3, 4)] {
-            let scope = refusal(next_position(STUDY, 7, None, &item(wrong, 4)));
+            let scope = refusal(super::next_position(STUDY, 7, None, &item(wrong, 4)));
             assert!(scope.contains("not scoped"), "{scope}");
         }
-        let mismatch = refusal(next_position(STUDY, 7, None, &item(cursor(7, 3, 4), 5)));
+        let mismatch = refusal(super::next_position(
+            STUDY,
+            7,
+            None,
+            &item(cursor(7, 3, 4), 5),
+        ));
         assert!(mismatch.contains("disagrees"), "{mismatch}");
         for previous in [(3, key(4)), (4, key(1))] {
-            let stalled = refusal(next_position(
+            let stalled = refusal(super::next_position(
                 STUDY,
                 7,
                 Some(previous),
@@ -205,15 +209,15 @@ mod tests {
     fn a_page_continues_only_after_its_own_last_item() {
         let last = cursor(7, 3, 4);
         assert_eq!(
-            continuation((false, None), Some(last), 7).expect("the end"),
+            super::continuation((false, None), Some(last), 7).expect("the end"),
             None
         );
         assert_eq!(
-            continuation((false, None), None, 7).expect("an empty end"),
+            super::continuation((false, None), None, 7).expect("an empty end"),
             None
         );
         assert_eq!(
-            continuation((true, Some(last)), Some(last), 7).expect("go on"),
+            super::continuation((true, Some(last)), Some(last), 7).expect("go on"),
             Some(last)
         );
         let refusals = [
@@ -228,7 +232,7 @@ mod tests {
             ((true, Some(last)), None, "without records"),
         ];
         for (page, page_last, expected) in refusals {
-            let message = refusal(continuation(page, page_last, 7));
+            let message = refusal(super::continuation(page, page_last, 7));
             assert!(message.contains(expected), "{message}");
         }
     }

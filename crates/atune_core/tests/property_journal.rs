@@ -69,7 +69,8 @@ use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::lifecycle::{
     AbandonRequest, ClaimRequest, ClaimTarget, FailStaleRequest, FencedMutation,
     FencedMutationRequest, FinalizedStateRequest, LeaseObservation, ParamWrite, RenewRequest,
-    ReserveAndCreateRequest, TerminalOutcome, TerminalRequest, TrialOwnerToken, TrialReservation,
+    ReserveAndCreateRequest, TerminalOutcome, TerminalRequest, TrialLifecycleStorage,
+    TrialOwnerToken, TrialReservation,
 };
 use atune_core::storage::{
     Cursor, Durability, FinalizationIntent, JournalOptions, JournalStorage, MemStorage,
@@ -78,15 +79,16 @@ use atune_core::storage::{
     Storage, SyncPage,
 };
 use atune_core::study::{Direction, StudyConfig};
-use atune_core::trial::{TrialState, TrialTemplate};
+use atune_core::trial::{FrozenTrial, TrialState, TrialTemplate};
+use proptest::arbitrary;
 use proptest::prelude::{
-    Just, ProptestConfig, Strategy, TestCaseError, any, prop, prop_assert, prop_assert_eq,
+    Just, ProptestConfig, Strategy, TestCaseError, prop, prop_assert, prop_assert_eq,
     prop_assert_ne, prop_oneof, proptest,
 };
 use std::collections::BTreeSet;
 use std::fmt::{Debug, Write as _};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use support::TempDir;
 
@@ -253,20 +255,20 @@ fn param_entry(param: u8, raw: u8) -> ParamWrite {
 
 fn op_strategy() -> impl Strategy<Value = Op> {
     prop_oneof![
-        1 => any::<bool>().prop_map(|multi| Op::CreateStudy { multi }),
-        5 => any::<u8>().prop_map(|study| Op::CreateTrial { study }),
-        8 => (any::<u8>(), any::<u8>()).prop_map(|(trial, choice)| Op::Advance { trial, choice }),
-        6 => (any::<u8>(), any::<u8>(), any::<u8>())
+        1 => arbitrary::any::<bool>().prop_map(|multi| Op::CreateStudy { multi }),
+        5 => arbitrary::any::<u8>().prop_map(|study| Op::CreateTrial { study }),
+        8 => (arbitrary::any::<u8>(), arbitrary::any::<u8>()).prop_map(|(trial, choice)| Op::Advance { trial, choice }),
+        6 => (arbitrary::any::<u8>(), arbitrary::any::<u8>(), arbitrary::any::<u8>())
             .prop_map(|(trial, param, raw)| Op::WriteParams { trial, param, raw }),
-        4 => (any::<u8>(), 0u8..4, any::<u8>())
+        4 => (arbitrary::any::<u8>(), 0u8..4, arbitrary::any::<u8>())
             .prop_map(|(trial, step, raw)| Op::Report { trial, step, raw }),
-        3 => (any::<u8>(), any::<u8>()).prop_map(|(trial, raw)| Op::SetValues { trial, raw }),
-        2 => any::<u8>().prop_map(|trial| Op::SetError { trial }),
-        2 => (any::<u8>(), any::<u16>()).prop_map(|(trial, at)| Op::Heartbeat { trial, at }),
-        3 => (any::<u8>(), 0u8..4, 0u8..3)
+        3 => (arbitrary::any::<u8>(), arbitrary::any::<u8>()).prop_map(|(trial, raw)| Op::SetValues { trial, raw }),
+        2 => arbitrary::any::<u8>().prop_map(|trial| Op::SetError { trial }),
+        2 => (arbitrary::any::<u8>(), arbitrary::any::<u16>()).prop_map(|(trial, at)| Op::Heartbeat { trial, at }),
+        3 => (arbitrary::any::<u8>(), 0u8..4, 0u8..3)
             .prop_map(|(trial, scope, version)| Op::PutState { trial, scope, version }),
-        2 => (any::<u8>(), 0u8..3).prop_map(|(study, key)| Op::StudyUserAttr { study, key }),
-        2 => (any::<u8>(), 0u8..3).prop_map(|(trial, key)| Op::TrialUserAttr { trial, key }),
+        2 => (arbitrary::any::<u8>(), 0u8..3).prop_map(|(study, key)| Op::StudyUserAttr { study, key }),
+        2 => (arbitrary::any::<u8>(), 0u8..3).prop_map(|(trial, key)| Op::TrialUserAttr { trial, key }),
         1 => Just(Op::Snapshot),
     ]
 }
@@ -329,6 +331,31 @@ fn outcome<T>(result: Result<T, Error>, ok: impl FnOnce(T) -> Outcome) -> Outcom
     match result {
         Ok(value) => ok(value),
         Err(error) => Outcome::Err(label(&error)),
+    }
+}
+
+fn generated_report_values(raw: u8) -> Vec<f64> {
+    match raw % 4 {
+        0 => vec![f64::from(raw) / 32.0],
+        1 => vec![f64::NAN],
+        2 => vec![f64::NEG_INFINITY, f64::from(raw)],
+        _ => vec![],
+    }
+}
+
+fn generated_trial_values(raw: u8, arity: usize) -> Vec<f64> {
+    let base = f64::from(raw) / 16.0;
+    (0..arity)
+        .map(|i| if i == 0 { base } else { -base })
+        .collect()
+}
+
+fn generated_state_scope(scope: u8, trial: TrialId, study: StudyId) -> Scope {
+    match scope {
+        0 => Scope::Trial(trial),
+        1 => Scope::Study(study),
+        2 => Scope::Sampler(study),
+        _ => Scope::Named(study, "prop-blob".to_owned()),
     }
 }
 
@@ -398,171 +425,189 @@ fn seed_with(storage: &dyn Storage, ctx: &mut Ctx, mut after_each: impl FnMut(&d
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one arm per generated operation; splitting the dispatch would hide \
-              the language it implements"
-)]
 fn apply(storage: &dyn Storage, ctx: &mut Ctx, op: &Op) -> Outcome {
     match *op {
         // The journal honours this; the model cannot and must not need to.
         Op::Snapshot => Outcome::Skipped,
-        Op::CreateStudy { multi } => {
-            let mut cfg =
-                StudyConfig::new(format!("prop-{}", ctx.next_name)).with_seed(ctx.next_name as u64);
-            if multi {
-                cfg = cfg
-                    .with_directions([Direction::Minimize, Direction::Maximize])
-                    .expect("two directions are a valid configuration");
-            }
-            ctx.next_name += 1;
-            match storage.create_study(cfg) {
-                Ok(id) => {
-                    ctx.studies.push(id);
-                    Outcome::Study(id.get())
-                }
-                Err(error) => Outcome::Err(label(&error)),
-            }
-        }
-        Op::CreateTrial { study } => {
-            let Some(study) = ctx.study(study) else {
-                return Outcome::Skipped;
-            };
-            match storage.create_trial(study, None) {
-                Ok(record) => {
-                    ctx.trials.push(record.id);
-                    Outcome::Number(record.number.get())
-                }
-                Err(error) => Outcome::Err(label(&error)),
-            }
-        }
-        Op::Advance { trial, choice } => {
-            let Some(trial) = ctx.trial(trial) else {
-                return Outcome::Skipped;
-            };
-            let Ok(current) = storage.get_trial(trial).map(|frozen| frozen.state) else {
-                return Outcome::Skipped;
-            };
-            let legal: Vec<TrialState> = PROGRESS
-                .into_iter()
-                .filter(|next| current.can_transition_to(*next))
-                .collect();
-            if legal.is_empty() {
-                return Outcome::Skipped;
-            }
-            // Skewed towards the front of `PROGRESS`; see that constant.
-            let next = if choice < 128 {
-                legal[0]
-            } else {
-                legal[usize::from(choice) % legal.len()]
-            };
-            outcome(storage.try_transition(trial, current, next), Outcome::Bool)
-        }
+        Op::CreateStudy { multi } => apply_create_study(storage, ctx, multi),
+        Op::CreateTrial { study } => apply_create_trial(storage, ctx, study),
+        Op::Advance { trial, choice } => apply_advance(storage, ctx, trial, choice),
         Op::WriteParams { trial, param, raw } => {
-            let Some(trial) = ctx.trial(trial) else {
-                return Outcome::Skipped;
-            };
-            outcome(
-                storage.write_params(trial, &[param_entry(param, raw)]),
-                |()| Outcome::Unit,
-            )
+            apply_write_params(storage, ctx, trial, param, raw)
         }
-        Op::Report { trial, step, raw } => {
-            let Some(trial) = ctx.trial(trial) else {
-                return Outcome::Skipped;
-            };
-            // Non-finite reports are stored verbatim by contract, and their
-            // journal encoding is a *string* rather than a JSON number — a
-            // separate code path in the format, so it belongs in the bytes a
-            // fault can land in.
-            let values = match raw % 4 {
-                0 => vec![f64::from(raw) / 32.0],
-                1 => vec![f64::NAN],
-                2 => vec![f64::NEG_INFINITY, f64::from(raw)],
-                _ => vec![],
-            };
-            outcome(storage.report(trial, u64::from(step), &values), |()| {
-                Outcome::Unit
-            })
-        }
-        Op::SetValues { trial, raw } => {
-            let Some(trial) = ctx.trial(trial) else {
-                return Outcome::Skipped;
-            };
-            // The arity must match the owning study's directions, so it is read
-            // back rather than generated: a wrong-arity rejection writes no
-            // record, and records are what this file is about.
-            let arity = storage
-                .get_trial(trial)
-                .and_then(|frozen| storage.study_config(frozen.study))
-                .map_or(1, |cfg| cfg.directions().len());
-            let base = f64::from(raw) / 16.0;
-            let values: Vec<f64> = (0..arity)
-                .map(|i| if i == 0 { base } else { -base })
-                .collect();
-            outcome(storage.set_values(trial, &values), |()| Outcome::Unit)
-        }
-        Op::SetError { trial } => {
-            let Some(trial) = ctx.trial(trial) else {
-                return Outcome::Skipped;
-            };
-            outcome(storage.set_error(trial, "generated failure"), |()| {
-                Outcome::Unit
-            })
-        }
-        Op::Heartbeat { trial, at } => {
-            let Some(trial) = ctx.trial(trial) else {
-                return Outcome::Skipped;
-            };
-            outcome(storage.heartbeat(trial, u64::from(at)), |()| Outcome::Unit)
-        }
+        Op::Report { trial, step, raw } => apply_report(storage, ctx, trial, step, raw),
+        Op::SetValues { trial, raw } => apply_set_values(storage, ctx, trial, raw),
+        Op::SetError { trial } => apply_set_error(storage, ctx, trial),
+        Op::Heartbeat { trial, at } => apply_heartbeat(storage, ctx, trial, at),
         Op::PutState {
             trial,
             scope,
             version,
-        } => {
-            let Some(trial_id) = ctx.trial(trial) else {
-                return Outcome::Skipped;
-            };
-            let Ok(study) = storage.get_trial(trial_id).map(|frozen| frozen.study) else {
-                return Outcome::Skipped;
-            };
-            // All four scope kinds: replay validates each one's owner
-            // separately, so each is its own encoding to corrupt.
-            let scope = match scope {
-                0 => Scope::Trial(trial_id),
-                1 => Scope::Study(study),
-                2 => Scope::Sampler(study),
-                _ => Scope::Named(study, "prop-blob".to_owned()),
-            };
-            let blob = StateBlob::new(
-                "prop",
-                u32::from(version),
-                serde_json::json!({"v": version}),
-            );
-            outcome(storage.put_state(scope, blob), |()| Outcome::Unit)
-        }
-        Op::StudyUserAttr { study, key } => {
-            let Some(study) = ctx.study(study) else {
-                return Outcome::Skipped;
-            };
-            let key = ATTR_KEYS[usize::from(key) % ATTR_KEYS.len()];
-            outcome(
-                storage.set_study_user_attr(study, key, serde_json::json!({ "k": key })),
-                |()| Outcome::Unit,
-            )
-        }
-        Op::TrialUserAttr { trial, key } => {
-            let Some(trial) = ctx.trial(trial) else {
-                return Outcome::Skipped;
-            };
-            let key = ATTR_KEYS[usize::from(key) % ATTR_KEYS.len()];
-            outcome(
-                storage.set_trial_user_attr(trial, key, serde_json::json!([key, 1])),
-                |()| Outcome::Unit,
-            )
-        }
+        } => apply_put_state(storage, ctx, trial, scope, version),
+        Op::StudyUserAttr { study, key } => apply_study_user_attr(storage, ctx, study, key),
+        Op::TrialUserAttr { trial, key } => apply_trial_user_attr(storage, ctx, trial, key),
     }
+}
+
+fn apply_create_trial(storage: &dyn Storage, ctx: &mut Ctx, raw_study: u8) -> Outcome {
+    let Some(study) = ctx.study(raw_study) else {
+        return Outcome::Skipped;
+    };
+    match storage.create_trial(study, None) {
+        Ok(record) => {
+            ctx.trials.push(record.id);
+            Outcome::Number(record.number.get())
+        }
+        Err(error) => Outcome::Err(label(&error)),
+    }
+}
+
+fn apply_write_params(
+    storage: &dyn Storage,
+    ctx: &Ctx,
+    raw_trial: u8,
+    param: u8,
+    raw: u8,
+) -> Outcome {
+    let Some(trial) = ctx.trial(raw_trial) else {
+        return Outcome::Skipped;
+    };
+    outcome(
+        storage.write_params(trial, &[param_entry(param, raw)]),
+        |()| Outcome::Unit,
+    )
+}
+
+fn apply_report(storage: &dyn Storage, ctx: &Ctx, raw_trial: u8, step: u8, raw: u8) -> Outcome {
+    let Some(trial) = ctx.trial(raw_trial) else {
+        return Outcome::Skipped;
+    };
+    // Non-finite reports are stored verbatim by contract, and their
+    // journal encoding is a *string* rather than a JSON number — a
+    // separate code path in the format, so it belongs in the bytes a
+    // fault can land in.
+    let values = generated_report_values(raw);
+    outcome(storage.report(trial, u64::from(step), &values), |()| {
+        Outcome::Unit
+    })
+}
+
+fn apply_set_values(storage: &dyn Storage, ctx: &Ctx, raw_trial: u8, raw: u8) -> Outcome {
+    let Some(trial) = ctx.trial(raw_trial) else {
+        return Outcome::Skipped;
+    };
+    // The arity must match the owning study's directions, so it is read
+    // back rather than generated: a wrong-arity rejection writes no
+    // record, and records are what this file is about.
+    let arity = storage
+        .get_trial(trial)
+        .and_then(|frozen| storage.study_config(frozen.study))
+        .map_or(1, |cfg| cfg.directions().len());
+    let values = generated_trial_values(raw, arity);
+    outcome(storage.set_values(trial, &values), |()| Outcome::Unit)
+}
+
+fn apply_set_error(storage: &dyn Storage, ctx: &Ctx, raw_trial: u8) -> Outcome {
+    let Some(trial) = ctx.trial(raw_trial) else {
+        return Outcome::Skipped;
+    };
+    outcome(storage.set_error(trial, "generated failure"), |()| {
+        Outcome::Unit
+    })
+}
+
+fn apply_heartbeat(storage: &dyn Storage, ctx: &Ctx, raw_trial: u8, at: u16) -> Outcome {
+    let Some(trial) = ctx.trial(raw_trial) else {
+        return Outcome::Skipped;
+    };
+    outcome(storage.heartbeat(trial, u64::from(at)), |()| Outcome::Unit)
+}
+
+fn apply_put_state(
+    storage: &dyn Storage,
+    ctx: &Ctx,
+    raw_trial: u8,
+    raw_scope: u8,
+    version: u8,
+) -> Outcome {
+    let Some(trial_id) = ctx.trial(raw_trial) else {
+        return Outcome::Skipped;
+    };
+    let Ok(study) = storage.get_trial(trial_id).map(|frozen| frozen.study) else {
+        return Outcome::Skipped;
+    };
+    // All four scope kinds: replay validates each one's owner
+    // separately, so each is its own encoding to corrupt.
+    let scope = generated_state_scope(raw_scope, trial_id, study);
+    let blob = StateBlob::new(
+        "prop",
+        u32::from(version),
+        serde_json::json!({"v": version}),
+    );
+    outcome(storage.put_state(scope, blob), |()| Outcome::Unit)
+}
+
+fn apply_study_user_attr(storage: &dyn Storage, ctx: &Ctx, raw_study: u8, raw_key: u8) -> Outcome {
+    let Some(study) = ctx.study(raw_study) else {
+        return Outcome::Skipped;
+    };
+    let key = ATTR_KEYS[usize::from(raw_key) % ATTR_KEYS.len()];
+    outcome(
+        storage.set_study_user_attr(study, key, serde_json::json!({ "k": key })),
+        |()| Outcome::Unit,
+    )
+}
+
+fn apply_trial_user_attr(storage: &dyn Storage, ctx: &Ctx, raw_trial: u8, raw_key: u8) -> Outcome {
+    let Some(trial) = ctx.trial(raw_trial) else {
+        return Outcome::Skipped;
+    };
+    let key = ATTR_KEYS[usize::from(raw_key) % ATTR_KEYS.len()];
+    outcome(
+        storage.set_trial_user_attr(trial, key, serde_json::json!([key, 1])),
+        |()| Outcome::Unit,
+    )
+}
+
+fn apply_create_study(storage: &dyn Storage, ctx: &mut Ctx, multi: bool) -> Outcome {
+    let mut cfg =
+        StudyConfig::new(format!("prop-{}", ctx.next_name)).with_seed(ctx.next_name as u64);
+    if multi {
+        cfg = cfg
+            .with_directions([Direction::Minimize, Direction::Maximize])
+            .expect("two directions are a valid configuration");
+    }
+    ctx.next_name += 1;
+    match storage.create_study(cfg) {
+        Ok(id) => {
+            ctx.studies.push(id);
+            Outcome::Study(id.get())
+        }
+        Err(error) => Outcome::Err(label(&error)),
+    }
+}
+
+fn apply_advance(storage: &dyn Storage, ctx: &mut Ctx, raw_trial: u8, choice: u8) -> Outcome {
+    let Some(trial) = ctx.trial(raw_trial) else {
+        return Outcome::Skipped;
+    };
+    let Ok(current) = storage.get_trial(trial).map(|frozen| frozen.state) else {
+        return Outcome::Skipped;
+    };
+    let legal: Vec<TrialState> = PROGRESS
+        .into_iter()
+        .filter(|next| current.can_transition_to(*next))
+        .collect();
+    if legal.is_empty() {
+        return Outcome::Skipped;
+    }
+    // Skewed towards the front of `PROGRESS`; see that constant.
+    let next = if choice < 128 {
+        legal[0]
+    } else {
+        legal[usize::from(choice) % legal.len()]
+    };
+    outcome(storage.try_transition(trial, current, next), Outcome::Bool)
 }
 
 // =========================================================================
@@ -651,81 +696,14 @@ fn self_consistent(storage: &dyn Storage) -> Result<(), String> {
         }
 
         for delta in &deltas {
-            let trial = &delta.trial;
-            // The two read paths must not disagree about the same trial.
-            let point = storage
-                .get_trial(trial.id)
-                .map_err(|err| format!("get_trial({}) failed: {err}", trial.id.get()))?;
-            if format!("{point:?}") != format!("{trial:?}") {
-                return Err(format!(
-                    "get_trial and sync disagree about trial {}",
-                    trial.id.get()
-                ));
-            }
-            if trial.study != study {
-                return Err(format!(
-                    "study {raw} carries a trial that claims study {}",
-                    trial.study.get()
-                ));
-            }
-            // The *third* read path. A lease observation is assembled from the
-            // durable ownership block, which a snapshot persists as an array
-            // separate from the trial records — so this is a comparison one
-            // corrupted byte in the sidecar can break without breaking either
-            // record's own grammar. Every trial has an observation, managed or
-            // not; an unmanaged one reads as the zero lease, which is why the
-            // observation must at least *exist* for a trial the feed reports.
-            //
-            // Only one direction of the owner comparison is a law, and the
-            // asymmetry is the point. A claim writes the lease owner and the
-            // trial's `worker` together, so a lease that names an owner pins
-            // the record's worker. The converse is false twice over: a raw
-            // `try_transition` into `Running` stamps `worker` with the *writing*
-            // worker and creates no lease at all, and `terminal`, `pause` and
-            // `fail_stale` each clear the lease owner while leaving `worker` as
-            // the provenance of who last ran the trial. Asserting the converse
-            // would fail on an ordinary finished trial.
-            if let Some(life) = storage.trial_lifecycle() {
-                let observed = life
-                    .observe(trial.id)
-                    .map_err(|err| format!("observe({}) failed: {err}", trial.id.get()))?;
-                if let Some(owner) = observed.owner()
-                    && trial.worker != Some(owner)
-                {
-                    return Err(format!(
-                        "trial {} is leased to {owner:?} but its record names worker {:?}",
-                        trial.id.get(),
-                        trial.worker
-                    ));
-                }
-            }
-            // A trial's objective arity is the study's direction count. Replay
-            // validates this explicitly, so a study that opens must honour it.
-            if let Some(values) = &trial.values
-                && values.len() != cfg.directions().len()
-            {
-                return Err(format!(
-                    "trial {} has {} values for a {}-objective study",
-                    trial.id.get(),
-                    values.len(),
-                    cfg.directions().len()
-                ));
-            }
-            // A parameter must lie inside the distribution recorded *with it*.
-            // Bound drift is legal, so the check is against the trial's own
-            // recorded distribution, never the study's first one.
-            for (name, value) in &trial.params {
-                if let Some(dist) = trial.distributions.get(name)
-                    && !dist.contains(value)
-                {
-                    return Err(format!(
-                        "trial {} records {name} = {value:?}, outside its own {dist:?}",
-                        trial.id.get()
-                    ));
-                }
-            }
+            check_trial_consistency(storage, study, raw, cfg.directions().len(), &delta.trial)?;
         }
     }
+    check_outboxes_name_known_trials(storage)?;
+    Ok(())
+}
+
+fn check_outboxes_name_known_trials(storage: &dyn Storage) -> Result<(), String> {
     // A finalization outbox is keyed by the trial it finalizes, and the snapshot
     // persists the outbox array separately from the trial array — so a record
     // naming a trial no study reports is a study contradicting itself, however
@@ -758,53 +736,116 @@ fn self_consistent(storage: &dyn Storage) -> Result<(), String> {
     Ok(())
 }
 
+fn check_trial_consistency(
+    storage: &dyn Storage,
+    study: StudyId,
+    raw: u64,
+    arity: usize,
+    trial: &FrozenTrial,
+) -> Result<(), String> {
+    // The two read paths must not disagree about the same trial.
+    let point = storage
+        .get_trial(trial.id)
+        .map_err(|err| format!("get_trial({}) failed: {err}", trial.id.get()))?;
+    if format!("{point:?}") != format!("{trial:?}") {
+        return Err(format!(
+            "get_trial and sync disagree about trial {}",
+            trial.id.get()
+        ));
+    }
+    if trial.study != study {
+        return Err(format!(
+            "study {raw} carries a trial that claims study {}",
+            trial.study.get()
+        ));
+    }
+    // The *third* read path. A lease observation is assembled from the
+    // durable ownership block, which a snapshot persists as an array
+    // separate from the trial records — so this is a comparison one
+    // corrupted byte in the sidecar can break without breaking either
+    // record's own grammar. Every trial has an observation, managed or
+    // not; an unmanaged one reads as the zero lease, which is why the
+    // observation must at least *exist* for a trial the feed reports.
+    //
+    // Only one direction of the owner comparison is a law, and the
+    // asymmetry is the point. A claim writes the lease owner and the
+    // trial's `worker` together, so a lease that names an owner pins
+    // the record's worker. The converse is false twice over: a raw
+    // `try_transition` into `Running` stamps `worker` with the *writing*
+    // worker and creates no lease at all, and `terminal`, `pause` and
+    // `fail_stale` each clear the lease owner while leaving `worker` as
+    // the provenance of who last ran the trial. Asserting the converse
+    // would fail on an ordinary finished trial.
+    if let Some(life) = storage.trial_lifecycle() {
+        let observed = life
+            .observe(trial.id)
+            .map_err(|err| format!("observe({}) failed: {err}", trial.id.get()))?;
+        if let Some(owner) = observed.owner()
+            && trial.worker != Some(owner)
+        {
+            return Err(format!(
+                "trial {} is leased to {owner:?} but its record names worker {:?}",
+                trial.id.get(),
+                trial.worker
+            ));
+        }
+    }
+    // A trial's objective arity is the study's direction count. Replay
+    // validates this explicitly, so a study that opens must honour it.
+    if let Some(values) = &trial.values
+        && values.len() != arity
+    {
+        return Err(format!(
+            "trial {} has {} values for a {}-objective study",
+            trial.id.get(),
+            values.len(),
+            arity
+        ));
+    }
+    check_trial_parameters(trial)?;
+    Ok(())
+}
+
+fn check_trial_parameters(trial: &FrozenTrial) -> Result<(), String> {
+    // A parameter must lie inside the distribution recorded *with it*.
+    // Bound drift is legal, so the check is against the trial's own
+    // recorded distribution, never the study's first one.
+    for (name, value) in &trial.params {
+        if let Some(dist) = trial.distributions.get(name)
+            && !dist.contains(value)
+        {
+            return Err(format!(
+                "trial {} records {name} = {value:?}, outside its own {dist:?}",
+                trial.id.get()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Opens a journal read-write, then drops it — the reopen path a reader takes.
 fn reopen(path: &Path, clock: &Arc<ManualClock>) -> Result<JournalStorage, Error> {
     JournalStorage::try_new_with_options(path, options(clock))
 }
 
-#[test]
-fn a_snapshot_cannot_drop_a_leased_trials_worker_by_renaming_its_json_key() -> Result<(), Error> {
-    const FIELD: &str = "\"worker\":0";
-    const CORRUPTED_FIELD: &str = "\"worher\":0";
-
-    let dir = TempDir::new("snapshot-worker-key");
-    let path = dir.join("study.jsonl");
-    let clock = Arc::new(ManualClock::new(1_000));
-
-    let journal = JournalStorage::try_new_with_options(&path, options(&clock))?;
-    let study = journal.create_study(StudyConfig::new("snapshot-worker-key"))?;
-    let lifecycle = journal
-        .trial_lifecycle()
-        .expect("Journal exposes lifecycle storage");
-    let reservation =
-        match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))? {
-            ReservationOutcome::Created(reservation) => reservation,
-            ReservationOutcome::Exhausted => panic!("unbounded reservation must be created"),
-        };
-    let worker = WorkerId::new(0);
+fn claim_reserved_trial(
+    lifecycle: &dyn TrialLifecycleStorage,
+    reservation: TrialReservation,
+    worker: WorkerId,
+) -> Result<TrialOwnerToken, Error> {
     let token = lifecycle.claim(ClaimRequest::new(
         ClaimTarget::Reservation(reservation),
         worker,
         1_000,
     ))?;
-    let trial = token.trial_id();
-    journal.snapshot()?;
-    let snapshot_path = journal.snapshot_path().to_path_buf();
-    drop(journal);
+    Ok(token)
+}
 
-    // The unmodified sidecar is the legitimate matching-worker control at the
-    // same public open seam used below.
-    let reopened = reopen(&path, &clock)?;
-    let observed = reopened
-        .trial_lifecycle()
-        .expect("Journal exposes lifecycle storage")
-        .observe(trial)?;
-    assert_eq!(observed.owner(), Some(worker));
-    assert_eq!(reopened.get_trial(trial)?.worker, Some(worker));
-    drop(reopened);
+fn corrupt_worker_key(snapshot_path: &Path) -> String {
+    const FIELD: &str = "\"worker\":0";
+    const CORRUPTED_FIELD: &str = "\"worher\":0";
 
-    let original = fs::read(&snapshot_path).expect("read snapshot for corruption");
+    let original = fs::read(snapshot_path).expect("read snapshot for corruption");
     let original_text = String::from_utf8(original).expect("snapshot is UTF-8 JSON");
     assert_eq!(
         original_text.matches(FIELD).count(),
@@ -829,12 +870,79 @@ fn a_snapshot_cannot_drop_a_leased_trials_worker_by_renaming_its_json_key() -> R
         1,
         "the corrupted snapshot must differ by exactly one byte"
     );
-    fs::write(&snapshot_path, corrupted_text.as_bytes()).expect("write corrupted snapshot");
+    fs::write(snapshot_path, corrupted_text.as_bytes()).expect("write corrupted snapshot");
+    corrupted_text
+}
 
-    match reopen(&path, &clock) {
-        Err(Error::Storage(_)) => {}
-        Err(error) => panic!("corrupt snapshot must be rejected as storage error: {error}"),
-        Ok(_) => panic!("corrupt snapshot opened with a lease owner and no trial worker"),
+enum CorruptSnapshotOpen {
+    StorageError,
+    OtherError(Error),
+    Opened,
+}
+
+fn reopen_corrupted_snapshot(path: &Path, clock: &Arc<ManualClock>) -> CorruptSnapshotOpen {
+    match reopen(path, clock) {
+        Err(Error::Storage(_)) => CorruptSnapshotOpen::StorageError,
+        Err(error) => CorruptSnapshotOpen::OtherError(error),
+        Ok(_) => CorruptSnapshotOpen::Opened,
+    }
+}
+
+fn create_leased_worker_snapshot(
+    dir: &TempDir,
+    clock: &Arc<ManualClock>,
+) -> Result<Option<(PathBuf, PathBuf, TrialId, WorkerId)>, Error> {
+    let path = dir.join("study.jsonl");
+    let journal = JournalStorage::try_new_with_options(&path, options(clock))?;
+    let study = journal.create_study(StudyConfig::new("snapshot-worker-key"))?;
+    let lifecycle = journal
+        .trial_lifecycle()
+        .expect("Journal exposes lifecycle storage");
+    let worker = WorkerId::new(0);
+    let reservation =
+        match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))? {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => return Ok(None),
+        };
+    let token = claim_reserved_trial(lifecycle, reservation, worker)?;
+    let trial = token.trial_id();
+    journal.snapshot()?;
+    let snapshot_path = journal.snapshot_path().to_path_buf();
+    drop(journal);
+    Ok(Some((path, snapshot_path, trial, worker)))
+}
+
+#[test]
+fn a_snapshot_cannot_drop_a_leased_trials_worker_by_renaming_its_json_key() -> Result<(), Error> {
+    let dir = TempDir::new("snapshot-worker-key");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let (path, snapshot_path, trial, worker) = match create_leased_worker_snapshot(&dir, &clock) {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => panic!("unbounded reservation must be created"),
+        Err(error) => return Err(error),
+    };
+
+    // The unmodified sidecar is the legitimate matching-worker control at the
+    // same public open seam used below.
+    let reopened = reopen(&path, &clock)?;
+    let observed = reopened
+        .trial_lifecycle()
+        .expect("Journal exposes lifecycle storage")
+        .observe(trial)?;
+    assert_eq!(observed.owner(), Some(worker));
+    assert_eq!(reopened.get_trial(trial)?.worker, Some(worker));
+    drop(reopened);
+
+    let corrupted_text = corrupt_worker_key(&snapshot_path);
+
+    match reopen_corrupted_snapshot(&path, &clock) {
+        CorruptSnapshotOpen::StorageError => {}
+        CorruptSnapshotOpen::OtherError(error) => {
+            panic!("corrupt snapshot must be rejected as storage error: {error}")
+        }
+        CorruptSnapshotOpen::Opened => {
+            panic!("corrupt snapshot opened with a lease owner and no trial worker")
+        }
     }
     assert_eq!(
         fs::read(&snapshot_path).expect("read refused snapshot"),
@@ -862,17 +970,13 @@ fn a_snapshot_preserves_worker_provenance_without_a_lease_owner() -> Result<(), 
     let lifecycle = journal
         .trial_lifecycle()
         .expect("Journal exposes lifecycle storage");
-    let reservation =
-        match lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))? {
-            ReservationOutcome::Created(reservation) => reservation,
-            ReservationOutcome::Exhausted => panic!("unbounded reservation must be created"),
-        };
     let worker = WorkerId::new(0);
-    let token = lifecycle.claim(ClaimRequest::new(
-        ClaimTarget::Reservation(reservation),
-        worker,
-        1_000,
-    ))?;
+    let ReservationOutcome::Created(reservation) =
+        lifecycle.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))?
+    else {
+        panic!("unbounded reservation must be created");
+    };
+    let token = claim_reserved_trial(lifecycle, reservation, worker)?;
     let terminal = token.trial_id();
     lifecycle.terminal(TerminalRequest::new(
         token,
@@ -1126,7 +1230,7 @@ proptest! {
     fn a_single_byte_change_anywhere_in_a_journal_is_a_typed_error_or_a_self_consistent_study(
         ops in sequence_strategy(),
         life_ops in life_sequence_strategy(),
-        faults in prop::collection::vec((0u16..=u16::MAX, any::<u8>(), any::<bool>()), 1..=FAULTS_PER_CASE),
+        faults in prop::collection::vec((0u16..=u16::MAX, arbitrary::any::<u8>(), arbitrary::any::<bool>()), 1..=FAULTS_PER_CASE),
     ) {
         let dir = TempDir::new("corrupt");
         let path = dir.join("study.jsonl");
@@ -1391,9 +1495,9 @@ enum LifeOp {
 /// of times in the entire property.
 fn life_op_strategy() -> impl Strategy<Value = LifeOp> {
     prop_oneof![
-        4 => (any::<u8>(), any::<u8>()).prop_map(|(study, budget)| LifeOp::Reserve { study, budget }),
-        1 => any::<u8>().prop_map(|trial| LifeOp::Abandon { trial }),
-        5 => (any::<u8>(), any::<u8>(), prop::bool::weighted(0.2), any::<bool>(), any::<bool>())
+        4 => (arbitrary::any::<u8>(), arbitrary::any::<u8>()).prop_map(|(study, budget)| LifeOp::Reserve { study, budget }),
+        1 => arbitrary::any::<u8>().prop_map(|trial| LifeOp::Abandon { trial }),
+        5 => (arbitrary::any::<u8>(), arbitrary::any::<u8>(), prop::bool::weighted(0.2), arbitrary::any::<bool>(), arbitrary::any::<bool>())
             .prop_map(|(trial, worker, paused, params, state)| LifeOp::Claim {
                 trial,
                 worker,
@@ -1401,17 +1505,17 @@ fn life_op_strategy() -> impl Strategy<Value = LifeOp> {
                 params,
                 state,
             }),
-        2 => (any::<u8>(), any::<u8>()).prop_map(|(token, skew)| LifeOp::Renew { token, skew }),
-        4 => (any::<u8>(), any::<u8>(), any::<u8>(), any::<u8>())
+        2 => (arbitrary::any::<u8>(), arbitrary::any::<u8>()).prop_map(|(token, skew)| LifeOp::Renew { token, skew }),
+        4 => (arbitrary::any::<u8>(), arbitrary::any::<u8>(), arbitrary::any::<u8>(), arbitrary::any::<u8>())
             .prop_map(|(token, skew, mutation, raw)| LifeOp::Fenced { token, skew, mutation, raw }),
-        3 => (any::<u8>(), any::<u8>(), any::<u8>(), prop::bool::weighted(0.85))
+        3 => (arbitrary::any::<u8>(), arbitrary::any::<u8>(), arbitrary::any::<u8>(), prop::bool::weighted(0.85))
             .prop_map(|(token, skew, outcome, intent)| LifeOp::Terminal { token, skew, outcome, intent }),
-        2 => (any::<u8>(), any::<bool>()).prop_map(|(trial, forge)| LifeOp::FailStale { trial, forge }),
-        4 => (any::<u8>(), prop::bool::weighted(0.25), any::<bool>())
+        2 => (arbitrary::any::<u8>(), arbitrary::any::<bool>()).prop_map(|(trial, forge)| LifeOp::FailStale { trial, forge }),
+        4 => (arbitrary::any::<u8>(), prop::bool::weighted(0.25), arbitrary::any::<bool>())
             .prop_map(|(key, jump, effects)| LifeOp::AdvanceOutbox { key, jump, effects }),
-        2 => (any::<u8>(), 0u8..3).prop_map(|(key, effect)| LifeOp::CompleteEffect { key, effect }),
-        2 => (any::<u8>(), 0u8..3).prop_map(|(key, effect)| LifeOp::CreateReplacement { key, effect }),
-        1 => (any::<u8>(), 0u8..3).prop_map(|(trial, version)| LifeOp::FinalizedState { trial, version }),
+        2 => (arbitrary::any::<u8>(), 0u8..3).prop_map(|(key, effect)| LifeOp::CompleteEffect { key, effect }),
+        2 => (arbitrary::any::<u8>(), 0u8..3).prop_map(|(key, effect)| LifeOp::CreateReplacement { key, effect }),
+        1 => (arbitrary::any::<u8>(), 0u8..3).prop_map(|(trial, version)| LifeOp::FinalizedState { trial, version }),
         1 => Just(LifeOp::Reopen),
     ]
 }
@@ -1498,45 +1602,47 @@ fn life_blob(tag: &str, version: u8) -> StateBlob {
     StateBlob::new(tag, u32::from(version), serde_json::json!({ "v": version }))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one arm per generated operation; splitting the dispatch would hide \
-              the language it implements"
-)]
-fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome {
-    // The journal honours a reopen; the model cannot and must not need to.
-    if matches!(op, LifeOp::Reopen) {
-        return Outcome::Skipped;
+fn generated_fenced_mutation(mutation: u8, raw: u8, trial: TrialId) -> FencedMutation {
+    // One arm per `FencedMutation` variant: each is its own record kind.
+    match mutation % 6 {
+        0 => FencedMutation::WriteParams(vec![life_param(raw, mutation)]),
+        1 => FencedMutation::Report {
+            step: u64::from(raw % 4),
+            values: vec![f64::from(raw) / 8.0],
+        },
+        2 => FencedMutation::SetUserAttr {
+            key: ATTR_KEYS[usize::from(raw) % ATTR_KEYS.len()].to_owned(),
+            value: serde_json::json!({ "raw": raw }),
+        },
+        3 => FencedMutation::PutState {
+            scope: Scope::Trial(trial),
+            blob: life_blob("prop-life", raw % 3),
+        },
+        4 => FencedMutation::Pause,
+        _ => FencedMutation::PauseWithState {
+            sampler_state: Some(life_blob("prop-sampler", raw % 3)),
+            scheduler_state: Some(life_blob("prop-scheduler", raw % 3)),
+        },
     }
-    let Some(life) = storage.trial_lifecycle() else {
-        return Outcome::Err("Unsupported");
-    };
+}
+
+fn generated_terminal_outcome(outcome: u8) -> TerminalOutcome {
+    match outcome % 3 {
+        0 => TerminalOutcome::Complete(vec![f64::from(outcome) / 4.0]),
+        1 => TerminalOutcome::Pruned(None),
+        _ => TerminalOutcome::Failed("generated failure".to_owned()),
+    }
+}
+
+fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome {
     match *op {
+        // The journal honours a reopen; the model cannot and must not need to.
         LifeOp::Reopen => Outcome::Skipped,
         LifeOp::Reserve { study, budget } => {
-            // Both seeded studies, so a generated `Complete` meets a
-            // single-objective study and a two-objective one alike: the arity
-            // check on a terminal outcome is a rejection both backends have to
-            // agree on, and it is only reachable if reservations land on both.
-            let study = StudyId::new(u64::from(study) % SEEDED_STUDIES);
-            // A `None` budget always creates; a small one exercises `Exhausted`,
-            // which is a durable-record decision and therefore a replay concern.
-            let max = (budget % 3 != 0).then(|| u64::from(budget % 9));
-            let result =
-                life.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, max));
-            if let Ok(ReservationOutcome::Created(reservation)) = &result {
-                ctx.trials.push(reservation.trial_id());
-            }
-            rendered(result)
+            with_lifecycle(storage, |life| apply_reserve(life, ctx, study, budget))
         }
         LifeOp::Abandon { trial } => {
-            let Some(trial) = ctx.trial(trial) else {
-                return Outcome::Skipped;
-            };
-            rendered(life.abandon(AbandonRequest::new(
-                TrialReservation::new(trial),
-                "generated abandon",
-            )))
+            with_lifecycle(storage, |life| apply_abandon(life, ctx, trial))
         }
         LifeOp::Claim {
             trial,
@@ -1544,191 +1650,298 @@ fn apply_life(storage: &dyn Storage, ctx: &mut LifeCtx, op: &LifeOp) -> Outcome 
             paused,
             params,
             state,
-        } => {
-            let Some(id) = ctx.trial(trial) else {
-                return Outcome::Skipped;
-            };
-            let target = if paused {
-                ClaimTarget::Paused(id)
-            } else {
-                ClaimTarget::Reservation(TrialReservation::new(id))
-            };
-            let mut request =
-                ClaimRequest::new(target, WorkerId::new(u64::from(worker) % 4), 1_000);
-            if params {
-                request = request.with_params(vec![life_param(worker, trial)]);
-            }
-            if state {
-                request = request.with_state(Scope::Trial(id), life_blob("prop-life", worker % 3));
-            }
-            let result = life.claim(request);
-            if let Ok(token) = &result {
-                ctx.tokens.push(*token);
-            }
-            rendered(result)
-        }
+        } => with_lifecycle(storage, |life| {
+            apply_claim(life, ctx, trial, worker, paused, params, state)
+        }),
         LifeOp::Renew { token, skew } => {
-            let Some(token) = ctx.token(token, skew) else {
-                return Outcome::Skipped;
-            };
-            rendered(life.renew(RenewRequest::new(token, 2_000 + u64::from(skew))))
+            with_lifecycle(storage, |life| apply_renew(life, ctx, token, skew))
         }
         LifeOp::Fenced {
             token,
             skew,
             mutation,
             raw,
-        } => {
-            let Some(token) = ctx.token(token, skew) else {
-                return Outcome::Skipped;
-            };
-            // One arm per `FencedMutation` variant: each is its own record kind.
-            let mutation = match mutation % 6 {
-                0 => FencedMutation::WriteParams(vec![life_param(raw, mutation)]),
-                1 => FencedMutation::Report {
-                    step: u64::from(raw % 4),
-                    values: vec![f64::from(raw) / 8.0],
-                },
-                2 => FencedMutation::SetUserAttr {
-                    key: ATTR_KEYS[usize::from(raw) % ATTR_KEYS.len()].to_owned(),
-                    value: serde_json::json!({ "raw": raw }),
-                },
-                3 => FencedMutation::PutState {
-                    scope: Scope::Trial(token.trial_id()),
-                    blob: life_blob("prop-life", raw % 3),
-                },
-                4 => FencedMutation::Pause,
-                _ => FencedMutation::PauseWithState {
-                    sampler_state: Some(life_blob("prop-sampler", raw % 3)),
-                    scheduler_state: Some(life_blob("prop-scheduler", raw % 3)),
-                },
-            };
-            rendered(life.fenced_mutate(FencedMutationRequest::new(token, mutation)))
-        }
+        } => with_lifecycle(storage, |life| {
+            apply_fenced(life, ctx, token, skew, mutation, raw)
+        }),
         LifeOp::Terminal {
             token,
             skew,
             outcome,
             intent,
-        } => {
-            let Some(token) = ctx.token(token, skew) else {
-                return Outcome::Skipped;
-            };
-            let result = match outcome % 3 {
-                0 => TerminalOutcome::Complete(vec![f64::from(outcome) / 4.0]),
-                1 => TerminalOutcome::Pruned(None),
-                _ => TerminalOutcome::Failed("generated failure".to_owned()),
-            };
-            let request = TerminalRequest::new(token, result);
-            if !intent {
-                return rendered(life.terminal(request));
-            }
-            // Both effect kinds, so the outbox ops below have something of each
-            // to reach: a resume is acknowledged externally, a replacement is
-            // executed through `create_replacement`.
-            let finalization = FinalizationIntent::new()
-                .with_sampler_state(life_blob("prop-sampler", outcome % 3))
-                .with_effect(OutboxEffectIntent::new_with_resume(0, token.trial_id()))
-                .with_effect(OutboxEffectIntent::new_with_replacement(
-                    1,
-                    ReplacementSpec::new(
-                        TrialTemplate::default(),
-                        u32::from(outcome % 3),
-                        Some(token.trial_id()),
-                    )
-                    .with_max_trials((outcome % 4 == 0).then_some(4)),
-                ));
-            let result = life.terminal_with_intent(request, finalization);
-            if let Ok(key) = &result {
-                ctx.outboxes.push(*key);
-            }
-            rendered(result)
-        }
+        } => with_lifecycle(storage, |life| {
+            apply_terminal(life, ctx, token, skew, outcome, intent)
+        }),
         LifeOp::FailStale { trial, forge } => {
-            let Some(trial) = ctx.trial(trial) else {
-                return Outcome::Skipped;
-            };
-            let Ok(observation) = life.observe(trial) else {
-                return Outcome::Skipped;
-            };
-            // A forged observation is a lost race, which must commit nothing —
-            // the other half of the conditional's contract.
-            let observation = if forge {
-                LeaseObservation::new(
-                    observation.trial_id(),
-                    observation.state(),
-                    observation.owner(),
-                    observation.epoch().wrapping_add(1),
-                    observation.heartbeat_millis(),
-                    observation.heartbeat_seq(),
-                )
-            } else {
-                observation
-            };
-            rendered(life.fail_stale(FailStaleRequest::new(
-                observation,
-                10_000,
-                1_000,
-                "generated stale failure",
-            )))
+            with_lifecycle(storage, |life| apply_fail_stale(life, ctx, trial, forge))
         }
-        LifeOp::AdvanceOutbox { key, jump, effects } => {
-            let Some(key) = ctx.outbox(key) else {
-                return Outcome::Skipped;
-            };
-            // The request names the phase being *committed*, so walking the
-            // ladder means passing the record's own cursor. `jump` names a
-            // later one instead, which must be the documented skip conflict.
-            let phase = match life.get_outbox(key) {
-                Ok(Some(record)) if !jump => record.phase,
-                Ok(Some(record)) => record.phase.next().unwrap_or(OutboxPhase::Done),
-                _ => OutboxPhase::Initial,
-            };
-            let mut request = OutboxAdvanceRequest::new(key, phase);
-            if effects {
-                // Id 7 rather than 0 or 1: reusing an id with a different
-                // payload is a *different* rule (replay divergence), and mixing
-                // the two would make this op's outcome depend on which fired.
-                request
-                    .effects
-                    .push(OutboxEffectIntent::new_with_resume(7, key.trial_id()));
-            }
-            rendered(life.advance_outbox(request))
-        }
-        LifeOp::CompleteEffect { key, effect } => {
-            let Some(key) = ctx.outbox(key) else {
-                return Outcome::Skipped;
-            };
-            rendered(life.complete_outbox_effect(OutboxEffectCompletion::new(
-                OutboxEffectKey::new(key, u32::from(effect)),
-            )))
-        }
-        LifeOp::CreateReplacement { key, effect } => {
-            let Some(key) = ctx.outbox(key) else {
-                return Outcome::Skipped;
-            };
-            let result = life.create_replacement(OutboxEffectKey::new(key, u32::from(effect)));
-            if let Ok(
-                ReplacementOutcome::Created(reservation)
-                | ReplacementOutcome::AlreadyCreated(reservation),
-            ) = &result
-                && !ctx.trials.contains(&reservation.trial_id())
-            {
-                ctx.trials.push(reservation.trial_id());
-            }
-            rendered(result)
-        }
-        LifeOp::FinalizedState { trial, version } => {
-            let Some(trial) = ctx.trial(trial) else {
-                return Outcome::Skipped;
-            };
-            rendered(life.put_finalized_state(FinalizedStateRequest::new(
-                trial,
-                Scope::Trial(trial),
-                life_blob("prop-final", version),
-            )))
-        }
+        LifeOp::AdvanceOutbox { key, jump, effects } => with_lifecycle(storage, |life| {
+            apply_advance_outbox(life, ctx, key, jump, effects)
+        }),
+        LifeOp::CompleteEffect { key, effect } => with_lifecycle(storage, |life| {
+            apply_complete_effect(life, ctx, key, effect)
+        }),
+        LifeOp::CreateReplacement { key, effect } => with_lifecycle(storage, |life| {
+            apply_create_replacement(life, ctx, key, effect)
+        }),
+        LifeOp::FinalizedState { trial, version } => with_lifecycle(storage, |life| {
+            apply_finalized_state(life, ctx, trial, version)
+        }),
     }
+}
+
+fn with_lifecycle(
+    storage: &dyn Storage,
+    apply: impl FnOnce(&dyn TrialLifecycleStorage) -> Outcome,
+) -> Outcome {
+    let Some(life) = storage.trial_lifecycle() else {
+        return Outcome::Err("Unsupported");
+    };
+    apply(life)
+}
+
+fn apply_reserve(
+    life: &dyn TrialLifecycleStorage,
+    ctx: &mut LifeCtx,
+    study: u8,
+    budget: u8,
+) -> Outcome {
+    // Both seeded studies, so a generated `Complete` meets a
+    // single-objective study and a two-objective one alike: the arity
+    // check on a terminal outcome is a rejection both backends have to
+    // agree on, and it is only reachable if reservations land on both.
+    let study = StudyId::new(u64::from(study) % SEEDED_STUDIES);
+    // A `None` budget always creates; a small one exercises `Exhausted`,
+    // which is a durable-record decision and therefore a replay concern.
+    let max = (!budget.is_multiple_of(3)).then(|| u64::from(budget % 9));
+    let result = life.reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, max));
+    if let Ok(ReservationOutcome::Created(reservation)) = &result {
+        ctx.trials.push(reservation.trial_id());
+    }
+    rendered(result)
+}
+
+fn apply_abandon(life: &dyn TrialLifecycleStorage, ctx: &mut LifeCtx, raw_trial: u8) -> Outcome {
+    let Some(trial) = ctx.trial(raw_trial) else {
+        return Outcome::Skipped;
+    };
+    rendered(life.abandon(AbandonRequest::new(
+        TrialReservation::new(trial),
+        "generated abandon",
+    )))
+}
+
+fn apply_renew(
+    life: &dyn TrialLifecycleStorage,
+    ctx: &LifeCtx,
+    raw_token: u8,
+    skew: u8,
+) -> Outcome {
+    let Some(token) = ctx.token(raw_token, skew) else {
+        return Outcome::Skipped;
+    };
+    rendered(life.renew(RenewRequest::new(token, 2_000 + u64::from(skew))))
+}
+
+fn apply_fenced(
+    life: &dyn TrialLifecycleStorage,
+    ctx: &LifeCtx,
+    raw_token: u8,
+    skew: u8,
+    mutation: u8,
+    raw: u8,
+) -> Outcome {
+    let Some(token) = ctx.token(raw_token, skew) else {
+        return Outcome::Skipped;
+    };
+    let mutation = generated_fenced_mutation(mutation, raw, token.trial_id());
+    rendered(life.fenced_mutate(FencedMutationRequest::new(token, mutation)))
+}
+
+fn apply_fail_stale(
+    life: &dyn TrialLifecycleStorage,
+    ctx: &LifeCtx,
+    raw_trial: u8,
+    forge: bool,
+) -> Outcome {
+    let Some(trial) = ctx.trial(raw_trial) else {
+        return Outcome::Skipped;
+    };
+    let Ok(observation) = life.observe(trial) else {
+        return Outcome::Skipped;
+    };
+    // A forged observation is a lost race, which must commit nothing —
+    // the other half of the conditional's contract.
+    let observation = if forge {
+        LeaseObservation::new(
+            observation.trial_id(),
+            observation.state(),
+            observation.owner(),
+            observation.epoch().wrapping_add(1),
+            observation.heartbeat_millis(),
+            observation.heartbeat_seq(),
+        )
+    } else {
+        observation
+    };
+    rendered(life.fail_stale(FailStaleRequest::new(
+        observation,
+        10_000,
+        1_000,
+        "generated stale failure",
+    )))
+}
+
+fn apply_finalized_state(
+    life: &dyn TrialLifecycleStorage,
+    ctx: &LifeCtx,
+    raw_trial: u8,
+    version: u8,
+) -> Outcome {
+    let Some(trial) = ctx.trial(raw_trial) else {
+        return Outcome::Skipped;
+    };
+    rendered(life.put_finalized_state(FinalizedStateRequest::new(
+        trial,
+        Scope::Trial(trial),
+        life_blob("prop-final", version),
+    )))
+}
+
+fn apply_advance_outbox(
+    life: &dyn TrialLifecycleStorage,
+    ctx: &LifeCtx,
+    raw_key: u8,
+    jump: bool,
+    effects: bool,
+) -> Outcome {
+    let Some(key) = ctx.outbox(raw_key) else {
+        return Outcome::Skipped;
+    };
+    // The request names the phase being *committed*, so walking the
+    // ladder means passing the record's own cursor. `jump` names a
+    // later one instead, which must be the documented skip conflict.
+    let phase = match life.get_outbox(key) {
+        Ok(Some(record)) if !jump => record.phase,
+        Ok(Some(record)) => record.phase.next().unwrap_or(OutboxPhase::Done),
+        _ => OutboxPhase::Initial,
+    };
+    let mut request = OutboxAdvanceRequest::new(key, phase);
+    if effects {
+        // Id 7 rather than 0 or 1: reusing an id with a different
+        // payload is a *different* rule (replay divergence), and mixing
+        // the two would make this op's outcome depend on which fired.
+        request
+            .effects
+            .push(OutboxEffectIntent::new_with_resume(7, key.trial_id()));
+    }
+    rendered(life.advance_outbox(request))
+}
+
+fn apply_complete_effect(
+    life: &dyn TrialLifecycleStorage,
+    ctx: &LifeCtx,
+    raw_key: u8,
+    effect: u8,
+) -> Outcome {
+    let Some(key) = ctx.outbox(raw_key) else {
+        return Outcome::Skipped;
+    };
+    rendered(
+        life.complete_outbox_effect(OutboxEffectCompletion::new(OutboxEffectKey::new(
+            key,
+            u32::from(effect),
+        ))),
+    )
+}
+
+fn apply_create_replacement(
+    life: &dyn TrialLifecycleStorage,
+    ctx: &mut LifeCtx,
+    raw_key: u8,
+    effect: u8,
+) -> Outcome {
+    let Some(key) = ctx.outbox(raw_key) else {
+        return Outcome::Skipped;
+    };
+    let result = life.create_replacement(OutboxEffectKey::new(key, u32::from(effect)));
+    if let Ok(
+        ReplacementOutcome::Created(reservation) | ReplacementOutcome::AlreadyCreated(reservation),
+    ) = &result
+        && !ctx.trials.contains(&reservation.trial_id())
+    {
+        ctx.trials.push(reservation.trial_id());
+    }
+    rendered(result)
+}
+
+fn apply_claim(
+    life: &dyn TrialLifecycleStorage,
+    ctx: &mut LifeCtx,
+    trial: u8,
+    worker: u8,
+    paused: bool,
+    params: bool,
+    state: bool,
+) -> Outcome {
+    let Some(id) = ctx.trial(trial) else {
+        return Outcome::Skipped;
+    };
+    let target = if paused {
+        ClaimTarget::Paused(id)
+    } else {
+        ClaimTarget::Reservation(TrialReservation::new(id))
+    };
+    let mut request = ClaimRequest::new(target, WorkerId::new(u64::from(worker) % 4), 1_000);
+    if params {
+        request = request.with_params(vec![life_param(worker, trial)]);
+    }
+    if state {
+        request = request.with_state(Scope::Trial(id), life_blob("prop-life", worker % 3));
+    }
+    let result = life.claim(request);
+    if let Ok(token) = &result {
+        ctx.tokens.push(*token);
+    }
+    rendered(result)
+}
+
+fn apply_terminal(
+    life: &dyn TrialLifecycleStorage,
+    ctx: &mut LifeCtx,
+    token_index: u8,
+    skew: u8,
+    outcome: u8,
+    intent: bool,
+) -> Outcome {
+    let Some(token) = ctx.token(token_index, skew) else {
+        return Outcome::Skipped;
+    };
+    let result = generated_terminal_outcome(outcome);
+    let request = TerminalRequest::new(token, result);
+    if !intent {
+        return rendered(life.terminal(request));
+    }
+    // Both effect kinds, so the outbox ops below have something of each
+    // to reach: a resume is acknowledged externally, a replacement is
+    // executed through `create_replacement`.
+    let finalization = FinalizationIntent::new()
+        .with_sampler_state(life_blob("prop-sampler", outcome % 3))
+        .with_effect(OutboxEffectIntent::new_with_resume(0, token.trial_id()))
+        .with_effect(OutboxEffectIntent::new_with_replacement(
+            1,
+            ReplacementSpec::new(
+                TrialTemplate::default(),
+                u32::from(outcome % 3),
+                Some(token.trial_id()),
+            )
+            .with_max_trials(outcome.is_multiple_of(4).then_some(4)),
+        ));
+    let result = life.terminal_with_intent(request, finalization);
+    if let Ok(key) = &result {
+        ctx.outboxes.push(*key);
+    }
+    rendered(result)
 }
 
 /// Everything a reader can observe of a lifecycle study.

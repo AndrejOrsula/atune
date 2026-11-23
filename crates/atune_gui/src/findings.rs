@@ -52,6 +52,14 @@ fn finding_lines_for(diagnosis: &Diagnosis) -> Vec<String> {
             diagnosis.completed,
         )];
     }
+    let mut lines = finding_summary(diagnosis);
+    append_findings(&mut lines, diagnosis);
+    append_unchecked(&mut lines, diagnosis);
+    append_advice(&mut lines);
+    lines
+}
+
+fn finding_summary(diagnosis: &Diagnosis) -> Vec<String> {
     let mut lines = Vec::new();
     if diagnosis.findings.is_empty() {
         lines.push(format!(
@@ -60,6 +68,10 @@ fn finding_lines_for(diagnosis: &Diagnosis) -> Vec<String> {
             diagnosis.completed,
         ));
     }
+    lines
+}
+
+fn append_findings(lines: &mut Vec<String>, diagnosis: &Diagnosis) {
     for finding in &diagnosis.findings {
         if !lines.is_empty() {
             lines.push(String::new());
@@ -71,6 +83,9 @@ fn finding_lines_for(diagnosis: &Diagnosis) -> Vec<String> {
             lines.push(format!("  try: {param_line}"));
         }
     }
+}
+
+fn append_unchecked(lines: &mut Vec<String>, diagnosis: &Diagnosis) {
     if !diagnosis.unchecked.is_empty() {
         lines.push(String::new());
         lines.push("Not checked:".to_owned());
@@ -78,18 +93,19 @@ fn finding_lines_for(diagnosis: &Diagnosis) -> Vec<String> {
             lines.push(format!("  {}: {}", check.kind, check.reason));
         }
     }
+}
+
+fn append_advice(lines: &mut Vec<String>) {
     lines.push(String::new());
     lines.push(
         "Advice from `atune doctor`, computed without a configured sampler; run \
          `atune doctor --sampler ...` for the two sampler-dependent findings."
             .to_owned(),
     );
-    lines
 }
 
 #[cfg(test)]
 mod tests {
-    use super::finding_lines;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::space::{Distribution, ParamValue};
     use atune_core::study::{Direction, StudyView};
@@ -124,7 +140,7 @@ mod tests {
             };
             view.upsert(trial(u64::from(n), x, -x));
         }
-        let lines = finding_lines(&view);
+        let lines = super::finding_lines(&view);
         let text = lines.join("\n");
         assert!(
             text.contains("x:") && text.contains("try: x="),
@@ -147,7 +163,7 @@ mod tests {
             let x = spread.get(n as usize).copied().unwrap_or(50.0);
             view.upsert(trial(u64::from(n), x, f64::from(n)));
         }
-        let lines = finding_lines(&view);
+        let lines = super::finding_lines(&view);
         let text = lines.join("\n");
         assert!(
             lines[0].contains("nothing the checks that ran found"),
@@ -172,7 +188,7 @@ mod tests {
     fn too_few_trials_say_so() {
         let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
         view.upsert(trial(0, 5.0, 1.0));
-        let lines = finding_lines(&view);
+        let lines = super::finding_lines(&view);
         let [line] = lines.as_slice() else {
             panic!("expected one finding line");
         };

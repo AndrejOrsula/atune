@@ -628,7 +628,7 @@ fn the_trait_object_is_usable_and_shareable() {
 /// The lifecycle write paths: clock stamps, the per-study `seen` gate, and
 /// the study-keyed outbox index.
 mod lifecycle_paths {
-    use super::super::{MemStorage, take_outbox_visits};
+    use super::super::MemStorage;
     use crate::attrs::UserAttrs;
     use crate::clock::ManualClock;
     use crate::error::Error;
@@ -869,7 +869,7 @@ mod lifecycle_paths {
         assert_eq!(storage.list_outbox().unwrap().len(), 42);
         assert_index_matches_a_scan(&storage);
 
-        take_outbox_visits();
+        super::super::take_outbox_visits();
         let snapshot = storage
             .read_snapshot(&SnapshotRequest::new(quiet).with_outbox())
             .unwrap();
@@ -880,7 +880,7 @@ mod lifecycle_paths {
             .collect();
         assert_eq!(listed, expected);
         assert_eq!(
-            take_outbox_visits(),
+            super::super::take_outbox_visits(),
             2,
             "a snapshot of one study must not walk another study's outbox"
         );
@@ -896,7 +896,7 @@ mod lifecycle_paths {
         assert_eq!(paged, expected);
         assert!(!page.more);
         assert_eq!(
-            take_outbox_visits(),
+            super::super::take_outbox_visits(),
             2,
             "an outbox page of one study must not walk another study's outbox"
         );
@@ -921,7 +921,7 @@ mod lifecycle_paths {
             }
         }
 
-        take_outbox_visits();
+        super::super::take_outbox_visits();
         let mut seen = Vec::new();
         let mut after = None;
         loop {
@@ -936,7 +936,7 @@ mod lifecycle_paths {
             }
             after = page.next;
         }
-        let visits = take_outbox_visits();
+        let visits = super::super::take_outbox_visits();
 
         assert_eq!(seen, expected);
         assert!(
@@ -972,12 +972,12 @@ mod lifecycle_paths {
         let result = storage.import_batch(&batch).unwrap();
         let imported = result.study_ids[0];
         assert_index_matches_a_scan(&storage);
-        take_outbox_visits();
+        super::super::take_outbox_visits();
         let snapshot = storage
             .read_snapshot(&SnapshotRequest::new(imported).with_outbox())
             .unwrap();
         assert_eq!(snapshot.outboxes().len(), 3);
-        assert_eq!(take_outbox_visits(), 3);
+        assert_eq!(super::super::take_outbox_visits(), 3);
         assert_eq!(scanned_keys(&storage, local).len(), 1);
     }
 }

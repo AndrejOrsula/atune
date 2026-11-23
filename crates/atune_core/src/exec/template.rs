@@ -22,6 +22,7 @@ use crate::error::{Error, Result};
 use crate::space::{Distribution, ParamValue};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::iter::Peekable;
 use std::mem;
 
 /// One piece of a parsed argument template.
@@ -55,45 +56,8 @@ impl ArgTemplate {
         let mut chars = raw.chars().peekable();
         while let Some(ch) = chars.next() {
             match ch {
-                '{' if chars.peek() == Some(&'{') => {
-                    chars.next();
-                    literal.push('{');
-                }
-                '}' if chars.peek() == Some(&'}') => {
-                    chars.next();
-                    literal.push('}');
-                }
-                '{' => {
-                    if !literal.is_empty() {
-                        segments.push(Segment::Literal(mem::take(&mut literal)));
-                    }
-                    let mut name = String::new();
-                    let mut closed = false;
-                    for inner in chars.by_ref() {
-                        if inner == '}' {
-                            closed = true;
-                            break;
-                        }
-                        name.push(inner);
-                    }
-                    if !closed {
-                        return Err(Error::InvalidSpace(format!(
-                            "unterminated `{{` in argument `{raw}`: expected a closing `}}`"
-                        )));
-                    }
-                    let name = name.trim();
-                    if name.is_empty() {
-                        return Err(Error::InvalidSpace(format!(
-                            "empty placeholder `{{}}` in argument `{raw}`"
-                        )));
-                    }
-                    segments.push(Segment::Placeholder(name.to_owned()));
-                }
-                '}' => {
-                    return Err(Error::InvalidSpace(format!(
-                        "unbalanced `}}` in argument `{raw}` (write `}}}}` for a literal `}}`)"
-                    )));
-                }
+                '{' => parse_open_brace(&mut chars, raw, &mut literal, &mut segments)?,
+                '}' => parse_close_brace(&mut chars, raw, &mut literal)?,
                 other => literal.push(other),
             }
         }
@@ -135,6 +99,63 @@ impl ArgTemplate {
             Segment::Literal(_) => None,
         })
     }
+}
+
+fn parse_open_brace(
+    chars: &mut Peekable<impl Iterator<Item = char>>,
+    raw: &str,
+    literal: &mut String,
+    segments: &mut Vec<Segment>,
+) -> Result<()> {
+    if chars.peek() == Some(&'{') {
+        chars.next();
+        literal.push('{');
+        return Ok(());
+    }
+    if !literal.is_empty() {
+        segments.push(Segment::Literal(mem::take(literal)));
+    }
+    segments.push(Segment::Placeholder(parse_placeholder(chars, raw)?));
+    Ok(())
+}
+
+fn parse_close_brace(
+    chars: &mut Peekable<impl Iterator<Item = char>>,
+    raw: &str,
+    literal: &mut String,
+) -> Result<()> {
+    if chars.peek() == Some(&'}') {
+        chars.next();
+        literal.push('}');
+        return Ok(());
+    }
+    Err(Error::InvalidSpace(format!(
+        "unbalanced `}}` in argument `{raw}` (write `}}}}` for a literal `}}`)"
+    )))
+}
+
+fn parse_placeholder(chars: &mut impl Iterator<Item = char>, raw: &str) -> Result<String> {
+    let mut name = String::new();
+    let mut closed = false;
+    for inner in chars {
+        if inner == '}' {
+            closed = true;
+            break;
+        }
+        name.push(inner);
+    }
+    if !closed {
+        return Err(Error::InvalidSpace(format!(
+            "unterminated `{{` in argument `{raw}`: expected a closing `}}`"
+        )));
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::InvalidSpace(format!(
+            "empty placeholder `{{}}` in argument `{raw}`"
+        )));
+    }
+    Ok(name.to_owned())
 }
 
 /// A program plus its argument templates: the recipe for one child process.
@@ -274,7 +295,7 @@ fn format_f64(v: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArgTemplate, CommandTemplate, render_value};
+    use super::{ArgTemplate, CommandTemplate};
     use crate::space::{Distribution, ParamValue};
     use std::collections::BTreeMap;
     use std::ffi::OsString;
@@ -354,7 +375,7 @@ mod tests {
     #[test]
     fn values_render_to_the_text_a_child_expects() {
         assert_eq!(
-            render_value(
+            super::render_value(
                 "x",
                 &Distribution::try_new_with_float(0.0, 1.0).unwrap(),
                 ParamValue::F64(0.001)
@@ -363,7 +384,7 @@ mod tests {
             "0.001"
         );
         assert_eq!(
-            render_value(
+            super::render_value(
                 "x",
                 &Distribution::try_new_with_int(0, 100).unwrap(),
                 ParamValue::I64(64)
@@ -372,7 +393,7 @@ mod tests {
             "64"
         );
         assert_eq!(
-            render_value(
+            super::render_value(
                 "x",
                 &Distribution::new_with_boolean(),
                 ParamValue::Bool(true)
@@ -383,11 +404,11 @@ mod tests {
         // A categorical renders its label, not its index.
         let opt = Distribution::try_new_with_categorical_labels(["adam", "sgd"]).unwrap();
         assert_eq!(
-            render_value("opt", &opt, ParamValue::Cat(1)).unwrap(),
+            super::render_value("opt", &opt, ParamValue::Cat(1)).unwrap(),
             "sgd"
         );
         // An index with no label is an error, not a panic.
-        let _ = render_value("opt", &opt, ParamValue::Cat(9))
+        let _ = super::render_value("opt", &opt, ParamValue::Cat(9))
             .expect_err("unknown category index must fail");
     }
 }

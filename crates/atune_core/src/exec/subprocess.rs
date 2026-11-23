@@ -478,52 +478,63 @@ impl Subprocess {
         };
 
         match waited {
-            Wait::TimedOut { stderr, .. } => {
-                tracing::warn!(
-                    target: "atune_core::exec",
-                    timeout_ms = self.timeout.map_or(0, |duration| duration.as_millis()),
-                    stderr_bytes = stderr.len(),
-                    duration_ms = started.elapsed().as_millis(),
-                    event = "child_timed_out",
-                    "objective child timed out"
-                );
-                // The deadline won the race and the executor gave the work up by
-                // killing the group: `Lost`, which is what separates a killed
-                // child from one that ran to a non-zero exit of its own.
-                (
-                    Measured::Lost,
-                    Err(Error::objective(SubprocessError::new(format!(
-                        "the child was killed after exceeding its {:?} timeout; stderr: {}",
-                        self.timeout.unwrap_or_default(),
-                        capped::tail_message(&stderr, STDERR_IN_MESSAGE_LIMIT)
-                    )))),
-                )
-            }
+            Wait::TimedOut { stderr, .. } => self.classify_timeout(&stderr, started),
             Wait::Exited {
                 status,
                 stdout,
                 stderr,
-            } => {
-                let interpreted = self.interpret(status, &stdout, &stderr);
-                let result_category = match &interpreted {
-                    Ok(_) => "complete",
-                    Err(err) if err.is_pruned() => "pruned",
-                    Err(_) => "failed",
-                };
-                tracing::debug!(
-                    target: "atune_core::exec",
-                    exit_code = ?status.code(),
-                    result_category,
-                    stdout_bytes = stdout.len(),
-                    stderr_bytes = stderr.len(),
-                    duration_ms = started.elapsed().as_millis(),
-                    event = "child_exited",
-                    "objective child exited"
-                );
-                let measured = measure_exited(&interpreted, status.code());
-                (measured, finish_exited(interpreted, ctx, &stdout))
-            }
+            } => self.classify_exit(status, &stdout, &stderr, ctx, started),
         }
+    }
+
+    fn classify_timeout(&self, stderr: &[u8], started: Instant) -> (Measured, Result<Outcome>) {
+        tracing::warn!(
+            target: "atune_core::exec",
+            timeout_ms = self.timeout.map_or(0, |duration| duration.as_millis()),
+            stderr_bytes = stderr.len(),
+            duration_ms = started.elapsed().as_millis(),
+            event = "child_timed_out",
+            "objective child timed out"
+        );
+        // The deadline won the race and the executor gave the work up by
+        // killing the group: `Lost`, which is what separates a killed
+        // child from one that ran to a non-zero exit of its own.
+        (
+            Measured::Lost,
+            Err(Error::objective(SubprocessError::new(format!(
+                "the child was killed after exceeding its {:?} timeout; stderr: {}",
+                self.timeout.unwrap_or_default(),
+                capped::tail_message(stderr, STDERR_IN_MESSAGE_LIMIT)
+            )))),
+        )
+    }
+
+    fn classify_exit(
+        &self,
+        status: ExitStatus,
+        stdout: &[u8],
+        stderr: &[u8],
+        ctx: &mut TrialCtx<'_>,
+        started: Instant,
+    ) -> (Measured, Result<Outcome>) {
+        let interpreted = self.interpret(status, stdout, stderr);
+        let result_category = match &interpreted {
+            Ok(_) => "complete",
+            Err(err) if err.is_pruned() => "pruned",
+            Err(_) => "failed",
+        };
+        tracing::debug!(
+            target: "atune_core::exec",
+            exit_code = ?status.code(),
+            result_category,
+            stdout_bytes = stdout.len(),
+            stderr_bytes = stderr.len(),
+            duration_ms = started.elapsed().as_millis(),
+            event = "child_exited",
+            "objective child exited"
+        );
+        let measured = measure_exited(&interpreted, status.code());
+        (measured, finish_exited(interpreted, ctx, stdout))
     }
 
     /// Suggests every declared parameter through the context and renders it.

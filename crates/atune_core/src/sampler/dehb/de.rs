@@ -187,10 +187,7 @@ pub fn random_unit_vector(rng: &mut ChaCha8Rng, dim: usize) -> Vec<f64> {
 #[cfg(test)]
 #[expect(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::{
-        BoundaryFix, crossover_bin, mutation_rand1, random_unit_vector, reflect_into_unit,
-        sample_distinct,
-    };
+    use super::BoundaryFix;
     use rand::{RngExt, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
@@ -205,25 +202,25 @@ mod tests {
         // against a separately-rounded `a + f * (b - c)`.
         let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-15, "{a} != {b}");
 
-        let v = mutation_rand1(&r1, &r2, &r3, 0.5);
+        let v = super::mutation_rand1(&r1, &r2, &r3, 0.5);
         close(v[0], 0.35); // 0.2 + 0.5·(0.4 − 0.1)
         close(v[1], 0.45); // 0.5 + 0.5·(0.1 − 0.2)
         close(v[2], 0.65); // 0.9 + 0.5·(0.3 − 0.8)
 
         // A different scale factor scales the difference vector, not the base.
-        close(mutation_rand1(&r1, &r2, &r3, 1.0)[0], 0.5);
+        close(super::mutation_rand1(&r1, &r2, &r3, 1.0)[0], 0.5);
         // F = 0 collapses the mutant onto the first donor exactly.
-        assert_eq!(mutation_rand1(&r1, &r2, &r3, 0.0), r1.to_vec());
+        assert_eq!(super::mutation_rand1(&r1, &r2, &r3, 0.0), r1.to_vec());
 
         // And a mutant is genuinely allowed to leave the unit cube — which is
         // precisely why a boundary fix exists.
-        let escaped = mutation_rand1(&[0.9], &[0.9], &[0.1], 0.5);
+        let escaped = super::mutation_rand1(&[0.9], &[0.9], &[0.1], 0.5);
         close(escaped[0], 1.3);
         assert!(
             escaped[0] > 1.0,
             "a mutant coordinate may leave the unit cube"
         );
-        let below = mutation_rand1(&[0.1], &[0.1], &[0.9], 0.5);
+        let below = super::mutation_rand1(&[0.1], &[0.1], &[0.9], 0.5);
         assert!(below[0] < 0.0, "…and below it");
     }
 
@@ -294,7 +291,7 @@ mod tests {
             let Some(old) = reflect_by_passes(x) else {
                 continue;
             };
-            let new = reflect_into_unit(x);
+            let new = super::reflect_into_unit(x);
             assert_eq!(
                 new.to_bits(),
                 old.to_bits(),
@@ -316,25 +313,28 @@ mod tests {
     fn reflection_folds_overshoots_of_any_size() {
         // The old fold ran out of passes here and clamped to 1.0.
         assert!(reflect_by_passes(65.25).is_none());
-        assert_eq!(reflect_into_unit(65.25), 0.75);
-        assert_eq!(reflect_into_unit(-65.25), 0.75);
+        assert_eq!(super::reflect_into_unit(65.25), 0.75);
+        assert_eq!(super::reflect_into_unit(-65.25), 0.75);
         // Half a million periods away, exactly.
-        assert_eq!(reflect_into_unit(1e6 + 0.25), 0.25);
-        assert_eq!(reflect_into_unit(-(1e6 + 0.25)), 0.25);
-        assert_eq!(reflect_into_unit(1e6 + 1.25), 0.75);
+        assert_eq!(super::reflect_into_unit(1e6 + 0.25), 0.25);
+        assert_eq!(super::reflect_into_unit(-(1e6 + 0.25)), 0.25);
+        assert_eq!(super::reflect_into_unit(1e6 + 1.25), 0.75);
         // An odd integer reflects onto the upper bound, an even one onto zero.
-        assert_eq!(reflect_into_unit(1_000_001.0), 1.0);
-        assert_eq!(reflect_into_unit(1_000_000.0), 0.0);
+        assert_eq!(super::reflect_into_unit(1_000_001.0), 1.0);
+        assert_eq!(super::reflect_into_unit(1_000_000.0), 0.0);
         // Magnitudes beyond 2^53 are even integers: they fold onto zero.
-        assert_eq!(reflect_into_unit(1e300), 0.0);
-        assert_eq!(reflect_into_unit(f64::MAX), 0.0);
-        assert_eq!(reflect_into_unit(f64::MIN), 0.0);
+        assert_eq!(super::reflect_into_unit(1e300), 0.0);
+        assert_eq!(super::reflect_into_unit(f64::MAX), 0.0);
+        assert_eq!(super::reflect_into_unit(f64::MIN), 0.0);
         // The boundary fix routes through the same fold.
         assert_eq!(BoundaryFix::Reflect.apply_one(1e6 + 0.25), 0.25);
         assert_eq!(BoundaryFix::Reflect.apply_one(f64::NAN), 0.5);
         // In range is untouched, including the sign of zero.
-        assert_eq!(reflect_into_unit(-0.0).to_bits(), (-0.0_f64).to_bits());
-        assert_eq!(reflect_into_unit(1.0), 1.0);
+        assert_eq!(
+            super::reflect_into_unit(-0.0).to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        assert_eq!(super::reflect_into_unit(1.0), 1.0);
     }
 
     #[test]
@@ -343,13 +343,13 @@ mod tests {
         let mutant = [1.0, 1.0, 1.0, 1.0];
         // With CR = 1 every coordinate is the mutant's.
         let mut rng = ChaCha8Rng::seed_from_u64(1);
-        let all = crossover_bin(&target, &mutant, 1.0, &mut rng);
+        let all = super::crossover_bin(&target, &mutant, 1.0, &mut rng);
         assert_eq!(all, [1.0, 1.0, 1.0, 1.0]);
 
         // With CR = 0 only the forced j_rand coordinate is the mutant's; every
         // other stays the target's. So exactly one coordinate is 1.0.
         let mut rng = ChaCha8Rng::seed_from_u64(2);
-        let one = crossover_bin(&target, &mutant, 0.0, &mut rng);
+        let one = super::crossover_bin(&target, &mutant, 0.0, &mut rng);
         let from_mutant = one.iter().filter(|&&x| x == 1.0).count();
         assert_eq!(
             from_mutant, 1,
@@ -360,7 +360,7 @@ mod tests {
         // population), but this is a public function: a short mutant keeps the
         // target's coordinate rather than panicking.
         let mut rng = ChaCha8Rng::seed_from_u64(3);
-        let short = crossover_bin(&target, &[1.0], 1.0, &mut rng);
+        let short = super::crossover_bin(&target, &[1.0], 1.0, &mut rng);
         assert_eq!(short.len(), target.len(), "the result matches the target");
         assert_eq!(
             short[1..],
@@ -384,7 +384,7 @@ mod tests {
                 let mutant = vec![1.0; d];
 
                 let mut actual = ChaCha8Rng::seed_from_u64(99);
-                let _ = crossover_bin(&target, &mutant, cr, &mut actual);
+                let _ = super::crossover_bin(&target, &mutant, cr, &mut actual);
 
                 // The documented stream: one `random_range(0..d)`, then `d` f64s.
                 let mut expected = ChaCha8Rng::seed_from_u64(99);
@@ -406,7 +406,7 @@ mod tests {
     fn distinct_indices_are_distinct_and_in_range() {
         let mut rng = ChaCha8Rng::seed_from_u64(7);
         for _ in 0..100 {
-            let picked = sample_distinct(&mut rng, 5, 3);
+            let picked = super::sample_distinct(&mut rng, 5, 3);
             assert_eq!(picked.len(), 3);
             assert!(picked.iter().all(|&i| i < 5));
             // All distinct.
@@ -422,20 +422,20 @@ mod tests {
         // Degenerate: fewer members than requested. No panic, no loop; returns
         // what it can (the whole pool), still distinct.
         let mut rng = ChaCha8Rng::seed_from_u64(3);
-        let picked = sample_distinct(&mut rng, 2, 3);
+        let picked = super::sample_distinct(&mut rng, 2, 3);
         let [first, second] = picked.as_slice() else {
             panic!("expected two distinct indices");
         };
         assert_ne!(first, second);
-        assert_eq!(sample_distinct(&mut rng, 0, 3), [] as [usize; 0]);
+        assert_eq!(super::sample_distinct(&mut rng, 0, 3), [] as [usize; 0]);
     }
 
     #[test]
     fn a_random_unit_vector_is_in_the_cube_and_reproducible() {
         let mut a = ChaCha8Rng::seed_from_u64(11);
         let mut b = ChaCha8Rng::seed_from_u64(11);
-        let va = random_unit_vector(&mut a, 4);
-        let vb = random_unit_vector(&mut b, 4);
+        let va = super::random_unit_vector(&mut a, 4);
+        let vb = super::random_unit_vector(&mut b, 4);
         assert_eq!(va, vb, "same seed, same vector");
         assert_eq!(va.len(), 4);
         assert!(va.iter().all(|&x| (0.0..1.0).contains(&x)));

@@ -150,53 +150,7 @@ impl MabcEngine {
         let signed = super::direction_sign(direction) * reward;
         let window = self.window as usize;
         for cluster in &mut self.clusters {
-            let arm = cluster.active;
-            let mut recompute_arm = None;
-            // Evict the oldest round if the window is already full, subtracting it
-            // from its arm before it is overwritten (the sliding part).
-            if cluster.ring_len >= self.window {
-                if let Some(&(old_arm, old_reward)) = cluster.ring.get(cluster.ring_head)
-                    && let Some(a) = cluster.arms.get_mut(old_arm)
-                {
-                    a.win_count = a.win_count.saturating_sub(1);
-                    a.win_sum -= old_reward;
-                    if !a.win_sum.is_finite() || !old_reward.is_finite() {
-                        recompute_arm = Some(old_arm);
-                    }
-                }
-            } else {
-                cluster.ring_len += 1;
-            }
-            if let Some(entry) = cluster.ring.get_mut(cluster.ring_head) {
-                *entry = (arm, signed);
-            }
-            if window != 0 {
-                cluster.ring_head = (cluster.ring_head + 1) % window;
-            }
-            if let Some(a) = cluster.arms.get_mut(arm) {
-                a.win_count += 1;
-                a.win_sum += signed;
-            }
-            if let Some(recompute_arm) = recompute_arm {
-                // Subtraction cannot recover a finite sum from NaN or infinity.
-                // Rebuild only on that exceptional path, after the new round is
-                // in the ring, so a same-arm replacement is counted exactly once.
-                // Start at the next eviction slot to preserve chronological
-                // accumulation order when the ring has wrapped.
-                let ring_len = cluster.ring.len();
-                let mut recovered_sum = 0.0;
-                for offset in 0..ring_len {
-                    let ring_index = (cluster.ring_head + offset) % ring_len;
-                    if let Some(&(entry_arm, reward)) = cluster.ring.get(ring_index)
-                        && entry_arm == recompute_arm
-                    {
-                        recovered_sum += reward;
-                    }
-                }
-                if let Some(a) = cluster.arms.get_mut(recompute_arm) {
-                    a.win_sum = recovered_sum;
-                }
-            }
+            observe_cluster(cluster, self.window, window, signed);
         }
     }
 
@@ -236,74 +190,154 @@ impl MabcEngine {
     /// Refuses decoded snapshot state that cannot be represented by this
     /// engine's fixed-capacity sliding windows.
     pub(crate) fn validate_restored_state(&self) -> Result<()> {
-        let window = self.window as usize;
         for (cluster_index, cluster) in self.clusters.iter().enumerate() {
-            if cluster.values.is_empty() || cluster.arms.len() != cluster.values.len() {
-                return Err(Error::Storage(format!(
-                    "online snapshot: Mabc cluster {cluster_index} has inconsistent values and arms"
-                )));
-            }
-            if cluster.ring.len() != window {
-                return Err(Error::Storage(format!(
-                    "online snapshot: Mabc cluster {cluster_index} ring capacity does not match its window"
-                )));
-            }
-            if cluster.ring_head >= window {
-                return Err(Error::Storage(format!(
-                    "online snapshot: Mabc cluster {cluster_index} ring head is outside its window"
-                )));
-            }
-            if cluster.ring_len > self.window
-                || (cluster.ring_len < self.window
-                    && cluster.ring_head != cluster.ring_len as usize)
-            {
-                return Err(Error::Storage(format!(
-                    "online snapshot: Mabc cluster {cluster_index} has inconsistent ring occupancy"
-                )));
-            }
-            if cluster.active >= cluster.arms.len() {
-                return Err(Error::Storage(format!(
-                    "online snapshot: Mabc cluster {cluster_index} active arm is out of range"
-                )));
-            }
+            self.validate_cluster_restored_state(cluster_index, cluster)?;
+        }
+        Ok(())
+    }
 
-            let mut counts = vec![0_u32; cluster.arms.len()];
-            for &(arm_index, reward) in &cluster.ring {
-                if arm_index >= cluster.arms.len() {
-                    return Err(Error::Storage(format!(
-                        "online snapshot: Mabc cluster {cluster_index} ring arm is out of range"
-                    )));
-                }
-                if !reward.is_finite() {
-                    return Err(Error::Storage(format!(
-                        "online snapshot: Mabc cluster {cluster_index} ring has a non-finite reward"
-                    )));
-                }
-            }
-
-            let start = if cluster.ring_len == self.window {
-                cluster.ring_head
-            } else {
-                0
-            };
-            for offset in 0..cluster.ring_len as usize {
-                let ring_index = (start + offset) % window;
-                if let Some(&(arm_index, _)) = cluster.ring.get(ring_index)
-                    && let Some(count) = counts.get_mut(arm_index)
-                {
-                    *count += 1;
-                }
-            }
-            let arm_counts = cluster.arms.iter().zip(&counts).enumerate();
-            for (arm_index, (arm, &ring_count)) in arm_counts {
-                if arm.win_count != ring_count || !arm.win_sum.is_finite() {
-                    return Err(Error::Storage(format!(
-                        "online snapshot: Mabc cluster {cluster_index} arm {arm_index} disagrees with its ring"
-                    )));
-                }
+    fn validate_cluster_restored_state(
+        &self,
+        cluster_index: usize,
+        cluster: &MabcCluster,
+    ) -> Result<()> {
+        let window = self.window as usize;
+        self.validate_cluster_shape(cluster_index, cluster, window)?;
+        let counts = self.cluster_ring_counts(cluster_index, cluster, window)?;
+        for (arm_index, (arm, &ring_count)) in cluster.arms.iter().zip(&counts).enumerate() {
+            if arm.win_count != ring_count || !arm.win_sum.is_finite() {
+                return Err(Error::Storage(format!(
+                    "online snapshot: Mabc cluster {cluster_index} arm {arm_index} disagrees with its ring"
+                )));
             }
         }
         Ok(())
+    }
+
+    fn validate_cluster_shape(
+        &self,
+        cluster_index: usize,
+        cluster: &MabcCluster,
+        window: usize,
+    ) -> Result<()> {
+        if cluster.values.is_empty() || cluster.arms.len() != cluster.values.len() {
+            return Err(Error::Storage(format!(
+                "online snapshot: Mabc cluster {cluster_index} has inconsistent values and arms"
+            )));
+        }
+        if cluster.ring.len() != window {
+            return Err(Error::Storage(format!(
+                "online snapshot: Mabc cluster {cluster_index} ring capacity does not match its window"
+            )));
+        }
+        if cluster.ring_head >= window {
+            return Err(Error::Storage(format!(
+                "online snapshot: Mabc cluster {cluster_index} ring head is outside its window"
+            )));
+        }
+        if cluster.ring_len > self.window
+            || (cluster.ring_len < self.window && cluster.ring_head != cluster.ring_len as usize)
+        {
+            return Err(Error::Storage(format!(
+                "online snapshot: Mabc cluster {cluster_index} has inconsistent ring occupancy"
+            )));
+        }
+        if cluster.active >= cluster.arms.len() {
+            return Err(Error::Storage(format!(
+                "online snapshot: Mabc cluster {cluster_index} active arm is out of range"
+            )));
+        }
+        Ok(())
+    }
+
+    fn cluster_ring_counts(
+        &self,
+        cluster_index: usize,
+        cluster: &MabcCluster,
+        window: usize,
+    ) -> Result<Vec<u32>> {
+        let mut counts = vec![0_u32; cluster.arms.len()];
+        for &(arm_index, reward) in &cluster.ring {
+            if arm_index >= cluster.arms.len() {
+                return Err(Error::Storage(format!(
+                    "online snapshot: Mabc cluster {cluster_index} ring arm is out of range"
+                )));
+            }
+            if !reward.is_finite() {
+                return Err(Error::Storage(format!(
+                    "online snapshot: Mabc cluster {cluster_index} ring has a non-finite reward"
+                )));
+            }
+        }
+
+        let start = if cluster.ring_len == self.window {
+            cluster.ring_head
+        } else {
+            0
+        };
+        for offset in 0..cluster.ring_len as usize {
+            let ring_index = (start + offset) % window;
+            if let Some(&(arm_index, _)) = cluster.ring.get(ring_index)
+                && let Some(count) = counts.get_mut(arm_index)
+            {
+                *count += 1;
+            }
+        }
+        Ok(counts)
+    }
+}
+
+fn observe_cluster(cluster: &mut MabcCluster, window_len: u32, window: usize, signed: f64) {
+    let arm = cluster.active;
+    let mut recompute_arm = None;
+    // Evict the oldest round if the window is already full, subtracting it
+    // from its arm before it is overwritten (the sliding part).
+    if cluster.ring_len >= window_len {
+        if let Some(&(old_arm, old_reward)) = cluster.ring.get(cluster.ring_head)
+            && let Some(a) = cluster.arms.get_mut(old_arm)
+        {
+            a.win_count = a.win_count.saturating_sub(1);
+            a.win_sum -= old_reward;
+            if !a.win_sum.is_finite() || !old_reward.is_finite() {
+                recompute_arm = Some(old_arm);
+            }
+        }
+    } else {
+        cluster.ring_len += 1;
+    }
+    if let Some(entry) = cluster.ring.get_mut(cluster.ring_head) {
+        *entry = (arm, signed);
+    }
+    if window != 0 {
+        cluster.ring_head = (cluster.ring_head + 1) % window;
+    }
+    if let Some(a) = cluster.arms.get_mut(arm) {
+        a.win_count += 1;
+        a.win_sum += signed;
+    }
+    if let Some(recompute_arm) = recompute_arm {
+        recompute_arm_sum(cluster, recompute_arm);
+    }
+}
+
+fn recompute_arm_sum(cluster: &mut MabcCluster, arm: usize) {
+    // Subtraction cannot recover a finite sum from NaN or infinity.
+    // Rebuild only on that exceptional path, after the new round is
+    // in the ring, so a same-arm replacement is counted exactly once.
+    // Start at the next eviction slot to preserve chronological
+    // accumulation order when the ring has wrapped.
+    let ring_len = cluster.ring.len();
+    let mut recovered_sum = 0.0;
+    for offset in 0..ring_len {
+        let ring_index = (cluster.ring_head + offset) % ring_len;
+        if let Some(&(entry_arm, reward)) = cluster.ring.get(ring_index)
+            && entry_arm == arm
+        {
+            recovered_sum += reward;
+        }
+    }
+    if let Some(a) = cluster.arms.get_mut(arm) {
+        a.win_sum = recovered_sum;
     }
 }
 

@@ -179,6 +179,12 @@ impl Block {
 
     /// Enforces the parts of the format that are properties of the whole block.
     fn check_shape(&self, origin: &str) -> Result<()> {
+        self.check_required_keys(origin)?;
+        self.check_value_line(origin)?;
+        self.check_parameter_lines(origin)
+    }
+
+    fn check_required_keys(&self, origin: &str) -> Result<()> {
         for required in REQUIRED_KEYS {
             if !self.fields.iter().any(|(key, _)| key == required) {
                 return Err(Error::arm(
@@ -187,6 +193,10 @@ impl Block {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn check_value_line(&self, origin: &str) -> Result<()> {
         if !self
             .fields
             .iter()
@@ -200,7 +210,10 @@ impl Block {
                 ),
             ));
         }
+        Ok(())
+    }
 
+    fn check_parameter_lines(&self, origin: &str) -> Result<()> {
         let mut previous: Option<&str> = None;
         let mut params = 0_usize;
         for (key, _) in &self.fields {

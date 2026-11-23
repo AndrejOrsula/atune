@@ -149,10 +149,6 @@ fn pair_success_message(name: &str, fields: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        collect_pair_results, compare_arm_output, gate_success_message, load_gate_inputs,
-        pair_success_message, report_gate_result, validate_pairs,
-    };
     use crate::error::{Error, Result};
     use crate::generated_doc;
     use crate::parity::block::Compare;
@@ -170,20 +166,20 @@ mod tests {
 
     #[test]
     fn refuses_a_manifest_with_no_pairs() {
-        let error = validate_pairs(&[]).unwrap_err();
+        let error = super::validate_pairs(&[]).unwrap_err();
 
         assert!(error.to_string().contains("declares no `[[pair]]`"));
     }
 
     #[test]
     fn accepts_a_manifest_with_pairs() {
-        validate_pairs(&[pair("rastrigin")]).unwrap();
+        super::validate_pairs(&[pair("rastrigin")]).unwrap();
     }
 
     #[test]
     fn loads_nonempty_gate_inputs_without_running_arms() {
         let root = generated_doc::repo_root();
-        let (manifest, _) = load_gate_inputs(root).unwrap();
+        let (manifest, _) = super::load_gate_inputs(root).unwrap();
 
         assert!(!manifest.pairs.is_empty());
     }
@@ -198,7 +194,7 @@ mod tests {
     #[test]
     fn collects_every_pair_failure_and_counts_successes() {
         let pairs = [pair("first"), pair("failed"), pair("last_failed")];
-        let (checked, failures) = collect_pair_results(&pairs, |pair| {
+        let (checked, failures) = super::collect_pair_results(&pairs, |pair| {
             if pair.name == "first" {
                 Ok(())
             } else {
@@ -214,15 +210,15 @@ mod tests {
     #[test]
     fn reports_success_messages_for_both_gate_modes() {
         assert_eq!(
-            gate_success_message(3, true),
+            super::gate_success_message(3, true),
             "3 Rust arm(s) match their golden"
         );
         assert_eq!(
-            gate_success_message(3, false),
+            super::gate_success_message(3, false),
             "3 pair(s) agree bit-for-bit"
         );
         assert_eq!(
-            pair_success_message("rastrigin", 8),
+            super::pair_success_message("rastrigin", 8),
             "rastrigin: 8 fields agree across the binding"
         );
     }
@@ -233,7 +229,7 @@ mod tests {
             Error::arm("first".to_owned(), "one".to_owned()),
             Error::arm("second".to_owned(), "two".to_owned()),
         ];
-        let result = report_gate_result(0, failures, false);
+        let result = super::report_gate_result(0, failures, false);
         let Err(failures) = result else {
             panic!("expected pair failures");
         };
@@ -243,7 +239,7 @@ mod tests {
     #[test]
     fn compares_matching_arm_output_and_returns_field_count() -> Result<()> {
         assert_eq!(
-            compare_arm_output(&pair("rastrigin"), &printed("1.5"), &printed("1.5"))?,
+            super::compare_arm_output(&pair("rastrigin"), &printed("1.5"), &printed("1.5"))?,
             8
         );
         Ok(())
@@ -251,8 +247,8 @@ mod tests {
 
     #[test]
     fn rejects_arm_output_that_disagrees() {
-        let error =
-            compare_arm_output(&pair("rastrigin"), &printed("1.5"), &printed("2.5")).unwrap_err();
+        let error = super::compare_arm_output(&pair("rastrigin"), &printed("1.5"), &printed("2.5"))
+            .unwrap_err();
         assert!(error.to_string().contains("disagree on `best.value`"));
     }
 }

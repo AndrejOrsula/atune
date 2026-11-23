@@ -17,8 +17,8 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::acquisition::{Axes, optuna_candidates};
-use super::{Gp, GpEi, Kernel, OPTUNA_CANDIDATES, OPTUNA_STARTUP_TRIALS, Posterior};
+use super::acquisition::Axes;
+use super::{Gp, GpEi, Kernel, OPTUNA_CANDIDATES, OPTUNA_STARTUP_TRIALS, Posterior, acquisition};
 use atune_core::id::{StudyId, TrialId, TrialNumber};
 use atune_core::sampler;
 use atune_core::sampler::{Qmc, Random, Sampler};
@@ -225,7 +225,8 @@ fn public_constructors_reject_ragged_training_inputs() {
     let _ = Gp::try_new_with_hyperparameters(&inputs, &targets, 0.5, 1.0, 1e-6)
         .expect_err("with_hyperparameters");
 
-    let _ = Gp::try_new_with_map(&inputs, &targets, &[], false).expect_err("fit_map control");
+    let _ =
+        Gp::try_new_with_map(&inputs, &targets, &[], /* ard */ false).expect_err("fit_map control");
 }
 
 /// The internal model boundary must account for signal amplitude when it checks
@@ -493,10 +494,10 @@ fn optuna_search_uses_2048_deterministic_sobol_candidates() {
     assert_eq!(OPTUNA_CANDIDATES, 2048);
     let space = unit_bowl_space();
     let study = view(Some(space.clone()));
-    let axes = Axes::new(&space, false);
-    let first = optuna_candidates(&study, &space, &axes, space.len(), 7).unwrap();
-    let replay = optuna_candidates(&study, &space, &axes, space.len(), 7).unwrap();
-    let shifted = optuna_candidates(&study, &space, &axes, space.len(), 8).unwrap();
+    let axes = Axes::new(&space, /* mixed */ false);
+    let first = acquisition::optuna_candidates(&study, &space, &axes, space.len(), 7).unwrap();
+    let replay = acquisition::optuna_candidates(&study, &space, &axes, space.len(), 7).unwrap();
+    let shifted = acquisition::optuna_candidates(&study, &space, &axes, space.len(), 8).unwrap();
     assert_eq!(first.len(), OPTUNA_CANDIDATES);
     assert_eq!(first, replay);
     assert_ne!(first, shifted);
@@ -523,10 +524,10 @@ fn optuna_search_uses_2048_deterministic_sobol_candidates() {
         .unwrap(),
     ])
     .unwrap();
-    let candidates = optuna_candidates(
+    let candidates = acquisition::optuna_candidates(
         &study,
         &discrete,
-        &Axes::new(&discrete, false),
+        &Axes::new(&discrete, /* mixed */ false),
         discrete.len(),
         7,
     )
@@ -635,8 +636,14 @@ fn optuna_candidates_vary_uniform_fallback_axes() {
     }))
     .unwrap();
     let study = view(Some(space.clone()));
-    let points =
-        optuna_candidates(&study, &space, &Axes::new(&space, false), dimensions, 7).unwrap();
+    let points = acquisition::optuna_candidates(
+        &study,
+        &space,
+        &Axes::new(&space, /* mixed */ false),
+        dimensions,
+        7,
+    )
+    .unwrap();
     let fallback = dimensions - 1;
     assert!(
         points
@@ -646,7 +653,14 @@ fn optuna_candidates_vary_uniform_fallback_axes() {
     );
     assert_eq!(
         points,
-        optuna_candidates(&study, &space, &Axes::new(&space, false), dimensions, 7).unwrap()
+        acquisition::optuna_candidates(
+            &study,
+            &space,
+            &Axes::new(&space, /* mixed */ false),
+            dimensions,
+            7
+        )
+        .unwrap()
     );
 }
 
@@ -808,7 +822,7 @@ fn optuna_search_pads_and_rounds_numeric_grids() {
     )
     .unwrap();
     let optuna = Axes::new_with_optuna(&space);
-    let legacy = Axes::new(&space, true);
+    let legacy = Axes::new(&space, /* mixed */ true);
     for (axis, dist) in distributions.iter().enumerate() {
         for value in dist.grid_values().unwrap() {
             let coord = optuna.normalize(axis, &value).unwrap();
@@ -854,7 +868,7 @@ fn optuna_search_pads_and_rounds_numeric_grids() {
 /// best candidate, sampling without replacement, and reserved warm starts.
 #[test]
 fn optuna_search_roulette_uses_ei_weights_without_replacement() {
-    use super::acquisition::optuna_start_indices;
+    use super::acquisition;
     struct FixedRng {
         calls: usize,
     }
@@ -876,14 +890,17 @@ fn optuna_search_roulette_uses_ei_weights_without_replacement() {
     // selects weight 1. Remove it; draw 7/8 of 6 selects weight 2.
     let scores = [16.0_f64.ln(), 4.0_f64.ln(), 2.0_f64.ln(), 0.0];
     let mut rng = FixedRng { calls: 0 };
-    assert_eq!(optuna_start_indices(&scores, 7, &mut rng), vec![0, 3, 2]);
+    assert_eq!(
+        acquisition::optuna_start_indices(&scores, 7, &mut rng),
+        vec![0, 3, 2]
+    );
     assert_eq!(
         rng.calls, 3,
         "duplicate batch draw is consumed before resampling"
     );
     let mut rng = FixedRng { calls: 0 };
     assert_eq!(
-        optuna_start_indices(&[0.0, -1000.0, f64::NEG_INFINITY], 1, &mut rng),
+        acquisition::optuna_start_indices(&[0.0, -1000.0, f64::NEG_INFINITY], 1, &mut rng),
         vec![0]
     );
     assert_eq!(
@@ -891,12 +908,12 @@ fn optuna_search_roulette_uses_ei_weights_without_replacement() {
         "underflow must reduce starts without invalid draws"
     );
     assert_eq!(
-        optuna_start_indices(&[0.0, 0.0], 9, &mut rng),
+        acquisition::optuna_start_indices(&[0.0, 0.0], 9, &mut rng),
         vec![0],
         "first tie wins"
     );
     assert_eq!(
-        optuna_start_indices(&[-0.0, 0.0], 9, &mut rng),
+        acquisition::optuna_start_indices(&[-0.0, 0.0], 9, &mut rng),
         vec![0],
         "signed zeros tie"
     );
@@ -904,7 +921,7 @@ fn optuna_search_roulette_uses_ei_weights_without_replacement() {
     // NumPy counts nonzero probabilities after this normalization.
     let mut rng = FixedRng { calls: 0 };
     assert_eq!(
-        optuna_start_indices(&[0.0, 0.0, 0.0, -745.0], 0, &mut rng),
+        acquisition::optuna_start_indices(&[0.0, 0.0, 0.0, -745.0], 0, &mut rng),
         vec![0, 2, 1]
     );
 }
@@ -956,5 +973,29 @@ fn optuna_search_does_not_replay_the_continuous_incumbent() {
     assert!(
         repeats <= 2,
         "continuous incumbent replayed {repeats} times"
+    );
+}
+
+/// A standardized posterior maps back to the objective's units: the mean
+/// scales and shifts, the variance scales by the square of the deviation.
+#[test]
+fn a_standardized_posterior_maps_back_to_objective_units() {
+    let standardized = Posterior {
+        mean: 1.5,
+        variance: 0.25,
+    };
+    assert_eq!(
+        standardized.unstandardized(10.0, 4.0),
+        Posterior {
+            mean: 16.0,
+            variance: 4.0,
+        }
+    );
+    assert_eq!(
+        standardized.unstandardized(-2.0, 1.0),
+        Posterior {
+            mean: -0.5,
+            variance: 0.25,
+        }
     );
 }

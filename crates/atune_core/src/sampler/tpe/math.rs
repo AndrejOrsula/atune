@@ -22,6 +22,9 @@
 //! TPE's acquisition is a **ratio** `l(x) / g(x)` of densities built from the
 //! same functions, and the quality oracle (`tpe::tests`) measures the end
 //! result empirically rather than trusting the constants.
+// The implementation stays in core so these functions remain available to
+// the lightweight samplers without adding a dependency.
+
 use crate::special;
 pub(crate) use crate::special::{ln_norm_pdf, norm_cdf, norm_ppf};
 
@@ -102,7 +105,6 @@ pub(crate) fn log_sum_exp(terms: impl Iterator<Item = f64> + Clone) -> f64 {
     reason = "tests compare exact limits such as 0 and -inf"
 )]
 mod tests {
-    use super::{ln_norm_pdf, log_gauss_mass, log_sum_exp, norm_cdf};
     use crate::special;
     use core::iter;
 
@@ -113,34 +115,34 @@ mod tests {
     fn log_gauss_mass_is_accurate_in_every_branch() {
         // Wide, straddling zero, and one-tailed: the CDF difference is fine.
         for (a, b) in [(-1.0, 2.0), (-3.0, -1.0), (0.5, 4.0), (-0.6, 0.0)] {
-            let direct = (norm_cdf(b) - norm_cdf(a)).ln();
-            let got = log_gauss_mass(a, b);
+            let direct = (super::norm_cdf(b) - super::norm_cdf(a)).ln();
+            let got = super::log_gauss_mass(a, b);
             assert!((got - direct).abs() < 1e-5, "[{a}, {b}]: {got} vs {direct}");
         }
         // A cell far narrower than the CDF's resolution: the mass is the
         // density at the midpoint times the width, to second order.
         let (a, b) = (0.3_f64, 0.3 + 1e-9);
         let width = b - a;
-        let midpoint = ln_norm_pdf(0.5f64.mul_add(width, a)) + width.ln();
-        assert!((log_gauss_mass(a, b) - midpoint).abs() < 1e-9);
+        let midpoint = super::ln_norm_pdf(0.5f64.mul_add(width, a)) + width.ln();
+        assert!((super::log_gauss_mass(a, b) - midpoint).abs() < 1e-9);
         // Near `Φ ≈ 1` the same cell's CDF difference is a few ULPs of `1`.
         let (a, b) = (5.0_f64, 5.0 + 1e-11);
         let width = b - a;
-        let midpoint = ln_norm_pdf(0.5f64.mul_add(width, a)) + width.ln();
-        assert!((log_gauss_mass(a, b) - midpoint).abs() < 1e-9);
-        let direct = (norm_cdf(b) - norm_cdf(a)).ln();
+        let midpoint = super::ln_norm_pdf(0.5f64.mul_add(width, a)) + width.ln();
+        assert!((super::log_gauss_mass(a, b) - midpoint).abs() < 1e-9);
+        let direct = (super::norm_cdf(b) - super::norm_cdf(a)).ln();
         assert!(
             (direct - midpoint).abs() > 0.1,
             "the CDF difference is lost"
         );
         // Far tails, both sides, by symmetry.
-        let low = log_gauss_mass(-50.0, -45.0);
-        let high = log_gauss_mass(45.0, 50.0);
+        let low = super::log_gauss_mass(-50.0, -45.0);
+        let high = super::log_gauss_mass(45.0, 50.0);
         assert!(low.is_finite() && (low - high).abs() < 1e-9 * low.abs());
         assert!((low - special::ln_norm_cdf(-45.0)).abs() < 1e-6 * low.abs());
         // Degenerate intervals are empty.
-        assert_eq!(log_gauss_mass(1.0, 1.0), f64::NEG_INFINITY);
-        assert_eq!(log_gauss_mass(2.0, 1.0), f64::NEG_INFINITY);
+        assert_eq!(super::log_gauss_mass(1.0, 1.0), f64::NEG_INFINITY);
+        assert_eq!(super::log_gauss_mass(2.0, 1.0), f64::NEG_INFINITY);
     }
 
     /// `log_sum_exp` equals the direct sum where that is representable, and
@@ -149,13 +151,13 @@ mod tests {
     fn log_sum_exp_is_stable() {
         let terms = [-1.0_f64, 0.5, 2.0];
         let direct = terms.iter().map(|t| t.exp()).sum::<f64>().ln();
-        assert!((log_sum_exp(terms.iter().copied()) - direct).abs() < 1e-14);
+        assert!((super::log_sum_exp(terms.iter().copied()) - direct).abs() < 1e-14);
         let tiny = [-2000.0_f64, -2001.0];
-        let got = log_sum_exp(tiny.iter().copied());
+        let got = super::log_sum_exp(tiny.iter().copied());
         assert!((got - (-2000.0 + (1.0 + (-1.0_f64).exp()).ln())).abs() < 1e-12);
-        assert_eq!(log_sum_exp(iter::empty()), f64::NEG_INFINITY);
+        assert_eq!(super::log_sum_exp(iter::empty()), f64::NEG_INFINITY);
         assert_eq!(
-            log_sum_exp([f64::NEG_INFINITY, 0.0].into_iter()),
+            super::log_sum_exp([f64::NEG_INFINITY, 0.0].into_iter()),
             0.0,
             "a −∞ term contributes nothing"
         );

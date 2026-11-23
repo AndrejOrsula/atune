@@ -141,7 +141,7 @@ impl TvKernel {
 )]
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::{MAX_EPSILON, TvKernel, temporal_factor};
+    use super::{MAX_EPSILON, TvKernel};
     use crate::gp;
 
     fn close(got: f64, want: f64, tol: f64, what: &str) {
@@ -169,7 +169,7 @@ mod tests {
         );
         // Its two factors, pinned separately so a break names which half slipped.
         close(
-            temporal_factor(1.0, 0.1),
+            super::temporal_factor(1.0, 0.1),
             0.948_683_298_050_513_796_67,
             1e-12,
             "temporal(1, 0.1)",
@@ -197,11 +197,14 @@ mod tests {
     /// and `ε = 0` disables forgetting entirely (a stationary kernel).
     #[test]
     fn temporal_factor_forgets_symmetrically() {
-        assert_eq!(temporal_factor(0.0, 0.3), 1.0);
-        assert_eq!(temporal_factor(5.0, 0.0), 1.0, "ε=0 never forgets");
-        assert_eq!(temporal_factor(-3.0, 0.2), temporal_factor(3.0, 0.2));
-        assert!(temporal_factor(1.0, 0.2) > temporal_factor(2.0, 0.2));
-        assert!(temporal_factor(2.0, 0.2) > temporal_factor(3.0, 0.2));
+        assert_eq!(super::temporal_factor(0.0, 0.3), 1.0);
+        assert_eq!(super::temporal_factor(5.0, 0.0), 1.0, "ε=0 never forgets");
+        assert_eq!(
+            super::temporal_factor(-3.0, 0.2),
+            super::temporal_factor(3.0, 0.2)
+        );
+        assert!(super::temporal_factor(1.0, 0.2) > super::temporal_factor(2.0, 0.2));
+        assert!(super::temporal_factor(2.0, 0.2) > super::temporal_factor(3.0, 0.2));
     }
 
     /// `ε` is clamped to `[0, MAX_EPSILON]`, and the diagonal equals the signal

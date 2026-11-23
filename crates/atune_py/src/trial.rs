@@ -15,9 +15,8 @@ use atune_facade::scheduler::RestartMode;
 use atune_facade::seed::Stream;
 use atune_facade::space::{CatChoices, Distribution, Open, Scale, Spread};
 use atune_facade::study::Evaluation;
-use pyo3::prelude::{
-    Bound, Py, PyAnyMethods, PyDictMethods, PyErr, PyResult, Python, pyclass, pymethods,
-};
+use pyo3::prelude;
+use pyo3::prelude::{Bound, Py, PyAnyMethods, PyDictMethods, PyErr, PyResult, Python, pymethods};
 use pyo3::types::{PyAny, PyDict};
 
 use crate::errors::{self, AtuneError};
@@ -29,7 +28,7 @@ use atune_facade::Study;
 ///
 /// Every method borrows the underlying `TrialCtx` through the guarded owner,
 /// which raises `AtuneError` after the trial has ended or from another thread.
-#[pyclass(name = "Trial", module = "atune")]
+#[prelude::pyclass(name = "Trial", module = "atune")]
 #[derive(Debug)]
 pub(crate) struct Trial {
     source: TrialSource,
@@ -104,35 +103,46 @@ impl Trial {
     /// Commits one complete declaration before core finalizes or yields the
     /// evaluation. Never publish a partial vector: its arity is study-wide.
     pub(crate) fn flush_constraints(&self) -> PyResult<()> {
-        self.with_ctx(|ctx| {
-            let values = lock_constraints(&self.constraints)?.clone();
-            let (keys, values) = constraints::ordered(&values);
-            constraints::validate_keys(&self.study, &keys)?;
-            if !keys.is_empty()
-                && !self
-                    .study
-                    .user_attrs()
-                    .map_err(errors::err_to_py)?
-                    .contains_key(constraints::KEYS_ATTR)
-            {
-                // A held-out replay can declare test constraints, but must not
-                // establish metadata on its finished source study.
-                let snapshot = self.study.snapshot().map_err(errors::err_to_py)?;
-                let replay = snapshot
-                    .view()
-                    .all()
-                    .any(|trial| trial.id == ctx.meta().id && trial.state.is_finished());
-                if !replay {
-                    constraints::remember_keys(&self.study, &keys)?;
-                }
-            }
-            if !keys.is_empty() {
-                ctx.set_user_attr(constraints::KEYS_ATTR, serde_json::json!(keys))
-                    .map_err(errors::err_to_py)?;
-            }
-            ctx.record_constraints(&values).map_err(errors::err_to_py)
-        })
+        self.with_ctx(|ctx| flush_constraints_ctx(self, ctx))
     }
+}
+
+fn flush_constraints_ctx(trial: &Trial, ctx: &mut TrialCtx<'static>) -> PyResult<()> {
+    let values = lock_constraints(&trial.constraints)?.clone();
+    let (keys, values) = constraints::ordered(&values);
+    constraints::validate_keys(&trial.study, &keys)?;
+    remember_trial_constraint_keys(&trial.study, ctx, &keys)?;
+    if !keys.is_empty() {
+        ctx.set_user_attr(constraints::KEYS_ATTR, serde_json::json!(keys))
+            .map_err(errors::err_to_py)?;
+    }
+    ctx.record_constraints(&values).map_err(errors::err_to_py)
+}
+
+fn remember_trial_constraint_keys(
+    study: &Study,
+    ctx: &TrialCtx<'static>,
+    keys: &[String],
+) -> PyResult<()> {
+    if keys.is_empty()
+        || study
+            .user_attrs()
+            .map_err(errors::err_to_py)?
+            .contains_key(constraints::KEYS_ATTR)
+    {
+        return Ok(());
+    }
+    // A held-out replay can declare test constraints, but must not
+    // establish metadata on its finished source study.
+    let snapshot = study.snapshot().map_err(errors::err_to_py)?;
+    let replay = snapshot
+        .view()
+        .all()
+        .any(|trial| trial.id == ctx.meta().id && trial.state.is_finished());
+    if !replay {
+        constraints::remember_keys(study, keys)?;
+    }
+    Ok(())
 }
 
 fn lock_constraints(
@@ -145,7 +155,6 @@ fn lock_constraints(
 
 #[cfg(test)]
 mod tests {
-    use super::lock_constraints;
     use crate::errors::AtuneError;
     use pyo3::Python;
     use std::collections::BTreeMap;
@@ -166,7 +175,7 @@ mod tests {
         assert!(joined.is_err(), "the scoped worker must observe its panic");
 
         Python::attach(|py| {
-            let error = lock_constraints(&constraints).unwrap_err();
+            let error = super::lock_constraints(&constraints).unwrap_err();
             assert!(error.is_instance_of::<AtuneError>(py));
         });
     }
@@ -361,25 +370,7 @@ impl Trial {
         sides: Option<&str>,
         limit: Option<(Option<f64>, Option<f64>)>,
     ) -> PyResult<f64> {
-        let open = match (low, high, around) {
-            (Some(low), Some(high), None) => {
-                let scale = if log { Scale::Log } else { Scale::Linear };
-                let dist = Distribution::try_new_with_float_options(low, high, scale, None)
-                    .map_err(errors::err_to_py)?;
-                reject_spread(name, times, plus)?;
-                Open::new(dist)
-            }
-            (None, None, Some(center)) => {
-                if log {
-                    return Err(AtuneError::new_err(format!(
-                        "parameter `{name}`: `around` picks its own scale (`times` is \
-                         logarithmic, `plus` linear); drop `log=True`"
-                    )));
-                }
-                Open::new_with_around(center, spread_of(name, times, plus)?)
-            }
-            _ => return Err(seed_union_error(name)),
-        };
+        let open = float_open_seed(name, low, high, around, log, times, plus)?;
         let open = shape_open(name, open, sides, limit)?;
         self.with_ctx_detached(py, |ctx| {
             ctx.suggest_open_f64(name, open).map_err(errors::err_to_py)
@@ -407,25 +398,7 @@ impl Trial {
         sides: Option<&str>,
         limit: Option<(Option<f64>, Option<f64>)>,
     ) -> PyResult<i64> {
-        let open = match (low, high, around) {
-            (Some(low), Some(high), None) => {
-                let scale = if log { Scale::Log } else { Scale::Linear };
-                let dist = Distribution::try_new_with_int_options(low, high, scale, 1)
-                    .map_err(errors::err_to_py)?;
-                reject_spread(name, times, plus)?;
-                Open::new(dist)
-            }
-            (None, None, Some(center)) => {
-                if log {
-                    return Err(AtuneError::new_err(format!(
-                        "parameter `{name}`: `around` picks its own scale (`times` is \
-                         logarithmic, `plus` linear); drop `log=True`"
-                    )));
-                }
-                Open::new_with_around_int(center, spread_of(name, times, plus)?)
-            }
-            _ => return Err(seed_union_error(name)),
-        };
+        let open = int_open_seed(name, low, high, around, log, times, plus)?;
         let open = shape_open(name, open, sides, limit)?;
         self.with_ctx_detached(py, |ctx| {
             ctx.suggest_open_int(name, open).map_err(errors::err_to_py)
@@ -671,6 +644,70 @@ impl Trial {
         };
         self.with_ctx(|ctx| Ok(ctx.seed(stream)))
     }
+}
+
+fn float_open_seed(
+    name: &str,
+    low: Option<f64>,
+    high: Option<f64>,
+    around: Option<f64>,
+    log: bool,
+    times: Option<f64>,
+    plus: Option<f64>,
+) -> PyResult<Open> {
+    match (low, high, around) {
+        (Some(low), Some(high), None) => {
+            let scale = if log { Scale::Log } else { Scale::Linear };
+            let dist = Distribution::try_new_with_float_options(low, high, scale, None)
+                .map_err(errors::err_to_py)?;
+            reject_spread(name, times, plus)?;
+            Ok(Open::new(dist))
+        }
+        (None, None, Some(center)) => {
+            if log {
+                return Err(around_log_error(name));
+            }
+            Ok(Open::new_with_around(center, spread_of(name, times, plus)?))
+        }
+        _ => Err(seed_union_error(name)),
+    }
+}
+
+fn int_open_seed(
+    name: &str,
+    low: Option<i64>,
+    high: Option<i64>,
+    around: Option<i64>,
+    log: bool,
+    times: Option<f64>,
+    plus: Option<f64>,
+) -> PyResult<Open> {
+    match (low, high, around) {
+        (Some(low), Some(high), None) => {
+            let scale = if log { Scale::Log } else { Scale::Linear };
+            let dist = Distribution::try_new_with_int_options(low, high, scale, 1)
+                .map_err(errors::err_to_py)?;
+            reject_spread(name, times, plus)?;
+            Ok(Open::new(dist))
+        }
+        (None, None, Some(center)) => {
+            if log {
+                return Err(around_log_error(name));
+            }
+            Ok(Open::new_with_around_int(
+                center,
+                spread_of(name, times, plus)?,
+            ))
+        }
+        _ => Err(seed_union_error(name)),
+    }
+}
+
+fn around_log_error(name: &str) -> PyErr {
+    AtuneError::new_err(format!(
+        "parameter `{name}`: `around` picks its own scale (`times` is \
+         logarithmic, `plus` linear); drop `log=True`"
+    ))
 }
 
 /// Exactly one of `times` / `plus`, as a [`Spread`].

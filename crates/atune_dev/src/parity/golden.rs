@@ -49,17 +49,30 @@ pub(super) fn check_against_golden(root: &Path, pair: &Pair, blessing: bool) -> 
     let path = root.join(&relative);
 
     if blessing {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|source| Error::io(Path::new(GOLDEN_DIR), source))?;
-        }
-        fs::write(&path, golden_text(pair, &rendered))
-            .map_err(|source| Error::io(Path::new(&relative), source))?;
-        println!("blessed {relative}");
-        return Ok(());
+        return bless_golden(pair, &path, &relative, &rendered);
     }
 
-    let committed = fs::read_to_string(&path).map_err(|source| {
+    compare_golden(pair, &path, &relative, &rendered, parsed)
+}
+
+fn bless_golden(pair: &Pair, path: &Path, relative: &str, rendered: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| Error::io(Path::new(GOLDEN_DIR), source))?;
+    }
+    fs::write(path, golden_text(pair, rendered))
+        .map_err(|source| Error::io(Path::new(relative), source))?;
+    println!("blessed {relative}");
+    Ok(())
+}
+
+fn compare_golden(
+    pair: &Pair,
+    path: &Path,
+    relative: &str,
+    rendered: &str,
+    parsed: Block,
+) -> Result<()> {
+    let committed = fs::read_to_string(path).map_err(|source| {
         Error::arm(
             runner::rust_origin(pair),
             format!(
@@ -77,7 +90,7 @@ pub(super) fn check_against_golden(root: &Path, pair: &Pair, blessing: bool) -> 
     // like a cross-language mismatch: first differing key, both values, bits.
     let left = Side {
         label: format!("the golden {relative}"),
-        block: Block::parse(&expected, &relative)?,
+        block: Block::parse(&expected, relative)?,
     };
     let right = Side {
         label: "the Rust arm".to_owned(),
@@ -152,6 +165,27 @@ fn strip_header_comments(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
+    use std::fs;
+
+    use crate::error::Error;
+    use crate::generated_doc;
+    use crate::parity::block::Compare;
+    use crate::parity::manifest::Pair;
+    use crate::test_support::TempDir;
+
+    const BLOCK: &str = "atune-parity/1\nstudy: rastrigin\nseed: 42\ntrials: 256\n\
+                        sampler: Random\nbest.number: 151\nbest.value: 1.5\n\
+                        best.param.x: 0.25\n";
+
+    fn pair() -> Pair {
+        Pair {
+            name: "rastrigin".to_owned(),
+            rust: "rastrigin".to_owned(),
+            python: "rastrigin.py".to_owned(),
+            compare: Compare::ParityBlock,
+            args: Vec::new(),
+        }
+    }
 
     #[test]
     fn only_an_explicit_one_outside_ci_blesses() {
@@ -169,5 +203,79 @@ mod tests {
             super::blessing(one, Some(OsStr::new("true"))).is_err(),
             "CI never blesses"
         );
+    }
+
+    #[test]
+    fn blessing_creates_parent_and_writes_pinned_golden_block() {
+        let temp = TempDir::new("golden-bless");
+        let relative = "nested/rastrigin.txt";
+        let path = temp.join(relative);
+
+        super::bless_golden(&pair(), &path, relative, BLOCK).unwrap();
+
+        let written = fs::read_to_string(path).unwrap();
+        assert!(written.starts_with("# Golden parity block for `rastrigin`, from the Rust arm.\n"));
+        assert!(written.contains("# Blessed on: "), "{written}");
+        assert!(written.ends_with(BLOCK), "{written}");
+    }
+
+    #[test]
+    fn comparison_ignores_header_comments_and_reports_first_mismatch() {
+        let temp = TempDir::new("golden-compare");
+        let relative = "rastrigin.txt";
+        let path = temp.join(relative);
+        fs::write(&path, format!("# platform note\n# another note\n{BLOCK}")).unwrap();
+
+        super::compare_golden(
+            &pair(),
+            &path,
+            relative,
+            BLOCK,
+            super::Block::parse(BLOCK, "Rust").unwrap(),
+        )
+        .unwrap();
+
+        let changed = BLOCK.replace("best.value: 1.5", "best.value: 2.5");
+        let parsed = super::Block::parse(&changed, "Rust").unwrap();
+        let error = super::compare_golden(&pair(), &path, relative, &changed, parsed).unwrap_err();
+        let Error::Parity(mismatch) = error else {
+            panic!("expected a parity mismatch, got {error:?}");
+        };
+        assert_eq!(mismatch.key, "best.value");
+        assert_eq!(mismatch.left, "1.5  (bits 0x3ff8000000000000)");
+        assert_eq!(mismatch.right, "2.5  (bits 0x4004000000000000)");
+        assert_eq!(mismatch.left_label, "the golden rastrigin.txt");
+        assert_eq!(mismatch.right_label, "the Rust arm");
+    }
+
+    #[test]
+    fn missing_golden_explains_the_deliberate_bless_command() {
+        let temp = TempDir::new("golden-missing");
+        let error = super::compare_golden(
+            &pair(),
+            &temp.join("missing.txt"),
+            "missing.txt",
+            BLOCK,
+            super::Block::parse(BLOCK, "Rust").unwrap(),
+        )
+        .unwrap_err();
+        let Error::Arm { origin, detail } = error else {
+            panic!("expected an arm error, got {error:?}");
+        };
+        assert_eq!(origin, "cargo run -p atune --example rastrigin");
+        assert!(
+            detail.contains("cannot read the golden missing.txt"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("ATUNE_BLESS_PARITY=1 cargo dev check-parity --rust-golden"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn rust_arm_matches_its_committed_golden() {
+        let root = generated_doc::repo_root();
+        super::check_against_golden(root, &pair(), false).unwrap();
     }
 }

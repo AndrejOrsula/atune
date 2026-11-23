@@ -20,7 +20,7 @@
 //! float-shaped (`3.0`, never the integer `3`, so a `FloatDistribution` value
 //! reloads as a Python `float`).
 
-use core::fmt::Write as _;
+use core::fmt::{self, Write as _};
 
 /// A JSON value in an exported Optuna op line.
 ///
@@ -51,40 +51,13 @@ impl Json {
     pub(crate) fn render(&self, out: &mut String) {
         match self {
             Self::Null => out.push_str("null"),
-            Self::Bool(true) => out.push_str("true"),
-            Self::Bool(false) => out.push_str("false"),
-            Self::Int(value) => {
-                // Writing an integer into a `String` is infallible.
-                let _ = write!(out, "{value}");
-            }
-            Self::UInt(value) => {
-                // Writing an integer into a `String` is infallible.
-                let _ = write!(out, "{value}");
-            }
+            Self::Bool(value) => render_bool(out, *value),
+            Self::Int(value) => render_integer(out, *value),
+            Self::UInt(value) => render_integer(out, *value),
             Self::Float(value) => render_f64(out, *value),
             Self::Str(value) => escape(out, value),
-            Self::Array(items) => {
-                out.push('[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    item.render(out);
-                }
-                out.push(']');
-            }
-            Self::Object(fields) => {
-                out.push('{');
-                for (index, (key, value)) in fields.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    escape(out, key);
-                    out.push(':');
-                    value.render(out);
-                }
-                out.push('}');
-            }
+            Self::Array(items) => render_array(out, items),
+            Self::Object(fields) => render_object(out, fields),
         }
     }
 
@@ -94,6 +67,39 @@ impl Json {
         self.render(&mut out);
         out
     }
+}
+
+fn render_bool(out: &mut String, value: bool) {
+    out.push_str(if value { "true" } else { "false" });
+}
+
+fn render_integer<T: fmt::Display>(out: &mut String, value: T) {
+    // Writing an integer into a `String` is infallible.
+    let _ = write!(out, "{value}");
+}
+
+fn render_array(out: &mut String, items: &[Json]) {
+    out.push('[');
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        item.render(out);
+    }
+    out.push(']');
+}
+
+fn render_object(out: &mut String, fields: &[(String, Json)]) {
+    out.push('{');
+    for (index, (key, value)) in fields.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        escape(out, key);
+        out.push(':');
+        value.render(out);
+    }
+    out.push('}');
 }
 
 /// Renders one `f64`: a finite value through `serde_json`'s shortest
@@ -122,22 +128,33 @@ fn render_f64(out: &mut String, value: f64) {
 fn escape(out: &mut String, value: &str) {
     out.push('"');
     for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            ch if (ch as u32) < 0x20 => {
-                // Control character with no short escape: `\u00XX`.
-                let _ = write!(out, "\\u{:04x}", ch as u32);
-            }
-            ch => out.push(ch),
-        }
+        escape_char(out, ch);
     }
     out.push('"');
+}
+
+fn escape_char(out: &mut String, ch: char) {
+    if let Some(short) = short_escape(ch) {
+        out.push_str(short);
+    } else if (ch as u32) < 0x20 {
+        // Control character with no short escape: `\u00XX`.
+        let _ = write!(out, "\\u{:04x}", ch as u32);
+    } else {
+        out.push(ch);
+    }
+}
+
+fn short_escape(ch: char) -> Option<&'static str> {
+    match ch {
+        '"' => Some("\\\""),
+        '\\' => Some("\\\\"),
+        '\n' => Some("\\n"),
+        '\r' => Some("\\r"),
+        '\t' => Some("\\t"),
+        '\u{08}' => Some("\\b"),
+        '\u{0c}' => Some("\\f"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +169,14 @@ mod tests {
         assert_eq!(Json::Int(-7).to_line(), "-7");
         assert_eq!(Json::Float(3.0).to_line(), "3.0");
         assert_eq!(Json::Str("a\"b\n".into()).to_line(), "\"a\\\"b\\n\"");
+    }
+
+    #[test]
+    fn renders_all_short_string_escapes() {
+        assert_eq!(
+            Json::Str("\"\\\n\r\t\u{08}\u{0c}".into()).to_line(),
+            "\"\\\"\\\\\\n\\r\\t\\b\\f\""
+        );
     }
 
     #[test]

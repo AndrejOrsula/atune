@@ -86,47 +86,55 @@ pub fn crowding_distance(points: &[Point<'_>], front: &[usize], n_objectives: us
 
     let mut distance = vec![0.0_f64; size];
     for objective in 0..n_objectives {
-        // Order the front by this objective. `total_cmp` is a total order (so a
-        // `NaN` sorts predictably, last) and the index tie-break keeps equal
-        // values in a stable, input-independent order.
-        let mut order: Vec<usize> = (0..size).collect();
-        order.sort_by(|a, b| {
-            value(*a, objective)
-                .total_cmp(&value(*b, objective))
-                .then_with(|| front.get(*a).cmp(&front.get(*b)))
-        });
-
-        let (Some(&first), Some(&last)) = (order.first(), order.last()) else {
-            continue;
-        };
-        let range = value(last, objective) - value(first, objective);
-        if !range.is_finite() || range <= 0.0 {
-            // Nothing to normalise by: this objective is constant across the
-            // front (or malformed), so it carries no diversity information.
-            continue;
-        }
-        if let Some(slot) = distance.get_mut(first) {
-            *slot = f64::INFINITY;
-        }
-        if let Some(slot) = distance.get_mut(last) {
-            *slot = f64::INFINITY;
-        }
-        for rank in 1..size.saturating_sub(1) {
-            let (Some(&here), Some(&before), Some(&after)) = (
-                order.get(rank),
-                order.get(rank.saturating_sub(1)),
-                order.get(rank + 1),
-            ) else {
-                continue;
-            };
-            let gap = (value(after, objective) - value(before, objective)) / range;
-            if !gap.is_finite() {
-                continue;
-            }
-            if let Some(slot) = distance.get_mut(here) {
-                *slot += gap;
-            }
-        }
+        add_objective_crowding(&mut distance, size, objective, &value, front);
     }
     distance
+}
+
+fn add_objective_crowding(
+    distance: &mut [f64],
+    size: usize,
+    objective: usize,
+    value: &impl Fn(usize, usize) -> f64,
+    front: &[usize],
+) {
+    // Order the front by this objective. `total_cmp` is a total order (so a
+    // `NaN` sorts predictably, last) and the index tie-break keeps equal
+    // values in a stable, input-independent order.
+    let mut order: Vec<usize> = (0..size).collect();
+    order.sort_by(|a, b| {
+        value(*a, objective)
+            .total_cmp(&value(*b, objective))
+            .then_with(|| front.get(*a).cmp(&front.get(*b)))
+    });
+    let (Some(&first), Some(&last)) = (order.first(), order.last()) else {
+        return;
+    };
+    let range = value(last, objective) - value(first, objective);
+    if !range.is_finite() || range <= 0.0 {
+        // Nothing to normalise by: this objective is constant across the
+        // front (or malformed), so it carries no diversity information.
+        return;
+    }
+    if let Some(slot) = distance.get_mut(first) {
+        *slot = f64::INFINITY;
+    }
+    if let Some(slot) = distance.get_mut(last) {
+        *slot = f64::INFINITY;
+    }
+    for rank in 1..size.saturating_sub(1) {
+        let (Some(&here), Some(&before), Some(&after)) = (
+            order.get(rank),
+            order.get(rank.saturating_sub(1)),
+            order.get(rank + 1),
+        ) else {
+            continue;
+        };
+        let gap = (value(after, objective) - value(before, objective)) / range;
+        if gap.is_finite()
+            && let Some(slot) = distance.get_mut(here)
+        {
+            *slot += gap;
+        }
+    }
 }

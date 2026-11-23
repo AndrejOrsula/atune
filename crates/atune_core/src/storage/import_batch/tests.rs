@@ -8,7 +8,7 @@ use crate::storage::{
     MemStorage, ParamWrite, Storage,
 };
 use crate::study::StudyConfig;
-use crate::trial::TrialState;
+use crate::trial::{Intermediate, TrialState};
 
 fn batch() -> ImportBatch {
     ImportBatch {
@@ -23,7 +23,10 @@ fn batch() -> ImportBatch {
                 distribution: Distribution::try_new_with_float(0.0, 1.0).unwrap(),
                 value: ParamValue::F64(0.5),
             }],
-            intermediates: vec![(2, vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY])],
+            intermediates: vec![Intermediate {
+                step: 2,
+                values: vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY],
+            }],
             user_attrs: UserAttrs::from([(String::from("note"), serde_json::json!("ok"))]),
             constraints: Some(vec![-1.0]),
             outcome: ImportOutcome::Complete(vec![f64::NEG_INFINITY]),
@@ -41,7 +44,34 @@ fn dto_json_preserves_nonfinite_values() {
         panic!("wrong outcome")
     };
     assert!(values[0].is_infinite() && values[0].is_sign_negative());
-    assert!(decoded.trials[0].intermediates[0].1[0].is_nan());
+    assert!(decoded.trials[0].intermediates[0].values[0].is_nan());
+}
+
+#[test]
+fn import_trial_intermediates_keep_the_step_values_tuple_shape() {
+    let mut finite = batch();
+    finite.trials[0].intermediates = vec![
+        Intermediate {
+            step: 2,
+            values: vec![0.5, 1.0],
+        },
+        Intermediate {
+            step: 3,
+            values: Vec::new(),
+        },
+    ];
+
+    let encoded = serde_json::to_value(&finite).unwrap();
+
+    assert_eq!(
+        encoded["trials"][0]["intermediates"],
+        serde_json::json!([[2, [0.5, 1.0]], [3, []]])
+    );
+    let decoded: ImportBatch = serde_json::from_value(encoded).unwrap();
+    assert_eq!(
+        decoded.trials[0].intermediates,
+        finite.trials[0].intermediates
+    );
 }
 
 #[test]
@@ -93,7 +123,10 @@ fn late_batch_conflict_leaves_existing_destination_unchanged() {
     let storage = MemStorage::new();
     let mut existing = batch();
     existing.studies[0].config = StudyConfig::new("existing");
-    existing.trials[0].intermediates = vec![(1, vec![0.25])];
+    existing.trials[0].intermediates = vec![Intermediate {
+        step: 1,
+        values: vec![0.25],
+    }];
     existing.trials[0].outcome = ImportOutcome::Complete(vec![0.25]);
     storage.import_batch(&existing).unwrap();
     let before = serde_json::to_string(&storage.get_trial(TrialId::new(0)).unwrap()).unwrap();

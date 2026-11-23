@@ -40,8 +40,11 @@ pub const LINEAGE_BLOB_KIND: &str = "atune.lineage";
 pub const LINEAGE_BLOB_VERSION: u32 = 1;
 
 /// Where a trial's [`ForkOrigin`] lives: one named scope per trial.
-pub(crate) const LINEAGE_STATE: TrialStateSpec =
-    TrialStateSpec::new(LINEAGE_BLOB_KIND, LINEAGE_BLOB_VERSION, false);
+pub(crate) const LINEAGE_STATE: TrialStateSpec = TrialStateSpec::new(
+    LINEAGE_BLOB_KIND,
+    LINEAGE_BLOB_VERSION,
+    /* legacy_shared_scope */ false,
+);
 
 /// The restart a [`Restart`](crate::scheduler::Decision::Restart) child carries.
 ///
@@ -341,9 +344,26 @@ pub(crate) fn build_recipe(
         .copied()
         .ok_or_else(|| Error::NotFound(format!("trial {leaf} is not in the study")))?;
 
+    let chain = build_recipe_chain(&by_id, origins, leaf_trial)?;
+    let segments = build_recipe_segments(&chain);
+    Ok(Recipe {
+        schema: RECIPE_SCHEMA.into(),
+        version: RECIPE_VERSION,
+        leaf: leaf_trial.number.get(),
+        segments,
+    })
+}
+
+type RecipeChain<'a> = Vec<(&'a FrozenTrial, Option<(ForkOrigin, u64)>)>;
+
+fn build_recipe_chain<'a>(
+    by_id: &BTreeMap<TrialId, &'a FrozenTrial>,
+    origins: &BTreeMap<TrialId, ForkOrigin>,
+    leaf_trial: &'a FrozenTrial,
+) -> Result<RecipeChain<'a>> {
     // Walk leaf to root, collecting (trial, origin) while each step inherited
     // its predecessor's checkpoint. A path can be no longer than the study.
-    let mut chain: Vec<(&FrozenTrial, Option<(ForkOrigin, u64)>)> = Vec::new();
+    let mut chain = Vec::new();
     let mut current = leaf_trial;
     loop {
         if chain.len() > by_id.len() {
@@ -387,7 +407,10 @@ pub(crate) fn build_recipe(
         }
     }
     chain.reverse();
+    Ok(chain)
+}
 
+fn build_recipe_segments(chain: &RecipeChain<'_>) -> Vec<RecipeSegment> {
     let mut segments = Vec::with_capacity(chain.len());
     for (index, (trial, origin)) in chain.iter().enumerate() {
         let start_step = origin.and_then(|(origin, _)| origin.fork_step).unwrap_or(0);
@@ -419,19 +442,12 @@ pub(crate) fn build_recipe(
             event,
         });
     }
-    Ok(Recipe {
-        schema: RECIPE_SCHEMA.into(),
-        version: RECIPE_VERSION,
-        leaf: leaf_trial.number.get(),
-        segments,
-    })
+    segments
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ForkOrigin, RECIPE_SCHEMA, Restart, build_recipe, fork_lineage, fork_lineage_with,
-    };
+    use super::{ForkOrigin, RECIPE_SCHEMA, Restart};
     use crate::error::Error;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::scheduler::RestartMode;
@@ -466,7 +482,7 @@ mod tests {
         // Trial 2: fork of trial 1, lr perturbed to 0.096.
         view.upsert(trial(2, Some(TrialId::new(2)), 0.096, 2.0));
 
-        let lineage = fork_lineage(&view);
+        let lineage = super::fork_lineage(&view);
         let [root, first_fork, second_fork] = lineage.as_slice() else {
             panic!("expected a root and two forks");
         };
@@ -503,7 +519,7 @@ mod tests {
         let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
         view.upsert(trial(0, None, 0.1, 1.0));
         view.upsert(trial(1, None, 0.2, 2.0));
-        let lineage = fork_lineage(&view);
+        let lineage = super::fork_lineage(&view);
         assert!(lineage.iter().all(|e| !e.is_fork()));
         assert!(lineage.iter().all(|e| e.mutation.is_empty()));
     }
@@ -514,7 +530,7 @@ mod tests {
     fn a_missing_parent_is_clean() {
         let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
         view.upsert(trial(1, Some(TrialId::new(999)), 0.12, 3.0));
-        let lineage = fork_lineage(&view);
+        let lineage = super::fork_lineage(&view);
         assert_eq!(lineage[0].parent, Some(TrialId::new(999)));
         assert!(
             lineage[0].mutation.is_empty(),
@@ -566,11 +582,11 @@ mod tests {
     #[test]
     fn lineage_records_add_restart_edges() {
         let (view, origins) = population();
-        let plain = fork_lineage(&view);
+        let plain = super::fork_lineage(&view);
         assert_eq!(plain[3].parent, None, "a fresh restart has no parent link");
         assert!(plain.iter().all(|entry| entry.origin.is_none()));
 
-        let lineage = fork_lineage_with(&view, &origins);
+        let lineage = super::fork_lineage_with(&view, &origins);
         assert!(lineage[1].is_fork() && !lineage[1].is_restart());
         assert!(lineage[2].is_restart() && !lineage[2].is_fork());
         assert_eq!(lineage[3].parent, Some(id(0)));
@@ -588,7 +604,7 @@ mod tests {
     #[test]
     fn a_recipe_spans_root_to_leaf() {
         let (view, origins) = population();
-        let recipe = build_recipe(&view, &origins, id(2)).unwrap();
+        let recipe = super::build_recipe(&view, &origins, id(2)).unwrap();
         assert_eq!(recipe.schema, RECIPE_SCHEMA);
         assert_eq!(recipe.leaf, 2);
         let spans: Vec<_> = recipe
@@ -619,7 +635,7 @@ mod tests {
     #[test]
     fn a_fresh_restart_starts_its_recipe() {
         let (view, origins) = population();
-        let recipe = build_recipe(&view, &origins, id(3)).unwrap();
+        let recipe = super::build_recipe(&view, &origins, id(3)).unwrap();
         let [segment] = recipe.segments.as_slice() else {
             panic!("expected one recipe segment");
         };
@@ -639,19 +655,22 @@ mod tests {
     #[test]
     fn the_recipe_export_is_deterministic() {
         let (view, origins) = population();
-        let first = build_recipe(&view, &origins, id(2))
+        let first = super::build_recipe(&view, &origins, id(2))
             .unwrap()
             .to_json()
             .unwrap();
         let (view, origins) = population();
-        let second = build_recipe(&view, &origins, id(2))
+        let second = super::build_recipe(&view, &origins, id(2))
             .unwrap()
             .to_json()
             .unwrap();
         assert_eq!(first, second);
         assert!(first.starts_with("{\n  \"schema\": \"atune.recipe\",\n  \"version\": 1,"));
         let decoded: super::Recipe = serde_json::from_str(&first).unwrap();
-        assert_eq!(decoded, build_recipe(&view, &origins, id(2)).unwrap());
+        assert_eq!(
+            decoded,
+            super::build_recipe(&view, &origins, id(2)).unwrap()
+        );
     }
 
     /// Nothing is inferred from reports: a fork without a record, a missing
@@ -661,7 +680,7 @@ mod tests {
         let (view, mut origins) = population();
         origins.remove(&id(1));
         assert!(matches!(
-            build_recipe(&view, &origins, id(2)),
+            super::build_recipe(&view, &origins, id(2)),
             Err(Error::Lineage { trial: 1, .. })
         ));
 
@@ -669,13 +688,13 @@ mod tests {
         view.upsert(trial(4, None, 0.1, 1.0));
         origins.insert(id(4), ForkOrigin::new(TrialId::new(999), Some(2), None));
         assert!(matches!(
-            build_recipe(&view, &origins, id(4)),
+            super::build_recipe(&view, &origins, id(4)),
             Err(Error::Lineage { trial: 4, .. })
         ));
 
         let (view, origins) = population();
         assert!(matches!(
-            build_recipe(&view, &origins, TrialId::new(999)),
+            super::build_recipe(&view, &origins, TrialId::new(999)),
             Err(Error::NotFound(_))
         ));
     }
@@ -685,7 +704,7 @@ mod tests {
     #[test]
     fn params_at_follows_the_schedule() {
         let (view, origins) = population();
-        let mut recipe = build_recipe(&view, &origins, id(2)).unwrap();
+        let mut recipe = super::build_recipe(&view, &origins, id(2)).unwrap();
         // Tag each segment so the answer names the segment it came from.
         for (index, segment) in (0_i64..).zip(recipe.segments.iter_mut()) {
             segment.params.insert("segment", ParamValue::I64(index));
@@ -719,7 +738,7 @@ mod tests {
     #[test]
     fn the_compact_export_matches_the_pretty_one() {
         let (view, origins) = population();
-        let recipe = build_recipe(&view, &origins, id(2)).unwrap();
+        let recipe = super::build_recipe(&view, &origins, id(2)).unwrap();
         let compact = recipe.to_compact_json().unwrap();
         assert!(!compact.contains('\n'));
         let pretty: serde_json::Value = serde_json::from_str(&recipe.to_json().unwrap()).unwrap();
@@ -733,7 +752,7 @@ mod tests {
         let (mut view, mut origins) = population();
         view.upsert(trial(4, Some(id(1)), 0.2, 1.0));
         origins.insert(id(4), ForkOrigin::new(id(1), Some(12), None));
-        let recipe = build_recipe(&view, &origins, id(4)).unwrap();
+        let recipe = super::build_recipe(&view, &origins, id(4)).unwrap();
         let last = recipe.segments.last().unwrap();
         assert_eq!((last.trial, last.start_step, last.end_step), (4, 12, None));
         assert_eq!(

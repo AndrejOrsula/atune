@@ -2,6 +2,7 @@ use proc_macro2::{Delimiter, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 use syn::ext::IdentExt;
 use syn::meta::ParseNestedMeta;
+use syn::parse::Parse;
 use syn::punctuated::Punctuated;
 use syn::token::Comma;
 use syn::{
@@ -179,40 +180,7 @@ impl FieldPlan {
             ));
         }
         let openness = resolve_openness(&ident, &field.ty, &mut raw)?;
-        let kind = if let Some(Openness {
-            around: Some(_), ..
-        }) = &openness
-        {
-            match TyKind::classify(&field.ty) {
-                TyKind::Float { is_f32 } => PlanKind::Around { is_f32 },
-                _ => {
-                    return Err(syn::Error::new_spanned(
-                        &ident,
-                        "`around` declares a continuous float seed; use `range = low..=high` with `open` for an integer field",
-                    ));
-                }
-            }
-        } else {
-            resolve_kind(&ident, &field.ty, raw)?
-        };
-        if openness.is_some()
-            && matches!(
-                kind,
-                PlanKind::Bool | PlanKind::Cat { .. } | PlanKind::Fixed(_)
-            )
-        {
-            return Err(syn::Error::new_spanned(
-                &ident,
-                match kind {
-                    PlanKind::Fixed(_) => {
-                        "`open` cannot be combined with `fixed`: a fixed field is not sampled at all"
-                    }
-                    _ => {
-                        "`open` is not valid on a `bool` or `choices` field: a categorical cannot grow (adding a choice is a different parameter)"
-                    }
-                },
-            ));
-        }
+        let kind = resolve_field_kind(&ident, field, raw, openness.as_ref())?;
         // `r#type` names parameter `type`.
         let name = ident.unraw().to_string();
         Ok(Self {
@@ -222,6 +190,53 @@ impl FieldPlan {
             openness,
         })
     }
+}
+
+fn resolve_field_kind(
+    ident: &Ident,
+    field: &Field,
+    raw: RawSpace,
+    openness: Option<&Openness>,
+) -> syn::Result<PlanKind> {
+    let kind = if let Some(Openness {
+        around: Some(_), ..
+    }) = openness
+    {
+        match TyKind::classify(&field.ty) {
+            TyKind::Float { is_f32 } => PlanKind::Around { is_f32 },
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    ident,
+                    "`around` declares a continuous float seed; use `range = low..=high` with `open` for an integer field",
+                ));
+            }
+        }
+    } else {
+        resolve_kind(ident, &field.ty, raw)?
+    };
+    reject_openness_for_kind(ident, openness, &kind)?;
+    Ok(kind)
+}
+
+fn reject_openness_for_kind(
+    ident: &Ident,
+    openness: Option<&Openness>,
+    kind: &PlanKind,
+) -> syn::Result<()> {
+    if openness.is_none()
+        || !matches!(
+            kind,
+            PlanKind::Bool | PlanKind::Cat { .. } | PlanKind::Fixed(_)
+        )
+    {
+        return Ok(());
+    }
+    let message = if matches!(kind, PlanKind::Fixed(_)) {
+        "`open` cannot be combined with `fixed`: a fixed field is not sampled at all"
+    } else {
+        "`open` is not valid on a `bool` or `choices` field: a categorical cannot grow (adding a choice is a different parameter)"
+    };
+    Err(syn::Error::new_spanned(ident, message))
 }
 
 /// The raw, unvalidated contents of a field's `#[space(...)]` attributes.
@@ -274,77 +289,111 @@ impl RawSpace {
 
     /// Absorbs one `key` / `key = value` inside `#[space(...)]`.
     fn absorb(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
-        if meta.path.is_ident("log") {
-            reject_duplicate(meta, self.log, "log")?;
-            self.log = true;
-            Ok(())
-        } else if meta.path.is_ident("range") {
-            reject_duplicate(meta, self.range.is_some(), "range")?;
-            let range: ExprRange = meta.value()?.parse()?;
-            self.range = Some(range_bounds(&range)?);
-            Ok(())
-        } else if meta.path.is_ident("step") {
-            reject_duplicate(meta, self.step.is_some(), "step")?;
-            self.step = Some(meta.value()?.parse()?);
-            Ok(())
-        } else if meta.path.is_ident("choices") {
-            reject_duplicate(meta, self.choices.is_some(), "choices")?;
-            let array: ExprArray = meta.value()?.parse()?;
-            self.choices = Some(array.elems.into_iter().collect());
-            Ok(())
-        } else if meta.path.is_ident("fixed") {
-            reject_duplicate(meta, self.fixed.is_some(), "fixed")?;
-            self.fixed = Some(if meta.input.peek(syn::Token![=]) {
-                FixedSource::Expr(meta.value()?.parse()?)
-            } else {
-                FixedSource::StructDefault
-            });
-            Ok(())
-        } else if meta.path.is_ident("open") {
-            reject_duplicate(meta, self.open.is_some(), "open")?;
-            // Bare `open` means both sides — the same peek `fixed` uses for
-            // its own bare-versus-`= value` split.
-            self.open = Some(if meta.input.peek(syn::Token![=]) {
-                let side: Ident = meta.value()?.parse()?;
-                match side.to_string().as_str() {
-                    "up" => SidesSpec::Up,
-                    "down" => SidesSpec::Down,
-                    other => {
-                        return Err(syn::Error::new_spanned(
-                            side,
-                            format!(
-                                "`open = {other}` is not a side: write `open`, `open = up`, or `open = down`"
-                            ),
-                        ));
-                    }
-                }
-            } else {
-                SidesSpec::Both
-            });
-            Ok(())
-        } else if meta.path.is_ident("limit") {
-            reject_duplicate(meta, self.limit.is_some(), "limit")?;
-            let range: ExprRange = meta.value()?.parse()?;
-            self.limit = Some(limit_bounds(&range)?);
-            Ok(())
-        } else if meta.path.is_ident("around") {
-            reject_duplicate(meta, self.around.is_some(), "around")?;
-            self.around = Some(meta.value()?.parse()?);
-            Ok(())
-        } else if meta.path.is_ident("times") {
-            reject_duplicate(meta, self.times.is_some(), "times")?;
-            self.times = Some(meta.value()?.parse()?);
-            Ok(())
-        } else if meta.path.is_ident("plus") {
-            reject_duplicate(meta, self.plus.is_some(), "plus")?;
-            self.plus = Some(meta.value()?.parse()?);
-            Ok(())
-        } else {
-            Err(meta.error(
+        let key = meta.path.get_ident().map(ToString::to_string);
+        match key.as_deref() {
+            Some("log") => self.absorb_log(meta),
+            Some("range") => self.absorb_range(meta),
+            Some("step") => self.absorb_step(meta),
+            Some("choices") => self.absorb_choices(meta),
+            Some("fixed") => self.absorb_fixed(meta),
+            Some("open") => self.absorb_open(meta),
+            Some("limit") => self.absorb_limit(meta),
+            Some("around") => self.absorb_around(meta),
+            Some("times") => self.absorb_times(meta),
+            Some("plus") => self.absorb_plus(meta),
+            _ => Err(meta.error(
                 "unknown `#[space(...)]` key (expected `range`, `log`, `step`, `choices`, `fixed`, `open`, `limit`, `around`, `times`, or `plus`)",
-            ))
+            )),
         }
     }
+
+    fn absorb_log(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
+        reject_duplicate(meta, self.log, "log")?;
+        self.log = true;
+        Ok(())
+    }
+
+    fn absorb_range(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
+        reject_duplicate(meta, self.range.is_some(), "range")?;
+        let range: ExprRange = meta.value()?.parse()?;
+        self.range = Some(range_bounds(&range)?);
+        Ok(())
+    }
+
+    fn absorb_step(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
+        parse_unique_value(&mut self.step, meta, "step")
+    }
+
+    fn absorb_choices(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
+        reject_duplicate(meta, self.choices.is_some(), "choices")?;
+        let array: ExprArray = meta.value()?.parse()?;
+        self.choices = Some(array.elems.into_iter().collect());
+        Ok(())
+    }
+
+    fn absorb_fixed(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
+        reject_duplicate(meta, self.fixed.is_some(), "fixed")?;
+        self.fixed = Some(if meta.input.peek(syn::Token![=]) {
+            FixedSource::Expr(meta.value()?.parse()?)
+        } else {
+            FixedSource::StructDefault
+        });
+        Ok(())
+    }
+
+    fn absorb_open(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
+        reject_duplicate(meta, self.open.is_some(), "open")?;
+        // Bare `open` means both sides — the same peek `fixed` uses for
+        // its own bare-versus-`= value` split.
+        self.open = Some(if meta.input.peek(syn::Token![=]) {
+            let side: Ident = meta.value()?.parse()?;
+            match side.to_string().as_str() {
+                "up" => SidesSpec::Up,
+                "down" => SidesSpec::Down,
+                other => {
+                    return Err(syn::Error::new_spanned(
+                        side,
+                        format!(
+                            "`open = {other}` is not a side: write `open`, `open = up`, or `open = down`"
+                        ),
+                    ));
+                }
+            }
+        } else {
+            SidesSpec::Both
+        });
+        Ok(())
+    }
+
+    fn absorb_limit(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
+        reject_duplicate(meta, self.limit.is_some(), "limit")?;
+        let range: ExprRange = meta.value()?.parse()?;
+        self.limit = Some(limit_bounds(&range)?);
+        Ok(())
+    }
+
+    fn absorb_around(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
+        parse_unique_value(&mut self.around, meta, "around")
+    }
+
+    fn absorb_times(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
+        parse_unique_value(&mut self.times, meta, "times")
+    }
+
+    fn absorb_plus(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
+        parse_unique_value(&mut self.plus, meta, "plus")
+    }
+}
+
+/// Rejects a repeated field before parsing its value.
+fn parse_unique_value<T: Parse>(
+    slot: &mut Option<T>,
+    meta: &ParseNestedMeta<'_>,
+    key: &str,
+) -> syn::Result<()> {
+    reject_duplicate(meta, slot.is_some(), key)?;
+    *slot = Some(meta.value()?.parse()?);
+    Ok(())
 }
 
 /// Refuses repeated keys before their later value can overwrite the first.
@@ -413,36 +462,54 @@ fn resolve_openness(
     let times = raw.times.take();
     let plus = raw.plus.take();
 
-    if around.is_none() {
-        if let Some(spread) = times.as_ref().or(plus.as_ref()) {
+    match around {
+        Some(center) => resolve_around_openness(ident, raw, open, limit, center, times, plus),
+        None => resolve_range_openness(ident, open, limit, times.as_ref(), plus.as_ref()),
+    }
+}
+
+fn resolve_range_openness(
+    ident: &Ident,
+    open: Option<SidesSpec>,
+    limit: Option<(Option<Expr>, Option<Expr>)>,
+    times: Option<&Expr>,
+    plus: Option<&Expr>,
+) -> syn::Result<Option<Openness>> {
+    if let Some(spread) = times.or(plus) {
+        return Err(syn::Error::new_spanned(
+            spread,
+            "`times`/`plus` are `around`'s spread: write `around = centre` beside it",
+        ));
+    }
+    if open.is_none() {
+        if limit.is_some() {
             return Err(syn::Error::new_spanned(
-                spread,
-                "`times`/`plus` are `around`'s spread: write `around = centre` beside it",
+                ident,
+                "`limit` without `open` silently does nothing: a limit is only meaningful on a growing side",
             ));
         }
-        if open.is_none() {
-            if limit.is_some() {
-                return Err(syn::Error::new_spanned(
-                    ident,
-                    "`limit` without `open` silently does nothing: a limit is only meaningful on a growing side",
-                ));
-            }
-            return Ok(None);
-        }
-        let sides = open.unwrap_or(SidesSpec::Both);
-        let limit = limit.unwrap_or((None, None));
-        reject_limit_on_a_closed_side(ident, sides, &limit)?;
-        return Ok(Some(Openness {
-            sides,
-            limit,
-            around: None,
-        }));
-    }
-
-    // The `around` family: no `range`, `log`, or `step`, and exactly one spread.
-    let Some(center) = around else {
         return Ok(None);
-    };
+    }
+    let sides = open.unwrap_or(SidesSpec::Both);
+    let limit = limit.unwrap_or((None, None));
+    reject_limit_on_a_closed_side(ident, sides, &limit)?;
+    Ok(Some(Openness {
+        sides,
+        limit,
+        around: None,
+    }))
+}
+
+fn resolve_around_openness(
+    ident: &Ident,
+    raw: &mut RawSpace,
+    open: Option<SidesSpec>,
+    limit: Option<(Option<Expr>, Option<Expr>)>,
+    center: Expr,
+    times: Option<Expr>,
+    plus: Option<Expr>,
+) -> syn::Result<Option<Openness>> {
+    // The `around` family: no `range`, `log`, or `step`, and exactly one spread.
     if raw.range.is_some() {
         return Err(syn::Error::new_spanned(
             ident,
@@ -509,96 +576,126 @@ fn reject_limit_on_a_closed_side(
     Ok(())
 }
 
+/// A `fixed` field: the source stands alone, with no shape of its own.
+fn resolve_fixed_kind(ident: &Ident, source: FixedSource, raw: &RawSpace) -> syn::Result<PlanKind> {
+    if raw.range.is_some() || raw.choices.is_some() || raw.log || raw.step.is_some() {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "`fixed` cannot be combined with `range`, `choices`, `log`, or `step`",
+        ));
+    }
+    Ok(PlanKind::Fixed(source))
+}
+
 /// Resolves a validated [`PlanKind`] from a field's type and raw attributes.
-fn resolve_kind(ident: &Ident, ty: &Type, raw: RawSpace) -> syn::Result<PlanKind> {
-    let kind = TyKind::classify(ty);
-
-    if let Some(source) = raw.fixed {
-        if raw.range.is_some() || raw.choices.is_some() || raw.log || raw.step.is_some() {
-            return Err(syn::Error::new_spanned(
-                ident,
-                "`fixed` cannot be combined with `range`, `choices`, `log`, or `step`",
-            ));
-        }
-        return Ok(PlanKind::Fixed(source));
+fn resolve_kind(ident: &Ident, ty: &Type, mut raw: RawSpace) -> syn::Result<PlanKind> {
+    if let Some(source) = raw.fixed.take() {
+        return resolve_fixed_kind(ident, source, &raw);
     }
-
     if let Some(choices) = raw.choices {
-        if raw.range.is_some() || raw.log || raw.step.is_some() {
-            return Err(syn::Error::new_spanned(
-                ident,
-                "`choices` cannot be combined with `range`, `log`, or `step`",
-            ));
-        }
-        match kind {
-            TyKind::Float { .. } => {
-                return Err(syn::Error::new_spanned(
-                    ident,
-                    "`choices` is not valid on a floating-point field; a categorical over floats has no stable meaning — use `range`",
-                ));
-            }
-            TyKind::Bool => {
-                return Err(syn::Error::new_spanned(
-                    ident,
-                    "a `bool` field is already a two-valued space; drop `choices` and write a bare `#[space]`",
-                ));
-            }
-            _ => {}
-        }
-        if choices.is_empty() {
-            return Err(syn::Error::new_spanned(
-                ident,
-                "`choices` needs at least one value",
-            ));
-        }
-        let labels: Vec<String> = choices.iter().map(label_of).collect();
-        return Ok(PlanKind::Cat {
-            labels,
-            values: choices,
-        });
+        return resolve_choices_kind(
+            ident,
+            ty,
+            choices,
+            raw.range.is_some() || raw.log || raw.step.is_some(),
+        );
     }
-
     if let Some((low, high)) = raw.range {
-        match kind {
-            TyKind::Bool => {
-                return Err(syn::Error::new_spanned(
-                    ident,
-                    "`range` is not valid on a `bool` field; a bool is already a full space — write a bare `#[space]`",
-                ));
-            }
-            TyKind::Other => {
-                return Err(syn::Error::new_spanned(
-                    ident,
-                    "`range` requires a numeric field; a non-numeric field must use `choices` or `fixed`",
-                ));
-            }
-            _ => {}
-        }
-        if raw.log && raw.step.is_some() {
+        return resolve_range_kind(ident, ty, low, high, raw.log, raw.step);
+    }
+    resolve_unranged_kind(ident, ty, &raw)
+}
+
+fn resolve_choices_kind(
+    ident: &Ident,
+    ty: &Type,
+    choices: Vec<Expr>,
+    has_conflicting_kind: bool,
+) -> syn::Result<PlanKind> {
+    if has_conflicting_kind {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "`choices` cannot be combined with `range`, `log`, or `step`",
+        ));
+    }
+    match TyKind::classify(ty) {
+        TyKind::Float { .. } => {
             return Err(syn::Error::new_spanned(
                 ident,
-                "`log` and `step` cannot be combined: a logarithmic *and* uniformly stepped grid is ill-defined",
+                "`choices` is not valid on a floating-point field; a categorical over floats has no stable meaning — use `range`",
             ));
         }
-        return Ok(match kind {
-            TyKind::Float { is_f32 } => PlanKind::Float {
-                low,
-                high,
-                log: raw.log,
-                step: raw.step,
-                is_f32,
-            },
-            _ => PlanKind::Int {
-                low,
-                high,
-                log: raw.log,
-                step: raw.step,
-                ty: ty.clone(),
-                conv: kind.int_conv(),
-            },
-        });
+        TyKind::Bool => {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "a `bool` field is already a two-valued space; drop `choices` and write a bare `#[space]`",
+            ));
+        }
+        _ => {}
     }
+    if choices.is_empty() {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "`choices` needs at least one value",
+        ));
+    }
+    let labels: Vec<String> = choices.iter().map(label_of).collect();
+    Ok(PlanKind::Cat {
+        labels,
+        values: choices,
+    })
+}
 
+fn resolve_range_kind(
+    ident: &Ident,
+    ty: &Type,
+    low: Expr,
+    high: Expr,
+    log: bool,
+    step: Option<Expr>,
+) -> syn::Result<PlanKind> {
+    let kind = TyKind::classify(ty);
+    validate_range_type(ident, &kind)?;
+    if log && step.is_some() {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "`log` and `step` cannot be combined: a logarithmic *and* uniformly stepped grid is ill-defined",
+        ));
+    }
+    Ok(match kind {
+        TyKind::Float { is_f32 } => PlanKind::Float {
+            low,
+            high,
+            log,
+            step,
+            is_f32,
+        },
+        _ => PlanKind::Int {
+            low,
+            high,
+            log,
+            step,
+            ty: ty.clone(),
+            conv: kind.int_conv(),
+        },
+    })
+}
+
+fn validate_range_type(ident: &Ident, kind: &TyKind) -> syn::Result<()> {
+    match kind {
+        TyKind::Bool => Err(syn::Error::new_spanned(
+            ident,
+            "`range` is not valid on a `bool` field; a bool is already a full space — write a bare `#[space]`",
+        )),
+        TyKind::Other => Err(syn::Error::new_spanned(
+            ident,
+            "`range` requires a numeric field; a non-numeric field must use `choices` or `fixed`",
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn resolve_unranged_kind(ident: &Ident, ty: &Type, raw: &RawSpace) -> syn::Result<PlanKind> {
     if raw.log || raw.step.is_some() {
         return Err(syn::Error::new_spanned(
             ident,
@@ -606,7 +703,7 @@ fn resolve_kind(ident: &Ident, ty: &Type, raw: RawSpace) -> syn::Result<PlanKind
         ));
     }
 
-    match kind {
+    match TyKind::classify(ty) {
         TyKind::Bool => Ok(PlanKind::Bool),
         _ => Err(syn::Error::new_spanned(
             ident,
@@ -685,5 +782,72 @@ impl TyKind {
             Self::IntChecked => IntConv::Checked,
             _ => IntConv::Identity,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FieldPlan, SidesSpec};
+    use syn::{Field, parse_quote};
+
+    fn parse_error(field: &Field, message: &str) -> syn::Error {
+        match FieldPlan::parse(field) {
+            Ok(_) => panic!("{message}"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn open_down_and_unknown_sides_are_distinguished() {
+        let down = parse_quote! {
+            #[space(range = 0.0..=1.0, open = down)]
+            value: f64
+        };
+        let plan = FieldPlan::parse(&down).expect("open down is a valid side");
+        let openness = plan.openness.expect("open declaration is retained");
+        assert!(matches!(openness.sides, SidesSpec::Down));
+
+        let invalid = parse_quote! {
+            #[space(range = 0.0..=1.0, open = sideways)]
+            value: f64
+        };
+        let error = parse_error(&invalid, "unknown side must be rejected");
+        assert!(error.to_string().contains("is not a side"));
+    }
+
+    #[test]
+    fn un_ranged_fields_require_bool_and_reject_log_or_step() {
+        let integer = parse_quote! {
+            #[space]
+            value: i32
+        };
+        let error = parse_error(&integer, "bare integer needs a kind");
+        assert!(
+            error
+                .to_string()
+                .contains("needs `range`, `choices`, or `fixed`")
+        );
+
+        let logarithmic = parse_quote! {
+            #[space(log)]
+            value: bool
+        };
+        let error = parse_error(&logarithmic, "log requires a range");
+        assert!(
+            error
+                .to_string()
+                .contains("`log` and `step` require a `range`")
+        );
+
+        let stepped = parse_quote! {
+            #[space(step = 1)]
+            value: bool
+        };
+        let error = parse_error(&stepped, "step requires a range");
+        assert!(
+            error
+                .to_string()
+                .contains("`log` and `step` require a `range`")
+        );
     }
 }

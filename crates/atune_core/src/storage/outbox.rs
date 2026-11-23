@@ -18,8 +18,11 @@ pub const REPLACEMENT_BLOB_KIND: &str = "atune.replacement";
 /// The schema version used for core-owned replacement lineage state.
 pub const REPLACEMENT_BLOB_VERSION: u32 = 1;
 
-pub(crate) const REPLACEMENT_STATE: TrialStateSpec =
-    TrialStateSpec::new(REPLACEMENT_BLOB_KIND, REPLACEMENT_BLOB_VERSION, false);
+pub(crate) const REPLACEMENT_STATE: TrialStateSpec = TrialStateSpec::new(
+    REPLACEMENT_BLOB_KIND,
+    REPLACEMENT_BLOB_VERSION,
+    /* legacy_shared_scope */ false,
+);
 
 /// Returns the typed state scope for a replacement's attempt metadata.
 #[must_use]
@@ -423,6 +426,26 @@ pub struct OutboxRecord {
     pub intent: FinalizationIntent,
     /// Effects whose observable operation has completed.
     pub completed_effects: Vec<OutboxEffectKey>,
+}
+
+impl OutboxRecord {
+    /// Appends each effect whose id the intent does not already hold, in
+    /// order: an advance replayed after a lost response adds nothing twice.
+    ///
+    /// A hidden backend seam, shared by the journal and SQLite backends.
+    #[doc(hidden)]
+    pub fn append_new_effects(&mut self, effects: &[OutboxEffectIntent]) {
+        for effect in effects {
+            if !self
+                .intent
+                .effects
+                .iter()
+                .any(|candidate| candidate.id == effect.id)
+            {
+                self.intent.effects.push(effect.clone());
+            }
+        }
+    }
 }
 
 /// A request to acknowledge one externally executed outbox effect.

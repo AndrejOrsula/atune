@@ -98,7 +98,7 @@ pub(crate) fn bounds_geometry(series: &[BoundsAt]) -> BoundsGeometry {
     reason = "tests compare exact normalized coordinates"
 )]
 mod tests {
-    use super::{BoundsAt, bounds_geometry, bounds_series};
+    use super::BoundsAt;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::space::{Distribution, ParamValue};
     use atune_core::study::{Direction, StudyView};
@@ -127,7 +127,7 @@ mod tests {
         view.upsert(trial(0, 10.0));
         view.upsert(trial(1, 10.0));
         view.upsert(trial(2, 20.0));
-        let series = bounds_series(&view, "x");
+        let series = super::bounds_series(&view, "x");
         assert_eq!(
             series,
             vec![
@@ -148,7 +148,7 @@ mod tests {
                 },
             ]
         );
-        let geo = bounds_geometry(&series);
+        let geo = super::bounds_geometry(&series);
         assert_eq!(geo.y_range, (0.0, 20.0), "the union of every range");
         assert_eq!(geo.highs[0].y, 0.5, "the seed ceiling sits mid-box");
         assert_eq!(geo.highs[2].y, 1.0, "the grown ceiling tops the box");
@@ -165,7 +165,7 @@ mod tests {
             Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap(),
         );
         view.upsert(t);
-        assert_eq!(bounds_series(&view, "algo"), [] as [BoundsAt; 0]);
-        assert_eq!(bounds_series(&view, "missing"), [] as [BoundsAt; 0]);
+        assert_eq!(super::bounds_series(&view, "algo"), [] as [BoundsAt; 0]);
+        assert_eq!(super::bounds_series(&view, "missing"), [] as [BoundsAt; 0]);
     }
 }

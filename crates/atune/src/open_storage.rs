@@ -405,7 +405,6 @@ fn feature_unavailable(feature: &str, kind: &str, spec: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{open_storage, open_storage_read_only};
     use crate::study::StudyConfig;
     #[cfg(any(feature = "system", feature = "sqlite"))]
     use crate::study::StudyReader;
@@ -493,7 +492,7 @@ mod tests {
 
     #[test]
     fn memory_spec_opens_and_is_usable() {
-        let storage = open_storage(":memory:").expect("`:memory:` always opens");
+        let storage = super::open_storage(":memory:").expect("`:memory:` always opens");
         let id = storage
             .create_study(StudyConfig::new("demo").with_seed(7))
             .expect("create a study in the fresh backend");
@@ -510,14 +509,14 @@ mod tests {
         let spec = path.to_str().expect("utf-8 temp path");
 
         let id = {
-            let storage = open_storage(spec).expect("create-or-open the journal");
+            let storage = super::open_storage(spec).expect("create-or-open the journal");
             storage
                 .create_study(StudyConfig::new("resume").with_seed(11))
                 .expect("create a study")
         };
 
         // Reopening the same path replays the journal and sees the same study.
-        let reopened = open_storage(spec).expect("reopen the journal");
+        let reopened = super::open_storage(spec).expect("reopen the journal");
         assert_eq!(reopened.study_config(id).unwrap().name(), "resume");
         assert_eq!(reopened.study_config(id).unwrap().seed(), 11);
     }
@@ -528,7 +527,7 @@ mod tests {
         let dir = TempDir::new("journal-case");
         let path = dir.join("STUDY.ATJ");
         let spec = path.to_str().expect("utf-8 temp path");
-        let storage = open_storage(spec).expect("`.ATJ` routes to the journal backend");
+        let storage = super::open_storage(spec).expect("`.ATJ` routes to the journal backend");
         storage
             .create_study(StudyConfig::new("caps"))
             .expect("usable handle");
@@ -537,7 +536,6 @@ mod tests {
     #[cfg(feature = "system")]
     #[test]
     fn journal_options_reach_the_writer_and_the_reader() {
-        use super::{open_storage_read_only_with_options, open_storage_with_options};
         use atune_core::error::Error;
         use atune_core::storage::JournalOptions;
 
@@ -547,7 +545,8 @@ mod tests {
         // Without compaction the record cap is a hard stop the writer must hit;
         // with it, the cap only triggers compaction.
         let small = JournalOptions::new().max_records(16).compaction(false);
-        let storage = open_storage_with_options(spec, small.clone()).expect("open with options");
+        let storage =
+            super::open_storage_with_options(spec, small.clone()).expect("open with options");
         let id = storage
             .create_study(StudyConfig::new("capped"))
             .expect("create a study");
@@ -560,10 +559,10 @@ mod tests {
             "the 16-record cap reached the writer: {created}"
         );
         drop(storage);
-        let observed = open_storage_read_only_with_options(spec, small).expect("observe");
+        let observed = super::open_storage_read_only_with_options(spec, small).expect("observe");
         assert_eq!(observed.study_config(id).unwrap().name(), "capped");
         let tight = JournalOptions::new().max_records(1);
-        let refused = open_storage_read_only_with_options(spec, tight)
+        let refused = super::open_storage_read_only_with_options(spec, tight)
             .err()
             .expect("a reader's cap applies too");
         assert!(
@@ -571,7 +570,7 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(
-            open_storage(spec)
+            super::open_storage(spec)
                 .expect("reopen with the default caps")
                 .create_trial(id, None)
                 .expect("the default cap admits the next trial")
@@ -584,7 +583,6 @@ mod tests {
     #[cfg(feature = "system")]
     #[test]
     fn journal_options_refuse_every_other_spec() {
-        use super::{open_storage_read_only_with_options, open_storage_with_options};
         use atune_core::error::Error;
         use atune_core::storage::JournalOptions;
 
@@ -593,14 +591,14 @@ mod tests {
         let database = database.to_str().expect("utf-8 temp path");
         let options = JournalOptions::new().max_records(16);
         for spec in [":memory:", database, "atune://127.0.0.1:9", "study.txt"] {
-            let error = open_storage_with_options(spec, options.clone())
+            let error = super::open_storage_with_options(spec, options.clone())
                 .err()
                 .expect("journal options name a journal");
             assert!(
                 matches!(&error, Error::Unsupported(message) if message.contains(spec)),
                 "{spec}: {error:?}"
             );
-            let error = open_storage_read_only_with_options(spec, options.clone())
+            let error = super::open_storage_read_only_with_options(spec, options.clone())
                 .err()
                 .expect("journal options name a journal");
             assert!(matches!(error, Error::Unsupported(_)), "{spec}: {error:?}");
@@ -620,7 +618,7 @@ mod tests {
         let expected_error = File::open(&path)
             .expect_err("the observer target must start missing")
             .to_string();
-        let error = open_storage_read_only(spec)
+        let error = super::open_storage_read_only(spec)
             .err()
             .expect("a missing observer target must fail");
         assert!(!path.exists(), "read-only opening never creates a journal");
@@ -636,12 +634,13 @@ mod tests {
         let dir = TempDir::new("journal-read-only");
         let path = dir.join("study.atj");
         let spec = path.to_str().expect("utf-8 temp path");
-        let id = open_storage(spec)
+        let id = super::open_storage(spec)
             .expect("create journal")
             .create_study(StudyConfig::new("observer"))
             .expect("create study");
         let before = fs::read(&path).expect("read journal before observer");
-        let observed = open_storage_read_only(spec).expect("open existing journal read-only");
+        let observed =
+            super::open_storage_read_only(spec).expect("open existing journal read-only");
         assert_eq!(
             observed.study_config(id).expect("read study"),
             StudyConfig::new("observer")
@@ -658,7 +657,7 @@ mod tests {
         let dir = TempDir::new("journal-read-only-active-writer");
         let path = dir.join("study.atj");
         let spec = path.to_str().expect("utf-8 temp path");
-        let writer = open_storage(spec).expect("create journal writer");
+        let writer = super::open_storage(spec).expect("create journal writer");
         let study = writer
             .create_study(StudyConfig::new("active-observer"))
             .expect("create study");
@@ -692,7 +691,7 @@ mod tests {
 
         // Keep the writable facade handle alive: the observer must not need
         // the writer lock, recover the pending outbox, or publish a side file.
-        let observed = open_storage_read_only(spec).expect("open while writer is alive");
+        let observed = super::open_storage_read_only(spec).expect("open while writer is alive");
         let mut reader = StudyReader::try_new(observed, study).expect("hydrate active journal");
         assert_eq!(reader.view().len(), 1);
         assert_eq!(
@@ -720,7 +719,7 @@ mod tests {
         let dir = TempDir::new("journal-read-only-file");
         let path = dir.join("study.atj");
         let spec = path.to_str().expect("utf-8 temp path");
-        let study = open_storage(spec)
+        let study = super::open_storage(spec)
             .expect("create journal")
             .create_study(StudyConfig::new("observer"))
             .expect("create study");
@@ -728,7 +727,7 @@ mod tests {
         let before_entries = storage_directory_entries(dir.path());
         let _restore_mode = read_only_file_mode(&path, 0o444);
 
-        let storage = open_storage_read_only(spec).expect("open read-only journal");
+        let storage = super::open_storage_read_only(spec).expect("open read-only journal");
         let reader = StudyReader::try_new(storage, study).expect("hydrate read-only journal");
         assert_eq!(reader.config().name(), "observer");
         assert!(reader.view().all().next().is_none());
@@ -742,17 +741,17 @@ mod tests {
     #[test]
     fn read_only_memory_and_remote_are_typed_errors() {
         assert!(matches!(
-            open_storage_read_only(":memory:"),
+            super::open_storage_read_only(":memory:"),
             Err(error::Error::Unsupported(_))
         ));
         #[cfg(not(feature = "remote"))]
         assert!(matches!(
-            open_storage_read_only("atune://127.0.0.1:9999"),
+            super::open_storage_read_only("atune://127.0.0.1:9999"),
             Err(error::Error::Unsupported(_))
         ));
         #[cfg(feature = "remote")]
         assert!(matches!(
-            open_storage_read_only(&closed_remote_spec()),
+            super::open_storage_read_only(&closed_remote_spec()),
             Err(error::Error::Storage(_))
         ));
     }
@@ -784,7 +783,7 @@ mod tests {
         thread::spawn(move || remote::serve_with(backend, listener, ServeConfig::default()));
 
         let spec = format!("atune://{address}");
-        let observed = open_storage_read_only(&spec).expect("observer facade opens remote");
+        let observed = super::open_storage_read_only(&spec).expect("observer facade opens remote");
         assert_eq!(
             observed.study_config(study).expect("observer reads study"),
             StudyConfig::new("facade-observer")
@@ -802,7 +801,7 @@ mod tests {
         for name in ["study.db", "study.sqlite", "study.sqlite3"] {
             let path = dir.join(name);
             let spec = path.to_str().expect("utf-8 temp path");
-            let storage = open_storage(spec).expect("create-or-open the database");
+            let storage = super::open_storage(spec).expect("create-or-open the database");
             let id = storage
                 .create_study(StudyConfig::new("sql"))
                 .expect("create a study");
@@ -817,7 +816,7 @@ mod tests {
         for name in ["missing.db", "missing.sqlite", "missing.sqlite3"] {
             let path = dir.join(name);
             let spec = path.to_str().expect("utf-8 temp path");
-            let error = open_storage_read_only(spec)
+            let error = super::open_storage_read_only(spec)
                 .err()
                 .expect("a missing observer target must fail");
             assert!(!path.exists(), "read-only opening created {name}: {error}");
@@ -830,11 +829,12 @@ mod tests {
         let dir = TempDir::new("sqlite-read-only");
         let path = dir.join("study.db");
         let spec = path.to_str().expect("utf-8 temp path");
-        let id = open_storage(spec)
+        let id = super::open_storage(spec)
             .expect("create database")
             .create_study(StudyConfig::new("observer"))
             .expect("create study");
-        let observed = open_storage_read_only(spec).expect("open existing database read-only");
+        let observed =
+            super::open_storage_read_only(spec).expect("open existing database read-only");
         assert_eq!(
             observed.study_config(id).expect("read study"),
             StudyConfig::new("observer")
@@ -847,7 +847,7 @@ mod tests {
         let dir = TempDir::new("sqlite-read-only-active-writer");
         let path = dir.join("study.db");
         let spec = path.to_str().expect("utf-8 temp path");
-        let writer = open_storage(spec).expect("create database writer");
+        let writer = super::open_storage(spec).expect("create database writer");
         let study = writer
             .create_study(StudyConfig::new("active-observer"))
             .expect("create study");
@@ -884,7 +884,7 @@ mod tests {
         // Keep the writable facade handle alive. SQLite may manage WAL/SHM
         // contents while both handles are open; only the main file and names
         // are part of this no-mutation assertion.
-        let observed = open_storage_read_only(spec).expect("open while writer is alive");
+        let observed = super::open_storage_read_only(spec).expect("open while writer is alive");
         let mut reader = StudyReader::try_new(observed, study).expect("hydrate active database");
         assert_eq!(reader.view().len(), 1);
         assert_eq!(
@@ -914,7 +914,7 @@ mod tests {
     fn unknown_spec_is_a_typed_error_naming_the_spec() {
         // `Result::err` (not `expect_err`) avoids requiring the `Ok` type
         // `Arc<dyn Storage>` to be `Debug`, which it is not.
-        let err = open_storage("foo.txt")
+        let err = super::open_storage("foo.txt")
             .err()
             .expect("`.txt` is not a storage spec");
         let message = err.to_string();
@@ -939,7 +939,7 @@ mod tests {
             ("sqlite:////var/lib/study.db", "/var/lib/study.db"),
             ("sqlite+pysqlite:///study.db", "study.db"),
         ] {
-            let message = open_storage(spec)
+            let message = super::open_storage(spec)
                 .err()
                 .expect("an Optuna SQLite URL is not a path")
                 .to_string();
@@ -968,7 +968,7 @@ mod tests {
             "postgresql+psycopg2://user@localhost/optuna",
             "mysql://user@localhost/optuna",
         ] {
-            let message = open_storage(spec)
+            let message = super::open_storage(spec)
                 .err()
                 .expect("atune has no RDB-server backend")
                 .to_string();
@@ -985,7 +985,7 @@ mod tests {
 
     #[test]
     fn a_sqlite_url_with_no_path_names_the_memory_spec() {
-        let message = open_storage("sqlite://")
+        let message = super::open_storage("sqlite://")
             .err()
             .expect("an empty SQLite URL is not a path")
             .to_string();
@@ -998,7 +998,7 @@ mod tests {
     #[cfg(not(feature = "system"))]
     #[test]
     fn atj_without_system_names_the_feature() {
-        let err = open_storage("study.atj")
+        let err = super::open_storage("study.atj")
             .err()
             .expect("`.atj` needs `system`");
         let message = err.to_string();
@@ -1009,7 +1009,7 @@ mod tests {
     #[cfg(not(feature = "sqlite"))]
     #[test]
     fn db_without_sqlite_names_the_feature() {
-        let err = open_storage("study.db")
+        let err = super::open_storage("study.db")
             .err()
             .expect("`.db` needs `sqlite`");
         let message = err.to_string();
@@ -1020,7 +1020,7 @@ mod tests {
     #[cfg(not(feature = "remote"))]
     #[test]
     fn atune_url_without_remote_names_the_feature() {
-        let err = open_storage("atune://127.0.0.1:9999")
+        let err = super::open_storage("atune://127.0.0.1:9999")
             .err()
             .expect("`atune://` needs `remote`");
         let message = err.to_string();
@@ -1037,7 +1037,7 @@ mod tests {
     #[test]
     fn atune_url_with_remote_is_wired_and_fails_cleanly() {
         use atune_core::error::Error;
-        let err = open_storage(&closed_remote_spec())
+        let err = super::open_storage(&closed_remote_spec())
             .err()
             .expect("nothing is listening on a released ephemeral port");
         assert!(

@@ -33,19 +33,18 @@ pub fn validate_user_attr_key(key: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_user_attr_key;
     use crate::error::Error;
 
     #[test]
     fn only_the_interop_namespace_is_reserved() {
-        validate_user_attr_key("").expect("empty user attribute key is allowed");
-        validate_user_attr_key("dataset.sha").expect("dataset namespace is allowed");
+        super::validate_user_attr_key("").expect("empty user attribute key is allowed");
+        super::validate_user_attr_key("dataset.sha").expect("dataset namespace is allowed");
         assert!(matches!(
-            validate_user_attr_key("atune:trial_id"),
+            super::validate_user_attr_key("atune:trial_id"),
             Err(Error::Conflict(_))
         ));
         assert!(matches!(
-            validate_user_attr_key("atune:any-future-key"),
+            super::validate_user_attr_key("atune:any-future-key"),
             Err(Error::Conflict(_))
         ));
     }

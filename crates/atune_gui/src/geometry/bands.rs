@@ -42,14 +42,14 @@ pub(crate) fn seed_curves(trial: &FrozenTrial, obj: usize) -> Vec<SeedCurve> {
                 || rep
                     .intermediates
                     .iter()
-                    .any(|(_, values)| values.len() != 1)
+                    .any(|report| report.values.len() != 1)
             {
                 return None;
             }
             let mut points: Vec<(f64, f64)> = rep
                 .intermediates
                 .iter()
-                .filter_map(|(step, values)| values.get(obj).map(|v| (as_f64(*step), *v)))
+                .filter_map(|report| report.values.get(obj).map(|v| (as_f64(report.step), *v)))
                 .filter(|(_, v)| v.is_finite())
                 .collect();
             if points.is_empty() {
@@ -224,29 +224,55 @@ fn as_f64_len(len: usize) -> f64 {
     reason = "geometry maps exact hand-computed constants"
 )]
 mod tests {
-    use super::{BandStat, SeedCurve, as_f64_len, band_envelope, bands_geometry, seed_curves};
+    use super::{BandStat, SeedCurve};
     use crate::demo;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::seed_protocol::ReplicateResult;
-    use atune_core::trial::{FrozenTrial, TrialState};
+    use atune_core::trial::{FrozenTrial, Intermediate, TrialState};
 
     fn fan_trial() -> FrozenTrial {
         let mut t = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
         t.state = TrialState::Complete;
         // Two seeds, three aligned steps.
         let mut a = ReplicateResult::new(0, 100, vec![0.2]);
-        a.intermediates = vec![(1, vec![1.0]), (2, vec![0.6]), (3, vec![0.2])];
+        a.intermediates = vec![
+            Intermediate {
+                step: 1,
+                values: vec![1.0],
+            },
+            Intermediate {
+                step: 2,
+                values: vec![0.6],
+            },
+            Intermediate {
+                step: 3,
+                values: vec![0.2],
+            },
+        ];
         let mut b = ReplicateResult::new(1, 200, vec![0.4]);
-        b.intermediates = vec![(1, vec![1.4]), (2, vec![0.8]), (3, vec![0.4])];
+        b.intermediates = vec![
+            Intermediate {
+                step: 1,
+                values: vec![1.4],
+            },
+            Intermediate {
+                step: 2,
+                values: vec![0.8],
+            },
+            Intermediate {
+                step: 3,
+                values: vec![0.4],
+            },
+        ];
         t.replicates = vec![a, b];
         t
     }
 
     #[test]
     fn envelope_is_the_min_max_mean_across_seeds_per_step() {
-        let curves = seed_curves(&fan_trial(), 0);
+        let curves = super::seed_curves(&fan_trial(), 0);
         assert_eq!(curves.len(), 2);
-        let env = band_envelope(&curves);
+        let env = super::band_envelope(&curves);
         let [first_step, _, third_step] = env.as_slice() else {
             panic!("three aligned steps");
         };
@@ -261,8 +287,8 @@ mod tests {
 
     #[test]
     fn geometry_closes_the_band_polygon() {
-        let curves = seed_curves(&fan_trial(), 0);
-        let geo = bands_geometry(&curves);
+        let curves = super::seed_curves(&fan_trial(), 0);
+        let geo = super::bands_geometry(&curves);
         // One polyline per seed, and the band polygon has 2 points per step.
         assert_eq!(geo.curves.len(), 2);
         assert_eq!(geo.band.len(), 6);
@@ -275,7 +301,7 @@ mod tests {
         let mut t = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
         t.state = TrialState::Complete;
         t.replicates = vec![ReplicateResult::new(0, 7, vec![0.9])];
-        let curves = seed_curves(&t, 0);
+        let curves = super::seed_curves(&t, 0);
         let [curve] = curves.as_slice() else {
             panic!("expected one seed curve");
         };
@@ -291,12 +317,35 @@ mod tests {
         let mut t = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
         t.state = TrialState::Complete;
         let mut a = ReplicateResult::new(0, 100, vec![0.5]);
-        a.intermediates = vec![(1, vec![0.5]), (2, vec![0.5]), (3, vec![0.5])];
+        a.intermediates = vec![
+            Intermediate {
+                step: 1,
+                values: vec![0.5],
+            },
+            Intermediate {
+                step: 2,
+                values: vec![0.5],
+            },
+            Intermediate {
+                step: 3,
+                values: vec![0.5],
+            },
+        ];
         let mut b = ReplicateResult::new(1, 200, vec![0.9]);
-        b.intermediates = vec![(1, vec![0.9]), (3, vec![0.9])]; // no step 2
+        // No step 2.
+        b.intermediates = vec![
+            Intermediate {
+                step: 1,
+                values: vec![0.9],
+            },
+            Intermediate {
+                step: 3,
+                values: vec![0.9],
+            },
+        ];
         t.replicates = vec![a, b];
 
-        let env = band_envelope(&seed_curves(&t, 0));
+        let env = super::band_envelope(&super::seed_curves(&t, 0));
         assert_eq!(env.len(), 3, "union grid {{1,2,3}}");
         let step2 = env.iter().find(|s| s.step == 2.0).expect("step 2 present");
         // Carry-forward: A=0.5 (reported), B=0.9 (carried from step 1) → real spread.
@@ -315,9 +364,9 @@ mod tests {
             .all()
             .find(|t| t.replicates.len() >= 2)
             .expect("the demo bundles a multi-seed fan for the band view");
-        let curves = seed_curves(with_fan, 0);
+        let curves = super::seed_curves(with_fan, 0);
         assert!(curves.len() >= 2, "several seeds to draw a band across");
-        assert_ne!(band_envelope(&curves), [] as [BandStat; 0]);
+        assert_ne!(super::band_envelope(&curves), [] as [BandStat; 0]);
     }
 
     #[test]
@@ -325,11 +374,14 @@ mod tests {
         let mut t = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
         t.state = TrialState::Complete;
         let mut replicate = ReplicateResult::new(0, 7, vec![0.9, 1.1]);
-        replicate.intermediates = vec![(1, vec![0.8, 1.2])];
+        replicate.intermediates = vec![Intermediate {
+            step: 1,
+            values: vec![0.8, 1.2],
+        }];
         t.replicates = vec![replicate];
 
         assert!(
-            seed_curves(&t, 0).is_empty(),
+            super::seed_curves(&t, 0).is_empty(),
             "a scalar band must not accept a multi-objective replicate"
         );
     }
@@ -362,7 +414,7 @@ mod tests {
                 }
                 let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
                 let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let mean = values.iter().sum::<f64>() / as_f64_len(values.len());
+                let mean = values.iter().sum::<f64>() / super::as_f64_len(values.len());
                 Some(BandStat { step, lo, hi, mean })
             })
             .collect()
@@ -423,13 +475,13 @@ mod tests {
         ];
         for (index, curves) in cases.iter().enumerate() {
             assert_eq!(
-                bits(&band_envelope(curves)),
+                bits(&super::band_envelope(curves)),
                 bits(&rescanned_envelope(curves)),
                 "case {index}"
             );
         }
         // The staggered case omits the late seeds before their first points.
-        let staggered = band_envelope(&cases[2]);
+        let staggered = super::band_envelope(&cases[2]);
         assert_eq!(staggered[0].lo, 0.1);
         assert_eq!(staggered[0].hi, 0.1);
         assert_eq!(staggered.len(), 8);

@@ -27,9 +27,22 @@ pub(super) fn wire_controls(
     session: &Shared<Session>,
     egui_ctx: &Shared<Option<egui::Context>>,
 ) -> Result<(), String> {
-    let act = |action: Box<dyn Fn(&mut Session)>| handler(dom, session, egui_ctx, action);
     let notice = Rc::clone(&dom.borrow().notice);
+    wire_control_buttons(dom, session, egui_ctx)?;
+    wire_run_selects(dom, session, egui_ctx)?;
+    wire_run(dom, session, egui_ctx, &notice)?;
+    wire_view(dom, session, egui_ctx)?;
+    wire_custom(dom, session, egui_ctx)?;
+    wire_share(dom)?;
+    wire_visibility(document, dom, session, egui_ctx)
+}
 
+fn wire_control_buttons(
+    dom: &Shared<Dom>,
+    session: &Shared<Session>,
+    egui_ctx: &Shared<Option<egui::Context>>,
+) -> Result<(), String> {
+    let act = action_factory(dom, session, egui_ctx);
     let toggle = act(Box::new(|session| {
         let controller = &mut session.controller;
         if controller.status() == &Status::Running {
@@ -49,7 +62,15 @@ pub(super) fn wire_controls(
         }
     }));
     listen(&dom.borrow().reset, "click", reset)?;
+    Ok(())
+}
 
+fn wire_run_selects(
+    dom: &Shared<Dom>,
+    session: &Shared<Session>,
+    egui_ctx: &Shared<Option<egui::Context>>,
+) -> Result<(), String> {
+    let act = action_factory(dom, session, egui_ctx);
     // Any of the three run selects resets the run to the combination they
     // show together; the custom choice runs the session's custom function.
     for select in [
@@ -85,11 +106,16 @@ pub(super) fn wire_controls(
         }));
         listen(&select, "change", reconfigure)?;
     }
-    wire_run(dom, session, egui_ctx, &notice)?;
-    wire_view(dom, session, egui_ctx)?;
-    wire_custom(dom, session, egui_ctx)?;
-    wire_share(dom)?;
+    Ok(())
+}
 
+fn wire_visibility(
+    document: &Document,
+    dom: &Shared<Dom>,
+    session: &Shared<Session>,
+    egui_ctx: &Shared<Option<egui::Context>>,
+) -> Result<(), String> {
+    let act = action_factory(dom, session, egui_ctx);
     let hidden_document = document.clone();
     let hidden = act(Box::new(move |session| {
         if hidden_document.visibility_state() == VisibilityState::Hidden {
@@ -108,13 +134,18 @@ fn wire_run(
     egui_ctx: &Shared<Option<egui::Context>>,
     notice: &Shared<Option<String>>,
 ) -> Result<(), String> {
-    let act = |action: Box<dyn Fn(&mut Session)>| handler(dom, session, egui_ctx, action);
-    let restart = |session: &mut Session, config: RunConfig| {
-        if let Err(error) = session.controller.apply(config) {
-            console::error_1(&format!("restarting the run failed: {error}").into());
-        }
-    };
+    wire_budget(dom, session, egui_ctx, notice)?;
+    wire_seed(dom, session, egui_ctx, notice)?;
+    wire_random_seed(dom, session, egui_ctx, notice)
+}
 
+fn wire_budget(
+    dom: &Shared<Dom>,
+    session: &Shared<Session>,
+    egui_ctx: &Shared<Option<egui::Context>>,
+    notice: &Shared<Option<String>>,
+) -> Result<(), String> {
+    let act = action_factory(dom, session, egui_ctx);
     let (budget_input, budget_notice) = (dom.borrow().budget.clone(), Rc::clone(notice));
     let budget = act(Box::new(move |session| {
         let current = session.controller.config().clone();
@@ -139,8 +170,16 @@ fn wire_run(
         budget_input.set_value(&session.controller.config().budget.to_string());
         budget_notice.replace(message);
     }));
-    listen(&dom.borrow().budget, "change", budget)?;
+    listen(&dom.borrow().budget, "change", budget)
+}
 
+fn wire_seed(
+    dom: &Shared<Dom>,
+    session: &Shared<Session>,
+    egui_ctx: &Shared<Option<egui::Context>>,
+    notice: &Shared<Option<String>>,
+) -> Result<(), String> {
+    let act = action_factory(dom, session, egui_ctx);
     let (seed_input, seed_notice) = (dom.borrow().seed.clone(), Rc::clone(notice));
     let seed = act(Box::new(move |session| {
         let current = session.controller.config().clone();
@@ -160,8 +199,16 @@ fn wire_run(
         seed_input.set_value(&session.controller.config().seed.to_string());
         seed_notice.replace(message);
     }));
-    listen(&dom.borrow().seed, "change", seed)?;
+    listen(&dom.borrow().seed, "change", seed)
+}
 
+fn wire_random_seed(
+    dom: &Shared<Dom>,
+    session: &Shared<Session>,
+    egui_ctx: &Shared<Option<egui::Context>>,
+    notice: &Shared<Option<String>>,
+) -> Result<(), String> {
+    let act = action_factory(dom, session, egui_ctx);
     let (random_input, random_notice) = (dom.borrow().seed.clone(), Rc::clone(notice));
     let random = act(Box::new(move |session| {
         #[expect(
@@ -178,13 +225,19 @@ fn wire_run(
     listen(&dom.borrow().random_seed, "click", random)
 }
 
+fn restart(session: &mut Session, config: RunConfig) {
+    if let Err(error) = session.controller.apply(config) {
+        console::error_1(&format!("restarting the run failed: {error}").into());
+    }
+}
+
 /// The speed slider and the view controls; none of them resets the run.
 fn wire_view(
     dom: &Shared<Dom>,
     session: &Shared<Session>,
     egui_ctx: &Shared<Option<egui::Context>>,
 ) -> Result<(), String> {
-    let act = |action: Box<dyn Fn(&mut Session)>| handler(dom, session, egui_ctx, action);
+    let act = action_factory(dom, session, egui_ctx);
     let pace_input = dom.borrow().pace.clone();
     let pace = act(Box::new(move |session| {
         if let Some(pace) = pace_input
@@ -289,6 +342,14 @@ fn handler(
     }
 }
 
+fn action_factory<'a>(
+    dom: &'a Shared<Dom>,
+    session: &'a Shared<Session>,
+    egui_ctx: &'a Shared<Option<egui::Context>>,
+) -> impl Fn(Box<dyn Fn(&mut Session)>) -> Box<dyn Fn() + 'static> + 'a {
+    move |action| Box::new(handler(dom, session, egui_ctx, action))
+}
+
 /// The custom function's panel: Apply (or Ctrl+Enter in the field) and the
 /// brush selects.
 fn wire_custom(
@@ -296,7 +357,16 @@ fn wire_custom(
     session: &Shared<Session>,
     egui_ctx: &Shared<Option<egui::Context>>,
 ) -> Result<(), String> {
-    let act = |action: Box<dyn Fn(&mut Session)>| handler(dom, session, egui_ctx, action);
+    wire_formula(dom, session, egui_ctx)?;
+    wire_brush(dom, session, egui_ctx)
+}
+
+fn wire_formula(
+    dom: &Shared<Dom>,
+    session: &Shared<Session>,
+    egui_ctx: &Shared<Option<egui::Context>>,
+) -> Result<(), String> {
+    let act = action_factory(dom, session, egui_ctx);
     // Apply compiles the field and runs it as the custom function; a formula
     // that does not compile leaves the run and the field as they are.
     let formula = dom.borrow().formula.clone();
@@ -328,7 +398,15 @@ fn wire_custom(
         .add_event_listener_with_callback("keydown", on_key.as_ref().unchecked_ref())
         .map_err(|_| "could not listen for keydown")?;
     on_key.forget();
+    Ok(())
+}
 
+fn wire_brush(
+    dom: &Shared<Dom>,
+    session: &Shared<Session>,
+    egui_ctx: &Shared<Option<egui::Context>>,
+) -> Result<(), String> {
+    let act = action_factory(dom, session, egui_ctx);
     let brush_select = dom.borrow().brush.clone();
     let brush = act(Box::new(move |session| {
         session.brush.kind = BrushKind::from_slug(&brush_select.value());

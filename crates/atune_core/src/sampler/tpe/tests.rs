@@ -15,10 +15,7 @@
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
 use super::super::motpe;
-use super::{
-    Draw, Observation, ParamEstimator, Tpe, decompose, linear_split_point, normalize_loss,
-    recency_weights, split_point,
-};
+use super::{Draw, Observation, ParamEstimator, Tpe};
 use crate::clock::ManualClock;
 use crate::error::Result;
 use crate::id::{StudyId, TrialId, TrialNumber};
@@ -88,17 +85,25 @@ fn running(number: u64, name: &str, dist: &Distribution, x: f64) -> FrozenTrial 
 #[test]
 fn split_point_grows_sub_linearly_and_keeps_both_sets_nonempty() {
     // ceil(0.25 * sqrt(n)), clamped to [1, n-1].
-    assert_eq!(split_point(0, 0.25), 0);
-    assert_eq!(split_point(1, 0.25), 1);
-    assert_eq!(split_point(2, 0.25), 1, "sqrt(2)*0.25≈0.35 -> ceil 1");
-    assert_eq!(split_point(16, 0.25), 1, "sqrt(16)*0.25 = 1");
-    assert_eq!(split_point(100, 0.25), 3, "sqrt(100)*0.25 = 2.5 -> 3");
-    assert_eq!(split_point(400, 0.25), 5, "sqrt(400)*0.25 = 5");
+    assert_eq!(super::split_point(0, 0.25), 0);
+    assert_eq!(super::split_point(1, 0.25), 1);
+    assert_eq!(
+        super::split_point(2, 0.25),
+        1,
+        "sqrt(2)*0.25≈0.35 -> ceil 1"
+    );
+    assert_eq!(super::split_point(16, 0.25), 1, "sqrt(16)*0.25 = 1");
+    assert_eq!(
+        super::split_point(100, 0.25),
+        3,
+        "sqrt(100)*0.25 = 2.5 -> 3"
+    );
+    assert_eq!(super::split_point(400, 0.25), 5, "sqrt(400)*0.25 = 5");
     // Sub-linear: doubling n does not double n_good.
-    assert!(split_point(200, 0.25) < 2 * split_point(100, 0.25));
+    assert!(super::split_point(200, 0.25) < 2 * super::split_point(100, 0.25));
     // Always leaves at least one bad trial.
     for n in 2..500 {
-        let g = split_point(n, 0.25);
+        let g = super::split_point(n, 0.25);
         assert!(g >= 1 && g < n, "n={n} g={g}");
     }
 }
@@ -111,11 +116,19 @@ fn split_point_grows_sub_linearly_and_keeps_both_sets_nonempty() {
 /// 625 at `gamma = 1`.
 #[test]
 fn split_point_is_hyperopt_default_gamma_without_its_cap() {
-    assert_eq!(split_point(10_000, 0.25), 25, "0.25·√10,000 = 25");
-    assert_eq!(split_point(10_001, 0.25), 26, "Optuna caps this at 25");
-    assert_eq!(split_point(1_000_000, 0.25), 250);
-    assert_eq!(split_point(625, 1.0), 25);
-    assert_eq!(split_point(626, 1.0), 26, "Optuna's rule has no factor");
+    assert_eq!(super::split_point(10_000, 0.25), 25, "0.25·√10,000 = 25");
+    assert_eq!(
+        super::split_point(10_001, 0.25),
+        26,
+        "Optuna caps this at 25"
+    );
+    assert_eq!(super::split_point(1_000_000, 0.25), 250);
+    assert_eq!(super::split_point(625, 1.0), 25);
+    assert_eq!(
+        super::split_point(626, 1.0),
+        26,
+        "Optuna's rule has no factor"
+    );
     // Below the cap, the integer form of `ceil(0.25·√n)`: the least `k` with
     // `16·k² ≥ n`.
     for n in 2..=10_000_usize {
@@ -123,7 +136,7 @@ fn split_point_is_hyperopt_default_gamma_without_its_cap() {
         while 16 * k * k < n {
             k += 1;
         }
-        assert_eq!(split_point(n, 0.25), k.clamp(1, n - 1), "n={n}");
+        assert_eq!(super::split_point(n, 0.25), k.clamp(1, n - 1), "n={n}");
     }
 }
 
@@ -132,17 +145,17 @@ fn split_point_is_hyperopt_default_gamma_without_its_cap() {
 /// non-empty.
 #[test]
 fn linear_split_point_is_optunas_capped_tenth() {
-    assert_eq!(linear_split_point(0), 0);
-    assert_eq!(linear_split_point(1), 1);
-    assert_eq!(linear_split_point(2), 1, "ceil(0.2) = 1");
-    assert_eq!(linear_split_point(10), 1, "ceil(1.0) = 1");
-    assert_eq!(linear_split_point(11), 2, "ceil(1.1) = 2");
-    assert_eq!(linear_split_point(100), 10);
-    assert_eq!(linear_split_point(241), 25, "ceil(24.1) = 25");
-    assert_eq!(linear_split_point(250), 25);
-    assert_eq!(linear_split_point(100_000), 25, "the cap");
+    assert_eq!(super::linear_split_point(0), 0);
+    assert_eq!(super::linear_split_point(1), 1);
+    assert_eq!(super::linear_split_point(2), 1, "ceil(0.2) = 1");
+    assert_eq!(super::linear_split_point(10), 1, "ceil(1.0) = 1");
+    assert_eq!(super::linear_split_point(11), 2, "ceil(1.1) = 2");
+    assert_eq!(super::linear_split_point(100), 10);
+    assert_eq!(super::linear_split_point(241), 25, "ceil(24.1) = 25");
+    assert_eq!(super::linear_split_point(250), 25);
+    assert_eq!(super::linear_split_point(100_000), 25, "the cap");
     for n in 2..1000 {
-        let g = linear_split_point(n);
+        let g = super::linear_split_point(n);
         assert!(g >= 1 && g < n, "n={n} g={g}");
         assert_eq!(g, n.div_ceil(10).min(25), "n={n}");
     }
@@ -172,7 +185,7 @@ fn no_gamma_a_caller_can_pass_collapses_the_split() {
         f64::MIN_POSITIVE,
     ] {
         for n in [2_usize, 3, 10, 100, 499] {
-            let g = split_point(n, gamma);
+            let g = super::split_point(n, gamma);
             assert!(
                 g >= 1 && g < n,
                 "gamma={gamma} n={n} produced g={g}: one of the two sets is empty"
@@ -217,10 +230,13 @@ fn invalid_tpe_configuration_is_rejected_at_use() {
 /// "smaller loss is better" holds for both.
 #[test]
 fn loss_normalization_respects_direction() {
-    assert_eq!(normalize_loss(3.0, Direction::Minimize), 3.0);
-    assert_eq!(normalize_loss(3.0, Direction::Maximize), -3.0);
+    assert_eq!(super::normalize_loss(3.0, Direction::Minimize), 3.0);
+    assert_eq!(super::normalize_loss(3.0, Direction::Maximize), -3.0);
     // A better maximize value is a smaller loss.
-    assert!(normalize_loss(10.0, Direction::Maximize) < normalize_loss(2.0, Direction::Maximize));
+    assert!(
+        super::normalize_loss(10.0, Direction::Maximize)
+            < super::normalize_loss(2.0, Direction::Maximize)
+    );
 }
 
 // ================================================================ UNIT: weights
@@ -229,11 +245,11 @@ fn loss_normalization_respects_direction() {
 /// pinned at full weight — Optuna's `default_weights`.
 #[test]
 fn recency_weights_ramp_up_towards_the_present() {
-    assert_eq!(recency_weights(0), [] as [f64; 0]);
-    assert_eq!(recency_weights(5), vec![1.0; 5]);
-    assert_eq!(recency_weights(24), vec![1.0; 24]);
+    assert_eq!(super::recency_weights(0), [] as [f64; 0]);
+    assert_eq!(super::recency_weights(5), vec![1.0; 5]);
+    assert_eq!(super::recency_weights(24), vec![1.0; 24]);
 
-    let w = recency_weights(60);
+    let w = super::recency_weights(60);
     assert_eq!(w.len(), 60);
     // Non-decreasing (older trials weigh no more than newer ones).
     for pair in w.windows(2) {
@@ -345,7 +361,7 @@ fn decompose_partitions_parameters_by_co_occurrence() {
     view.upsert(with(3, &["a", "c"]));
 
     let params = [("a", &f), ("b", &f), ("c", &f)];
-    let groups = decompose(&params, &view);
+    let groups = super::decompose(&params, &view);
     // `a` (in all trials) is alone; `b` (trials 0,1) and `c` (trials 2,3) each
     // form their own group.
     assert_eq!(groups.len(), 3, "three distinct co-occurrence signatures");
@@ -357,7 +373,7 @@ fn decompose_partitions_parameters_by_co_occurrence() {
     let mut view2 = StudyView::new(STUDY, vec![Direction::Minimize], None);
     view2.upsert(with(0, &["a", "b"]));
     view2.upsert(with(1, &["a", "b"]));
-    let groups2 = decompose(&[("a", &f), ("b", &f)], &view2);
+    let groups2 = super::decompose(&[("a", &f), ("b", &f)], &view2);
     let [group] = groups2.as_slice() else {
         panic!("co-occurring parameters share a group");
     };
@@ -431,48 +447,12 @@ fn constant_liar_repels_the_sample_from_pending_trials() {
 
 // ===================================================== SUPPORT / SHAPE (loop-free)
 
-/// Every value TPE proposes lies in its declared support — for every kind,
-/// including log and stepped — well past the startup phase.
-#[test]
-fn every_sampled_value_is_in_support_for_every_kind() {
-    let space = SpaceSchema::try_new([
-        ParamSpec::try_new("cont", Distribution::try_new_with_float(-2.5, 6.0).unwrap()).unwrap(),
-        ParamSpec::try_new(
-            "log",
-            Distribution::try_new_with_log_float(1e-5, 1e-1).unwrap(),
-        )
-        .unwrap(),
-        ParamSpec::try_new(
-            "step",
-            Distribution::try_new_with_stepped_float(0.0, 11.0, 3.0).unwrap(),
-        )
-        .unwrap(),
-        ParamSpec::try_new("ints", Distribution::try_new_with_int(-7, 7).unwrap()).unwrap(),
-        ParamSpec::try_new(
-            "intlog",
-            Distribution::try_new_with_log_int(1, 1024).unwrap(),
-        )
-        .unwrap(),
-        ParamSpec::try_new(
-            "cat",
-            Distribution::try_new_with_categorical_labels(["adam", "sgd", "rms"]).unwrap(),
-        )
-        .unwrap(),
-        ParamSpec::try_new("flag", Distribution::new_with_boolean()).unwrap(),
-    ])
-    .unwrap();
-
-    // A real study of 60 trials, so the sampler is well past startup and every
-    // group has data; then assert support on every trial's parameters.
+fn sampled_support_study(space: SpaceSchema) -> Study {
     let study = Study::builder()
         .sampler(Arc::new(Tpe::new()))
         .clock(Arc::new(ManualClock::new(0)))
         .budget(Budget::new_with_trials(60))
-        .create(
-            StudyConfig::new("support")
-                .with_seed(7)
-                .with_space(space.clone()),
-        )
+        .create(StudyConfig::new("support").with_seed(7).with_space(space))
         .unwrap();
     study
         .optimize(|ctx| {
@@ -491,6 +471,18 @@ fn every_sampled_value_is_in_support_for_every_kind() {
             Ok(cont.into())
         })
         .unwrap();
+    study
+}
+
+/// Every value TPE proposes lies in its declared support — for every kind,
+/// including log and stepped — well past the startup phase.
+#[test]
+fn every_sampled_value_is_in_support_for_every_kind() {
+    let space = mixed_space();
+
+    // A real study of 60 trials, so the sampler is well past startup and every
+    // group has data; then assert support on every trial's parameters.
+    let study = sampled_support_study(space.clone());
 
     let view = study.view().unwrap();
     assert_eq!(view.completed().count(), 60);
@@ -1073,6 +1065,16 @@ fn mixed_space() -> SpaceSchema {
 
 /// A deterministic objective over [`mixed_space`] that every parameter moves.
 fn mixed_objective(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
+    let (cont, log, step) = mixed_continuous_samples(ctx)?;
+    let (ints, intlog, cat, flag) = mixed_discrete_samples(ctx)?;
+    let mut value = (cont - 1.0).powi(2) + (log.log10() + 3.0).powi(2) + (step - 6.0).powi(2) / 9.0;
+    value += (ints as f64 - 2.0).powi(2) / 4.0 + ((intlog as f64).log2() - 5.0).powi(2) / 4.0;
+    value += if cat == 1 { 0.0 } else { 1.0 };
+    value += if flag { 0.0 } else { 0.5 };
+    Ok(value.into())
+}
+
+fn mixed_continuous_samples(ctx: &mut TrialCtx<'_>) -> Result<(f64, f64, f64)> {
     let cont = ctx.suggest_f64("cont", -2.5..=6.0, Scale::Linear)?;
     let log = ctx.suggest_f64("log", 1e-5..=1e-1, Scale::Log)?;
     let step = ctx
@@ -1082,15 +1084,15 @@ fn mixed_objective(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
         )?
         .as_f64()
         .unwrap_or(0.0);
+    Ok((cont, log, step))
+}
+
+fn mixed_discrete_samples(ctx: &mut TrialCtx<'_>) -> Result<(i64, i64, usize, bool)> {
     let ints = ctx.suggest_int("ints", -7..=7, Scale::Linear)?;
     let intlog = ctx.suggest_int("intlog", 1..=1024, Scale::Log)?;
     let cat = ctx.suggest_cat("cat", &["adam", "sgd", "rms"])?;
     let flag = ctx.suggest_bool("flag")?;
-    let mut value = (cont - 1.0).powi(2) + (log.log10() + 3.0).powi(2) + (step - 6.0).powi(2) / 9.0;
-    value += (ints as f64 - 2.0).powi(2) / 4.0 + ((intlog as f64).log2() - 5.0).powi(2) / 4.0;
-    value += if cat == 1 { 0.0 } else { 1.0 };
-    value += if flag { 0.0 } else { 0.5 };
-    Ok(value.into())
+    Ok((ints, intlog, cat, flag))
 }
 
 /// Runs `sampler` on [`mixed_space`] for `trials` sequential trials.
@@ -1835,9 +1837,9 @@ fn tied_pending_rows_never_enter_the_good_set() {
             );
             assert_eq!(good.len() + bad.len(), rows.len());
             let expected = if tpe.linear_split {
-                linear_split_point(completed)
+                super::linear_split_point(completed)
             } else {
-                split_point(completed, tpe.gamma)
+                super::split_point(completed, tpe.gamma)
             };
             assert_eq!(good.len(), expected, "n_good counts completed rows only");
             assert!(

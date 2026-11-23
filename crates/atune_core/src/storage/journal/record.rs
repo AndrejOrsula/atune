@@ -13,7 +13,7 @@
 //! (`Storage::report` stores values verbatim, non-finite ones included). JSON
 //! has no such literals, and `serde_json` silently writes `null` for them,
 //! which then fails to deserialize back into an `f64`. Every float this module
-//! writes therefore goes through [`JsonF64`], which encodes the three
+//! writes therefore goes through [`SafeF64`], which encodes the three
 //! non-finite values as the strings `"NaN"`, `"Infinity"` and `"-Infinity"`
 //! and everything else as a plain JSON number.
 
@@ -26,15 +26,13 @@ use crate::storage::{
 };
 use crate::study_data::StudyConfig;
 use crate::trial::{TrialState, TrialTemplate};
-use serde::de::{self, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 use super::admission::{self, JournalLimits};
 use super::state::StateRepr;
 use crate::storage::TerminalOutcome;
-use core::fmt::Formatter;
-use core::{fmt, result, str};
+use core::str;
 
 /// The newest journal format version this build understands.
 ///
@@ -114,86 +112,7 @@ pub(super) const FIRST_EXTENT_FORMAT: u32 = 6;
 // floats
 // =========================================================================
 
-/// An `f64` that survives JSON, non-finite values included.
-///
-/// Finite values are written as JSON numbers (`serde_json` uses the shortest
-/// representation that round-trips bit-exactly); `NaN`, `inf` and `-inf`
-/// become the strings `"NaN"`, `"Infinity"` and `"-Infinity"`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct JsonF64(pub f64);
-
-impl JsonF64 {
-    /// Wraps a slice for writing.
-    pub(super) fn wrap_all(values: &[f64]) -> Vec<Self> {
-        values.iter().copied().map(Self).collect()
-    }
-
-    /// Unwraps a slice that was read.
-    pub(super) fn unwrap_all(values: &[Self]) -> Vec<f64> {
-        values.iter().map(|value| value.0).collect()
-    }
-}
-
-impl Serialize for JsonF64 {
-    fn serialize<S: Serializer>(&self, serializer: S) -> result::Result<S::Ok, S::Error> {
-        if self.0.is_finite() {
-            serializer.serialize_f64(self.0)
-        } else if self.0.is_nan() {
-            serializer.serialize_str("NaN")
-        } else if self.0.is_sign_positive() {
-            serializer.serialize_str("Infinity")
-        } else {
-            serializer.serialize_str("-Infinity")
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for JsonF64 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> result::Result<Self, D::Error> {
-        /// Accepts a JSON number or one of the three non-finite spellings.
-        struct AnyFloat;
-
-        impl Visitor<'_> for AnyFloat {
-            type Value = JsonF64;
-
-            fn expecting(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-                formatter.write_str(r#"a number, or "NaN", "Infinity" or "-Infinity""#)
-            }
-
-            fn visit_f64<E: de::Error>(self, v: f64) -> result::Result<JsonF64, E> {
-                Ok(JsonF64(v))
-            }
-
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "a JSON integer that large is already beyond f64's exact range; the \
-                          alternative is refusing to read it at all"
-            )]
-            fn visit_i64<E: de::Error>(self, v: i64) -> result::Result<JsonF64, E> {
-                Ok(JsonF64(v as f64))
-            }
-
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "see visit_i64: the value is read as closely as f64 allows"
-            )]
-            fn visit_u64<E: de::Error>(self, v: u64) -> result::Result<JsonF64, E> {
-                Ok(JsonF64(v as f64))
-            }
-
-            fn visit_str<E: de::Error>(self, v: &str) -> result::Result<JsonF64, E> {
-                match v {
-                    "NaN" => Ok(JsonF64(f64::NAN)),
-                    "Infinity" => Ok(JsonF64(f64::INFINITY)),
-                    "-Infinity" => Ok(JsonF64(f64::NEG_INFINITY)),
-                    other => Err(E::custom(format!("not a journal float: {other:?}"))),
-                }
-            }
-        }
-
-        deserializer.deserialize_any(AnyFloat)
-    }
-}
+pub(super) use crate::storage::json_float::SafeF64;
 
 // =========================================================================
 // values
@@ -207,7 +126,7 @@ impl<'de> Deserialize<'de> for JsonF64 {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) enum ParamValueRepr {
     /// A floating-point value.
-    F64(JsonF64),
+    F64(SafeF64),
     /// An integer value.
     I64(i64),
     /// A categorical choice index.
@@ -219,7 +138,7 @@ pub(super) enum ParamValueRepr {
 impl From<ParamValue> for ParamValueRepr {
     fn from(value: ParamValue) -> Self {
         match value {
-            ParamValue::F64(v) => Self::F64(JsonF64(v)),
+            ParamValue::F64(v) => Self::F64(SafeF64(v)),
             ParamValue::I64(v) => Self::I64(v),
             ParamValue::Cat(v) => Self::Cat(v),
             ParamValue::Bool(v) => Self::Bool(v),
@@ -321,7 +240,7 @@ pub(super) enum FencedMutationOp {
         /// The resource step.
         step: u64,
         /// The objective values.
-        values: Vec<JsonF64>,
+        values: Vec<SafeF64>,
     },
     /// Insert or replace one user-owned JSON trial attribute.
     SetUserAttr {
@@ -360,13 +279,13 @@ pub(super) enum TerminalOutcomeOp {
     /// Complete with the final objective values.
     Complete {
         /// The values, one per study direction.
-        values: Vec<JsonF64>,
+        values: Vec<SafeF64>,
     },
     /// Prune while retaining intermediate reports and optional objectives (v8).
     Pruned {
         /// Optional imported objectives; present only behind a v8 header.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        values: Option<Vec<JsonF64>>,
+        values: Option<Vec<SafeF64>>,
     },
     /// Fail with a durable reason.
     Failed {
@@ -380,10 +299,10 @@ impl From<TerminalOutcome> for TerminalOutcomeOp {
         use crate::storage::TerminalOutcome;
         match outcome {
             TerminalOutcome::Complete(values) => Self::Complete {
-                values: JsonF64::wrap_all(&values),
+                values: SafeF64::wrap_all(&values),
             },
             TerminalOutcome::Pruned(values) => Self::Pruned {
-                values: values.as_deref().map(JsonF64::wrap_all),
+                values: values.as_deref().map(SafeF64::wrap_all),
             },
             TerminalOutcome::Failed(reason) => Self::Failed { reason },
         }
@@ -393,9 +312,9 @@ impl From<TerminalOutcome> for TerminalOutcomeOp {
 impl From<&TerminalOutcomeOp> for TerminalOutcome {
     fn from(outcome: &TerminalOutcomeOp) -> Self {
         match outcome {
-            TerminalOutcomeOp::Complete { values } => Self::Complete(JsonF64::unwrap_all(values)),
+            TerminalOutcomeOp::Complete { values } => Self::Complete(SafeF64::unwrap_all(values)),
             TerminalOutcomeOp::Pruned { values } => {
-                Self::Pruned(values.as_deref().map(JsonF64::unwrap_all))
+                Self::Pruned(values.as_deref().map(SafeF64::unwrap_all))
             }
             TerminalOutcomeOp::Failed { reason } => Self::Failed(reason.clone()),
         }
@@ -618,14 +537,14 @@ pub(super) enum Op {
         /// The step, in the study's resource unit.
         step: u64,
         /// The reported values.
-        values: Vec<JsonF64>,
+        values: Vec<SafeF64>,
     },
     /// Final objective values were recorded.
     SetValues {
         /// The trial.
         trial: TrialId,
         /// The values, one per direction.
-        values: Vec<JsonF64>,
+        values: Vec<SafeF64>,
     },
     /// A failure message was recorded.
     SetError {

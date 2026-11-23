@@ -11,7 +11,7 @@ use crate::cartpole;
 use crate::controller::{SearchDistribution, TrialOutcome, TrialRecord};
 use crate::heatmap::{self, Field, Ramp, Raster, Shaded};
 use crate::model_job::ModelRaster;
-use crate::problem::Problem;
+use crate::problem::{Bound, Problem};
 use core::f32::consts;
 use egui::{ColorImage, RichText, StrokeKind, TextureOptions, Ui};
 
@@ -260,12 +260,26 @@ pub(super) fn frame_and_axes(painter: &Painter, plot: Rect, problem: &Problem, p
     };
     let named_x = bx.label != bx.name;
     let named_y = by.label != by.name;
+    x_axis_ticks(painter, plot, bx, named_x, &small, palette);
+    y_axis_ticks(painter, plot, by, named_y, &small, palette);
+    x_axis_name(painter, plot, bx.label, named_x, &small, palette);
+    y_axis_name(painter, plot, by.label, named_y, small, palette);
+}
+
+fn x_axis_ticks(
+    painter: &Painter,
+    plot: Rect,
+    bound: &Bound,
+    named: bool,
+    small: &FontId,
+    palette: Colors,
+) {
     for (t, text, align) in [
-        (0.0, format!("{}", bx.low), Align2::LEFT_TOP),
-        (0.5, super::tick(bx.low, bx.high), Align2::CENTER_TOP),
-        (1.0, format!("{}", bx.high), Align2::RIGHT_TOP),
+        (0.0, format!("{}", bound.low), Align2::LEFT_TOP),
+        (0.5, super::tick(bound.low, bound.high), Align2::CENTER_TOP),
+        (1.0, format!("{}", bound.high), Align2::RIGHT_TOP),
     ] {
-        if named_x && t > 0.0 && t < 1.0 {
+        if named && t > 0.0 && t < 1.0 {
             continue;
         }
         let x = plot.left() + plot.width() * t;
@@ -277,12 +291,26 @@ pub(super) fn frame_and_axes(painter: &Painter, plot: Rect, problem: &Problem, p
             palette.weak,
         );
     }
+}
+
+fn y_axis_ticks(
+    painter: &Painter,
+    plot: Rect,
+    bound: &Bound,
+    named: bool,
+    small: &FontId,
+    palette: Colors,
+) {
     for (t, text, align) in [
-        (0.0, format!("{}", by.low), Align2::RIGHT_BOTTOM),
-        (0.5, super::tick(by.low, by.high), Align2::RIGHT_CENTER),
-        (1.0, format!("{}", by.high), Align2::RIGHT_TOP),
+        (0.0, format!("{}", bound.low), Align2::RIGHT_BOTTOM),
+        (
+            0.5,
+            super::tick(bound.low, bound.high),
+            Align2::RIGHT_CENTER,
+        ),
+        (1.0, format!("{}", bound.high), Align2::RIGHT_TOP),
     ] {
-        if named_y && t > 0.0 && t < 1.0 {
+        if named && t > 0.0 && t < 1.0 {
             continue;
         }
         let y = plot.bottom() - plot.height() * t;
@@ -294,11 +322,21 @@ pub(super) fn frame_and_axes(painter: &Painter, plot: Rect, problem: &Problem, p
             palette.weak,
         );
     }
-    if named_x {
+}
+
+fn x_axis_name(
+    painter: &Painter,
+    plot: Rect,
+    label: &str,
+    named: bool,
+    small: &FontId,
+    palette: Colors,
+) {
+    if named {
         painter.text(
             egui::pos2(plot.center().x, plot.bottom() + 4.0),
             Align2::CENTER_TOP,
-            bx.label,
+            label,
             small.clone(),
             palette.text,
         );
@@ -311,10 +349,20 @@ pub(super) fn frame_and_axes(painter: &Painter, plot: Rect, problem: &Problem, p
             palette.text,
         );
     }
-    if named_y {
+}
+
+fn y_axis_name(
+    painter: &Painter,
+    plot: Rect,
+    label: &str,
+    named: bool,
+    small: FontId,
+    palette: Colors,
+) {
+    if named {
         // Turned a quarter counterclockwise about its top-left corner, the
         // text reads upwards with its top edge at that corner's x.
-        let galley = painter.layout_no_wrap(by.label.to_owned(), small, palette.text);
+        let galley = painter.layout_no_wrap(label.to_owned(), small, palette.text);
         let size = galley.size();
         let corner = egui::pos2(plot.left() - 6.0 - size.y, plot.center().y + 0.5 * size.x);
         painter.add(TextShape::new(corner, galley, palette.text).with_angle(-consts::FRAC_PI_2));

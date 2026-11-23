@@ -34,6 +34,17 @@ pub(super) fn random_unit_vector(rng: &mut ChaCha8Rng, dim: usize) -> Vec<f64> {
     (0..dim).map(|_| rng.random::<f64>()).collect()
 }
 
+/// Converts a unit-coordinate genome to a schema assignment in declaration order.
+pub(super) fn assignment_from_genes(space: &SpaceSchema, genes: &[f64]) -> Result<Assignment> {
+    let mut assignment = Assignment::new();
+    for (index, spec) in space.iter().enumerate() {
+        // `genes` has one coordinate per schema entry by construction.
+        let coordinate = genes.get(index).copied().unwrap_or(0.5);
+        assignment.insert(spec.name(), spec.distribution().from_unit(coordinate)?);
+    }
+    Ok(assignment)
+}
+
 /// Whether the point a finished trial actually evaluated is the one its job bred.
 ///
 /// The genome is one unit coordinate per schema entry, in schema order, and the
@@ -344,7 +355,7 @@ pub(super) fn breed(
 
 #[cfg(test)]
 mod tests {
-    use super::{FitnessCache, Individual, Operators, breed};
+    use super::{FitnessCache, Individual, Operators};
     use crate::pareto;
     use crate::pareto::Point;
     use crate::space::{Distribution, ParamSpec, SpaceSchema};
@@ -408,7 +419,7 @@ mod tests {
             (ranks, crowding)
         };
         let mut poisoned_rng = ChaCha8Rng::seed_from_u64(4711);
-        let poisoned_child = breed(
+        let poisoned_child = super::breed(
             &elite,
             &space,
             operators,
@@ -422,7 +433,7 @@ mod tests {
 
         let healthy = FitnessCache::default();
         let mut healthy_rng = ChaCha8Rng::seed_from_u64(4711);
-        let healthy_child = breed(
+        let healthy_child = super::breed(
             &elite,
             &space,
             operators,
@@ -500,6 +511,16 @@ impl RestoredPopulation<'_> {
     ///
     /// [`Error::Sampler`] naming the first inconsistency.
     pub(super) fn validate(&self, live_population_size: usize) -> Result<()> {
+        self.validate_population_size(live_population_size)?;
+        self.validate_collection_sizes()?;
+        self.validate_pending_count()?;
+        self.validate_individuals()?;
+        self.validate_pending_genomes()?;
+        self.validate_dimension()?;
+        Ok(())
+    }
+
+    fn validate_population_size(&self, live_population_size: usize) -> Result<()> {
         let kind = self.kind;
         if self.population_size != live_population_size {
             return Err(Error::Sampler(format!(
@@ -508,6 +529,11 @@ impl RestoredPopulation<'_> {
                 self.population_size, live_population_size
             )));
         }
+        Ok(())
+    }
+
+    fn validate_collection_sizes(&self) -> Result<()> {
+        let kind = self.kind;
         if self.elite.len() > self.population_size || self.offspring.len() > self.population_size {
             return Err(Error::Sampler(format!(
                 "{kind} state holds {} elite and {} offspring for a population of {}",
@@ -516,6 +542,11 @@ impl RestoredPopulation<'_> {
                 self.population_size
             )));
         }
+        Ok(())
+    }
+
+    fn validate_pending_count(&self) -> Result<()> {
+        let kind = self.kind;
         if self.pending.len() > self.max_pending {
             return Err(Error::Sampler(format!(
                 "{kind} state holds {} in-flight jobs, above the {} cap",
@@ -523,6 +554,11 @@ impl RestoredPopulation<'_> {
                 self.max_pending
             )));
         }
+        Ok(())
+    }
+
+    fn validate_individuals(&self) -> Result<()> {
+        let kind = self.kind;
         for individual in self.elite.iter().chain(self.offspring) {
             check_genes(kind, &individual.genes, self.dim)?;
             if individual.values.len() != self.n_objectives {
@@ -541,9 +577,19 @@ impl RestoredPopulation<'_> {
                 return Err(Error::Sampler(self.non_finite.into()));
             }
         }
+        Ok(())
+    }
+
+    fn validate_pending_genomes(&self) -> Result<()> {
+        let kind = self.kind;
         for genes in self.pending.values() {
             check_genes(kind, genes, self.dim)?;
         }
+        Ok(())
+    }
+
+    fn validate_dimension(&self) -> Result<()> {
+        let kind = self.kind;
         if self.dim == 0 && !(self.elite.is_empty() && self.offspring.is_empty()) {
             return Err(Error::Sampler(format!(
                 "{kind} state has individuals but no genome dimension"

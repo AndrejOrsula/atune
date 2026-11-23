@@ -133,37 +133,9 @@ fn negotiate_wal(conn: &Connection, path: Option<&Path>, budget: Duration) -> Re
     let mut last: Option<rusqlite::Error> = None;
 
     loop {
-        // Already there? Then nothing needs a lock. This is both the reopen
-        // fast path and the "somebody else converted it while we waited" exit.
-        wait_at_most(conn, budget, start)?;
-        match probe_mode(journal_mode_of(conn))? {
-            ModeProbe::Settled => return Ok(()),
-            ModeProbe::Pending => {}
-            ModeProbe::Busy(err) => last = Some(err),
-        }
-        wait_at_most(conn, budget, start)?;
-        match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
-            row.get::<_, String>(0)
-        }) {
-            Ok(mode) if mode_is_settled(&mode) => return Ok(()),
-            // A mode we did not ask for means the switch silently did not take;
-            // treat it exactly like a busy answer and try again.
-            Ok(_) => {}
-            Err(err) if is_busy(&err) => last = Some(err),
-            // "This connection may not write" is terminal, not contention:
-            // retrying cannot help, and spinning out the whole budget before
-            // reporting "still locked by another handle" would be a lie as well
-            // as a stall. It is what a rollback-journal database the process
-            // cannot write answers.
-            Err(err) if is_read_only_fault(&err) => {
-                return Err(Error::Storage(format!(
-                    "sqlite: {} is not in WAL mode and this process cannot write it to convert \
-                     it, so it cannot be opened for writing; use \
-                     `SqliteStorage::try_new_read_only` to read it: {err}",
-                    path.unwrap_or_else(|| Path::new(":memory:")).display()
-                )));
-            }
-            Err(err) => return Err(encode::sql("selecting the journal mode", &err)),
+        match attempt_wal_selection(conn, path, budget, start)? {
+            WalAttempt::Settled => return Ok(()),
+            WalAttempt::Retry(err) => last = err.or(last),
         }
         if start.elapsed() >= budget {
             break;
@@ -172,6 +144,78 @@ fn negotiate_wal(conn: &Connection, path: Option<&Path>, budget: Duration) -> Re
         backoff = (backoff * 2).min(WAL_RETRY_CAP);
     }
 
+    finish_wal_negotiation(conn, path, budget, start, last)
+}
+
+enum WalAttempt {
+    Settled,
+    Retry(Option<rusqlite::Error>),
+}
+
+fn attempt_wal_selection(
+    conn: &Connection,
+    path: Option<&Path>,
+    budget: Duration,
+    start: Instant,
+) -> Result<WalAttempt> {
+    let mut last = match probe_wal_before_selection(conn, budget, start)? {
+        ModeProbe::Settled => return Ok(WalAttempt::Settled),
+        ModeProbe::Pending => None,
+        ModeProbe::Busy(err) => Some(err),
+    };
+    wait_at_most(conn, budget, start)?;
+    match request_wal_mode(conn, path)? {
+        WalAttempt::Settled => return Ok(WalAttempt::Settled),
+        WalAttempt::Retry(err) => last = err.or(last),
+    }
+    Ok(WalAttempt::Retry(last))
+}
+
+fn probe_wal_before_selection(
+    conn: &Connection,
+    budget: Duration,
+    start: Instant,
+) -> Result<ModeProbe> {
+    // Already there? Then nothing needs a lock. This is both the reopen
+    // fast path and the "somebody else converted it while we waited" exit.
+    wait_at_most(conn, budget, start)?;
+    probe_mode(journal_mode_of(conn))
+}
+
+fn request_wal_mode(conn: &Connection, path: Option<&Path>) -> Result<WalAttempt> {
+    match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+        row.get::<_, String>(0)
+    }) {
+        Ok(mode) if mode_is_settled(&mode) => return Ok(WalAttempt::Settled),
+        // A mode we did not ask for means the switch silently did not take;
+        // treat it exactly like a busy answer and try again.
+        Ok(_) => {}
+        Err(err) if is_busy(&err) => return Ok(WalAttempt::Retry(Some(err))),
+        // "This connection may not write" is terminal, not contention:
+        // retrying cannot help, and spinning out the whole budget before
+        // reporting "still locked by another handle" would be a lie as well
+        // as a stall. It is what a rollback-journal database the process
+        // cannot write answers.
+        Err(err) if is_read_only_fault(&err) => {
+            return Err(Error::Storage(format!(
+                "sqlite: {} is not in WAL mode and this process cannot write it to convert \
+                 it, so it cannot be opened for writing; use \
+                 `SqliteStorage::try_new_read_only` to read it: {err}",
+                path.unwrap_or_else(|| Path::new(":memory:")).display()
+            )));
+        }
+        Err(err) => return Err(encode::sql("selecting the journal mode", &err)),
+    }
+    Ok(WalAttempt::Retry(None))
+}
+
+fn finish_wal_negotiation(
+    conn: &Connection,
+    path: Option<&Path>,
+    budget: Duration,
+    start: Instant,
+    mut last: Option<rusqlite::Error>,
+) -> Result<()> {
     // One last look: the winner may have finished inside the final sleep. A
     // fault other than contention is reported as itself, not as a lock.
     wait_at_most(conn, budget, start)?;
@@ -219,7 +263,7 @@ pub(super) fn sqlite_backing_paths(path: Option<&Path>) -> Result<Vec<PathBuf>> 
 
 #[cfg(test)]
 mod tests {
-    use super::{ModeProbe, probe_mode, select_wal};
+    use super::ModeProbe;
     use crate::test_support::TempDir;
     use atune_core::error::Error;
     use rusqlite::{Connection, ffi};
@@ -234,12 +278,15 @@ mod tests {
     fn settled_and_pending_modes_are_told_apart() {
         for mode in ["wal", "WAL", "memory"] {
             assert!(
-                matches!(probe_mode(Ok(mode.to_owned())), Ok(ModeProbe::Settled)),
+                matches!(
+                    super::probe_mode(Ok(mode.to_owned())),
+                    Ok(ModeProbe::Settled)
+                ),
                 "{mode} is settled"
             );
         }
         assert!(matches!(
-            probe_mode(Ok("delete".to_owned())),
+            super::probe_mode(Ok("delete".to_owned())),
             Ok(ModeProbe::Pending)
         ));
     }
@@ -248,11 +295,12 @@ mod tests {
     fn contention_is_retried_and_any_other_fault_is_reported_as_itself() {
         for code in [ffi::SQLITE_BUSY, ffi::SQLITE_LOCKED] {
             assert!(matches!(
-                probe_mode(Err(failure(code))),
+                super::probe_mode(Err(failure(code))),
                 Ok(ModeProbe::Busy(_))
             ));
         }
-        let Err(Error::Storage(message)) = probe_mode(Err(failure(ffi::SQLITE_IOERR))) else {
+        let Err(Error::Storage(message)) = super::probe_mode(Err(failure(ffi::SQLITE_IOERR)))
+        else {
             panic!("an I/O fault must end the negotiation");
         };
         assert!(message.contains("reading the journal mode"), "{message}");
@@ -278,7 +326,7 @@ mod tests {
         let contender = Connection::open(&path).unwrap();
         contender.busy_timeout(BUDGET).unwrap();
         let start = Instant::now();
-        let outcome = select_wal(&contender, Some(&path), BUDGET);
+        let outcome = super::select_wal(&contender, Some(&path), BUDGET);
         let elapsed = start.elapsed();
 
         let Err(Error::Storage(message)) = outcome else {
@@ -308,6 +356,6 @@ mod tests {
         );
 
         holder.execute_batch("COMMIT;").unwrap();
-        select_wal(&contender, Some(&path), BUDGET).expect("the released file converts");
+        super::select_wal(&contender, Some(&path), BUDGET).expect("the released file converts");
     }
 }

@@ -42,6 +42,7 @@
 
 use crate::error::{Error, Result};
 use crate::generated_doc::GeneratedDoc;
+use crate::rust_source::SourceFile;
 use crate::{generated_doc, rust_source};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -125,53 +126,68 @@ impl Surface {
         // Two passes: a `const` may be used in a file other than the one that
         // declares it, so every declaration has to be known before the call
         // sites are resolved.
-        let mut constants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for file in &files {
-            for (identifier, value, attrs) in string_constants(&file.file) {
-                if !is_env_name(&value) {
-                    continue;
-                }
-                constants
-                    .entry(identifier.clone())
-                    .or_default()
-                    .insert(value.clone());
-                let variable = surface.variables.entry(value).or_default();
-                variable.declared.insert((file.path.clone(), identifier));
-                if variable.documentation.is_empty() {
-                    variable.documentation = rust_source::doc_paragraphs(GENERATOR, &attrs)?;
-                }
-            }
-        }
-
-        for file in &files {
-            let mut scan = Scan {
-                constants: &constants,
-                reads: BTreeSet::new(),
-                writes: BTreeSet::new(),
-                opaque: false,
-            };
-            scan.visit_file(&file.file);
-            for name in scan.reads {
-                surface
-                    .variables
-                    .entry(name)
-                    .or_default()
-                    .read
-                    .insert(file.path.clone());
-            }
-            for name in scan.writes {
-                surface
-                    .variables
-                    .entry(name)
-                    .or_default()
-                    .written
-                    .insert(file.path.clone());
-            }
-            if scan.opaque {
-                surface.opaque.insert(file.path.clone());
-            }
-        }
+        let constants = collect_constants(&files, &mut surface)?;
+        collect_usages(&files, &constants, &mut surface);
         Ok(surface)
+    }
+}
+
+fn collect_constants(
+    files: &[SourceFile],
+    surface: &mut Surface,
+) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut constants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for file in files {
+        for (identifier, value, attrs) in string_constants(&file.file) {
+            if !is_env_name(&value) {
+                continue;
+            }
+            constants
+                .entry(identifier.clone())
+                .or_default()
+                .insert(value.clone());
+            let variable = surface.variables.entry(value).or_default();
+            variable.declared.insert((file.path.clone(), identifier));
+            if variable.documentation.is_empty() {
+                variable.documentation = rust_source::doc_paragraphs(GENERATOR, &attrs)?;
+            }
+        }
+    }
+    Ok(constants)
+}
+
+fn collect_usages(
+    files: &[SourceFile],
+    constants: &BTreeMap<String, BTreeSet<String>>,
+    surface: &mut Surface,
+) {
+    for file in files {
+        let mut scan = Scan {
+            constants,
+            reads: BTreeSet::new(),
+            writes: BTreeSet::new(),
+            opaque: false,
+        };
+        scan.visit_file(&file.file);
+        for name in scan.reads {
+            surface
+                .variables
+                .entry(name)
+                .or_default()
+                .read
+                .insert(file.path.clone());
+        }
+        for name in scan.writes {
+            surface
+                .variables
+                .entry(name)
+                .or_default()
+                .written
+                .insert(file.path.clone());
+        }
+        if scan.opaque {
+            surface.opaque.insert(file.path.clone());
+        }
     }
 }
 
@@ -363,22 +379,8 @@ impl AllowList {
         })?;
 
         let internal = string_array(&document, "internal")?;
-        let mut public = Vec::new();
-        for entry in array_of_tables(&document, "public")? {
-            let name = required_string(&entry, "public", "name")?;
-            let summary = match entry.get("summary") {
-                Some(item) => Some(as_string(item, "public", "summary")?),
-                None => None,
-            };
-            public.push(PublicEntry { name, summary });
-        }
-        let mut opaque = Vec::new();
-        for entry in array_of_tables(&document, "opaque")? {
-            opaque.push((
-                required_string(&entry, "opaque", "path")?,
-                required_string(&entry, "opaque", "reason")?,
-            ));
-        }
+        let public = read_public_entries(&document)?;
+        let opaque = read_opaque_entries(&document)?;
         Ok(Self {
             public,
             internal,
@@ -463,6 +465,30 @@ impl AllowList {
         }
         Ok(())
     }
+}
+
+fn read_public_entries(document: &DocumentMut) -> Result<Vec<PublicEntry>> {
+    let mut public = Vec::new();
+    for entry in array_of_tables(document, "public")? {
+        let name = required_string(&entry, "public", "name")?;
+        let summary = match entry.get("summary") {
+            Some(item) => Some(as_string(item, "public", "summary")?),
+            None => None,
+        };
+        public.push(PublicEntry { name, summary });
+    }
+    Ok(public)
+}
+
+fn read_opaque_entries(document: &DocumentMut) -> Result<Vec<(String, String)>> {
+    let mut opaque = Vec::new();
+    for entry in array_of_tables(document, "opaque")? {
+        opaque.push((
+            required_string(&entry, "opaque", "path")?,
+            required_string(&entry, "opaque", "reason")?,
+        ));
+    }
+    Ok(opaque)
 }
 
 /// Writes the page.
@@ -674,7 +700,7 @@ fn as_string(value: &Value, table: &str, field: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AllowList, Environment, Scan, Surface, is_env_name};
+    use super::{AllowList, Environment, Scan, Surface};
     use crate::generated_doc::GeneratedDoc;
     use std::collections::{BTreeMap, BTreeSet};
     use syn::visit::Visit;
@@ -800,10 +826,10 @@ mod tests {
 
     #[test]
     fn a_name_shape_is_what_keeps_the_scan_honest() {
-        assert!(is_env_name("ATUNE_STUDY"));
-        assert!(is_env_name("ATUNE_PARAM_"));
-        assert!(!is_env_name("atune.tpe.v1"));
-        assert!(!is_env_name("0.0.0-GOLDEN"));
-        assert!(!is_env_name(""));
+        assert!(super::is_env_name("ATUNE_STUDY"));
+        assert!(super::is_env_name("ATUNE_PARAM_"));
+        assert!(!super::is_env_name("atune.tpe.v1"));
+        assert!(!super::is_env_name("0.0.0-GOLDEN"));
+        assert!(!super::is_env_name(""));
     }
 }

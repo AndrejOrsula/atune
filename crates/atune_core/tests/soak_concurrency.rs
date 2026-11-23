@@ -40,7 +40,7 @@ use atune_core::objective::{Outcome, TrialCtx};
 use atune_core::space::Scale;
 use atune_core::storage::{Cursor, JournalStorage, Storage, SyncPage};
 use atune_core::study::{Budget, Study, StudyConfig};
-use atune_core::trial::TrialState;
+use atune_core::trial::{TrialDelta, TrialState};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -193,31 +193,36 @@ impl Feed {
         self.cursor = next;
         let mut finished = false;
         for delta in deltas {
-            let trial = delta.trial;
-            let number = usize::try_from(trial.number.get())
-                .map_err(|_| Error::Storage("trial number exceeds usize".into()))?;
-            if self.seen.len() <= number {
-                self.seen.resize(number + 1, false);
-            }
-            if trial.state == TrialState::Running {
-                self.running.insert(trial.id, trial.heartbeat_millis);
-                continue;
-            }
-            self.running.remove(&trial.id);
-            let counter = match trial.state {
-                TrialState::Complete => &mut watch.complete,
-                TrialState::Pruned => &mut watch.pruned,
-                TrialState::Failed => &mut watch.failed,
-                _ => continue,
-            };
-            if !self.seen[number] {
-                self.seen[number] = true;
-                *counter += 1;
-                finished = true;
-            }
+            finished |= self.fold_delta(delta, watch)?;
         }
         watch.running = self.running.len();
         Ok(finished)
+    }
+
+    fn fold_delta(&mut self, delta: TrialDelta, watch: &mut Watch) -> Result<bool> {
+        let trial = delta.trial;
+        let number = usize::try_from(trial.number.get())
+            .map_err(|_| Error::Storage("trial number exceeds usize".into()))?;
+        if self.seen.len() <= number {
+            self.seen.resize(number + 1, false);
+        }
+        if trial.state == TrialState::Running {
+            self.running.insert(trial.id, trial.heartbeat_millis);
+            return Ok(false);
+        }
+        self.running.remove(&trial.id);
+        let counter = match trial.state {
+            TrialState::Complete => &mut watch.complete,
+            TrialState::Pruned => &mut watch.pruned,
+            TrialState::Failed => &mut watch.failed,
+            _ => return Ok(false),
+        };
+        if !self.seen[number] {
+            self.seen[number] = true;
+            *counter += 1;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Ages every running trial's last synced heartbeat against `now_millis`.
@@ -255,17 +260,7 @@ fn monitor(
             Err(error) => watch.record_error(&error),
         }
         let now = Instant::now();
-        let gap = now - last_finish;
-        // Log a stall's onset once, so an archived log dates it even when
-        // the stall never ends and the run has to be killed.
-        let onset = gap > STALL_LIMIT && watch.max_completion_gap <= STALL_LIMIT;
-        watch.max_completion_gap = watch.max_completion_gap.max(gap);
-        if onset {
-            eprintln!(
-                "{}",
-                watch.line("stall", started, dir_bytes(dir).unwrap_or(0))
-            );
-        }
+        record_completion_gap(&mut watch, now - last_finish, started, dir);
         if stopping {
             return watch;
         }
@@ -281,6 +276,19 @@ fn monitor(
             );
         }
         thread::sleep(POLL_EVERY);
+    }
+}
+
+fn record_completion_gap(watch: &mut Watch, gap: Duration, started: Instant, dir: &Path) {
+    // Log a stall's onset once, so an archived log dates it even when
+    // the stall never ends and the run has to be killed.
+    let onset = gap > STALL_LIMIT && watch.max_completion_gap <= STALL_LIMIT;
+    watch.max_completion_gap = watch.max_completion_gap.max(gap);
+    if onset {
+        eprintln!(
+            "{}",
+            watch.line("stall", started, dir_bytes(dir).unwrap_or(0))
+        );
     }
 }
 
@@ -376,7 +384,8 @@ fn a_day_of_64_concurrent_trials_never_stalls() {
         "stopped early: {elapsed:?}"
     );
     // The deadline stops new asks; a trial asked just before it still sleeps
-    // up to MAX_SLEEP_SECS, and finishing it may stall no longer than `STALL_LIMIT`.
+    // up to MAX_SLEEP_SECS, and finishing it may stall no longer than the
+    // configured completion-gap bound.
     assert!(
         elapsed
             <= Duration::from_secs(secs) + Duration::from_secs_f64(MAX_SLEEP_SECS) + STALL_LIMIT,

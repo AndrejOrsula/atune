@@ -103,7 +103,7 @@ impl Connection {
         // mid-stream by the server's capped reader — desyncing the connection —
         // so a single oversized op (a huge `put_state` blob, a giant `report`
         // batch) is a clean per-call error sent nowhere; the connection is
-        // untouched and stays usable (FIX D).
+        // untouched and stays usable.
         let frame = match wire::encode_frame(&envelope, MAX_FRAME_BYTES) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
@@ -154,6 +154,13 @@ impl Connection {
         request_id: u64,
         frame: &[u8],
     ) -> result::Result<Payload, CallFailure> {
+        let envelope = self.read_response(frame)?;
+        let envelope = self.check_response_sequence(envelope, seq, request_id)?;
+        self.check_response_request_id(&envelope, request_id)?;
+        self.decode_response(envelope.result)
+    }
+
+    fn read_response(&mut self, frame: &[u8]) -> result::Result<ResponseEnvelope, CallFailure> {
         if let Err(err) = wire::write_bytes(self.reader.get_ref(), frame) {
             self.poisoned = true;
             return Err(CallFailure::uncertain(Error::Storage(format!(
@@ -175,19 +182,27 @@ impl Connection {
                 ))));
             }
         };
-        let envelope: ResponseEnvelope = match serde_json::from_slice(&bytes) {
-            Ok(envelope) => envelope,
+        match serde_json::from_slice(&bytes) {
+            Ok(envelope) => Ok(envelope),
             Err(err) => {
                 // Without a complete envelope neither transport identity can
                 // be checked. The frame boundary alone is not enough: keeping
                 // this stream would let a later response be attributed to
                 // this call or vice versa.
                 self.poisoned = true;
-                return Err(CallFailure::uncertain(Error::Storage(format!(
+                Err(CallFailure::uncertain(Error::Storage(format!(
                     "remote: malformed response: {err}"
-                ))));
+                ))))
             }
-        };
+        }
+    }
+
+    fn check_response_sequence(
+        &mut self,
+        envelope: ResponseEnvelope,
+        seq: u64,
+        request_id: u64,
+    ) -> result::Result<ResponseEnvelope, CallFailure> {
         if envelope.seq != seq {
             self.poisoned = true;
             tracing::warn!(
@@ -223,6 +238,14 @@ impl Connection {
                 ))),
             });
         }
+        Ok(envelope)
+    }
+
+    fn check_response_request_id(
+        &mut self,
+        envelope: &ResponseEnvelope,
+        request_id: u64,
+    ) -> result::Result<(), CallFailure> {
         if envelope.request_id != request_id {
             self.poisoned = true;
             tracing::warn!(
@@ -237,7 +260,11 @@ impl Connection {
                 envelope.request_id
             ))));
         }
-        match envelope.result {
+        Ok(())
+    }
+
+    fn decode_response(&self, result: WireResult) -> result::Result<Payload, CallFailure> {
+        match result {
             WireResult::Ok(payload) => Ok(payload),
             WireResult::Err(wire) => {
                 let replay_unavailable = matches!(&wire, WireError::ReplayUnavailable(_));

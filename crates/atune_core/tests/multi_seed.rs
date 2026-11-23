@@ -261,7 +261,7 @@ fn the_tune_test_split_reranks_the_overfit_configuration() {
     assert_eq!(overfit.test_value, 0.0);
     assert_eq!(overfit.overfit_gap, 10.0);
 
-    // best_trial() is deliberately left tune-ranked (the sampler's view is a
+    // best_trial is deliberately left tune-ranked (the sampler's view is a
     // pure function of the tune aggregate); the honest answer is report.best.
     assert_eq!(study.best_trial().unwrap().unwrap().number.get(), 0);
 
@@ -324,6 +324,26 @@ enum HeldoutFault {
     WrongArity,
 }
 
+fn heldout_test_outcome(
+    c: i64,
+    index: usize,
+    fault: HeldoutFault,
+    all_ineligible: bool,
+) -> atune_core::Result<Outcome> {
+    if index == 0 && (c == 0 || all_ineligible) {
+        return match fault {
+            HeldoutFault::Failure => Err(atune_core::Error::Conflict("held-out failure".into())),
+            HeldoutFault::Nan => Ok(f64::NAN.into()),
+            HeldoutFault::Infinity => Ok(f64::INFINITY.into()),
+            HeldoutFault::WrongArity => Ok(vec![10.0, 11.0].into()),
+        };
+    }
+    if c == 0 {
+        return Ok(10.0.into());
+    }
+    Ok([1.0, 3.0, 5.0, 7.0][index].into())
+}
+
 /// Build a two-configuration held-out ranking where configuration 0 has a
 /// robustly maskable bad replicate and configuration 1 has a valid aggregate.
 fn heldout_eligibility_case(
@@ -363,20 +383,7 @@ fn heldout_eligibility_case(
             .iter()
             .position(|seed| *seed == ctx.replicate_seed());
         if let Some(index) = test_index {
-            if index == 0 && (c == 0 || all_ineligible) {
-                return match fault {
-                    HeldoutFault::Failure => {
-                        Err(atune_core::Error::Conflict("held-out failure".into()))
-                    }
-                    HeldoutFault::Nan => Ok(f64::NAN.into()),
-                    HeldoutFault::Infinity => Ok(f64::INFINITY.into()),
-                    HeldoutFault::WrongArity => Ok(vec![10.0, 11.0].into()),
-                };
-            }
-            if c == 0 {
-                return Ok(10.0.into());
-            }
-            return Ok([1.0, 3.0, 5.0, 7.0][index].into());
+            return heldout_test_outcome(c, index, fault, all_ineligible);
         }
 
         Ok(if c == 0 { 10.0 } else { 5.0 }.into())
@@ -714,7 +721,7 @@ fn a_seed_protocol_round_trips_through_journal_storage() {
 /// A `max_fidelity_units` budget counts a fan's *k* replicates.
 ///
 /// Per-replicate reports live on the fan blob and never reach `storage.report`,
-/// so before a review fix `fidelity_used` read 0 for a fanned study and
+/// Previously `fidelity_used` read 0 for a fanned study and
 /// the env-step cap — the first-class RL budget knob — was a silent no-op. A
 /// fanned trial now records its total consumed fidelity (summed over
 /// replicates) as one trial-level intermediate, so the cap fires. This pins

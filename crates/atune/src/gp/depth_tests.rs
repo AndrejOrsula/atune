@@ -173,7 +173,7 @@ fn ard_sampler_is_deterministic_and_fits_per_axis_lengthscales() {
         .completed()
         .map(|t| t.values.as_ref().unwrap()[0])
         .collect();
-    let model = Gp::try_new_with_map(&inputs, &targets, &[], true).unwrap();
+    let model = Gp::try_new_with_map(&inputs, &targets, &[], /* ard */ true).unwrap();
     let ls = model.lengthscales();
     assert!(ls[1] > 3.0 * ls[0], "irrelevant y must be longer: {ls:?}");
     assert!((model.lengthscale() - (ls[0] * ls[1]).sqrt()).abs() < 1e-12);
@@ -357,14 +357,21 @@ fn a_running_sibling_moves_the_proposal() {
 fn hamming_kernel_treats_categories_as_equidistant() {
     // Three categories at unit centres 1/6, 1/2, 5/6.
     let inputs = vec![vec![1.0 / 6.0], vec![0.5], vec![5.0 / 6.0]];
-    let gp = Gp::try_new_with_map(&inputs, &[0.0, 1.0, 2.0], &[true], false).unwrap();
+    let gp = Gp::try_new_with_map(&inputs, &[0.0, 1.0, 2.0], &[true], /* ard */ false).unwrap();
     let variance = |x: f64| gp.posterior(&[x]).variance;
     assert!(variance(0.5) < variance(0.3));
     assert!((variance(0.3) - variance(0.95)).abs() < 1e-12);
     // The Euclidean kernel would make 0.3 closer to the data than 0.95.
-    let euclid = Gp::try_new_with_map(&inputs, &[0.0, 1.0, 2.0], &[false], false).unwrap();
+    let euclid =
+        Gp::try_new_with_map(&inputs, &[0.0, 1.0, 2.0], &[false], /* ard */ false).unwrap();
     assert!((euclid.posterior(&[0.3]).variance - euclid.posterior(&[0.95]).variance).abs() > 1e-6);
-    let _ = Gp::try_new_with_map(&inputs, &[0.0, 1.0, 2.0], &[true, false], false).unwrap_err();
+    let _ = Gp::try_new_with_map(
+        &inputs,
+        &[0.0, 1.0, 2.0],
+        &[true, false],
+        /* ard */ false,
+    )
+    .unwrap_err();
 }
 
 /// MIXED SPACE through the sampler: categorical and integer proposals are legal,

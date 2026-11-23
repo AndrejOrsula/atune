@@ -8,6 +8,72 @@ use crate::space::{Distribution, ParamSpec, ParamValue, SpaceSchema};
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 use crate::view::StudyView;
 
+fn assert_setting_combination(
+    dist: &Distribution,
+    direction: Direction,
+    view: &StudyView,
+    flags: u32,
+) {
+    let tpe = Tpe::new()
+        .with_constant_liar(flags & 1 != 0)
+        .with_constraints(flags & 2 != 0)
+        .with_discrete_kernels(flags & 4 != 0)
+        .with_log_scoring(flags & 8 != 0)
+        .with_hssp(flags & 16 != 0)
+        .with_linear_split(flags & 32 != 0)
+        .with_optuna_bandwidth(flags & 64 != 0);
+    for seed in [0, 20_261_010] {
+        let meta = TrialMeta::new_with_study_seed(TrialId::new(301), TrialNumber::new(300), seed);
+        let params = [("x", dist)];
+        let observations: Vec<Observation> = tpe
+            .gather(view, direction, &params)
+            .into_iter()
+            .filter(|obs| obs.coords.contains_key("x"))
+            .collect();
+        let expected = tpe
+            .model_group(&params, observations, &meta)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1;
+        let actual = tpe.sample_independent(view, &meta, "x", dist).unwrap();
+        assert_same_value(&actual, &expected);
+        let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
+        let relative = tpe.sample_relative(view, &meta, &space).unwrap();
+        assert_same_value(relative.get("x").unwrap(), &expected);
+    }
+}
+
+fn setting_view(dist: &Distribution, direction: Direction) -> StudyView {
+    let mut view = StudyView::new(StudyId::new(1), vec![direction], None);
+    for number in 0..300_u32 {
+        let mut trial = FrozenTrial::new(
+            TrialId::new(u64::from(number) + 1),
+            TrialNumber::new(u64::from(number)),
+            view.study(),
+            0,
+        );
+        trial.state = match number % 11 {
+            0 => TrialState::Running,
+            1 => TrialState::Paused,
+            2 => TrialState::Failed,
+            3 => TrialState::Pruned,
+            _ => TrialState::Complete,
+        };
+        // Equal objectives exercise stable ties at the good-set boundary.
+        trial.values = Some(vec![f64::from(number % 5)]);
+        trial.constraints = vec![f64::from(number % 3) - 1.0];
+        if number % 7 != 0 {
+            trial
+                .params
+                .insert("x", dist.from_unit(f64::from(number % 13) / 12.0).unwrap());
+            trial.distributions.insert("x".into(), dist.clone());
+        }
+        view.upsert(trial);
+    }
+    view
+}
+
 #[test]
 fn compact_marginal_matches_general_model_for_every_setting_combination() {
     let distributions = [
@@ -21,67 +87,9 @@ fn compact_marginal_matches_general_model_for_every_setting_combination() {
     ];
     for dist in distributions {
         for direction in [Direction::Minimize, Direction::Maximize] {
-            let mut view = StudyView::new(StudyId::new(1), vec![direction], None);
-            for number in 0..300_u32 {
-                let mut trial = FrozenTrial::new(
-                    TrialId::new(u64::from(number) + 1),
-                    TrialNumber::new(u64::from(number)),
-                    view.study(),
-                    0,
-                );
-                trial.state = match number % 11 {
-                    0 => TrialState::Running,
-                    1 => TrialState::Paused,
-                    2 => TrialState::Failed,
-                    3 => TrialState::Pruned,
-                    _ => TrialState::Complete,
-                };
-                // Equal objectives exercise stable ties at the good-set boundary.
-                trial.values = Some(vec![f64::from(number % 5)]);
-                trial.constraints = vec![f64::from(number % 3) - 1.0];
-                if number % 7 != 0 {
-                    trial
-                        .params
-                        .insert("x", dist.from_unit(f64::from(number % 13) / 12.0).unwrap());
-                    trial.distributions.insert("x".into(), dist.clone());
-                }
-                view.upsert(trial);
-            }
+            let view = setting_view(&dist, direction);
             for flags in 0..128_u32 {
-                let tpe = Tpe::new()
-                    .with_constant_liar(flags & 1 != 0)
-                    .with_constraints(flags & 2 != 0)
-                    .with_discrete_kernels(flags & 4 != 0)
-                    .with_log_scoring(flags & 8 != 0)
-                    .with_hssp(flags & 16 != 0)
-                    .with_linear_split(flags & 32 != 0)
-                    .with_optuna_bandwidth(flags & 64 != 0);
-                for seed in [0, 20_261_010] {
-                    let meta = TrialMeta::new_with_study_seed(
-                        TrialId::new(301),
-                        TrialNumber::new(300),
-                        seed,
-                    );
-                    let params = [("x", &dist)];
-                    let observations: Vec<Observation> = tpe
-                        .gather(&view, direction, &params)
-                        .into_iter()
-                        .filter(|obs| obs.coords.contains_key("x"))
-                        .collect();
-                    let expected = tpe
-                        .model_group(&params, observations, &meta)
-                        .unwrap()
-                        .pop()
-                        .unwrap()
-                        .1;
-                    let actual = tpe.sample_independent(&view, &meta, "x", &dist).unwrap();
-                    assert_same_value(&actual, &expected);
-                    let space =
-                        SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()])
-                            .unwrap();
-                    let relative = tpe.sample_relative(&view, &meta, &space).unwrap();
-                    assert_same_value(relative.get("x").unwrap(), &expected);
-                }
+                assert_setting_combination(&dist, direction, &view, flags);
             }
         }
     }

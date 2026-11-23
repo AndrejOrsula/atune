@@ -147,22 +147,54 @@ where
         // cannot postpone the refresh.
         let remaining =
             next_refresh.map_or(interval, |at| at.saturating_duration_since(Instant::now()));
-        if !remaining.is_zero() && poll(remaining)? {
-            if let Event::Key(key) = read()?
-                && key.kind != KeyEventKind::Release
-                && is_quit(&key)
-            {
-                return Ok(());
-            }
-            continue;
+        match poll_event(remaining, &mut poll, &mut read)? {
+            PollEvent::Quit => return Ok(()),
+            PollEvent::Input => continue,
+            PollEvent::Refresh => {}
         }
-        reader.refresh()?;
-        next_refresh = Instant::now().checked_add(interval);
-        // A full rebuild, not a fold: `refresh` is itself a full hydrated
-        // `StudySnapshot::read` and exposes no changed-trial delta, so an
-        // exact fold would need a new snapshot seam, and would save only work
-        // linear in the trials that read already walked.
-        summary = StudySummary::from_reader(reader)?;
+        summary = refresh_summary(reader, interval, &mut next_refresh)?;
+    }
+}
+
+fn refresh_summary(
+    reader: &mut StudyReader,
+    interval: Duration,
+    next_refresh: &mut Option<Instant>,
+) -> CliResult<StudySummary> {
+    reader.refresh()?;
+    *next_refresh = Instant::now().checked_add(interval);
+    // A full rebuild, not a fold: `refresh` is itself a full hydrated
+    // `StudySnapshot::read` and exposes no changed-trial delta, so an
+    // exact fold would need a new snapshot seam, and would save only work
+    // linear in the trials that read already walked.
+    StudySummary::from_reader(reader)
+}
+
+enum PollEvent {
+    Quit,
+    Input,
+    Refresh,
+}
+
+fn poll_event<Poll, Read>(
+    remaining: Duration,
+    poll: &mut Poll,
+    read: &mut Read,
+) -> CliResult<PollEvent>
+where
+    Poll: FnMut(Duration) -> io::Result<bool>,
+    Read: FnMut() -> io::Result<Event>,
+{
+    if remaining.is_zero() || !poll(remaining)? {
+        return Ok(PollEvent::Refresh);
+    }
+    let Event::Key(key) = read()? else {
+        return Ok(PollEvent::Input);
+    };
+    if key.kind != KeyEventKind::Release && is_quit(&key) {
+        Ok(PollEvent::Quit)
+    } else {
+        Ok(PollEvent::Input)
     }
 }
 
@@ -175,7 +207,7 @@ fn is_quit(key: &KeyEvent) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{TerminalSetupRollback, run_loop_with_events};
+    use super::TerminalSetupRollback;
     use crate::summary::{self, StudySummary};
     use atune::id::{StudyId, TrialId, TrialNumber, WorkerId};
     use atune::space::{Distribution, ParamValue};
@@ -459,7 +491,7 @@ mod tests {
         // A long interval: the fake poll, not the clock, decides when the
         // refresh deadline "passes" (poll 3 reports a timeout).
         let interval = Duration::from_mins(1);
-        run_loop_with_events(
+        super::run_loop_with_events(
             &mut reader,
             interval,
             |duration| {
@@ -508,7 +540,7 @@ mod tests {
 
         let reads_at_last_frame = Cell::new(0);
         let mut keys = 0_u32;
-        run_loop_with_events(
+        super::run_loop_with_events(
             &mut reader,
             Duration::from_millis(20),
             |duration| {

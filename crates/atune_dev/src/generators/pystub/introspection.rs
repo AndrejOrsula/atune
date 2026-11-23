@@ -4,7 +4,7 @@ use super::python_stub::{GENERATOR, MODULES, SKIPPED_DUNDERS};
 use crate::error::Result;
 use crate::markdown;
 use pyo3::prelude::{Bound, PyAny, PyAnyMethods, PyDictMethods, PyResult, Python};
-use pyo3::types::{PyDict, PyModule, PyString, PyType};
+use pyo3::types::{PyDict, PyIterator, PyModule, PyString, PyType};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fmt::Write as _;
@@ -167,44 +167,52 @@ fn module_surface(py: Python<'_>, dotted: &'static str) -> Result<ModuleSurface>
 
     let mut members = Vec::with_capacity(names.len());
     for name in names {
-        let value = module.getattr(name.as_str()).map_err(|error| {
-            super::python_stub::unclassifiable(format!(
-                "`{dotted}.{name}` is in `__all__` but absent: {error}"
-            ))
-        })?;
-        let doc = docstring(&value)?;
-        let live_type_identity = value
-            .is_instance_of::<PyType>()
-            .then(|| value.as_ptr() as usize);
-        let kind = if value.is_instance_of::<PyModule>() {
-            MemberKind::Submodule
-        } else if value.is_instance_of::<PyType>() {
-            if is_enum_class(&value) {
-                enum_kind(&value, &format!("{dotted}.{name}"))?
-            } else {
-                class_kind(&value, &format!("{dotted}.{name}"))?
-            }
-        } else if value.is_instance_of::<PyString>() {
-            // A module-level constant. `__version__` is the only one today, and
-            // the annotation still comes from the table — the value is *not*
-            // rendered into the stub, because a stub that pins the version would
-            // have to be regenerated on every release bump.
-            MemberKind::Constant
-        } else {
-            callable_kind(&value, &format!("{dotted}.{name}"))?
-        };
-        members.push(Member {
-            name,
-            doc,
-            live_type_identity,
-            kind,
-        });
+        members.push(module_member(&module, dotted, name)?);
     }
     Ok(ModuleSurface {
         dotted,
         doc: docstring(module.as_any())?,
         members,
     })
+}
+
+fn module_member(module: &Bound<'_, PyModule>, dotted: &str, name: String) -> Result<Member> {
+    let value = module.getattr(name.as_str()).map_err(|error| {
+        super::python_stub::unclassifiable(format!(
+            "`{dotted}.{name}` is in `__all__` but absent: {error}"
+        ))
+    })?;
+    let doc = docstring(&value)?;
+    let live_type_identity = value
+        .is_instance_of::<PyType>()
+        .then(|| value.as_ptr() as usize);
+    let kind = module_member_kind(&value, dotted, &name)?;
+    Ok(Member {
+        name,
+        doc,
+        live_type_identity,
+        kind,
+    })
+}
+
+fn module_member_kind(value: &Bound<'_, PyAny>, dotted: &str, name: &str) -> Result<MemberKind> {
+    if value.is_instance_of::<PyModule>() {
+        Ok(MemberKind::Submodule)
+    } else if value.is_instance_of::<PyType>() {
+        if is_enum_class(value) {
+            enum_kind(value, &format!("{dotted}.{name}"))
+        } else {
+            class_kind(value, &format!("{dotted}.{name}"))
+        }
+    } else if value.is_instance_of::<PyString>() {
+        // A module-level constant. `__version__` is the only one today, and
+        // the annotation still comes from the table — the value is *not*
+        // rendered into the stub, because a stub that pins the version would
+        // have to be regenerated on every release bump.
+        Ok(MemberKind::Constant)
+    } else {
+        callable_kind(value, &format!("{dotted}.{name}"))
+    }
 }
 
 /// Replaces duplicate public names for one live Python class with aliases.
@@ -315,7 +323,21 @@ fn enum_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
 
 /// Reads a class's bases and members.
 fn class_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
-    let bases: Vec<String> = value
+    let bases = class_bases(value, dotted)?;
+    let own = class_attributes(value, dotted)?;
+
+    let mut members = Vec::new();
+    for (name, attribute) in own {
+        if let Some(member) = class_member(value, dotted, name, &attribute)? {
+            members.push(member);
+        }
+    }
+    members.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(MemberKind::Class { bases, members })
+}
+
+fn class_bases(value: &Bound<'_, PyAny>, dotted: &str) -> Result<Vec<String>> {
+    Ok(value
         .getattr("__bases__")
         .and_then(|bases| bases.extract::<Vec<Bound<'_, PyAny>>>())
         .map_err(|error| {
@@ -336,8 +358,13 @@ fn class_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
         .collect::<Result<Vec<String>>>()?
         .into_iter()
         .filter(|name| name != "object")
-        .collect();
+        .collect())
+}
 
+fn class_attributes<'py>(
+    value: &Bound<'py, PyAny>,
+    dotted: &str,
+) -> Result<Vec<(String, Bound<'py, PyAny>)>> {
     // A type's `__dict__` is a `mappingproxy`, not a `dict`, so it cannot be
     // extracted as one; `.items()` gives the same pairs and keeps the pyo3
     // declaration order (which the sort below makes irrelevant anyway).
@@ -355,69 +382,74 @@ fn class_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
                 "`{dotted}` has no readable `__dict__`: {error}"
             ))
         })?;
+    Ok(own)
+}
 
-    let mut members = Vec::new();
-    for (name, attribute) in own {
-        // PyO3 places a #[new] signature on the class itself. Its __new__
-        // slot is generic (*args, **kwargs), so render the class signature as
-        // a typed __init__ instead. Other special methods still fail closed.
-        if name == "__new__" {
-            let constructor_path = format!("{dotted}.__init__");
-            let MemberKind::Callable { params, .. } = callable_kind(value, &constructor_path)?
-            else {
-                return Err(super::python_stub::unclassifiable(format!(
-                    "`{dotted}` has no constructor signature"
-                )));
-            };
-            members.push(Member {
-                name: "__init__".to_owned(),
-                doc: None,
-                live_type_identity: None,
-                kind: MemberKind::Callable {
-                    params,
-                    is_method: true,
-                    is_class_method: false,
-                },
-            });
-            continue;
-        }
-        if name.starts_with("__") && name.ends_with("__") {
-            if SKIPPED_DUNDERS.contains(&name.as_str()) {
-                continue;
-            }
+fn class_member(
+    value: &Bound<'_, PyAny>,
+    dotted: &str,
+    name: String,
+    attribute: &Bound<'_, PyAny>,
+) -> Result<Option<Member>> {
+    // PyO3 places a #[new] signature on the class itself. Its __new__
+    // slot is generic (*args, **kwargs), so render the class signature as
+    // a typed __init__ instead. Other special methods still fail closed.
+    if name == "__new__" {
+        let constructor_path = format!("{dotted}.__init__");
+        let MemberKind::Callable { params, .. } = callable_kind(value, &constructor_path)? else {
             return Err(super::python_stub::unclassifiable(format!(
-                "`{dotted}.{name}` is a special method this generator has no rule for.\nhint: a \
+                "`{dotted}` has no constructor signature"
+            )));
+        };
+        return Ok(Some(Member {
+            name: "__init__".to_owned(),
+            doc: None,
+            live_type_identity: None,
+            kind: MemberKind::Callable {
+                params,
+                is_method: true,
+                is_class_method: false,
+            },
+        }));
+    }
+    if name.starts_with("__") && name.ends_with("__") {
+        if SKIPPED_DUNDERS.contains(&name.as_str()) {
+            return Ok(None);
+        }
+        return Err(super::python_stub::unclassifiable(format!(
+            "`{dotted}.{name}` is a special method this generator has no rule for.\nhint: a \
                  new `__len__` or operator on a `#[pyclass]` is public API and must be \
                  typed; add it to `SKIPPED_DUNDERS` in \
                 `crates/atune_dev/src/generators/pystub/python_stub.rs` only if the stub genuinely need not \
                  describe it"
-            )));
-        }
-        let member_path = format!("{dotted}.{name}");
-        let doc = docstring(&attribute)?;
-        let kind = if attribute.hasattr("__text_signature__").unwrap_or(false)
-            && !attribute
-                .getattr("__text_signature__")
-                .is_ok_and(|s| s.is_none())
-        {
-            callable_kind(&attribute, &member_path)?
-        } else if is_descriptor(&attribute) {
-            MemberKind::Property
-        } else {
-            return Err(super::python_stub::unclassifiable(format!(
-                "`{member_path}` is neither a callable nor a getter, and this generator has no \
-                 rule for it"
-            )));
-        };
-        members.push(Member {
-            name,
-            doc,
-            live_type_identity: None,
-            kind,
-        });
+        )));
     }
-    members.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok(MemberKind::Class { bases, members })
+    let member_path = format!("{dotted}.{name}");
+    let doc = docstring(attribute)?;
+    let kind = class_attribute_kind(attribute, &member_path)?;
+    Ok(Some(Member {
+        name,
+        doc,
+        live_type_identity: None,
+        kind,
+    }))
+}
+
+fn class_attribute_kind(attribute: &Bound<'_, PyAny>, member_path: &str) -> Result<MemberKind> {
+    if attribute.hasattr("__text_signature__").unwrap_or(false)
+        && !attribute
+            .getattr("__text_signature__")
+            .is_ok_and(|s| s.is_none())
+    {
+        callable_kind(attribute, member_path)
+    } else if is_descriptor(attribute) {
+        Ok(MemberKind::Property)
+    } else {
+        Err(super::python_stub::unclassifiable(format!(
+            "`{member_path}` is neither a callable nor a getter, and this generator has no \
+             rule for it"
+        )))
+    }
 }
 
 /// Whether `value` is one of the descriptor types pyo3 produces for a getter.
@@ -437,73 +469,18 @@ fn is_descriptor(value: &Bound<'_, PyAny>) -> bool {
 /// Reads a callable's `__text_signature__`.
 fn callable_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
     let signature: String = if dotted.starts_with("atune.optuna.") {
-        // inspect.signature reads source functions. Remove annotations before
-        // feeding the existing parameter parser; the type table still checks
-        // every exported name and parameter, fail-closed in both directions.
-        let inspect = value.py().import("inspect").map_err(|error| {
-            super::python_stub::unclassifiable(format!("cannot inspect `{dotted}`: {error}"))
-        })?;
-        let function = inspect
-            .call_method1("isfunction", (value,))
-            .and_then(|result| result.extract::<bool>())
-            .map_err(|error| {
-                super::python_stub::unclassifiable(format!("cannot inspect `{dotted}`: {error}"))
-            })?;
-        if !function {
-            return Err(super::python_stub::unclassifiable(format!(
-                "`{dotted}` is not a Python function"
-            )));
-        }
-        let signature = inspect
-            .call_method1("signature", (value,))
-            .map_err(|error| {
-                super::python_stub::unclassifiable(format!(
-                    "cannot read `{dotted}` signature: {error}"
-                ))
-            })?;
-        let parameters = signature
-            .getattr("parameters")
-            .and_then(|params| params.call_method0("values"))
-            .and_then(|params| params.try_iter())
-            .map_err(|error| {
-                super::python_stub::unclassifiable(format!(
-                    "cannot read `{dotted}` parameters: {error}"
-                ))
-            })?;
-        let empty = inspect
-            .getattr("Parameter")
-            .and_then(|kind| kind.getattr("empty"))
-            .map_err(|error| {
-                super::python_stub::unclassifiable(format!("cannot inspect annotations: {error}"))
-            })?;
-        let mut parts = Vec::new();
-        for param in parameters {
-            let param =
-                param.map_err(|error| super::python_stub::unclassifiable(error.to_string()))?;
-            let kwargs = PyDict::new(value.py());
-            kwargs
-                .set_item("annotation", &empty)
-                .map_err(|error| super::python_stub::unclassifiable(error.to_string()))?;
-            parts.push(
-                param
-                    .call_method("replace", (), Some(&kwargs))
-                    .and_then(|param| param.str())
-                    .and_then(|param| param.extract::<String>())
-                    .map_err(|error| super::python_stub::unclassifiable(error.to_string()))?,
-            );
-        }
-        format!("({})", parts.join(", "))
+        optuna_signature(value, dotted)?
     } else {
         value
-        .getattr("__text_signature__")
-        .and_then(|signature| signature.extract())
-        .map_err(|error| {
-            super::python_stub::unclassifiable(format!(
-                "`{dotted}` has no `__text_signature__`: {error}\nhint: pyo3 derives it from the \
-                 `#[pyo3(signature = …)]` attribute and from the Rust argument names; a callable \
-                 without one cannot be described"
-            ))
-        })?
+            .getattr("__text_signature__")
+            .and_then(|signature| signature.extract())
+            .map_err(|error| {
+                super::python_stub::unclassifiable(format!(
+                    "`{dotted}` has no `__text_signature__`: {error}\nhint: pyo3 derives it from the \
+                     `#[pyo3(signature = …)]` attribute and from the Rust argument names; a callable \
+                     without one cannot be described"
+                ))
+            })?
     };
     let (params, is_method, is_class_method) = parse_signature(&signature, dotted)?;
     Ok(MemberKind::Callable {
@@ -511,6 +488,80 @@ fn callable_kind(value: &Bound<'_, PyAny>, dotted: &str) -> Result<MemberKind> {
         is_method,
         is_class_method,
     })
+}
+
+fn optuna_signature(value: &Bound<'_, PyAny>, dotted: &str) -> Result<String> {
+    // inspect.signature reads source functions. Remove annotations before
+    // feeding the existing parameter parser; the type table still checks
+    // every exported name and parameter, fail-closed in both directions.
+    let inspect = value.py().import("inspect").map_err(|error| {
+        super::python_stub::unclassifiable(format!("cannot inspect `{dotted}`: {error}"))
+    })?;
+    ensure_python_function(&inspect, value, dotted)?;
+    let signature = inspect
+        .call_method1("signature", (value,))
+        .map_err(|error| {
+            super::python_stub::unclassifiable(format!("cannot read `{dotted}` signature: {error}"))
+        })?;
+    let parameters = signature
+        .getattr("parameters")
+        .and_then(|params| params.call_method0("values"))
+        .and_then(|params| params.try_iter())
+        .map_err(|error| {
+            super::python_stub::unclassifiable(format!(
+                "cannot read `{dotted}` parameters: {error}"
+            ))
+        })?;
+    let empty = inspect
+        .getattr("Parameter")
+        .and_then(|kind| kind.getattr("empty"))
+        .map_err(|error| {
+            super::python_stub::unclassifiable(format!("cannot inspect annotations: {error}"))
+        })?;
+    let parts = optuna_parameter_parts(value, parameters, &empty)?;
+    Ok(format!("({})", parts.join(", ")))
+}
+
+fn ensure_python_function(
+    inspect: &Bound<'_, PyModule>,
+    value: &Bound<'_, PyAny>,
+    dotted: &str,
+) -> Result<()> {
+    let function = inspect
+        .call_method1("isfunction", (value,))
+        .and_then(|result| result.extract::<bool>())
+        .map_err(|error| {
+            super::python_stub::unclassifiable(format!("cannot inspect `{dotted}`: {error}"))
+        })?;
+    if !function {
+        return Err(super::python_stub::unclassifiable(format!(
+            "`{dotted}` is not a Python function"
+        )));
+    }
+    Ok(())
+}
+
+fn optuna_parameter_parts(
+    value: &Bound<'_, PyAny>,
+    parameters: Bound<'_, PyIterator>,
+    empty: &Bound<'_, PyAny>,
+) -> Result<Vec<String>> {
+    let mut parts = Vec::new();
+    for param in parameters {
+        let param = param.map_err(|error| super::python_stub::unclassifiable(error.to_string()))?;
+        let kwargs = PyDict::new(value.py());
+        kwargs
+            .set_item("annotation", empty)
+            .map_err(|error| super::python_stub::unclassifiable(error.to_string()))?;
+        parts.push(
+            param
+                .call_method("replace", (), Some(&kwargs))
+                .and_then(|param| param.str())
+                .and_then(|param| param.extract::<String>())
+                .map_err(|error| super::python_stub::unclassifiable(error.to_string()))?,
+        );
+    }
+    Ok(parts)
 }
 
 /// Parses instance and class method signatures into parameters and receiver kind.
@@ -524,49 +575,84 @@ pub(super) fn parse_signature(signature: &str, dotted: &str) -> Result<(Vec<Para
             ))
         })?;
 
-    let mut params = Vec::new();
-    let mut is_method = false;
-    let mut is_class_method = false;
-    let mut keyword_only = false;
+    let mut parsed = ParsedSignature::default();
     for (index, token) in split_top_level(inner).into_iter().enumerate() {
-        let token = token.trim();
-        if token.is_empty() {
-            continue;
-        }
-        if token == "$self" || token == "$cls" {
-            if index != 0 {
-                return Err(super::python_stub::unclassifiable(format!(
-                    "`{dotted}`'s __text_signature__ has `{token}` in position {index}: {signature}"
-                )));
-            }
-            is_method = true;
-            is_class_method = token == "$cls";
-            continue;
-        }
-        if token == "/" {
-            continue;
-        }
-        if token == "*" {
-            keyword_only = true;
-            continue;
-        }
-        if token.starts_with('*') {
+        parse_signature_token(&mut parsed, token.trim(), index, signature, dotted)?;
+    }
+    Ok((parsed.params, parsed.is_method, parsed.is_class_method))
+}
+
+#[derive(Default)]
+struct ParsedSignature {
+    params: Vec<Param>,
+    is_method: bool,
+    is_class_method: bool,
+    keyword_only: bool,
+}
+
+fn parse_signature_token(
+    parsed: &mut ParsedSignature,
+    token: &str,
+    index: usize,
+    signature: &str,
+    dotted: &str,
+) -> Result<()> {
+    if token.is_empty() {
+        return Ok(());
+    }
+    if handle_receiver(parsed, token, index, signature, dotted)? {
+        return Ok(());
+    }
+    if parse_keyword_marker(parsed, token) {
+        return Ok(());
+    }
+    if token.starts_with('*') {
+        return Err(super::python_stub::unclassifiable(format!(
+            "`{dotted}` takes `{token}`, and this generator has no rule for a variadic \
+             parameter: {signature}"
+        )));
+    }
+    let (name, default) = match token.split_once('=') {
+        Some((name, default)) => (name.trim(), Some(literal(default.trim(), dotted)?)),
+        None => (token, None),
+    };
+    parsed.params.push(Param {
+        name: name.to_owned(),
+        default,
+        keyword_only: parsed.keyword_only,
+    });
+    Ok(())
+}
+
+fn handle_receiver(
+    parsed: &mut ParsedSignature,
+    token: &str,
+    index: usize,
+    signature: &str,
+    dotted: &str,
+) -> Result<bool> {
+    if token == "$self" || token == "$cls" {
+        if index != 0 {
             return Err(super::python_stub::unclassifiable(format!(
-                "`{dotted}` takes `{token}`, and this generator has no rule for a variadic \
-                 parameter: {signature}"
+                "`{dotted}`'s __text_signature__ has `{token}` in position {index}: {signature}"
             )));
         }
-        let (name, default) = match token.split_once('=') {
-            Some((name, default)) => (name.trim(), Some(literal(default.trim(), dotted)?)),
-            None => (token, None),
-        };
-        params.push(Param {
-            name: name.to_owned(),
-            default,
-            keyword_only,
-        });
+        parsed.is_method = true;
+        parsed.is_class_method = token == "$cls";
+        return Ok(true);
     }
-    Ok((params, is_method, is_class_method))
+    Ok(false)
+}
+
+fn parse_keyword_marker(parsed: &mut ParsedSignature, token: &str) -> bool {
+    if token == "/" {
+        return true;
+    }
+    if token == "*" {
+        parsed.keyword_only = true;
+        return true;
+    }
+    false
 }
 
 /// Accepts a default only if it is a plain Python literal or the stub placeholder.
@@ -580,27 +666,7 @@ pub(super) fn literal(default: &str, dotted: &str) -> Result<String> {
     // the standard placeholder for an opaque runtime default, so constants
     // sourced from the core can remain authoritative without copying their
     // values into the binding or the stub generator input.
-    let plain = matches!(default, "None" | "True" | "False" | "...")
-        || (default.starts_with('(') && default.ends_with(')') && {
-            let entries = split_top_level(&default[1..default.len() - 1]);
-            entries.iter().enumerate().all(|(index, entry)| {
-                let entry = entry.trim();
-                if entry.is_empty() {
-                    index == entries.len() - 1
-                } else {
-                    literal(entry, dotted).is_ok()
-                }
-            })
-        })
-        || (default.starts_with('"') && default.ends_with('"') && default.len() >= 2)
-        || (default.starts_with('\'') && default.ends_with('\'') && default.len() >= 2)
-        || default
-            .strip_prefix('-')
-            .unwrap_or(default)
-            .chars()
-            .all(|character| character.is_ascii_digit() || character == '.')
-            && default.chars().any(|character| character.is_ascii_digit());
-    if plain {
+    if is_plain_literal(default, dotted) {
         return Ok(default.to_owned());
     }
     Err(super::python_stub::unclassifiable(format!(
@@ -608,6 +674,42 @@ pub(super) fn literal(default: &str, dotted: &str) -> Result<String> {
          cannot reproduce it and an address or an expression in a committed file would not be \
          reproducible"
     )))
+}
+
+fn is_plain_literal(default: &str, dotted: &str) -> bool {
+    matches!(default, "None" | "True" | "False" | "...")
+        || tuple_literal(default, dotted)
+        || quoted_literal(default, '"')
+        || quoted_literal(default, '\'')
+        || numeric_literal(default)
+}
+
+fn tuple_literal(default: &str, dotted: &str) -> bool {
+    if !default.starts_with('(') || !default.ends_with(')') {
+        return false;
+    }
+    let entries = split_top_level(&default[1..default.len() - 1]);
+    entries.iter().enumerate().all(|(index, entry)| {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            index == entries.len() - 1
+        } else {
+            literal(entry, dotted).is_ok()
+        }
+    })
+}
+
+fn quoted_literal(default: &str, quote: char) -> bool {
+    default.starts_with(quote) && default.ends_with(quote) && default.len() >= 2
+}
+
+fn numeric_literal(default: &str) -> bool {
+    default
+        .strip_prefix('-')
+        .unwrap_or(default)
+        .chars()
+        .all(|character| character.is_ascii_digit() || character == '.')
+        && default.chars().any(|character| character.is_ascii_digit())
 }
 
 /// Splits on commas that are not inside a bracket or a quote.

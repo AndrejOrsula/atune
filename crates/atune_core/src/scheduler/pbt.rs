@@ -712,11 +712,7 @@ impl Pbt {
         };
         let direction = *direction;
 
-        // Only an exact interval boundary is a decision point (step 0 is the
-        // start line, never a boundary), so the ranked value is the value *at
-        // that resource*, the same resource every competitor is judged at —
-        // exactly ASHA's rung discipline.
-        if step == 0 || !step.is_multiple_of(self.interval) {
+        if !is_interval_boundary(step, self.interval) {
             return Ok(Decision::Continue);
         }
         // A terminal report is recorded by the study loop and ranked by the
@@ -745,47 +741,21 @@ impl Pbt {
         let n = members.len() + 1; // + the reporter
         let n_bottom = quantile_count(self.bottom_fraction, n);
         let n_top = quantile_count(self.top_fraction, n);
-        if n_bottom == 0 || n_top == 0 {
+        if !quantiles_have_candidates(n_bottom, n_top) {
             // Population too small for a quantile to name anyone — optimistic, so
             // a baseline can form (the degenerate one-trial case lands here too).
             return Ok(Decision::Continue);
         }
 
-        // The reporter underperforms when at least `n - n_bottom` members rank
-        // above it — i.e. it is among the worst `n_bottom`. Under
-        // `TieBreak::Strict` ties never count as "better", so a trial tied with
-        // the field is never an underperformer; `TieBreak::Seeded` places the
-        // reporter uniformly inside its tie group. A NaN (diverged) reporter is
-        // always an underperformer.
-        let strictly_better = members
-            .iter()
-            .filter(|(_, other)| direction.is_better(*other, value))
-            .count();
-        let tied_above = match self.ties {
-            TieBreak::Strict => 0,
-            TieBreak::Seeded => {
-                // Tied: neither ranks above the other, and both are numbers.
-                let tied = members
-                    .iter()
-                    .filter(|(_, other)| {
-                        !other.is_nan()
-                            && !direction.is_better(*other, value)
-                            && !direction.is_better(value, *other)
-                    })
-                    .count();
-                if tied == 0 {
-                    0
-                } else {
-                    let decision_seed =
-                        seed::seed_for(reporter.sampler_seed, step, Stream::Scheduler);
-                    let mut draw =
-                        seed::rng_from_seed(seed::seed_for(decision_seed, 1, Stream::Scheduler));
-                    draw.random_range(0..=tied)
-                }
-            }
-        };
-        let is_underperformer = value.is_nan() || strictly_better + tied_above >= n - n_bottom;
-        if !is_underperformer {
+        if !reporter_is_underperformer(
+            direction,
+            &members,
+            value,
+            self.ties,
+            n_bottom,
+            reporter.sampler_seed,
+            step,
+        ) {
             return Ok(Decision::Continue);
         }
 
@@ -796,20 +766,14 @@ impl Pbt {
         // one when the excluded reporter is among those better than it.
         let better = population.better(direction);
         let reporter_value = reporter_at.map(|at| population.occupants[at].1);
-        let top: Vec<&FrozenTrial> = population
-            .occupants
-            .iter()
-            .zip(better)
-            .enumerate()
-            .filter(|&(at, _)| Some(at) != reporter_at)
-            .filter(|(_, ((_, v), _))| !v.is_nan())
-            .filter(|(_, ((_, v), above))| {
-                let reporter_above =
-                    reporter_value.is_some_and(|reporter| direction.is_better(reporter, *v));
-                **above - usize::from(reporter_above) < n_top
-            })
-            .map(|(_, ((trial, _), _))| *trial)
-            .collect();
+        let top = top_performers(
+            population,
+            better,
+            reporter_at,
+            reporter_value,
+            direction,
+            n_top,
+        );
         if top.is_empty() {
             // No top performer to exploit (e.g. everyone else diverged) — clean,
             // not a panic.
@@ -839,6 +803,94 @@ impl Pbt {
             },
         })
     }
+}
+
+/// Checks whether a report is at a nonzero interval boundary.
+fn is_interval_boundary(step: u64, interval: u64) -> bool {
+    // Only an exact interval boundary is a decision point (step 0 is the
+    // start line, never a boundary), so the ranked value is the value *at
+    // that resource*, the same resource every competitor is judged at —
+    // exactly ASHA's rung discipline.
+    step != 0 && step.is_multiple_of(interval)
+}
+
+fn quantiles_have_candidates(n_bottom: usize, n_top: usize) -> bool {
+    n_bottom != 0 && n_top != 0
+}
+
+/// Checks whether the reporter falls in the population's bottom quantile.
+///
+/// The reporter underperforms when at least `n - n_bottom` members rank
+/// above it — i.e. it is among the worst `n_bottom`. Under `TieBreak::Strict` ties never count as "better", so a trial tied with
+/// the field is never an underperformer; `TieBreak::Seeded` places the reporter
+/// uniformly inside its tie group. A NaN (diverged) reporter is always an
+/// underperformer.
+fn reporter_is_underperformer(
+    direction: Direction,
+    members: &[(&FrozenTrial, f64)],
+    value: f64,
+    ties: TieBreak,
+    n_bottom: usize,
+    sampler_seed: u64,
+    step: u64,
+) -> bool {
+    // The reporter underperforms when at least `n - n_bottom` members rank
+    // above it — i.e. it is among the worst `n_bottom`. Under
+    // `TieBreak::Strict` ties never count as "better", so a trial tied with
+    // the field is never an underperformer; `TieBreak::Seeded` places the
+    // reporter uniformly inside its tie group. A NaN (diverged) reporter is
+    // always an underperformer.
+    let strictly_better = members
+        .iter()
+        .filter(|(_, other)| direction.is_better(*other, value))
+        .count();
+    let tied_above = match ties {
+        TieBreak::Strict => 0,
+        TieBreak::Seeded => {
+            // Tied: neither ranks above the other, and both are numbers.
+            let tie_count = members
+                .iter()
+                .filter(|(_, other)| {
+                    !other.is_nan()
+                        && !direction.is_better(*other, value)
+                        && !direction.is_better(value, *other)
+                })
+                .count();
+            if tie_count == 0 {
+                0
+            } else {
+                let decision_seed = seed::seed_for(sampler_seed, step, Stream::Scheduler);
+                let mut draw =
+                    seed::rng_from_seed(seed::seed_for(decision_seed, 1, Stream::Scheduler));
+                draw.random_range(0..=tie_count)
+            }
+        }
+    };
+    value.is_nan() || strictly_better + tied_above >= members.len() + 1 - n_bottom
+}
+
+fn top_performers<'a>(
+    population: &'a Population<'_>,
+    better: &[usize],
+    reporter_at: Option<usize>,
+    reporter_value: Option<f64>,
+    direction: Direction,
+    n_top: usize,
+) -> Vec<&'a FrozenTrial> {
+    population
+        .occupants
+        .iter()
+        .zip(better.iter().copied())
+        .enumerate()
+        .filter(|&(at, _)| Some(at) != reporter_at)
+        .filter(|(_, ((_, value), _))| !value.is_nan())
+        .filter(|(_, ((_, value), above))| {
+            let reporter_above =
+                reporter_value.is_some_and(|reporter| direction.is_better(reporter, *value));
+            *above - usize::from(reporter_above) < n_top
+        })
+        .map(|(_, ((trial, _), _))| *trial)
+        .collect()
 }
 
 impl Scheduler for Pbt {
@@ -967,7 +1019,7 @@ pub fn quantile_count(fraction: f64, n: usize) -> usize {
 mod tests {
     use super::{
         DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, I64_MAX_EXCLUSIVE_F64, I64_MIN_F64, Pbt, Perturb,
-        TieBreak, quantile_count,
+        TieBreak,
     };
     use crate::direction::Direction;
     use crate::error::Error;
@@ -1620,7 +1672,11 @@ mod tests {
             (0.0, 7, 0),
             (0.999, 0, 0),
         ] {
-            assert_eq!(quantile_count(fraction, n), count, "{fraction} of {n}");
+            assert_eq!(
+                super::quantile_count(fraction, n),
+                count,
+                "{fraction} of {n}"
+            );
         }
     }
 

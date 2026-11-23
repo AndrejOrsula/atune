@@ -81,6 +81,28 @@ fn render_manifest(out: &mut String, manifest: &str) -> Result<()> {
         .filter(|key| *key != "default")
         .collect();
 
+    render_manifest_header(
+        out,
+        &name,
+        manifest,
+        &entries,
+        &default,
+        &enabled_by_default,
+    );
+    for feature in entries {
+        render_feature(out, features, feature, manifest, &enabled_by_default)?;
+    }
+    Ok(())
+}
+
+fn render_manifest_header(
+    out: &mut String,
+    name: &str,
+    manifest: &str,
+    entries: &[&str],
+    default: &[String],
+    enabled_by_default: &[String],
+) {
     let _ = writeln!(out, "## `{name}`\n");
     let _ = writeln!(
         out,
@@ -111,38 +133,44 @@ fn render_manifest(out: &mut String, manifest: &str) -> Result<()> {
                 .join(", ")
         }
     );
+}
 
-    for feature in entries {
-        let implies = feature_members(features, feature, manifest)?.ok_or_else(|| {
-            Error::unclassifiable(
-                GENERATOR,
-                format!("`{feature}` in {manifest} is not an array of strings"),
-            )
-        })?;
-        let description = description(features, feature, manifest)?;
-        let default_marker = if enabled_by_default.iter().any(|member| member == feature) {
-            " (on by default)"
-        } else {
-            ""
-        };
+fn render_feature(
+    out: &mut String,
+    features: &Table,
+    feature: &str,
+    manifest: &str,
+    enabled_by_default: &[String],
+) -> Result<()> {
+    let implies = feature_members(features, feature, manifest)?.ok_or_else(|| {
+        Error::unclassifiable(
+            GENERATOR,
+            format!("`{feature}` in {manifest} is not an array of strings"),
+        )
+    })?;
+    let description = description(features, feature, manifest)?;
+    let default_marker = if enabled_by_default.iter().any(|member| member == feature) {
+        " (on by default)"
+    } else {
+        ""
+    };
 
-        let _ = writeln!(out, "### `{feature}`{default_marker}\n");
-        for paragraph in markdown::paragraphs(&description) {
-            let _ = writeln!(out, "{paragraph}\n");
-        }
-        if implies.is_empty() {
-            let _ = writeln!(out, "Enables no other feature and pulls no dependency.\n");
-        } else {
-            let _ = writeln!(
-                out,
-                "Enables {}.\n",
-                implies
-                    .iter()
-                    .map(|member| format!("`{member}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
+    let _ = writeln!(out, "### `{feature}`{default_marker}\n");
+    for paragraph in markdown::paragraphs(&description) {
+        let _ = writeln!(out, "{paragraph}\n");
+    }
+    if implies.is_empty() {
+        let _ = writeln!(out, "Enables no other feature and pulls no dependency.\n");
+    } else {
+        let _ = writeln!(
+            out,
+            "Enables {}.\n",
+            implies
+                .iter()
+                .map(|member| format!("`{member}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     Ok(())
 }
@@ -311,4 +339,150 @@ fn description(features: &Table, feature: &str, manifest: &str) -> Result<String
         ));
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FeatureMatrix, render_feature, render_manifest};
+    use crate::generated_doc::GeneratedDoc;
+    use std::{env, fs, process};
+    use toml_edit::{DocumentMut, Item, Table};
+
+    fn features(source: &str) -> (DocumentMut, Table) {
+        let document: DocumentMut = source.parse().unwrap();
+        let table = document
+            .get("features")
+            .and_then(Item::as_table)
+            .unwrap()
+            .clone();
+        (document, table)
+    }
+
+    #[test]
+    fn render_lists_the_facade_default_closure_and_feature_dependencies() {
+        let rendered = FeatureMatrix.render().unwrap();
+
+        assert!(
+            rendered.contains(
+                "`default = [\"system\"]`, which turns on `system`.\n\n### `system` (on by default)"
+            ),
+            "the default feature and its marker are shown"
+        );
+        assert!(
+            rendered.contains("Enables `atune_core/system`, `dep:same-file`"),
+            "forwarded features and optional dependencies are listed"
+        );
+        assert!(rendered.contains("## `atune_core`"));
+    }
+
+    #[test]
+    fn render_feature_formats_default_empty_and_multi_dependency_features() {
+        let (_document, table) = features(
+            "[features]\n# Base paragraph.\n#\n# Second paragraph.\nbase = []\n# Extra feature.\nextra = [\"dep:codec\", \"other/fast\"]\n",
+        );
+        let enabled_by_default = vec!["base".to_owned()];
+        let mut rendered = String::new();
+
+        render_feature(
+            &mut rendered,
+            &table,
+            "base",
+            "fixture/Cargo.toml",
+            &enabled_by_default,
+        )
+        .unwrap();
+        render_feature(
+            &mut rendered,
+            &table,
+            "extra",
+            "fixture/Cargo.toml",
+            &enabled_by_default,
+        )
+        .unwrap();
+
+        assert_eq!(
+            rendered,
+            "### `base` (on by default)\n\nBase paragraph.\n\nSecond paragraph.\n\nEnables no other feature and pulls no dependency.\n\n### `extra`\n\nExtra feature.\n\nEnables `dep:codec`, `other/fast`.\n\n"
+        );
+    }
+
+    #[test]
+    fn render_feature_rejects_non_arrays_and_missing_descriptions() {
+        let (_document, table) = features(
+            "[features]\n# Valid description.\nvalid = []\n# Missing feature value.\nmissing = \"not-an-array\"\nundocumented = []\n",
+        );
+        let mut rendered = String::new();
+
+        let error = render_feature(&mut rendered, &table, "missing", "fixture/Cargo.toml", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`missing` in fixture/Cargo.toml is not an array of strings"));
+
+        let error = render_feature(&mut rendered, &table, "unknown", "fixture/Cargo.toml", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`unknown` in fixture/Cargo.toml is not an array of strings"));
+
+        let error = render_feature(
+            &mut rendered,
+            &table,
+            "undocumented",
+            "fixture/Cargo.toml",
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("`undocumented` in fixture/Cargo.toml has no comment block"));
+    }
+
+    #[test]
+    fn render_manifest_reports_input_and_manifest_shape_errors() {
+        let mut rendered = String::new();
+        let error = render_manifest(&mut rendered, "not-a-manifest/Cargo.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not-a-manifest/Cargo.toml"));
+
+        let error = render_manifest(&mut rendered, "Cargo.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Cargo.toml has no `[package] name`"));
+
+        let error = render_manifest(&mut rendered, "crates/atune_dev/Cargo.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("crates/atune_dev/Cargo.toml has no `[features]` table"));
+
+        let invalid = env::temp_dir().join(format!(
+            "atune-features-invalid-manifest-{}.toml",
+            process::id()
+        ));
+        fs::write(&invalid, "[package\n").unwrap();
+        let invalid_path = invalid.to_str().unwrap();
+        let error = render_manifest(&mut rendered, invalid_path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is not valid TOML"), "{error}");
+        fs::remove_file(invalid).unwrap();
+
+        let no_default = env::temp_dir().join(format!(
+            "atune-features-no-default-manifest-{}.toml",
+            process::id()
+        ));
+        fs::write(
+            &no_default,
+            "[package]\nname = \"fixture\"\n\n[features]\n# A feature with no dependencies.\nlight = []\n",
+        )
+        .unwrap();
+        let no_default_path = no_default.to_str().unwrap();
+        rendered.clear();
+        render_manifest(&mut rendered, no_default_path).unwrap();
+        assert_eq!(
+            rendered,
+            format!(
+                "## `fixture`\n\n`{no_default_path}` declares 2 entries in `[features]`: the `default` set and 1 feature.\n\n`default = []`, which turns on nothing.\n\n### `light`\n\nA feature with no dependencies.\n\nEnables no other feature and pulls no dependency.\n\n"
+            )
+        );
+        fs::remove_file(no_default).unwrap();
+    }
 }

@@ -526,7 +526,7 @@ pub(crate) fn fit_hyperparameters(
     reason = "tests pin full-precision reference constants"
 )]
 mod tests {
-    use super::{HyperFit, fit_hyperparameters, lml_and_gradient, log_marginal_likelihood};
+    use super::HyperFit;
 
     fn close(got: f64, want: f64, tol: f64, what: &str) {
         assert!(
@@ -561,7 +561,7 @@ mod tests {
     #[test]
     fn lml_matches_the_mpmath_reference() {
         let (x, y, l, sf2, sn2) = golden_case();
-        let lml = log_marginal_likelihood(&x, &y, l, sf2, sn2).unwrap();
+        let lml = super::log_marginal_likelihood(&x, &y, l, sf2, sn2).unwrap();
         close(lml, -4.051_919_403_325_333_1, 1e-9, "LML");
     }
 
@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn gradient_matches_the_reference_and_finite_difference() {
         let (x, y, l, sf2, sn2) = golden_case();
-        let (lml, grad) = lml_and_gradient(&x, &y, l, sf2, sn2).unwrap();
+        let (lml, grad) = super::lml_and_gradient(&x, &y, l, sf2, sn2).unwrap();
         // The value is the same as the LML golden.
         close(lml, -4.051_919_403_325_333_1, 1e-9, "LML(grad)");
 
@@ -601,10 +601,11 @@ mod tests {
             let mut down = base;
             up[k] += h;
             down[k] -= h;
-            let fu =
-                log_marginal_likelihood(&x, &y, up[0].exp(), up[1].exp(), up[2].exp()).unwrap();
-            let fd = log_marginal_likelihood(&x, &y, down[0].exp(), down[1].exp(), down[2].exp())
+            let fu = super::log_marginal_likelihood(&x, &y, up[0].exp(), up[1].exp(), up[2].exp())
                 .unwrap();
+            let fd =
+                super::log_marginal_likelihood(&x, &y, down[0].exp(), down[1].exp(), down[2].exp())
+                    .unwrap();
             let numeric = (fu - fd) / (2.0 * h);
             close(grad[k], numeric, 1e-6, &format!("grad[{k}] vs finite-diff"));
         }
@@ -617,16 +618,18 @@ mod tests {
     #[test]
     fn a_flipped_lengthscale_gradient_would_disagree_with_finite_difference() {
         let (x, y, l, sf2, sn2) = golden_case();
-        let (_, grad) = lml_and_gradient(&x, &y, l, sf2, sn2).unwrap();
+        let (_, grad) = super::lml_and_gradient(&x, &y, l, sf2, sn2).unwrap();
         let base = [l.ln(), sf2.ln(), sn2.ln()];
         let h = 1e-6;
         let mut up = base;
         let mut down = base;
         up[0] += h;
         down[0] -= h;
-        let fu = log_marginal_likelihood(&x, &y, up[0].exp(), up[1].exp(), up[2].exp()).unwrap();
+        let fu =
+            super::log_marginal_likelihood(&x, &y, up[0].exp(), up[1].exp(), up[2].exp()).unwrap();
         let fd =
-            log_marginal_likelihood(&x, &y, down[0].exp(), down[1].exp(), down[2].exp()).unwrap();
+            super::log_marginal_likelihood(&x, &y, down[0].exp(), down[1].exp(), down[2].exp())
+                .unwrap();
         let numeric = (fu - fd) / (2.0 * h);
         // The correct gradient matches; the flipped one is far off.
         assert!((grad[0] - numeric).abs() < 1e-6);
@@ -685,11 +688,11 @@ mod tests {
             "median lengthscale",
         );
 
-        let heuristic_lml = log_marginal_likelihood(&x, &y, median_l, 1.0, 1e-6).unwrap();
+        let heuristic_lml = super::log_marginal_likelihood(&x, &y, median_l, 1.0, 1e-6).unwrap();
         close(heuristic_lml, -179.166_523_903_886_8, 1e-6, "heuristic LML");
 
-        let fit = fit_hyperparameters(&x, &y, median_l, 12345);
-        let fitted_lml = log_marginal_likelihood(
+        let fit = super::fit_hyperparameters(&x, &y, median_l, 12345);
+        let fitted_lml = super::log_marginal_likelihood(
             &x,
             &y,
             fit.lengthscale,
@@ -721,8 +724,8 @@ mod tests {
     fn the_fit_is_bit_reproducible() {
         let (x, y) = fit_dataset();
         let median_l = super::super::heuristic_lengthscale(&x);
-        let a = fit_hyperparameters(&x, &y, median_l, 777);
-        let b = fit_hyperparameters(&x, &y, median_l, 777);
+        let a = super::fit_hyperparameters(&x, &y, median_l, 777);
+        let b = super::fit_hyperparameters(&x, &y, median_l, 777);
         assert_eq!(a.lengthscale.to_bits(), b.lengthscale.to_bits());
         assert_eq!(a.signal_variance.to_bits(), b.signal_variance.to_bits());
         assert_eq!(a.noise_variance.to_bits(), b.noise_variance.to_bits());
@@ -797,7 +800,7 @@ mod tests {
             let mean = raw.iter().sum::<f64>() / f64::from(u32::try_from(n).unwrap());
             let y: Vec<f64> = raw.iter().map(|v| v - mean).collect();
             let median_l = super::super::heuristic_lengthscale(&x);
-            let fit = fit_hyperparameters(&x, &y, median_l, seed);
+            let fit = super::fit_hyperparameters(&x, &y, median_l, seed);
             let got = [
                 fit.lengthscale.to_bits(),
                 fit.signal_variance.to_bits(),
@@ -852,12 +855,17 @@ mod tests {
     fn the_fit_never_scores_below_the_heuristic_floor() {
         let (x, y) = fit_dataset();
         let median_l = super::super::heuristic_lengthscale(&x);
-        let floor = log_marginal_likelihood(&x, &y, median_l, 1.0, 1e-6).unwrap();
+        let floor = super::log_marginal_likelihood(&x, &y, median_l, 1.0, 1e-6).unwrap();
         for seed in 0..48u64 {
-            let f = fit_hyperparameters(&x, &y, median_l, seed);
-            let lml =
-                log_marginal_likelihood(&x, &y, f.lengthscale, f.signal_variance, f.noise_variance)
-                    .unwrap();
+            let f = super::fit_hyperparameters(&x, &y, median_l, seed);
+            let lml = super::log_marginal_likelihood(
+                &x,
+                &y,
+                f.lengthscale,
+                f.signal_variance,
+                f.noise_variance,
+            )
+            .unwrap();
             assert!(
                 lml >= floor,
                 "seed {seed}: fitted LML {lml} fell below the heuristic floor {floor}"

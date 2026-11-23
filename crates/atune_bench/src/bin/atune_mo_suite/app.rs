@@ -119,7 +119,6 @@ fn report_json(
 
 #[cfg(test)]
 mod tests {
-    use super::{cell_seconds_by_arm, report_json, run_description, write_report};
     use crate::cell::Cell;
     use crate::cli::Config;
     use atune_bench::nsga2_bench::{MoProblem, MoSearcher};
@@ -159,7 +158,7 @@ mod tests {
         let names = ["zdt1-6d"];
         let labels = ["random", "nsga2"];
         assert_eq!(
-            run_description(&config(), &names, &labels),
+            super::run_description(&config(), &names, &labels),
             "atune multi-objective suite: 1 problems x 2 arms x 2 seeds (7..8), 50 evaluations, population 8, 3 jobs"
         );
     }
@@ -175,11 +174,11 @@ mod tests {
             cell(MoSearcher::Random, 0.75),
         ];
         assert_eq!(
-            cell_seconds_by_arm(&cells),
+            super::cell_seconds_by_arm(&cells),
             [("nsga2", 2.0), ("random", 2.0)].into()
         );
         let summaries = [json!({"median": 0.1})];
-        let report = report_json(&config, &names, &labels, &cells, &summaries, 4.5);
+        let report = super::report_json(&config, &names, &labels, &cells, &summaries, 4.5);
         assert_eq!(report["schema"], "atune-mo-suite-v1");
         assert_eq!(report["config"]["problems"], json!(names));
         assert_eq!(report["config"]["arms"], json!(labels));
@@ -197,7 +196,7 @@ mod tests {
         let path = directory.path().join("report.json");
         let report = json!({"schema": "atune-mo-suite-v1", "wall_seconds": 4.5});
 
-        write_report(path.to_str().unwrap(), &report).unwrap();
+        super::write_report(path.to_str().unwrap(), &report).unwrap();
 
         let contents = fs::read_to_string(path).unwrap();
         assert_eq!(
@@ -210,7 +209,7 @@ mod tests {
     fn report_writer_reports_a_file_error() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().to_str().unwrap();
-        let error = write_report(path, &json!({})).unwrap_err();
+        let error = super::write_report(path, &json!({})).unwrap_err();
 
         assert!(error.contains("writing "));
     }

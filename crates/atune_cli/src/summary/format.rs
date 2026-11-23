@@ -110,24 +110,34 @@ pub(crate) fn params_inline(trial: &FrozenTrial) -> String {
 /// the choice name. Total: an unknown categorical index falls back to `#index`.
 pub(crate) fn param_point(dist: Option<&Distribution>, value: &ParamValue) -> (f64, String) {
     match value {
-        ParamValue::F64(v) => {
-            let log = matches!(dist, Some(Distribution::Float { log: true, .. }));
-            let x = if log && *v > 0.0 { v.log10() } else { *v };
-            (x, format_f64(*v))
-        }
-        ParamValue::I64(v) => {
-            let log = matches!(dist, Some(Distribution::Int { log: true, .. }));
-            #[expect(clippy::cast_precision_loss, reason = "display coordinate only")]
-            let raw = *v as f64;
-            let x = if log && raw > 0.0 { raw.log10() } else { raw };
-            (x, v.to_string())
-        }
+        ParamValue::F64(value) => float_param_point(dist, *value),
+        ParamValue::I64(value) => integer_param_point(dist, *value),
         ParamValue::Bool(b) => (if *b { 1.0 } else { 0.0 }, b.to_string()),
         ParamValue::Cat(index) => {
             let label = common::render_value(dist, value);
             (f64::from(*index), label)
         }
     }
+}
+
+/// The plotted coordinate and label for one floating-point parameter.
+fn float_param_point(dist: Option<&Distribution>, value: f64) -> (f64, String) {
+    let log = matches!(dist, Some(Distribution::Float { log: true, .. }));
+    let x = if log && value > 0.0 {
+        value.log10()
+    } else {
+        value
+    };
+    (x, format_f64(value))
+}
+
+/// The plotted coordinate and label for one integer parameter.
+fn integer_param_point(dist: Option<&Distribution>, value: i64) -> (f64, String) {
+    let log = matches!(dist, Some(Distribution::Int { log: true, .. }));
+    #[expect(clippy::cast_precision_loss, reason = "display coordinate only")]
+    let raw = value as f64;
+    let x = if log && raw > 0.0 { raw.log10() } else { raw };
+    (x, value.to_string())
 }
 
 /// Why a single-objective study has no best trial, in the words `best`, the

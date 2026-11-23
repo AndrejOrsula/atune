@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use atune_facade::atune_core::study::{StudyCreateOutcome, StudyLoadOutcome, StudyLocator};
 use atune_facade::seed_protocol::{Aggregate, Pairing, SeedProtocol};
+use atune_facade::space::SpaceSchema;
 use atune_facade::storage::{JournalOptions, Storage};
-use atune_facade::study::StudyConfig;
+use atune_facade::study::{Direction, StudyConfig};
 use pyo3::prelude::{Bound, PyErr, PyRef, PyResult, Python, pyfunction};
 use pyo3::types::{PyAny, PyDict};
 
@@ -139,122 +140,315 @@ pub(crate) fn create_study(
     journal_max_records: Option<NonZeroUsize>,
     journal_max_bytes: Option<NonZeroUsize>,
 ) -> PyResult<Study> {
-    let resource_unit = resource_unit.map(resource_unit_from_py).transpose()?;
-    let settings = HandleSettings {
-        fan_sync_steps: fan_sync_steps.unwrap_or_default(),
+    let prepared = prepare_create_study(CreateStudyInput {
+        direction,
+        directions,
+        search_space,
+        scheduler,
+        pruner,
+        resource_unit,
+        fan_sync_steps,
         target_value,
-    };
-    let scheduler = one_spelling("scheduler", scheduler, "pruner", pruner)?;
-    // The default lives here rather than in the signature, so that "neither was
-    // given" is distinguishable from "one was given" and the both-given case can
-    // be refused.
-    let name = one_spelling("name", name, "study_name", study_name)?.unwrap_or("study");
-    // `direction` is one string (the default `"minimize"` when omitted), or a
-    // sequence of them for multi-objective. A Python `str` is itself iterable of
-    // characters, so a plain string must be tried *before* the sequence
-    // extraction to avoid it lowering to a list of one-character directions.
-    let direction = one_spelling("direction", direction, "directions", directions)?;
-    let directions = convert::directions_from_py(direction)?;
-
-    settings.validate(n_seeds, directions.len())?;
-    let explicit_space = search_space.map(history::space_from_py).transpose()?;
+        n_seeds,
+        name,
+        study_name,
+    })?;
+    let PreparedCreateStudy {
+        resource_unit,
+        settings,
+        scheduler,
+        name,
+        directions,
+        explicit_space,
+    } = prepared;
     let spec = storage.unwrap_or(":memory:");
     let backend = open_backend(spec, journal_max_records, journal_max_bytes)?;
     let sampler_handle = sampler.map(Bound::borrow);
     let sampler = sampler_or_default(sampler);
     let scheduler = scheduler_or_default(scheduler);
-    let mut config = StudyConfig::new(name)
-        .with_seed(seed)
-        .with_directions(directions)
+    let (mut config, requested_space) = build_study_config(StudyConfigInput {
+        name,
+        seed,
+        directions,
+        explicit_space,
+        sampler_handle: sampler_handle.as_ref(),
+        metric_names,
+        resource_unit: resource_unit.as_ref(),
+        n_seeds,
+        n_test_seeds,
+        aggregate,
+        pairing,
+        risk_lambda,
+    })?;
+    config = config.with_scheduler_capability(scheduler.scripted_capability());
+    finish_study_creation(ConfiguredStudy {
+        spec,
+        backend,
+        config,
+        load_if_exists,
+        requested_space,
+        resource_unit,
+        sampler_handle,
+        sampler,
+        scheduler,
+        settings,
+        name,
+    })
+}
+
+struct ConfiguredStudy<'a, 'py> {
+    spec: &'a str,
+    backend: Arc<dyn Storage>,
+    config: StudyConfig,
+    load_if_exists: bool,
+    requested_space: Option<SpaceSchema>,
+    resource_unit: Option<ResourceUnit>,
+    sampler_handle: Option<PyRef<'py, Sampler>>,
+    sampler: Arc<dyn sampler::Sampler>,
+    scheduler: Arc<dyn scheduler::Scheduler>,
+    settings: HandleSettings,
+    name: &'a str,
+}
+
+fn finish_study_creation(input: ConfiguredStudy<'_, '_>) -> PyResult<Study> {
+    // The catalog owns the empty check and insertion as one operation. A
+    // preflight read followed by a separate creation call would let two
+    // Python callers both observe an empty file and violate the one-study policy.
+    let created =
+        create_if_empty(input.backend.as_ref(), input.config.clone()).map_err(errors::err_to_py)?;
+    match created {
+        StudyCreateOutcome::Created(id) => create_new_study(input, id),
+        StudyCreateOutcome::Occupied if input.load_if_exists => load_existing_study(input),
+        StudyCreateOutcome::Occupied => Err(occupied_storage_error(input.spec)),
+    }
+}
+
+fn create_new_study(input: ConfiguredStudy<'_, '_>, id: StudyId) -> PyResult<Study> {
+    // Build the study unbounded and single-worker (`optimize` sets budget and
+    // parallelism *per call* by resuming this study), and retain clones of the
+    // three seams so `optimize` can rebuild a bounded, parallel resuming handle.
+    let study = input
+        .settings
+        .apply(atune_facade::Study::builder())
+        .storage(Arc::clone(&input.backend))
+        .sampler(Arc::clone(&input.sampler))
+        .scheduler(Arc::clone(&input.scheduler))
+        .budget(Budget::new())
+        .parallelism(1)
+        .load(id)
         .map_err(errors::err_to_py)?;
-    let automatic_space = sampler_handle
+    Ok(Study::new(
+        study,
+        input.backend,
+        input.sampler,
+        input.scheduler,
+        input.settings,
+    ))
+}
+
+fn load_existing_study(input: ConfiguredStudy<'_, '_>) -> PyResult<Study> {
+    let locator = StudyLocator::new(input.backend.as_ref());
+    let id = resolve_load(locator, input.spec, Some(input.name))?;
+    let stored_config = input.backend.study_config(id).map_err(errors::err_to_py)?;
+    if input
+        .requested_space
         .as_ref()
+        .is_some_and(|space| Some(space) != stored_config.space())
+    {
+        return Err(AtuneError::new_err(
+            "search_space must match the stored study search_space",
+        ));
+    }
+    validate_stored_resource_unit(input.resource_unit.as_ref(), &stored_config)?;
+    if let Some(handle) = &input.sampler_handle {
+        handle.validate_config(&stored_config)?;
+    }
+    load_resolved(
+        input.spec,
+        input.backend,
+        id,
+        Some(input.name),
+        input.sampler,
+        input.scheduler,
+        input.settings,
+    )
+}
+
+fn validate_stored_resource_unit(
+    requested: Option<&ResourceUnit>,
+    stored: &StudyConfig,
+) -> PyResult<()> {
+    if let Some(unit) = requested
+        && unit != stored.resource_unit()
+    {
+        return Err(AtuneError::new_err(format!(
+            "resource_unit={:?} must match the stored study resource_unit {:?}",
+            unit.label(),
+            stored.resource_unit().label()
+        )));
+    }
+    Ok(())
+}
+
+fn occupied_storage_error(spec: &str) -> PyErr {
+    AtuneError::new_err(format!(
+        "storage {spec:?} already holds a study: one storage spec holds exactly one study, \
+         so a study cannot be created in it twice — reopen it with \
+         atune.load_study({spec:?}), pass create_study(..., load_if_exists=True) to reopen \
+         it when it is already there, or point `storage=` at a different file to start a new \
+         study"
+    ))
+}
+
+struct CreateStudyInput<'a, 'py> {
+    direction: Option<&'a Bound<'py, PyAny>>,
+    directions: Option<&'a Bound<'py, PyAny>>,
+    search_space: Option<&'a Bound<'py, PyDict>>,
+    scheduler: Option<PyRef<'py, Scheduler>>,
+    pruner: Option<PyRef<'py, Scheduler>>,
+    resource_unit: Option<&'a str>,
+    fan_sync_steps: Option<Vec<u64>>,
+    target_value: Option<f64>,
+    n_seeds: u32,
+    name: Option<&'a str>,
+    study_name: Option<&'a str>,
+}
+
+struct PreparedCreateStudy<'a, 'py> {
+    resource_unit: Option<ResourceUnit>,
+    settings: HandleSettings,
+    scheduler: Option<PyRef<'py, Scheduler>>,
+    name: &'a str,
+    directions: Vec<Direction>,
+    explicit_space: Option<SpaceSchema>,
+}
+
+fn prepare_create_study<'a, 'py>(
+    input: CreateStudyInput<'a, 'py>,
+) -> PyResult<PreparedCreateStudy<'a, 'py>> {
+    let resource_unit = input.resource_unit.map(resource_unit_from_py).transpose()?;
+    let settings = HandleSettings {
+        fan_sync_steps: input.fan_sync_steps.unwrap_or_default(),
+        target_value: input.target_value,
+    };
+    let scheduler = one_spelling("scheduler", input.scheduler, "pruner", input.pruner)?;
+    // The default lives here rather than in the signature, so that "neither was
+    // given" is distinguishable from "one was given" and the both-given case can
+    // be refused.
+    let name = one_spelling("name", input.name, "study_name", input.study_name)?.unwrap_or("study");
+    // `direction` is one string (the default `"minimize"` when omitted), or a
+    // sequence of them for multi-objective. A Python `str` is itself iterable of
+    // characters, so a plain string must be tried *before* the sequence
+    // extraction to avoid it lowering to a list of one-character directions.
+    let direction = one_spelling("direction", input.direction, "directions", input.directions)?;
+    let directions = convert::directions_from_py(direction)?;
+    settings.validate(input.n_seeds, directions.len())?;
+    let explicit_space = input.search_space.map(history::space_from_py).transpose()?;
+    Ok(PreparedCreateStudy {
+        resource_unit,
+        settings,
+        scheduler,
+        name,
+        directions,
+        explicit_space,
+    })
+}
+
+struct StudyConfigInput<'a, 'py> {
+    name: &'a str,
+    seed: u64,
+    directions: Vec<Direction>,
+    explicit_space: Option<SpaceSchema>,
+    sampler_handle: Option<&'a PyRef<'py, Sampler>>,
+    metric_names: Option<Vec<String>>,
+    resource_unit: Option<&'a ResourceUnit>,
+    n_seeds: u32,
+    n_test_seeds: u32,
+    aggregate: &'a str,
+    pairing: &'a str,
+    risk_lambda: f64,
+}
+
+fn build_study_config(
+    input: StudyConfigInput<'_, '_>,
+) -> PyResult<(StudyConfig, Option<SpaceSchema>)> {
+    let mut config = StudyConfig::new(input.name)
+        .with_seed(input.seed)
+        .with_directions(input.directions)
+        .map_err(errors::err_to_py)?;
+    let automatic_space = input
+        .sampler_handle
         .and_then(|handle| handle.declared_space())
         .cloned();
-    if let (Some(explicit), Some(automatic)) = (&explicit_space, &automatic_space)
+    if let (Some(explicit), Some(automatic)) = (&input.explicit_space, &automatic_space)
         && explicit != automatic
     {
         return Err(AtuneError::new_err(
             "search_space must match Auto's search_space",
         ));
     }
-    let requested_space = explicit_space.or(automatic_space);
+    let requested_space = input.explicit_space.or(automatic_space);
     if let Some(space) = &requested_space {
         config = config.with_space(space.clone());
     }
-    if let Some(handle) = &sampler_handle {
+    if let Some(handle) = input.sampler_handle {
         handle.validate_config(&config)?;
     }
+    config = with_metric_names_and_unit(config, input.metric_names, input.resource_unit)?;
+    config = with_seed_protocol(
+        config,
+        input.n_seeds,
+        input.n_test_seeds,
+        input.aggregate,
+        input.pairing,
+        input.risk_lambda,
+    )?;
+    Ok((config, requested_space))
+}
+
+fn with_metric_names_and_unit(
+    mut config: StudyConfig,
+    metric_names: Option<Vec<String>>,
+    resource_unit: Option<&ResourceUnit>,
+) -> PyResult<StudyConfig> {
     if let Some(names) = metric_names {
         config = config.with_metric_names(names).map_err(errors::err_to_py)?;
     }
-    if let Some(unit) = &resource_unit {
+    if let Some(unit) = resource_unit {
         config = config.with_resource_unit(unit.clone());
     }
-    // Build a protocol only when a knob departs from the single-seed default, so
-    // an ordinary study is byte-for-byte unchanged.
-    if n_seeds != 1 || n_test_seeds != 0 || aggregate != "mean" || pairing != "paired" {
-        let protocol = build_seed_protocol(n_seeds, n_test_seeds, aggregate, pairing, risk_lambda)?;
+    Ok(config)
+}
+
+fn with_seed_protocol(
+    mut config: StudyConfig,
+    n_seeds: u32,
+    n_test_seeds: u32,
+    aggregate: &str,
+    pairing: &str,
+    risk_lambda: f64,
+) -> PyResult<StudyConfig> {
+    if let Some(protocol) =
+        seed_protocol_if_requested(n_seeds, n_test_seeds, aggregate, pairing, risk_lambda)?
+    {
         config = config.with_seed_protocol(protocol);
     }
-    config = config.with_scheduler_capability(scheduler.scripted_capability());
+    Ok(config)
+}
 
-    // The catalog owns the empty check and insertion as one operation. A
-    // preflight read followed by a separate creation call would let two
-    // Python callers both observe an empty file and violate the one-study policy.
-    let locator = StudyLocator::new(backend.as_ref());
-    let created = create_if_empty(backend.as_ref(), config).map_err(errors::err_to_py)?;
-    let id = match created {
-        StudyCreateOutcome::Created(id) => id,
-        StudyCreateOutcome::Occupied if load_if_exists => {
-            let id = resolve_load(locator, spec, Some(name))?;
-            let stored_config = backend.study_config(id).map_err(errors::err_to_py)?;
-            if requested_space
-                .as_ref()
-                .is_some_and(|space| Some(space) != stored_config.space())
-            {
-                return Err(AtuneError::new_err(
-                    "search_space must match the stored study search_space",
-                ));
-            }
-            if let Some(unit) = &resource_unit
-                && unit != stored_config.resource_unit()
-            {
-                return Err(AtuneError::new_err(format!(
-                    "resource_unit={:?} must match the stored study resource_unit {:?}",
-                    unit.label(),
-                    stored_config.resource_unit().label()
-                )));
-            }
-            if let Some(handle) = &sampler_handle {
-                handle.validate_config(&stored_config)?;
-            }
-            return load_resolved(spec, backend, id, Some(name), sampler, scheduler, settings);
-        }
-        StudyCreateOutcome::Occupied => {
-            return Err(AtuneError::new_err(format!(
-                "storage {spec:?} already holds a study: one storage spec holds exactly one study, \
-                 so a study cannot be created in it twice — reopen it with \
-                 atune.load_study({spec:?}), pass create_study(..., load_if_exists=True) to reopen \
-                 it when it is already there, or point `storage=` at a different file to start a new \
-                 study"
-            )));
-        }
-    };
-
-    // Build the study unbounded and single-worker (`optimize` sets budget and
-    // parallelism *per call* by resuming this study), and retain clones of the
-    // three seams so `optimize` can rebuild a bounded, parallel resuming handle.
-    let study = settings
-        .apply(atune_facade::Study::builder())
-        .storage(Arc::clone(&backend))
-        .sampler(Arc::clone(&sampler))
-        .scheduler(Arc::clone(&scheduler))
-        .budget(Budget::new())
-        .parallelism(1)
-        .load(id)
-        .map_err(errors::err_to_py)?;
-    Ok(Study::new(study, backend, sampler, scheduler, settings))
+fn seed_protocol_if_requested(
+    n_seeds: u32,
+    n_test_seeds: u32,
+    aggregate: &str,
+    pairing: &str,
+    risk_lambda: f64,
+) -> PyResult<Option<SeedProtocol>> {
+    // Build a protocol only when a knob departs from the single-seed default, so
+    // an ordinary study is byte-for-byte unchanged.
+    if n_seeds == 1 && n_test_seeds == 0 && aggregate == "mean" && pairing == "paired" {
+        return Ok(None);
+    }
+    build_seed_protocol(n_seeds, n_test_seeds, aggregate, pairing, risk_lambda).map(Some)
 }
 
 /// The [`ResourceUnit`](atune_facade::study::ResourceUnit) a

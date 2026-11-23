@@ -114,6 +114,12 @@ fn render_source(out: &mut String, source: &Source) -> Result<()> {
             )
         })?,
     };
+    let sections = source_sections(source, &parsed)?;
+    render_source_intro(out, source);
+    render_published_sections(out, source, &sections)
+}
+
+fn source_sections(source: &Source, parsed: &SourceFile) -> Result<Vec<(String, String)>> {
     let documentation = rust_source::doc_lines(&parsed.file.attrs);
     if documentation.is_empty() {
         return Err(Error::unclassifiable(
@@ -143,6 +149,10 @@ fn render_source(out: &mut String, source: &Source) -> Result<()> {
         }
     }
 
+    Ok(sections)
+}
+
+fn render_source_intro(out: &mut String, source: &Source) {
     let _ = writeln!(out, "## {}\n", source.heading);
     let _ = writeln!(out, "{}\n", markdown::one_line(source.lead));
     let _ = writeln!(
@@ -151,7 +161,13 @@ fn render_source(out: &mut String, source: &Source) -> Result<()> {
          implementation is reviewed against.\n",
         source.path
     );
+}
 
+fn render_published_sections(
+    out: &mut String,
+    source: &Source,
+    sections: &[(String, String)],
+) -> Result<()> {
     for wanted in source.publish {
         let (_, body) = sections
             .iter()
@@ -176,7 +192,7 @@ fn render_source(out: &mut String, source: &Source) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::SpaceDsl;
+    use super::{Source, SourceFile, SpaceDsl, source_sections};
     use crate::generated_doc::GeneratedDoc;
 
     #[test]
@@ -230,5 +246,80 @@ mod tests {
         for wanted in ["### Fixed values", "### Round trip", "### Type mapping"] {
             assert!(rendered.contains(wanted), "{wanted} missing");
         }
+    }
+
+    #[test]
+    fn source_sections_requires_module_documentation() {
+        let source = Source {
+            path: "fixture.rs",
+            heading: "Fixture",
+            lead: "Fixture source.",
+            publish: &["Grammar"],
+            skip: &[],
+        };
+        let parsed = SourceFile {
+            path: "fixture.rs".to_owned(),
+            file: syn::parse_file("fn example() {}\n").unwrap(),
+        };
+
+        let error = source_sections(&source, &parsed).unwrap_err().to_string();
+
+        assert_eq!(
+            error,
+            "space-dsl: fixture.rs has no `//!` documentation, so the grammar it implements is not written down anywhere this generator can read"
+        );
+    }
+
+    #[test]
+    fn source_sections_rejects_an_unclassified_heading() {
+        let source = Source {
+            path: "fixture.rs",
+            heading: "Fixture",
+            lead: "Fixture source.",
+            publish: &["Grammar"],
+            skip: &[],
+        };
+        let parsed = SourceFile {
+            path: "fixture.rs".to_owned(),
+            file: syn::parse_file(
+                "//! Fixture.\n//! # Grammar\n//! body\n//! # Surprise\n//! new rules\n",
+            )
+            .unwrap(),
+        };
+
+        let error = source_sections(&source, &parsed).unwrap_err().to_string();
+
+        assert_eq!(
+            error,
+            "space-dsl: fixture.rs documents a `# Surprise` section this generator has no rule for; add it to the `publish` list of `generators::space_dsl` or to `skip` with a reason — a new part of the grammar must not be dropped silently"
+        );
+    }
+
+    #[test]
+    fn source_sections_accepts_and_returns_a_declared_skip() {
+        let source = Source {
+            path: "fixture.rs",
+            heading: "Fixture",
+            lead: "Fixture source.",
+            publish: &["Grammar"],
+            skip: &[("Internal note", "for maintainers")],
+        };
+        let parsed = SourceFile {
+            path: "fixture.rs".to_owned(),
+            file: syn::parse_file(
+                "//! Fixture.\n//! # Grammar\n//! syntax\n//! # Internal note\n//! maintenance\n",
+            )
+            .unwrap(),
+        };
+
+        let sections = source_sections(&source, &parsed).unwrap();
+
+        assert_eq!(
+            sections,
+            vec![
+                ("Grammar".to_owned(), "syntax\n".to_owned()),
+                ("Internal note".to_owned(), "maintenance\n".to_owned()),
+            ]
+        );
     }
 }

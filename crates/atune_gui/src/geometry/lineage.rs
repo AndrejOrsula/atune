@@ -98,73 +98,105 @@ pub(crate) fn lineage_tree(entries: &[LineageEntry]) -> LineageTree {
 /// enters the cycle gets `entries.len() + 1` generations. Each node is added to
 /// one path at most once, so traversal is linear after parent lookup.
 fn depths_of(parents: &[Option<usize>]) -> Vec<usize> {
-    let mut depths = vec![0; parents.len()];
-    let mut resolved = vec![false; parents.len()];
-    let mut reaches_cycle = vec![false; parents.len()];
-    let mut path_positions = vec![usize::MAX; parents.len()];
-    let cycle_depth = parents.len() + 1;
-    let mut path = Vec::new();
+    let mut state = DepthState::new(parents.len());
 
     for start in 0..parents.len() {
-        if resolved[start] {
+        if state.resolved[start] {
             continue;
         }
+        state.trace(start, parents);
+        state.resolve(parents);
+    }
 
-        path.clear();
+    state.depths
+}
+
+struct DepthState {
+    depths: Vec<usize>,
+    resolved: Vec<bool>,
+    reaches_cycle: Vec<bool>,
+    path_positions: Vec<usize>,
+    path: Vec<usize>,
+    cycle_depth: usize,
+    cycle: bool,
+}
+
+impl DepthState {
+    fn new(size: usize) -> Self {
+        Self {
+            depths: vec![0; size],
+            resolved: vec![false; size],
+            reaches_cycle: vec![false; size],
+            path_positions: vec![usize::MAX; size],
+            path: Vec::new(),
+            cycle_depth: size + 1,
+            cycle: false,
+        }
+    }
+
+    fn trace(&mut self, start: usize, parents: &[Option<usize>]) {
+        self.path.clear();
         let mut current = start;
-        let cycle = loop {
-            if resolved[current] {
+        self.cycle = loop {
+            if self.resolved[current] {
                 break false;
             }
-            if path_positions[current] != usize::MAX {
+            if self.path_positions[current] != usize::MAX {
                 break true;
             }
 
-            path_positions[current] = path.len();
-            path.push(current);
+            self.path_positions[current] = self.path.len();
+            self.path.push(current);
             match parents[current] {
                 None => {
-                    resolved[current] = true;
+                    self.resolved[current] = true;
                     break false;
                 }
                 Some(parent) if parent == current => {
-                    resolved[current] = true;
+                    self.resolved[current] = true;
                     break false;
                 }
                 Some(parent) => current = parent,
             }
         };
+    }
 
-        if cycle {
-            for &node in &path {
-                depths[node] = cycle_depth;
-                resolved[node] = true;
-                reaches_cycle[node] = true;
-            }
+    fn resolve(&mut self, parents: &[Option<usize>]) {
+        if self.cycle {
+            self.resolve_cycle();
         } else {
-            for &node in path.iter().rev() {
-                if !resolved[node] {
-                    match parents[node] {
-                        Some(parent) if reaches_cycle[parent] => {
-                            // A cached nontrivial cycle keeps every incoming
-                            // tail at the old walk's same n+1 guard depth.
-                            depths[node] = cycle_depth;
-                            reaches_cycle[node] = true;
-                        }
-                        Some(parent) => depths[node] = depths[parent] + 1,
-                        None => depths[node] = 0,
-                    }
-                    resolved[node] = true;
-                }
-            }
+            self.resolve_ancestry(parents);
         }
-
-        for &node in &path {
-            path_positions[node] = usize::MAX;
+        for &node in &self.path {
+            self.path_positions[node] = usize::MAX;
         }
     }
 
-    depths
+    fn resolve_cycle(&mut self) {
+        for &node in &self.path {
+            self.depths[node] = self.cycle_depth;
+            self.resolved[node] = true;
+            self.reaches_cycle[node] = true;
+        }
+    }
+
+    fn resolve_ancestry(&mut self, parents: &[Option<usize>]) {
+        for &node in self.path.iter().rev() {
+            if !self.resolved[node] {
+                match parents[node] {
+                    Some(parent) if self.reaches_cycle[parent] => {
+                        // A cached nontrivial cycle keeps every incoming
+                        // tail at the old walk's same n+1 guard depth.
+                        self.depths[node] = self.cycle_depth;
+                        self.reaches_cycle[node] = true;
+                    }
+                    Some(parent) => self.depths[node] = self.depths[parent] + 1,
+                    None => self.depths[node] = 0,
+                }
+                self.resolved[node] = true;
+            }
+        }
+    }
 }
 
 /// Root at the top (`y = 1`), deepest generation at the bottom (`y = 0`).
@@ -186,7 +218,6 @@ fn level_y(depth: usize, max_depth: usize) -> f64 {
     reason = "geometry maps exact hand-computed constants"
 )]
 mod tests {
-    use super::lineage_tree;
     use crate::demo;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::space::Assignment;
@@ -258,7 +289,7 @@ mod tests {
 
     fn assert_depths_match_reference(parents: &[(u64, Option<u64>)]) {
         let entries = entries(parents);
-        let actual: Vec<_> = lineage_tree(&entries)
+        let actual: Vec<_> = super::lineage_tree(&entries)
             .nodes
             .iter()
             .map(|node| node.depth)
@@ -274,7 +305,7 @@ mod tests {
         view.upsert(trial(1, Some(TrialId::new(1)), 3.0));
         view.upsert(trial(2, Some(TrialId::new(2)), 2.0));
         view.upsert(trial(3, Some(TrialId::new(1)), 4.0));
-        let tree = lineage_tree(&study::fork_lineage(&view));
+        let tree = super::lineage_tree(&study::fork_lineage(&view));
 
         assert_eq!(tree.max_depth, 2);
         let depths: Vec<usize> = tree.nodes.iter().map(|n| n.depth).collect();
@@ -296,7 +327,7 @@ mod tests {
         let mut view = StudyView::new(StudyId::new(0), vec![Direction::Minimize], None);
         view.upsert(trial(0, None, 1.0));
         view.upsert(trial(1, None, 2.0));
-        let tree = lineage_tree(&study::fork_lineage(&view));
+        let tree = super::lineage_tree(&study::fork_lineage(&view));
         assert_eq!(tree.max_depth, 0);
         assert_eq!(tree.edges, [] as [(usize, usize); 0]);
         assert!(tree.nodes.iter().all(|n| n.pos.y == 0.5));
@@ -305,7 +336,7 @@ mod tests {
     #[test]
     fn the_demo_pbt_study_has_a_fork_tree() {
         let data = &demo::demo_studies()[0];
-        let tree = lineage_tree(&study::fork_lineage(&data.view));
+        let tree = super::lineage_tree(&study::fork_lineage(&data.view));
         assert!(
             tree.max_depth >= 1,
             "the demo forks at least one generation"

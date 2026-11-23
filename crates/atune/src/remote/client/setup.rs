@@ -145,138 +145,54 @@ impl RemoteStorage {
     }
 
     /// Completes the handshake on an already-connected stream.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "handshake validation keeps all optional capability checks in one fail-closed path"
-    )]
     fn handshake(stream: TcpStream, addr: SocketAddr, role: ClientRole) -> Result<Connection> {
         let _ = stream.set_nodelay(true);
         // A silent partition must fail a call, not wedge the shared handle
-        // forever (FIX C). The handshake gets an absolute deadline; ordinary
+        // forever. The handshake gets an absolute deadline; ordinary
         // frames switch back to the longer idle timeout after negotiation.
         let mut reader = BufReader::new(stream);
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         wire::set_io_deadline(reader.get_ref(), deadline);
 
-        wire::write_frame_with_deadline(
-            reader.get_ref(),
-            &ClientHello {
-                atune_wire: WIRE_VERSION,
-                lifecycle: Some(LifecycleCapability::CURRENT),
-                outbox_pages: Some(OutboxPagesCapability::CURRENT),
-                atomic_import: Some(AtomicImportCapability::SUPPORTED),
-                finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
-                storage_error_escaping: Some(StorageErrorEscapingCapability::CURRENT),
-                role,
-            },
-            deadline,
-        )
-        .map_err(|err| Error::Storage(format!("remote: handshake send failed: {err}")))?;
+        send_client_hello(reader.get_ref(), role, deadline)?;
 
-        wire::set_io_deadline(reader.get_ref(), deadline);
-        let bytes = wire::read_frame_with_deadline(&mut reader, MAX_FRAME_BYTES, deadline)
-            .map_err(|err| Error::Storage(format!("remote: handshake receive failed: {err}")))?
-            .ok_or_else(|| {
-                Error::Storage("remote: server closed during the handshake".to_owned())
-            })?;
-        let hello: ServerHello = serde_json::from_slice(&bytes)
-            .map_err(|err| Error::Storage(format!("remote: bad handshake response: {err}")))?;
-        wire::set_io_deadline(reader.get_ref(), deadline);
-        if let Some(error) = hello.error {
-            return Err(error.into_error());
-        }
-        if !hello.accepted || hello.atune_wire != WIRE_VERSION {
-            return Err(Error::Storage(format!(
-                "remote: wire version mismatch (client speaks v{WIRE_VERSION}, server v{})",
-                hello.atune_wire
-            )));
-        }
+        let hello = read_accepted_server_hello(&mut reader, deadline)?;
 
-        let lifecycle_v1 = match hello.lifecycle {
-            None => false,
-            Some(capability) if capability.version == wire::LIFECYCLE_VERSION => true,
-            Some(capability) => {
-                return Err(Error::Incompatible {
-                    param: "remote.lifecycle".to_owned(),
-                    reason: format!(
-                        "server advertised unsupported lifecycle version {}",
-                        capability.version
-                    ),
-                });
-            }
-        };
+        let lifecycle_v1 = exact_capability(
+            hello.lifecycle.map(|capability| capability.version),
+            wire::LIFECYCLE_VERSION,
+            "remote.lifecycle",
+            "lifecycle",
+        )?;
 
-        let outbox_pages = match hello.outbox_pages {
-            None => false,
-            Some(capability) if capability.version == wire::OUTBOX_PAGES_VERSION => true,
-            Some(capability) => {
-                return Err(Error::Incompatible {
-                    param: "remote.outbox_pages".to_owned(),
-                    reason: format!(
-                        "server advertised unsupported outbox-pages version {}",
-                        capability.version
-                    ),
-                });
-            }
-        };
+        let outbox_pages = exact_capability(
+            hello.outbox_pages.map(|capability| capability.version),
+            wire::OUTBOX_PAGES_VERSION,
+            "remote.outbox_pages",
+            "outbox-pages",
+        )?;
 
-        let atomic_import_version = match hello.atomic_import {
-            None => 0,
-            Some(capability)
-                if (1..=wire::ATOMIC_IMPORT_VERSION).contains(&capability.version)
-                    && capability.max_version.is_none() =>
-            {
-                capability.version
-            }
-            Some(capability) => {
-                return Err(Error::Incompatible {
-                    param: "remote.atomic_import".to_owned(),
-                    reason: format!(
-                        "server advertised unsupported atomic-import version {}",
-                        capability.version
-                    ),
-                });
-            }
-        };
+        let atomic_import_version = atomic_import_capability(hello.atomic_import)?;
 
-        let finalization_ownership_v1 = match hello.finalization_ownership {
-            None => false,
-            Some(capability) if capability.version == wire::FINALIZATION_OWNERSHIP_VERSION => true,
-            Some(capability) => {
-                return Err(Error::Incompatible {
-                    param: "remote.finalization_ownership".to_owned(),
-                    reason: format!(
-                        "server advertised unsupported finalization-ownership version {}",
-                        capability.version
-                    ),
-                });
-            }
-        };
+        let finalization_ownership_v1 = exact_capability(
+            hello
+                .finalization_ownership
+                .map(|capability| capability.version),
+            wire::FINALIZATION_OWNERSHIP_VERSION,
+            "remote.finalization_ownership",
+            "finalization-ownership",
+        )?;
 
-        let storage_error_escaping_v1 = match hello.storage_error_escaping {
-            None => false,
-            Some(capability) if capability.version == wire::STORAGE_ERROR_ESCAPING_VERSION => true,
-            Some(capability) => {
-                return Err(Error::Incompatible {
-                    param: "remote.storage_error_escaping".to_owned(),
-                    reason: format!(
-                        "server advertised unsupported storage-error escaping version {}",
-                        capability.version
-                    ),
-                });
-            }
-        };
+        let storage_error_escaping_v1 = exact_capability(
+            hello
+                .storage_error_escaping
+                .map(|capability| capability.version),
+            wire::STORAGE_ERROR_ESCAPING_VERSION,
+            "remote.storage_error_escaping",
+            "storage-error escaping",
+        )?;
 
-        if hello.role != role {
-            return Err(Error::Storage(
-                "remote: server negotiated a different client role".to_owned(),
-            ));
-        }
-        if !hello.page_tokens {
-            return Err(Error::Unsupported(
-                "remote: server does not support pinned page sessions".to_owned(),
-            ));
-        }
+        validate_negotiated_session(&hello, role)?;
 
         // A successful handshake restores the normal per-frame idle deadline.
         wire::set_io_timeouts(reader.get_ref());
@@ -337,5 +253,101 @@ impl RemoteStorage {
             operation,
         );
         result
+    }
+}
+
+/// Sends this client's hello: its wire version, every capability it speaks,
+/// and the role it asks for.
+fn send_client_hello(stream: &TcpStream, role: ClientRole, deadline: Instant) -> Result<()> {
+    wire::write_frame_with_deadline(
+        stream,
+        &ClientHello {
+            atune_wire: WIRE_VERSION,
+            lifecycle: Some(LifecycleCapability::CURRENT),
+            outbox_pages: Some(OutboxPagesCapability::CURRENT),
+            atomic_import: Some(AtomicImportCapability::SUPPORTED),
+            finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
+            storage_error_escaping: Some(StorageErrorEscapingCapability::CURRENT),
+            role,
+        },
+        deadline,
+    )
+    .map_err(|err| Error::Storage(format!("remote: handshake send failed: {err}")))
+}
+
+/// Reads the server's hello and checks that it accepted this client at its
+/// wire version.
+fn read_accepted_server_hello(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+) -> Result<ServerHello> {
+    wire::set_io_deadline(reader.get_ref(), deadline);
+    let bytes = wire::read_frame_with_deadline(reader, MAX_FRAME_BYTES, deadline)
+        .map_err(|err| Error::Storage(format!("remote: handshake receive failed: {err}")))?
+        .ok_or_else(|| Error::Storage("remote: server closed during the handshake".to_owned()))?;
+    let mut hello: ServerHello = serde_json::from_slice(&bytes)
+        .map_err(|err| Error::Storage(format!("remote: bad handshake response: {err}")))?;
+    wire::set_io_deadline(reader.get_ref(), deadline);
+    if let Some(error) = hello.error.take() {
+        return Err(error.into_error());
+    }
+    if !hello.accepted || hello.atune_wire != WIRE_VERSION {
+        return Err(Error::Storage(format!(
+            "remote: wire version mismatch (client speaks v{WIRE_VERSION}, server v{})",
+            hello.atune_wire
+        )));
+    }
+    Ok(hello)
+}
+
+/// Checks the session the server negotiated: the requested role, with pinned
+/// page sessions. Runs after the capability versions, which win when both
+/// are wrong.
+fn validate_negotiated_session(hello: &ServerHello, role: ClientRole) -> Result<()> {
+    if hello.role != role {
+        return Err(Error::Storage(
+            "remote: server negotiated a different client role".to_owned(),
+        ));
+    }
+    if !hello.page_tokens {
+        return Err(Error::Unsupported(
+            "remote: server does not support pinned page sessions".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn exact_capability(
+    version: Option<u32>,
+    expected: u32,
+    param: &'static str,
+    name: &'static str,
+) -> Result<bool> {
+    match version {
+        None => Ok(false),
+        Some(version) if version == expected => Ok(true),
+        Some(version) => Err(Error::Incompatible {
+            param: param.to_owned(),
+            reason: format!("server advertised unsupported {name} version {version}"),
+        }),
+    }
+}
+
+fn atomic_import_capability(capability: Option<AtomicImportCapability>) -> Result<u32> {
+    match capability {
+        None => Ok(0),
+        Some(capability)
+            if (1..=wire::ATOMIC_IMPORT_VERSION).contains(&capability.version)
+                && capability.max_version.is_none() =>
+        {
+            Ok(capability.version)
+        }
+        Some(capability) => Err(Error::Incompatible {
+            param: "remote.atomic_import".to_owned(),
+            reason: format!(
+                "server advertised unsupported atomic-import version {}",
+                capability.version
+            ),
+        }),
     }
 }

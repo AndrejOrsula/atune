@@ -175,12 +175,11 @@ pub fn run_native(spec: Option<&str>) -> Result<(), Box<dyn error::Error>> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod native_readiness_tests {
-    use super::native_frame_is_painted;
 
     #[test]
     fn readiness_requires_a_completed_frame() {
-        assert!(!native_frame_is_painted(0));
-        assert!(native_frame_is_painted(1));
+        assert!(!super::native_frame_is_painted(0));
+        assert!(super::native_frame_is_painted(1));
     }
 }
 
@@ -210,13 +209,12 @@ fn studies_for_spec(spec: Option<&str>) -> atune::Result<Vec<StudyData>> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::studies_for_spec;
     use std::time::SystemTime;
     use std::{env, process, time};
 
     #[test]
     fn explicit_storage_failure_is_not_replaced_with_demo_data() {
-        let _ = studies_for_spec(Some("unsupported.storage-kind"))
+        let _ = super::studies_for_spec(Some("unsupported.storage-kind"))
             .expect_err("unsupported storage spec must fail");
     }
 
@@ -231,7 +229,7 @@ mod tests {
                 .as_nanos()
         ));
         let spec = path.to_str().expect("utf-8 temp path");
-        let _ = studies_for_spec(Some(spec)).expect_err("missing journal must fail");
+        let _ = super::studies_for_spec(Some(spec)).expect_err("missing journal must fail");
         assert!(
             !path.exists(),
             "GUI observer opening never creates a journal"
@@ -240,7 +238,7 @@ mod tests {
 
     #[test]
     fn absent_storage_spec_keeps_demo_mode() {
-        assert!(studies_for_spec(None).is_ok_and(|studies| !studies.is_empty()));
+        assert!(super::studies_for_spec(None).is_ok_and(|studies| !studies.is_empty()));
     }
 }
 
@@ -360,13 +358,12 @@ pub fn start_gallery() {
 
 #[cfg(test)]
 mod widget_look_tests {
-    use super::configure_context;
     use egui::{Theme, Visuals};
 
     #[test]
     fn both_themes_keep_the_pre_0_37_widget_metrics() {
         let ctx = egui::Context::default();
-        configure_context(&ctx, false);
+        super::configure_context(&ctx, false);
         for theme in [Theme::Dark, Theme::Light] {
             let style = ctx.style_of(theme);
             assert_eq!(

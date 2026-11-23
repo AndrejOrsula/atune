@@ -222,27 +222,25 @@ use atune_core::storage::finalization::{
 };
 use atune_core::storage::lifecycle::{LifecyclePlan, LifecycleRequest, plan_lifecycle};
 use atune_core::storage::{
-    AbandonRequest, AtomicImportStorage, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest,
-    FencedMutation, FencedMutationRequest, FinalizationAcquireRequest, FinalizationIntent,
-    FinalizationObservation, FinalizationToken, FinalizedStateRequest, LeaseObservation,
-    OutboxAdvanceRequest, OutboxEffect, OutboxEffectCompletion, OutboxKey, OutboxPage,
-    OutboxPageRequest, OutboxPhase, OutboxRecord, RenewRequest, ReplacementOutcome,
-    ReservationOutcome, ReserveAndCreateRequest, Scope, SnapshotRequest, StateBlob, Storage,
-    StorageSnapshot, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome, StudySummary, SyncPage,
-    TerminalOutcome, TerminalRequest, TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
-    replacement_scope,
+    AbandonRequest, AtomicImportStorage, ClaimRequest, Cursor, FailStaleRequest,
+    FencedMutationRequest, FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation,
+    FinalizationToken, FinalizedStateRequest, LeaseObservation, OutboxAdvanceRequest, OutboxEffect,
+    OutboxEffectCompletion, OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase, OutboxRecord,
+    RenewRequest, ReplacementOutcome, ReservationOutcome, ReserveAndCreateRequest, Scope,
+    SnapshotRequest, StateBlob, Storage, StorageSnapshot, StudyCatalog, StudyCreateOutcome,
+    StudyLoadOutcome, StudySummary, SyncPage, TerminalOutcome, TerminalRequest,
+    TrialLifecycleStorage, TrialOwnerToken, TrialReservation, replacement_scope,
 };
 use atune_core::study::StudyConfig;
 use atune_core::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
 use lifecycle::{
-    advance_outbox_tx, fenced_mutate_tx, fenced_params, finalization_blob,
-    lifecycle_effect_targets, lifecycle_entry, lifecycle_facts, lifecycle_seen, lifecycle_states,
-    next_trial_id, put_constraints, put_param_batch, put_report, put_state_row,
-    reserve_lifecycle_trial_tx, token_matches, trial_state_row, validate_finalization_write,
+    advance_outbox_tx, fenced_mutate_tx, finalization_blob, lifecycle_effect_targets,
+    lifecycle_entry, lifecycle_facts, lifecycle_seen, lifecycle_states, next_trial_id,
+    put_state_row, reserve_lifecycle_trial_tx, token_matches, trial_state_row,
+    validate_finalization_write,
 };
 use outbox::{find_effect, list_outbox_page_tx};
 use rusqlite::OptionalExtension;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use capability::{

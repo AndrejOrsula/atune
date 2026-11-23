@@ -69,7 +69,7 @@ pub fn check_absurd_inputs_do_not_panic(new_storage: &dyn Fn() -> Box<dyn Storag
         stored
             .values
             .as_ref()
-            .is_some_and(|values| values.len() == 1 && values[0].is_nan()),
+            .is_some_and(|values| matches!(values.as_slice(), [value] if value.is_nan())),
         &format!("{:?}", stored.values),
     );
 

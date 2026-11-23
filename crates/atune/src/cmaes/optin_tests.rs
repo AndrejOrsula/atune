@@ -750,17 +750,8 @@ fn the_active_covariance_term_matches_a_hand_computation() {
         vec![0.66, 0.22],
         vec![0.38, 0.35],
     ];
-    let advance = |active| {
-        let mut state = CmaesState::default();
-        state.ensure_initialised(&config(active), &names);
-        for (rank, x) in members.iter().enumerate() {
-            state.admit(as_f64(rank), x.clone());
-        }
-        assert_eq!(state.generation, 1);
-        state
-    };
-    let plain = advance(false);
-    let active = advance(true);
+    let plain = advance_generation(&config(false), &names, &members);
+    let active = advance_generation(&config(true), &names, &members);
     assert_eq!(plain.mean, active.mean);
     assert_eq!(plain.sigma, active.sigma);
     assert_eq!(plain.p_sigma, active.p_sigma);
@@ -776,26 +767,7 @@ fn the_active_covariance_term_matches_a_hand_computation() {
     );
     let alpha = 1.0 - k.weight_sum;
     let sigma0 = super::DEFAULT_INITIAL_SIGMA;
-    let mut want = [[0.0; 2]; 2];
-    for (r, row) in want.iter_mut().enumerate() {
-        for (c, slot) in row.iter_mut().enumerate() {
-            *slot = if r == c { k.c_mu * alpha } else { 0.0 };
-        }
-    }
-    for (offset, weight) in k.negative_weights.iter().enumerate() {
-        let y: Vec<f64> = members[3 + offset]
-            .iter()
-            .map(|x| (x - 0.5) / sigma0)
-            .collect();
-        // C^(-1/2) = I in the first generation.
-        let length = y[0] * y[0] + y[1] * y[1] + super::ACTIVE_EPS;
-        let w_circ = weight * 2.0 / length;
-        for (r, row) in want.iter_mut().enumerate() {
-            for (c, slot) in row.iter_mut().enumerate() {
-                *slot += k.c_mu * w_circ * y[r] * y[c];
-            }
-        }
-    }
+    let want = expected_active_covariance(&k, &members, alpha, sigma0);
     for (r, row) in want.iter().enumerate() {
         for (c, delta) in row.iter().enumerate() {
             let got = linalg::at(&active.cov, 2, r, c) - linalg::at(&plain.cov, 2, r, c);
@@ -809,6 +781,53 @@ fn the_active_covariance_term_matches_a_hand_computation() {
         (alpha - 0.0).abs() > 1e-3,
         "the fixture must exercise a non-trivial alpha"
     );
+}
+
+fn advance_generation(
+    config: &super::Config,
+    names: &[String],
+    members: &[Vec<f64>],
+) -> CmaesState {
+    let mut state = CmaesState::default();
+    state.ensure_initialised(config, names);
+    for (rank, x) in members.iter().enumerate() {
+        state.admit(as_f64(rank), x.clone());
+    }
+    assert_eq!(state.generation, 1);
+    state
+}
+
+fn expected_active_covariance(
+    constants: &Constants,
+    members: &[Vec<f64>],
+    alpha: f64,
+    sigma: f64,
+) -> [[f64; 2]; 2] {
+    let mut expected = [[0.0; 2]; 2];
+    for (row, values) in expected.iter_mut().enumerate() {
+        for (column, value) in values.iter_mut().enumerate() {
+            *value = if row == column {
+                constants.c_mu * alpha
+            } else {
+                0.0
+            };
+        }
+    }
+    for (offset, weight) in constants.negative_weights.iter().enumerate() {
+        let y: Vec<f64> = members[3 + offset]
+            .iter()
+            .map(|x| (x - 0.5) / sigma)
+            .collect();
+        // C^(-1/2) = I in the first generation.
+        let length = y[0] * y[0] + y[1] * y[1] + super::ACTIVE_EPS;
+        let corrected_weight = weight * 2.0 / length;
+        for (row, values) in expected.iter_mut().enumerate() {
+            for (column, value) in values.iter_mut().enumerate() {
+                *value += constants.c_mu * corrected_weight * y[row] * y[column];
+            }
+        }
+    }
+    expected
 }
 
 // ---- separable ------------------------------------------------------------
@@ -1360,26 +1379,6 @@ fn too_few_compatible_sources_is_a_typed_error() {
 #[test]
 fn every_mode_is_deterministic_in_bounds_and_restorable() {
     let space = mixed();
-    let build = |name: &str| -> Cmaes {
-        match name {
-            "active" => configured(true, false, false),
-            "separable" => configured(false, true, false),
-            "margin" => configured(false, false, true),
-            "warm" => legacy().with_warm_start(mixed_sources()).unwrap(),
-            "active+separable" => configured(true, true, false),
-            "active+margin" => configured(true, false, true),
-            "margin+warm" => configured(false, false, true)
-                .with_warm_start(mixed_sources())
-                .unwrap(),
-            other => panic!("unknown mode {other}"),
-        }
-    };
-    let objective = |a: &Assignment| {
-        let x = f(a, "x0") - 0.4;
-        let n = f64::from(i32::try_from(i(a, "n")).unwrap()) - 6.0;
-        let p = f(a, "p") - 0.25;
-        x.mul_add(x, 0.01 * n * n) + p * p + (f(a, "lr").ln() + 6.0).powi(2) * 1e-3
-    };
     for name in [
         "active",
         "separable",
@@ -1389,48 +1388,79 @@ fn every_mode_is_deterministic_in_bounds_and_restorable() {
         "active+margin",
         "margin+warm",
     ] {
-        let first = build(name);
-        let a = run(&first, &space, 21, 150, objective);
-        let b = run(&build(name), &space, 21, 150, objective);
-        assert_eq!(a, b, "{name}: a fixed seed must reproduce the run");
-        assert!(
-            a.iter().any(|(x, _)| *x != a[0].0),
-            "{name}: the sampler must not be constant"
-        );
-        assert_in_support(&space, &a, name);
-        {
-            let state = first.state.lock().unwrap();
-            assert!(
-                state.generation > 5,
-                "{name}: {} generations",
-                state.generation
-            );
-            assert!(linalg::all_finite(&state.cov) && linalg::all_finite(&state.mean));
-            assert!(state.mean.iter().all(|m| (0.0..=1.0).contains(m)));
-            assert!(state.sigma.is_finite() && state.sigma > 0.0);
-        }
-
-        // Restore into a fresh sampler and continue identically.
-        let blob = first.state().unwrap().unwrap();
-        let resumed = build(name);
-        resumed.restore_state(&blob).unwrap();
-        let v = view(&space);
-        for n in 150..160 {
-            let left = first.sample_relative(&v, &meta(n, 21), &space).unwrap();
-            let right = resumed.sample_relative(&v, &meta(n, 21), &space).unwrap();
-            assert_eq!(left, right, "{name}: trial {n} after a restore");
-            let value = objective(&left);
-            first
-                .after_trial(&v, &finished(n, left.clone(), value))
-                .unwrap();
-            resumed.after_trial(&v, &finished(n, right, value)).unwrap();
-        }
-        assert_eq!(
-            first.state().unwrap().unwrap(),
-            resumed.state().unwrap().unwrap(),
-            "{name}: the resumed state must match"
-        );
+        assert_mode_replays(name, &space, &build_mode, &mixed_objective);
     }
+}
+
+fn build_mode(name: &str) -> Cmaes {
+    match name {
+        "active" => configured(true, false, false),
+        "separable" => configured(false, true, false),
+        "margin" => configured(false, false, true),
+        "warm" => legacy().with_warm_start(mixed_sources()).unwrap(),
+        "active+separable" => configured(true, true, false),
+        "active+margin" => configured(true, false, true),
+        "margin+warm" => configured(false, false, true)
+            .with_warm_start(mixed_sources())
+            .unwrap(),
+        other => panic!("unknown mode {other}"),
+    }
+}
+
+fn mixed_objective(a: &Assignment) -> f64 {
+    let x = f(a, "x0") - 0.4;
+    let n = f64::from(i32::try_from(i(a, "n")).unwrap()) - 6.0;
+    let p = f(a, "p") - 0.25;
+    x.mul_add(x, 0.01 * n * n) + p * p + (f(a, "lr").ln() + 6.0).powi(2) * 1e-3
+}
+
+fn assert_mode_replays(
+    name: &str,
+    space: &SpaceSchema,
+    build: &impl Fn(&str) -> Cmaes,
+    objective: &impl Fn(&Assignment) -> f64,
+) {
+    let first = build(name);
+    let a = run(&first, space, 21, 150, objective);
+    let b = run(&build(name), space, 21, 150, objective);
+    assert_eq!(a, b, "{name}: a fixed seed must reproduce the run");
+    assert!(
+        a.iter().any(|(x, _)| *x != a[0].0),
+        "{name}: the sampler must not be constant"
+    );
+    assert_in_support(space, &a, name);
+    {
+        let state = first.state.lock().unwrap();
+        assert!(
+            state.generation > 5,
+            "{name}: {} generations",
+            state.generation
+        );
+        assert!(linalg::all_finite(&state.cov) && linalg::all_finite(&state.mean));
+        assert!(state.mean.iter().all(|m| (0.0..=1.0).contains(m)));
+        assert!(state.sigma.is_finite() && state.sigma > 0.0);
+    }
+
+    // Restore into a fresh sampler and continue identically.
+    let blob = first.state().unwrap().unwrap();
+    let resumed = build(name);
+    resumed.restore_state(&blob).unwrap();
+    let v = view(space);
+    for n in 150..160 {
+        let left = first.sample_relative(&v, &meta(n, 21), space).unwrap();
+        let right = resumed.sample_relative(&v, &meta(n, 21), space).unwrap();
+        assert_eq!(left, right, "{name}: trial {n} after a restore");
+        let value = objective(&left);
+        first
+            .after_trial(&v, &finished(n, left.clone(), value))
+            .unwrap();
+        resumed.after_trial(&v, &finished(n, right, value)).unwrap();
+    }
+    assert_eq!(
+        first.state().unwrap().unwrap(),
+        resumed.state().unwrap().unwrap(),
+        "{name}: the resumed state must match"
+    );
 }
 
 /// Sources over the [`mixed`] space for the warm-start modes.

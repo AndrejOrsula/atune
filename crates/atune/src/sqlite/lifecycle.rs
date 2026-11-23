@@ -9,6 +9,7 @@ use atune_core::space::{Distribution, ParamValue};
 use atune_core::storage::finalization::FinalizationWriteKind;
 use atune_core::storage::lifecycle::{
     LifecycleEffectTarget, LifecycleFacts, LifecyclePlan, LifecycleRequest, LifecycleTrialFacts,
+    state_scopes,
 };
 use atune_core::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest,
@@ -464,6 +465,43 @@ pub(super) fn reserve_lifecycle_trial_tx<C: Deref<Target = Connection>>(
         .checked_add(1)
         .ok_or_else(|| encode::overflow("trial number"))?;
     let seq = super::bump_seq(tx, study, row.seq)?;
+    let write = LifecycleTrialWrite {
+        study,
+        number,
+        next_number,
+        seq,
+        template,
+        attempt,
+        now,
+    };
+    let reservation = write_lifecycle_trial(tx, write)?;
+    Ok(ReservationOutcome::Created(reservation))
+}
+
+#[derive(Clone, Copy)]
+struct LifecycleTrialWrite<'template> {
+    study: StudyId,
+    number: u64,
+    next_number: u64,
+    seq: u64,
+    template: Option<&'template TrialTemplate>,
+    attempt: u32,
+    now: u64,
+}
+
+fn write_lifecycle_trial<C: Deref<Target = Connection>>(
+    tx: &C,
+    write: LifecycleTrialWrite<'_>,
+) -> Result<TrialReservation> {
+    let LifecycleTrialWrite {
+        study,
+        number,
+        next_number,
+        seq,
+        template,
+        attempt,
+        now,
+    } = write;
     tx.execute(
         "INSERT INTO trial(study, number, state, seq, created_at_millis, retries, worker, parent)
          VALUES (?1, ?2, 'waiting', ?3, ?4, ?5, ?6, ?7)",
@@ -499,7 +537,7 @@ pub(super) fn reserve_lifecycle_trial_tx<C: Deref<Target = Connection>>(
     )
     .map_err(|err| encode::sql("recording lifecycle metadata", &err))?;
 
-    Ok(ReservationOutcome::Created(TrialReservation::new(trial)))
+    Ok(TrialReservation::new(trial))
 }
 
 pub(super) fn validate_param_batch<'a, C, I>(tx: &C, study: StudyId, batch: I) -> Result<()>
@@ -628,19 +666,217 @@ pub(super) fn put_trial_user_attr<C: Deref<Target = Connection>>(
     )
 }
 
-/// Applies one owner-fenced mutation inside the caller's transaction.
-#[expect(
-    clippy::too_many_lines,
-    reason = "all fenced mutation variants share one transaction and planner"
-)]
-pub(super) fn fenced_mutate_tx<C: Deref<Target = Connection>>(
+/// Returns the lifecycle state scopes needed to plan one fenced mutation.
+fn fenced_scopes(mutation: &FencedMutation, study: StudyId) -> Result<Vec<Scope>> {
+    match mutation {
+        FencedMutation::PutState { scope, .. } | FencedMutation::PutConstraints { scope, .. } => {
+            Ok(vec![scope.clone()])
+        }
+        FencedMutation::PauseWithState {
+            sampler_state,
+            scheduler_state,
+        } => Ok(state_scopes(
+            study,
+            sampler_state.as_ref(),
+            scheduler_state.as_ref(),
+        )),
+        FencedMutation::WriteParams(_)
+        | FencedMutation::Report { .. }
+        | FencedMutation::SetUserAttr { .. }
+        | FencedMutation::Pause => Ok(Vec::new()),
+        _ => Err(Error::Unsupported(
+            "unsupported fenced mutation for SQLite storage".to_owned(),
+        )),
+    }
+}
+
+/// Plans one fenced mutation against the recorded lifecycle facts.
+fn plan_fenced_mutation<C: Deref<Target = Connection>>(
     tx: &C,
-    request: FencedMutationRequest,
-    finalization_owner: Option<FinalizationToken>,
-) -> Result<()> {
-    validate_fenced_mutation(&request.mutation)?;
-    let trial = request.token.trial_id();
-    let current = trial_state_row(tx, trial)?;
+    request: &FencedMutationRequest,
+    trial: TrialId,
+    seen: &BTreeMap<String, Distribution>,
+    states: &BTreeMap<Scope, StateBlob>,
+) -> Result<(bool, Option<u32>)> {
+    let facts = lifecycle_facts(tx, trial, seen, states, None, &[])?;
+    let plan = core_lifecycle::plan_lifecycle(&facts, LifecycleRequest::Fenced(request))?;
+    let LifecyclePlan::Fenced {
+        pause,
+        constraint_arity,
+    } = plan
+    else {
+        return Err(Error::Storage("fenced planner returned wrong plan".into()));
+    };
+    Ok((pause, constraint_arity))
+}
+
+/// Applies one parameter mutation.
+fn apply_fenced_params<C: Deref<Target = Connection>>(
+    tx: &C,
+    study: StudyId,
+    trial: TrialId,
+    batch: &[ParamWrite],
+) -> Result<bool> {
+    put_param_batch(
+        tx,
+        study,
+        trial,
+        batch
+            .iter()
+            .map(|param| (&param.name, &param.distribution, &param.value)),
+    )?;
+    Ok(false)
+}
+
+/// Applies one report mutation.
+fn apply_fenced_report<C: Deref<Target = Connection>>(
+    tx: &C,
+    trial: TrialId,
+    step: u64,
+    values: &[f64],
+) -> Result<bool> {
+    put_report(tx, trial, step, values)?;
+    Ok(false)
+}
+
+/// Applies one user attribute mutation.
+fn apply_fenced_user_attr<C: Deref<Target = Connection>>(
+    tx: &C,
+    trial: TrialId,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<bool> {
+    put_trial_user_attr(tx, trial, key, value)?;
+    Ok(false)
+}
+
+/// Applies one state mutation.
+fn apply_fenced_state<C: Deref<Target = Connection>>(
+    tx: &C,
+    scope: &Scope,
+    blob: &StateBlob,
+) -> Result<bool> {
+    let data = encode::to_json("a lifecycle state blob", &blob.data)?;
+    put_state_row(tx, scope, blob, &data)?;
+    Ok(false)
+}
+
+/// Applies one constraint mutation.
+fn apply_fenced_constraints<C: Deref<Target = Connection>>(
+    tx: &C,
+    study: StudyId,
+    scope: &Scope,
+    blob: &StateBlob,
+    arity: u32,
+    planned_constraint_arity: Option<u32>,
+) -> Result<bool> {
+    debug_assert_eq!(
+        planned_constraint_arity,
+        Some(arity),
+        "the mutation must write the constraint arity the lifecycle planner validated"
+    );
+    put_constraints(tx, study, scope, blob, arity)?;
+    Ok(false)
+}
+
+/// Applies a fenced mutation variant and reports whether it paused the trial.
+fn apply_fenced_mutation<C: Deref<Target = Connection>>(
+    tx: &C,
+    study: StudyId,
+    token: TrialOwnerToken,
+    mutation: FencedMutation,
+    planned_constraint_arity: Option<u32>,
+) -> Result<bool> {
+    match mutation {
+        FencedMutation::WriteParams(batch) => {
+            apply_fenced_params(tx, study, token.trial_id(), &batch)
+        }
+        FencedMutation::Report { step, values } => {
+            apply_fenced_report(tx, token.trial_id(), step, &values)
+        }
+        FencedMutation::SetUserAttr { key, value } => {
+            apply_fenced_user_attr(tx, token.trial_id(), &key, value)
+        }
+        FencedMutation::PutState { scope, blob } => apply_fenced_state(tx, &scope, &blob),
+        FencedMutation::PutConstraints { scope, blob, arity } => {
+            apply_fenced_constraints(tx, study, &scope, &blob, arity, planned_constraint_arity)
+        }
+        FencedMutation::Pause => pause_trial(tx, token, "pausing a lifecycle trial"),
+        FencedMutation::PauseWithState {
+            sampler_state,
+            scheduler_state,
+        } => apply_pause_with_state(tx, study, token, sampler_state, scheduler_state),
+        _ => Err(Error::Unsupported(
+            "unsupported fenced mutation for SQLite storage".to_owned(),
+        )),
+    }
+}
+
+fn apply_pause_with_state<C: Deref<Target = Connection>>(
+    tx: &C,
+    study: StudyId,
+    token: TrialOwnerToken,
+    sampler_state: Option<StateBlob>,
+    scheduler_state: Option<StateBlob>,
+) -> Result<bool> {
+    if let Some(state) = sampler_state {
+        let data = encode::to_json("a pause sampler state", &state.data)?;
+        put_state_row(tx, &Scope::Sampler(study), &state, &data)?;
+    }
+    if let Some(state) = scheduler_state {
+        let data = encode::to_json("a pause scheduler state", &state.data)?;
+        put_state_row(tx, &Scope::Scheduler(study), &state, &data)?;
+    }
+    pause_trial(tx, token, "pausing a lifecycle trial with state")
+}
+
+fn pause_trial<C: Deref<Target = Connection>>(
+    tx: &C,
+    token: TrialOwnerToken,
+    action: &str,
+) -> Result<bool> {
+    let trial = token.trial_id();
+    let changed = tx
+        .execute(
+            "UPDATE trial SET state = 'paused'
+             WHERE id = ?1 AND state = 'running'
+               AND EXISTS (
+                   SELECT 1 FROM trial_lifecycle
+                   WHERE trial = ?1 AND owner = ?2 AND epoch = ?3
+               )",
+            rusqlite::params![
+                encode::to_i64(trial.get()),
+                encode::to_i64(token.worker().get()),
+                encode::to_i64(token.epoch()),
+            ],
+        )
+        .map_err(|err| encode::sql(action, &err))?;
+    if changed == 0 {
+        return Err(Error::LeaseLost);
+    }
+    let metadata_changed = tx
+        .execute(
+            "UPDATE trial_lifecycle SET owner = NULL
+             WHERE trial = ?1 AND owner = ?2 AND epoch = ?3",
+            rusqlite::params![
+                encode::to_i64(trial.get()),
+                encode::to_i64(token.worker().get()),
+                encode::to_i64(token.epoch()),
+            ],
+        )
+        .map_err(|err| encode::sql("clearing a paused lifecycle owner", &err))?;
+    if metadata_changed == 0 {
+        return Err(Error::LeaseLost);
+    }
+    Ok(true)
+}
+
+fn check_fenced_access<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &FencedMutationRequest,
+    owner: Option<FinalizationToken>,
+) -> Result<TrialStateRow> {
+    let current = trial_state_row(tx, request.token.trial_id())?;
     let canonical_state = matches!(
         &request.mutation,
         FencedMutation::PauseWithState {
@@ -651,182 +887,44 @@ pub(super) fn fenced_mutate_tx<C: Deref<Target = Connection>>(
             ..
         }
     );
-    if finalization_owner.is_some() || canonical_state {
+    if owner.is_some() {
+        validate_finalization_write(tx, current.study, owner, FinalizationWriteKind::Mutation)?;
+    } else if canonical_state {
         validate_finalization_write(
             tx,
             current.study,
-            finalization_owner,
-            FinalizationWriteKind::Mutation,
+            owner,
+            FinalizationWriteKind::CanonicalState,
         )?;
     }
-    let scopes = match &request.mutation {
-        FencedMutation::PutState { scope, .. } | FencedMutation::PutConstraints { scope, .. } => {
-            vec![scope.clone()]
-        }
-        FencedMutation::PauseWithState {
-            sampler_state,
-            scheduler_state,
-        } => {
-            let mut scopes = Vec::new();
-            if sampler_state.is_some() {
-                scopes.push(Scope::Sampler(current.study));
-            }
-            if scheduler_state.is_some() {
-                scopes.push(Scope::Scheduler(current.study));
-            }
-            scopes
-        }
-        FencedMutation::WriteParams(_)
-        | FencedMutation::Report { .. }
-        | FencedMutation::SetUserAttr { .. }
-        | FencedMutation::Pause => Vec::new(),
-        _ => {
-            return Err(Error::Unsupported(
-                "unsupported fenced mutation for SQLite storage".to_owned(),
-            ));
-        }
-    };
+    Ok(current)
+}
+
+/// Applies one owner-fenced mutation inside the caller's transaction.
+pub(super) fn fenced_mutate_tx<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: FencedMutationRequest,
+    finalization_owner: Option<FinalizationToken>,
+) -> Result<()> {
+    validate_fenced_mutation(&request.mutation)?;
+    let trial = request.token.trial_id();
+    let current = check_fenced_access(tx, &request, finalization_owner)?;
+    let scopes = fenced_scopes(&request.mutation, current.study)?;
     let states = lifecycle_states(tx, scopes)?;
     let seen = lifecycle_seen(tx, current.study, fenced_params(&request.mutation))?;
-    let (planned_pause, planned_constraint_arity) = {
-        let facts = lifecycle_facts(tx, trial, &seen, &states, None, &[])?;
-        let plan = core_lifecycle::plan_lifecycle(&facts, LifecycleRequest::Fenced(&request))?;
-        let LifecyclePlan::Fenced {
-            pause,
-            constraint_arity,
-        } = plan
-        else {
-            return Err(Error::Storage("fenced planner returned wrong plan".into()));
-        };
-        (pause, constraint_arity)
-    };
-
-    let applied_pause = match request.mutation {
-        FencedMutation::WriteParams(batch) => {
-            put_param_batch(
-                tx,
-                current.study,
-                trial,
-                batch
-                    .iter()
-                    .map(|param| (&param.name, &param.distribution, &param.value)),
-            )?;
-            false
-        }
-        FencedMutation::Report { step, values } => {
-            put_report(tx, trial, step, &values)?;
-            false
-        }
-        FencedMutation::SetUserAttr { key, value } => {
-            put_trial_user_attr(tx, trial, &key, value)?;
-            false
-        }
-        FencedMutation::PutState { scope, blob } => {
-            let data = encode::to_json("a lifecycle state blob", &blob.data)?;
-            put_state_row(tx, &scope, &blob, &data)?;
-            false
-        }
-        FencedMutation::PutConstraints { scope, blob, arity } => {
-            debug_assert_eq!(
-                planned_constraint_arity,
-                Some(arity),
-                "the mutation must write the constraint arity the lifecycle planner validated"
-            );
-            put_constraints(tx, current.study, &scope, &blob, arity)?;
-            false
-        }
-        FencedMutation::Pause => {
-            let changed = tx
-                .execute(
-                    "UPDATE trial SET state = 'paused'
-                     WHERE id = ?1 AND state = 'running'
-                       AND EXISTS (
-                           SELECT 1 FROM trial_lifecycle
-                           WHERE trial = ?1 AND owner = ?2 AND epoch = ?3
-                       )",
-                    rusqlite::params![
-                        encode::to_i64(trial.get()),
-                        encode::to_i64(request.token.worker().get()),
-                        encode::to_i64(request.token.epoch()),
-                    ],
-                )
-                .map_err(|err| encode::sql("pausing a lifecycle trial", &err))?;
-            if changed == 0 {
-                return Err(Error::LeaseLost);
-            }
-            let metadata_changed = tx
-                .execute(
-                    "UPDATE trial_lifecycle SET owner = NULL
-                     WHERE trial = ?1 AND owner = ?2 AND epoch = ?3",
-                    rusqlite::params![
-                        encode::to_i64(trial.get()),
-                        encode::to_i64(request.token.worker().get()),
-                        encode::to_i64(request.token.epoch()),
-                    ],
-                )
-                .map_err(|err| encode::sql("clearing a paused lifecycle owner", &err))?;
-            if metadata_changed == 0 {
-                return Err(Error::LeaseLost);
-            }
-            true
-        }
-        FencedMutation::PauseWithState {
-            sampler_state,
-            scheduler_state,
-        } => {
-            if let Some(state) = sampler_state {
-                let data = encode::to_json("a pause sampler state", &state.data)?;
-                put_state_row(tx, &Scope::Sampler(current.study), &state, &data)?;
-            }
-            if let Some(state) = scheduler_state {
-                let data = encode::to_json("a pause scheduler state", &state.data)?;
-                put_state_row(tx, &Scope::Scheduler(current.study), &state, &data)?;
-            }
-            let changed = tx
-                .execute(
-                    "UPDATE trial SET state = 'paused'
-                     WHERE id = ?1 AND state = 'running'
-                       AND EXISTS (
-                           SELECT 1 FROM trial_lifecycle
-                           WHERE trial = ?1 AND owner = ?2 AND epoch = ?3
-                       )",
-                    rusqlite::params![
-                        encode::to_i64(trial.get()),
-                        encode::to_i64(request.token.worker().get()),
-                        encode::to_i64(request.token.epoch()),
-                    ],
-                )
-                .map_err(|err| encode::sql("pausing a lifecycle trial with state", &err))?;
-            if changed == 0 {
-                return Err(Error::LeaseLost);
-            }
-            let metadata_changed = tx
-                .execute(
-                    "UPDATE trial_lifecycle SET owner = NULL
-                     WHERE trial = ?1 AND owner = ?2 AND epoch = ?3",
-                    rusqlite::params![
-                        encode::to_i64(trial.get()),
-                        encode::to_i64(request.token.worker().get()),
-                        encode::to_i64(request.token.epoch()),
-                    ],
-                )
-                .map_err(|err| encode::sql("clearing a paused lifecycle owner", &err))?;
-            if metadata_changed == 0 {
-                return Err(Error::LeaseLost);
-            }
-            true
-        }
-        _ => {
-            return Err(Error::Unsupported(
-                "unsupported fenced mutation for SQLite storage".to_owned(),
-            ));
-        }
-    };
+    let (planned_pause, planned_constraint_arity) =
+        plan_fenced_mutation(tx, &request, trial, &seen, &states)?;
+    let applied_pause = apply_fenced_mutation(
+        tx,
+        current.study,
+        request.token,
+        request.mutation,
+        planned_constraint_arity,
+    )?;
     debug_assert_eq!(
         planned_pause, applied_pause,
         "the lifecycle planner and this backend's mutation must agree on whether the commit pauses the trial"
     );
-
     let lock = TrialLock {
         study: current.study,
         row: super::study_row(tx, current.study)?,
@@ -973,22 +1071,28 @@ fn put_terminal_state<C: Deref<Target = Connection>>(
     Ok(())
 }
 
-fn release_terminal_owner<C: Deref<Target = Connection>>(
+pub(super) fn clear_lifecycle_owner<C: Deref<Target = Connection>>(
     tx: &C,
-    token: TrialOwnerToken,
+    trial: TrialId,
+    owner: WorkerId,
+    epoch: u64,
+    heartbeat_seq: Option<u64>,
+    context: &str,
 ) -> Result<()> {
-    let metadata_changed = tx
+    let changed = tx
         .execute(
             "UPDATE trial_lifecycle SET owner = NULL
-             WHERE trial = ?1 AND owner = ?2 AND epoch = ?3",
+             WHERE trial = ?1 AND owner = ?2 AND epoch = ?3
+                   AND (?4 IS NULL OR heartbeat_seq = ?4)",
             rusqlite::params![
-                encode::to_i64(token.trial_id().get()),
-                encode::to_i64(token.worker().get()),
-                encode::to_i64(token.epoch()),
+                encode::to_i64(trial.get()),
+                encode::to_i64(owner.get()),
+                encode::to_i64(epoch),
+                heartbeat_seq.map(encode::to_i64),
             ],
         )
-        .map_err(|err| encode::sql("clearing a terminal lifecycle owner", &err))?;
-    if metadata_changed == 0 {
+        .map_err(|err| encode::sql(context, &err))?;
+    if changed == 0 {
         return Err(Error::LeaseLost);
     }
     Ok(())
@@ -1007,11 +1111,29 @@ pub(super) fn terminal_with_intent_tx<C: Deref<Target = Connection>>(
     validate_terminal(tx, current.study, &request, &intent, finalization_owner)?;
     put_terminal_values(tx, trial, &request.outcome)?;
     put_terminal_states(tx, current.study, &intent)?;
+    finish_terminal_with_intent(tx, finished_at, request, intent, current.study)
+}
+
+fn finish_terminal_with_intent<C: Deref<Target = Connection>>(
+    tx: &C,
+    finished_at: impl FnOnce() -> u64,
+    request: TerminalRequest,
+    intent: FinalizationIntent,
+    study: StudyId,
+) -> Result<OutboxKey> {
+    let trial = request.token.trial_id();
     put_terminal_state(tx, finished_at(), &request)?;
-    release_terminal_owner(tx, request.token)?;
+    clear_lifecycle_owner(
+        tx,
+        request.token.trial_id(),
+        request.token.worker(),
+        request.token.epoch(),
+        None,
+        "clearing a terminal lifecycle owner",
+    )?;
     let lock = TrialLock {
-        study: current.study,
-        row: super::study_row(tx, current.study)?,
+        study,
+        row: super::study_row(tx, study)?,
     };
     super::touch(tx, trial, &lock)?;
     outbox::insert_outbox(
@@ -1027,143 +1149,221 @@ pub(super) fn terminal_with_intent_tx<C: Deref<Target = Connection>>(
     Ok(OutboxKey::from_token(request.token))
 }
 
+fn validate_outbox_replay<C: Deref<Target = Connection>>(
+    tx: &C,
+    owner: Option<FinalizationToken>,
+    study: StudyId,
+) -> Result<()> {
+    if let Some(owner) = owner {
+        validate_finalization_write(tx, study, Some(owner), FinalizationWriteKind::OutboxAdvance)?;
+    }
+    Ok(())
+}
+
+fn outbox_write_kind(
+    request: &OutboxAdvanceRequest,
+    owner: Option<FinalizationToken>,
+    legacy: bool,
+) -> Option<FinalizationWriteKind> {
+    let has_state = request.sampler_state.is_some() || request.scheduler_state.is_some();
+    if legacy && has_state {
+        Some(FinalizationWriteKind::CanonicalState)
+    } else if owner.is_some() || has_state {
+        Some(FinalizationWriteKind::OutboxAdvance)
+    } else if matches!(request.phase, OutboxPhase::Initial | OutboxPhase::Sampler) {
+        Some(FinalizationWriteKind::InitialSamplerAdvance)
+    } else {
+        None
+    }
+}
+
+fn validate_outbox_publish<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &OutboxAdvanceRequest,
+    owner: Option<FinalizationToken>,
+    study: StudyId,
+    legacy: bool,
+) -> Result<()> {
+    if let Some(kind) = outbox_write_kind(request, owner, legacy) {
+        validate_finalization_write(tx, study, owner, kind)?;
+    }
+    Ok(())
+}
+
+fn validate_outbox_advance<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &OutboxAdvanceRequest,
+    record: &OutboxRecord,
+    study: StudyId,
+    owner: Option<FinalizationToken>,
+    legacy: bool,
+) -> Result<bool> {
+    // An already-passed phase is an idempotent no-op.  Legacy callers must
+    // still be able to replay it after finalization ownership activates,
+    // because it publishes no phase, state, or effect change.  An explicitly
+    // owned replay remains fenced even when it is a no-op.
+    if record.phase.is_done() || record.phase > request.phase {
+        validate_outbox_replay(tx, owner, study)?;
+        return Ok(false);
+    }
+    validate_outbox_publish(tx, request, owner, study, legacy)?;
+    Ok(true)
+}
+
+type OutboxAdvanceFacts = (
+    BTreeMap<Scope, StateBlob>,
+    Vec<LifecycleEffectTarget>,
+    BTreeMap<String, Distribution>,
+);
+
+fn outbox_advance_facts<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &OutboxAdvanceRequest,
+    study: StudyId,
+) -> Result<OutboxAdvanceFacts> {
+    Ok((
+        lifecycle_states(
+            tx,
+            state_scopes(
+                study,
+                request.sampler_state.as_ref(),
+                request.scheduler_state.as_ref(),
+            ),
+        )?,
+        lifecycle_effect_targets(tx, &request.effects)?,
+        lifecycle_seen(tx, study, &[])?,
+    ))
+}
+
+fn plan_outbox_advance<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &OutboxAdvanceRequest,
+    record: &OutboxRecord,
+    states: &BTreeMap<Scope, StateBlob>,
+    targets: &[LifecycleEffectTarget],
+    seen: &BTreeMap<String, Distribution>,
+) -> Result<(OutboxPhase, bool)> {
+    let facts = lifecycle_facts(
+        tx,
+        request.key.trial_id(),
+        seen,
+        states,
+        Some(record),
+        targets,
+    )?;
+    let plan = core_lifecycle::plan_lifecycle(&facts, LifecycleRequest::AdvanceOutbox(request))?;
+    let LifecyclePlan::AdvanceOutbox { phase, changed } = plan else {
+        return Err(Error::Storage("outbox planner returned wrong plan".into()));
+    };
+    Ok((phase, changed))
+}
+
+fn persist_outbox_advance<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &OutboxAdvanceRequest,
+    mut record: OutboxRecord,
+    study: StudyId,
+    phase: OutboxPhase,
+) -> Result<OutboxPhase> {
+    if let Some(state) = &request.sampler_state {
+        let data = encode::to_json("a finalization sampler state", &state.data)?;
+        put_state_row(tx, &Scope::Sampler(study), state, &data)?;
+        record.intent.sampler_state = Some(state.clone());
+    }
+    if let Some(state) = &request.scheduler_state {
+        let data = encode::to_json("a finalization scheduler state", &state.data)?;
+        put_state_row(tx, &Scope::Scheduler(study), state, &data)?;
+        record.intent.scheduler_state = Some(state.clone());
+    }
+    record.append_new_effects(&request.effects);
+    record.phase = phase;
+    outbox::update_outbox(tx, &record)?;
+    Ok(record.phase)
+}
+
 /// Advances one outbox phase inside the caller's transaction.
 pub(super) fn advance_outbox_tx<C: Deref<Target = Connection>>(
     tx: &C,
     request: &OutboxAdvanceRequest,
     finalization_owner: Option<FinalizationToken>,
 ) -> Result<OutboxPhase> {
+    advance_outbox_inner(tx, request, finalization_owner, false)
+}
+
+pub(super) fn advance_outbox_legacy_tx<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &OutboxAdvanceRequest,
+) -> Result<OutboxPhase> {
+    advance_outbox_inner(tx, request, None, true)
+}
+
+fn advance_outbox_inner<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &OutboxAdvanceRequest,
+    finalization_owner: Option<FinalizationToken>,
+    legacy: bool,
+) -> Result<OutboxPhase> {
     let Some(record) = outbox::outbox_record(tx, request.key)? else {
         return Err(outbox::missing_outbox(tx, request.key)?);
     };
     let trial = trial_state_row(tx, request.key.trial_id())?;
-    // An already-passed phase is an idempotent no-op.  Legacy callers must
-    // still be able to replay it after finalization ownership activates,
-    // because it publishes no phase, state, or effect change.  An explicitly
-    // owned replay remains fenced even when it is a no-op.
-    if record.phase.is_done() || record.phase > request.phase {
-        if let Some(owner) = finalization_owner {
-            validate_finalization_write(
-                tx,
-                trial.study,
-                Some(owner),
-                FinalizationWriteKind::OutboxAdvance,
-            )?;
-        }
+    if !validate_outbox_advance(
+        tx,
+        request,
+        &record,
+        trial.study,
+        finalization_owner,
+        legacy,
+    )? {
         return Ok(record.phase);
     }
-    if finalization_owner.is_some()
-        || request.sampler_state.is_some()
-        || request.scheduler_state.is_some()
-        || matches!(request.phase, OutboxPhase::Initial | OutboxPhase::Sampler)
-    {
-        let kind = if finalization_owner.is_some()
-            || request.sampler_state.is_some()
-            || request.scheduler_state.is_some()
-        {
-            FinalizationWriteKind::OutboxAdvance
-        } else {
-            FinalizationWriteKind::InitialSamplerAdvance
-        };
-        validate_finalization_write(tx, trial.study, finalization_owner, kind)?;
-    }
-    let mut scopes = Vec::new();
-    if request.sampler_state.is_some() {
-        scopes.push(Scope::Sampler(trial.study));
-    }
-    if request.scheduler_state.is_some() {
-        scopes.push(Scope::Scheduler(trial.study));
-    }
-    let states = lifecycle_states(tx, scopes)?;
-    let targets = lifecycle_effect_targets(tx, &request.effects)?;
-    let seen = lifecycle_seen(tx, trial.study, &[])?;
-    let (phase, changed) = {
-        let facts = lifecycle_facts(
-            tx,
-            request.key.trial_id(),
-            &seen,
-            &states,
-            Some(&record),
-            &targets,
-        )?;
-        let plan =
-            core_lifecycle::plan_lifecycle(&facts, LifecycleRequest::AdvanceOutbox(request))?;
-        let LifecyclePlan::AdvanceOutbox { phase, changed } = plan else {
-            return Err(Error::Storage("outbox planner returned wrong plan".into()));
-        };
-        (phase, changed)
-    };
+    let (states, targets, seen) = outbox_advance_facts(tx, request, trial.study)?;
+    let (phase, changed) = plan_outbox_advance(tx, request, &record, &states, &targets, &seen)?;
     if !changed {
         return Ok(record.phase);
     }
-    let mut record = record;
-    if let Some(state) = &request.sampler_state {
-        let data = encode::to_json("a finalization sampler state", &state.data)?;
-        put_state_row(tx, &Scope::Sampler(trial.study), state, &data)?;
-        record.intent.sampler_state = Some(state.clone());
-    }
-    if let Some(state) = &request.scheduler_state {
-        let data = encode::to_json("a finalization scheduler state", &state.data)?;
-        put_state_row(tx, &Scope::Scheduler(trial.study), state, &data)?;
-        record.intent.scheduler_state = Some(state.clone());
-    }
-    for effect in &request.effects {
-        if !record
-            .intent
-            .effects
-            .iter()
-            .any(|candidate| candidate.id == effect.id)
-        {
-            record.intent.effects.push(effect.clone());
-        }
-    }
-    record.phase = phase;
-    outbox::update_outbox(tx, &record)?;
-    Ok(record.phase)
+    persist_outbox_advance(tx, request, record, trial.study, phase)
 }
 
-/// Claims one lifecycle reservation inside the caller's transaction.
-pub(super) fn claim_tx<C: Deref<Target = Connection>>(
+type ClaimPlan = (StudyId, TrialId, TrialState, u64, u64);
+
+fn claim_identity(target: ClaimTarget) -> (TrialId, TrialState) {
+    match target {
+        ClaimTarget::Reservation(reservation) => (reservation.trial_id(), TrialState::Waiting),
+        ClaimTarget::Paused(trial) => (trial, TrialState::Paused),
+    }
+}
+
+fn plan_claim<C: Deref<Target = Connection>>(
     tx: &C,
     request: &ClaimRequest,
-) -> Result<TrialOwnerToken> {
-    let trial = match request.target {
-        ClaimTarget::Reservation(reservation) => reservation.trial_id(),
-        ClaimTarget::Paused(trial) => trial,
+    trial: TrialId,
+    seen: &BTreeMap<String, Distribution>,
+    states: &BTreeMap<Scope, StateBlob>,
+) -> Result<(u64, u64)> {
+    let facts = lifecycle_facts(tx, trial, seen, states, None, &[])?;
+    let plan = core_lifecycle::plan_lifecycle(&facts, LifecycleRequest::Claim(request))?;
+    let LifecyclePlan::Claim {
+        epoch,
+        heartbeat_seq,
+        ..
+    } = plan
+    else {
+        return Err(Error::Storage("claim planner returned wrong plan".into()));
     };
-    let current = trial_state_row(tx, trial)?;
-    let expected = match request.target {
-        ClaimTarget::Reservation(_) => TrialState::Waiting,
-        ClaimTarget::Paused(_) => TrialState::Paused,
-    };
-    let states = if let Some((scope, _)) = request.state.as_ref() {
-        lifecycle_states(tx, [scope.clone()])?
-    } else {
-        BTreeMap::new()
-    };
-    let seen = lifecycle_seen(tx, current.study, &request.params)?;
-    let (next_epoch, next_heartbeat_seq) = {
-        let facts = lifecycle_facts(tx, trial, &seen, &states, None, &[])?;
-        let plan = core_lifecycle::plan_lifecycle(&facts, LifecycleRequest::Claim(request))?;
-        let LifecyclePlan::Claim {
-            epoch,
-            heartbeat_seq,
-            ..
-        } = plan
-        else {
-            return Err(Error::Storage("claim planner returned wrong plan".into()));
-        };
-        (epoch, heartbeat_seq)
-    };
-    let state_data = request
-        .state
-        .as_ref()
-        .map(|(_, blob)| encode::to_json("a lifecycle state blob", &blob.data))
-        .transpose()?;
+    Ok((epoch, heartbeat_seq))
+}
 
+fn write_claim_payload<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &ClaimRequest,
+    study: StudyId,
+    trial: TrialId,
+    state_data: Option<&str>,
+) -> Result<()> {
     put_param_batch(
         tx,
-        current.study,
+        study,
         trial,
         request
             .params
@@ -1171,16 +1371,19 @@ pub(super) fn claim_tx<C: Deref<Target = Connection>>(
             .map(|param| (&param.name, &param.distribution, &param.value)),
     )?;
     if let Some((scope, blob)) = &request.state {
-        put_state_row(
-            tx,
-            scope,
-            blob,
-            state_data
-                .as_deref()
-                .ok_or_else(|| Error::Storage("sqlite: missing lifecycle state encoding".into()))?,
-        )?;
+        let data = state_data
+            .ok_or_else(|| Error::Storage("sqlite: missing lifecycle state encoding".into()))?;
+        put_state_row(tx, scope, blob, data)?;
     }
+    Ok(())
+}
 
+fn claim_trial_row<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &ClaimRequest,
+    trial: TrialId,
+    expected: TrialState,
+) -> Result<()> {
     let changed = tx
         .execute(
             "UPDATE trial SET state = 'running', worker = ?1,
@@ -1201,29 +1404,77 @@ pub(super) fn claim_tx<C: Deref<Target = Connection>>(
     if changed == 0 {
         return Err(Error::LeaseLost);
     }
-    let metadata_changed = tx
+    Ok(())
+}
+
+fn claim_owner_row<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &ClaimRequest,
+    trial: TrialId,
+    epoch: u64,
+    heartbeat_seq: u64,
+) -> Result<()> {
+    let changed = tx
         .execute(
             "UPDATE trial_lifecycle
              SET owner = ?1, epoch = ?2, heartbeat_seq = ?3
              WHERE trial = ?4 AND owner IS NULL",
             rusqlite::params![
                 encode::to_i64(request.worker.get()),
-                encode::to_i64(next_epoch),
-                encode::to_i64(next_heartbeat_seq),
+                encode::to_i64(epoch),
+                encode::to_i64(heartbeat_seq),
                 encode::to_i64(trial.get()),
             ],
         )
         .map_err(|err| encode::sql("recording the lifecycle claim", &err))?;
-    if metadata_changed == 0 {
+    if changed == 0 {
         return Err(Error::LeaseLost);
     }
+    Ok(())
+}
+
+fn apply_claim_tx<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &ClaimRequest,
+    plan: ClaimPlan,
+    state_data: Option<&str>,
+) -> Result<TrialOwnerToken> {
+    let (study, trial, expected, epoch, heartbeat_seq) = plan;
+    write_claim_payload(tx, request, study, trial, state_data)?;
+    claim_trial_row(tx, request, trial, expected)?;
+    claim_owner_row(tx, request, trial, epoch, heartbeat_seq)?;
     let lock = TrialLock {
-        study: current.study,
-        row: super::study_row(tx, current.study)?,
+        study,
+        row: super::study_row(tx, study)?,
     };
     super::touch(tx, trial, &lock)?;
+    Ok(TrialOwnerToken::new(trial, request.worker, epoch))
+}
 
-    Ok(TrialOwnerToken::new(trial, request.worker, next_epoch))
+/// Claims one lifecycle reservation inside the caller's transaction.
+pub(super) fn claim_tx<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &ClaimRequest,
+) -> Result<TrialOwnerToken> {
+    let (trial, expected) = claim_identity(request.target);
+    let current = trial_state_row(tx, trial)?;
+    let states = match request.state.as_ref() {
+        Some((scope, _)) => lifecycle_states(tx, [scope.clone()])?,
+        None => BTreeMap::new(),
+    };
+    let seen = lifecycle_seen(tx, current.study, &request.params)?;
+    let (epoch, heartbeat_seq) = plan_claim(tx, request, trial, &seen, &states)?;
+    let state_data = request
+        .state
+        .as_ref()
+        .map(|(_, blob)| encode::to_json("a lifecycle state blob", &blob.data))
+        .transpose()?;
+    apply_claim_tx(
+        tx,
+        request,
+        (current.study, trial, expected, epoch, heartbeat_seq),
+        state_data.as_deref(),
+    )
 }
 
 /// Abandons an unclaimed lifecycle reservation inside the caller's transaction.

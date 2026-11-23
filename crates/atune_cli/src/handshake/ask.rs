@@ -284,37 +284,7 @@ fn create_and_sample(
     let mut ctx = study
         .ask()?
         .ok_or_else(|| CliError::usage("could not create a trial for this study".to_owned()))?;
-
-    // The claim is now followed immediately by a complete, durable handoff.
-    // Everything before this point can safely return without an addressable
-    // trial; everything after it either terminalizes or leaves this pointer
-    // available for a later `ask`/`tell` retry.
-    let token = match handoff_token(&ctx) {
-        Ok(token) => token,
-        Err(error) => {
-            retire_failed_handoff(study, &mut ctx, &error)?;
-            return Err(error);
-        }
-    };
-    let storage = match session::canonical_storage_identity(path) {
-        Ok(identity) => identity,
-        Err(error) => {
-            retire_failed_handoff(study, &mut ctx, &error)?;
-            return Err(error);
-        }
-    };
-    let session = ScriptSession {
-        storage,
-        study: study.id(),
-        trial: token.trial_id(),
-        worker: token.worker(),
-        epoch: token.epoch(),
-        sampler: sampler_kind,
-    };
-    if let Err(error) = session::write_session(path, &session) {
-        retire_failed_handoff(study, &mut ctx, &error)?;
-        return Err(error);
-    }
+    publish_handoff(study, &mut ctx, sampler_kind, path)?;
 
     // The pointer is intentionally published before `suggest`: a sampler or
     // distribution fault can now be retried by joining this exact owner.
@@ -333,6 +303,45 @@ fn create_and_sample(
     // published exclusively, never over another `ask`'s pointer.
     drop(ctx);
     Ok(common::render_value(Some(dist), &value))
+}
+
+fn publish_handoff(
+    study: &Study,
+    ctx: &mut TrialCtx<'_>,
+    sampler_kind: SamplerKind,
+    path: &Path,
+) -> CliResult<()> {
+    // The claim is now followed immediately by a complete, durable handoff.
+    // Everything before this point can safely return without an addressable
+    // trial; everything after it either terminalizes or leaves this pointer
+    // available for a later `ask`/`tell` retry.
+    let token = match handoff_token(ctx) {
+        Ok(token) => token,
+        Err(error) => {
+            retire_failed_handoff(study, ctx, &error)?;
+            return Err(error);
+        }
+    };
+    let storage = match session::canonical_storage_identity(path) {
+        Ok(identity) => identity,
+        Err(error) => {
+            retire_failed_handoff(study, ctx, &error)?;
+            return Err(error);
+        }
+    };
+    let session = ScriptSession {
+        storage,
+        study: study.id(),
+        trial: token.trial_id(),
+        worker: token.worker(),
+        epoch: token.epoch(),
+        sampler: sampler_kind,
+    };
+    if let Err(error) = session::write_session(path, &session) {
+        retire_failed_handoff(study, ctx, &error)?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Obtains the owner token at the claim boundary.

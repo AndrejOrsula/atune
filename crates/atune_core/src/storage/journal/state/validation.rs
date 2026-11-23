@@ -1,7 +1,7 @@
 //! Replay and transition validation shared by journal state operations.
 
 use super::{
-    Error, FencedMutation, FinalizationToken, FinalizationWriteKind, FrozenTrial, JournalState,
+    Error, FinalizationToken, FinalizationWriteKind, FrozenTrial, JournalState,
     OutboxAdvanceRequest, OutboxPhase, ParamEntry, ParamValue, Result, Scope, StateBlob, StudyId,
     TrialId, TrialState,
 };
@@ -44,28 +44,6 @@ pub(super) fn validate_finalization_access(
     kind: FinalizationWriteKind,
 ) -> Result<()> {
     finalization::validate_guarded_access(finalization_blob(state, study), study, owner, kind)
-}
-
-pub(super) fn canonical_state_scope(scope: &Scope) -> Option<StudyId> {
-    match scope {
-        Scope::Sampler(study) | Scope::Scheduler(study) => Some(*study),
-        Scope::Study(_) | Scope::Trial(_) | Scope::Named(_, _) => None,
-    }
-}
-
-pub(super) fn mutation_replaces_canonical_state(mutation: &FencedMutation) -> bool {
-    match mutation {
-        FencedMutation::PutState { scope, .. } => canonical_state_scope(scope).is_some(),
-        FencedMutation::PauseWithState {
-            sampler_state,
-            scheduler_state,
-        } => sampler_state.is_some() || scheduler_state.is_some(),
-        FencedMutation::WriteParams(_)
-        | FencedMutation::Report { .. }
-        | FencedMutation::SetUserAttr { .. }
-        | FencedMutation::PutConstraints { .. }
-        | FencedMutation::Pause => false,
-    }
 }
 
 pub(super) fn outbox_write_kind(request: &OutboxAdvanceRequest) -> FinalizationWriteKind {

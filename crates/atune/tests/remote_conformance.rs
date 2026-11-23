@@ -908,40 +908,104 @@ fn proxy_connection(
     let mut backend_reader = BufReader::new(backend.try_clone()?);
     let mut backend_writer = backend;
     loop {
-        let mut request = Vec::new();
-        if client_reader.read_until(b'\n', &mut request)? == 0 {
+        if !proxy_exchange(
+            &mut client_reader,
+            &mut client_writer,
+            &mut backend_reader,
+            &mut backend_writer,
+            target,
+            state,
+            correlations,
+        )? {
             return Ok(());
         }
-        if let Some(correlation) = target_lifecycle_correlation(&request, target) {
-            correlations
-                .lock()
-                .map_err(|_| io::Error::other("proxy correlation capture mutex poisoned"))?
-                .push(correlation);
-        }
-        backend_writer.write_all(&request)?;
-        backend_writer.flush()?;
-
-        let mut response = Vec::new();
-        if backend_reader.read_until(b'\n', &mut response)? == 0 {
-            return Ok(());
-        }
-        let drop_response = {
-            let mut state = state
-                .lock()
-                .map_err(|_| io::Error::other("proxy state mutex poisoned"))?;
-            if !state.0 && should_drop(&request, target, &mut state.1) {
-                state.0 = true;
-                true
-            } else {
-                false
-            }
-        };
-        if drop_response {
-            return Ok(());
-        }
-        client_writer.write_all(&response)?;
-        client_writer.flush()?;
     }
+}
+
+fn proxy_exchange(
+    client_reader: &mut impl BufRead,
+    client_writer: &mut impl Write,
+    backend_reader: &mut impl BufRead,
+    backend_writer: &mut impl Write,
+    target: DropTarget,
+    state: &Arc<Mutex<(bool, usize)>>,
+    correlations: &Arc<Mutex<Vec<u64>>>,
+) -> io::Result<bool> {
+    let Some(request) = forward_proxy_request(client_reader, backend_writer, target, correlations)?
+    else {
+        return Ok(false);
+    };
+    forward_proxy_response(backend_reader, client_writer, state, &request, target)
+}
+
+fn forward_proxy_request(
+    client_reader: &mut impl BufRead,
+    backend_writer: &mut impl Write,
+    target: DropTarget,
+    correlations: &Arc<Mutex<Vec<u64>>>,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some(request) = read_proxy_frame(client_reader)? else {
+        return Ok(None);
+    };
+    record_lifecycle_correlation(correlations, &request, target)?;
+    backend_writer.write_all(&request)?;
+    backend_writer.flush()?;
+    Ok(Some(request))
+}
+
+fn forward_proxy_response(
+    backend_reader: &mut impl BufRead,
+    client_writer: &mut impl Write,
+    state: &Arc<Mutex<(bool, usize)>>,
+    request: &[u8],
+    target: DropTarget,
+) -> io::Result<bool> {
+    let Some(response) = read_proxy_frame(backend_reader)? else {
+        return Ok(false);
+    };
+    if should_drop_response(state, request, target)? {
+        return Ok(false);
+    }
+    client_writer.write_all(&response)?;
+    client_writer.flush()?;
+    Ok(true)
+}
+
+fn read_proxy_frame(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    let mut frame = Vec::new();
+    if reader.read_until(b'\n', &mut frame)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(frame))
+}
+
+fn record_lifecycle_correlation(
+    correlations: &Arc<Mutex<Vec<u64>>>,
+    request: &[u8],
+    target: DropTarget,
+) -> io::Result<()> {
+    if let Some(correlation) = target_lifecycle_correlation(request, target) {
+        correlations
+            .lock()
+            .map_err(|_| io::Error::other("proxy correlation capture mutex poisoned"))?
+            .push(correlation);
+    }
+    Ok(())
+}
+
+fn should_drop_response(
+    state: &Arc<Mutex<(bool, usize)>>,
+    request: &[u8],
+    target: DropTarget,
+) -> io::Result<bool> {
+    let mut state = state
+        .lock()
+        .map_err(|_| io::Error::other("proxy state mutex poisoned"))?;
+    if !state.0 && should_drop(request, target, &mut state.1) {
+        state.0 = true;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Extracts the caller operation from the selected lifecycle request. The
@@ -956,7 +1020,15 @@ fn target_lifecycle_correlation(frame: &[u8], target: DropTarget) -> Option<u64>
         .and_then(|value| value.get("envelope"))
         .and_then(|value| value.get("LifecycleV1"))?;
     let request = lifecycle.get("request")?;
-    let selected = match target {
+    is_correlated_request(request, target).then(|| {
+        lifecycle
+            .get("correlation")
+            .and_then(serde_json::Value::as_u64)
+    })?
+}
+
+fn is_correlated_request(request: &serde_json::Value, target: DropTarget) -> bool {
+    match target {
         DropTarget::AdvanceOutbox => request.get("AdvanceOutbox").is_some(),
         DropTarget::CompleteOutboxEffect => request.get("CompleteOutboxEffect").is_some(),
         DropTarget::CreateReplacement => request.get("CreateReplacement").is_some(),
@@ -965,12 +1037,7 @@ fn target_lifecycle_correlation(frame: &[u8], target: DropTarget) -> Option<u64>
         | DropTarget::FirstClaim
         | DropTarget::PausedClaim
         | DropTarget::RawCreateTrial => false,
-    };
-    selected.then(|| {
-        lifecycle
-            .get("correlation")
-            .and_then(serde_json::Value::as_u64)
-    })?
+    }
 }
 
 fn should_drop(frame: &[u8], target: DropTarget, claim_count: &mut usize) -> bool {
@@ -978,10 +1045,7 @@ fn should_drop(frame: &[u8], target: DropTarget, claim_count: &mut usize) -> boo
         return false;
     };
     if matches!(target, DropTarget::RawCreateTrial) {
-        return value
-            .get("request")
-            .and_then(|request| request.get("CreateTrial"))
-            .is_some();
+        return is_raw_create_trial(&value);
     }
     let Some(request) = value
         .get("request")
@@ -992,29 +1056,43 @@ fn should_drop(frame: &[u8], target: DropTarget, claim_count: &mut usize) -> boo
     else {
         return false;
     };
+    should_drop_lifecycle_request(request, target, claim_count)
+}
+
+fn is_raw_create_trial(value: &serde_json::Value) -> bool {
+    value
+        .get("request")
+        .and_then(|request| request.get("CreateTrial"))
+        .is_some()
+}
+
+fn should_drop_lifecycle_request(
+    request: &serde_json::Value,
+    target: DropTarget,
+    claim_count: &mut usize,
+) -> bool {
     match target {
         DropTarget::Reserve => request.get("ReserveAndCreate").is_some(),
-        DropTarget::FirstClaim => {
-            if request.get("Claim").is_some() {
-                *claim_count += 1;
-                *claim_count == 1
-            } else {
-                false
-            }
-        }
-        DropTarget::PausedClaim => {
-            if request.get("Claim").is_some() {
-                *claim_count += 1;
-                *claim_count == 2
-            } else {
-                false
-            }
-        }
+        DropTarget::FirstClaim => claim_occurrence(request, claim_count, 1),
+        DropTarget::PausedClaim => claim_occurrence(request, claim_count, 2),
         DropTarget::AdvanceOutbox => request.get("AdvanceOutbox").is_some(),
         DropTarget::CompleteOutboxEffect => request.get("CompleteOutboxEffect").is_some(),
         DropTarget::CreateReplacement => request.get("CreateReplacement").is_some(),
         DropTarget::PutFinalizedState => request.get("PutFinalizedState").is_some(),
         DropTarget::RawCreateTrial => false,
+    }
+}
+
+fn claim_occurrence(
+    request: &serde_json::Value,
+    claim_count: &mut usize,
+    occurrence: usize,
+) -> bool {
+    if request.get("Claim").is_some() {
+        *claim_count += 1;
+        *claim_count == occurrence
+    } else {
+        false
     }
 }
 

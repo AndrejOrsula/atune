@@ -5,7 +5,7 @@
 //! as a [`Job`]. The caller that finds no leader leads: it runs rounds, each
 //! taking every job queued at its start under one append lock, planning them
 //! in arrival order against memory and publishing their records as one
-//! extent with one sync for the group, until its own job is answered. Every
+//! extent with one sync, until its own job is answered. Every
 //! other caller waits on its own channel for its answer, or for the word that
 //! it leads next. With healthy bookkeeping, a leader that returns or unwinds
 //! hands the lead to the job then at the front of the queue, so a queued job
@@ -443,7 +443,7 @@ pub(super) fn replicate(error: &Error) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, Message, Request, Writers, replicate};
+    use super::{Error, Message, Request, Writers};
     use crate::error::Result;
     use crate::storage::journal::record::Op;
     use crate::storage::journal::state::JournalState;
@@ -548,11 +548,11 @@ mod tests {
             ),
             (Error::Storage("s".into()), "storage: s"),
         ] {
-            let copy = replicate(&error);
+            let copy = super::replicate(&error);
             assert_eq!(mem::discriminant(&copy), mem::discriminant(&error));
             assert_eq!(copy.to_string(), expected);
         }
-        let other = replicate(&Error::Conflict("c".into()));
+        let other = super::replicate(&Error::Conflict("c".into()));
         assert!(
             matches!(&other, Error::Storage(message) if message == "conflict: c"),
             "{other:?}"

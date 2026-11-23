@@ -11,15 +11,11 @@
 
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::{
-    MAX_EXACT_HYPERVOLUME_DIM, Point, compare_violations, constrained_dominates, crowding_distance,
-    dominates, fast_non_dominated_sort, hypervolume, is_feasible, nadir_point,
-    non_domination_ranks, pareto_front_indices, quality_cmp, total_violation, worst_constraints,
-};
+use super::{MAX_EXACT_HYPERVOLUME_DIM, Point};
 use crate::error::Error;
 use crate::study::Direction::{Maximize, Minimize};
 use core::cmp;
-use std::iter::empty;
+use std::iter;
 
 // =========================================================================
 // Dominance
@@ -40,20 +36,20 @@ fn dominance_is_no_worse_everywhere_and_better_somewhere() {
     let dirs = [Minimize, Minimize];
 
     // Strictly better in both.
-    assert!(dominates(&[1.0, 1.0], &[2.0, 2.0], &dirs));
-    assert!(!dominates(&[2.0, 2.0], &[1.0, 1.0], &dirs));
+    assert!(super::dominates(&[1.0, 1.0], &[2.0, 2.0], &dirs));
+    assert!(!super::dominates(&[2.0, 2.0], &[1.0, 1.0], &dirs));
 
     // Equal in one, better in the other: still domination.
-    assert!(dominates(&[1.0, 2.0], &[2.0, 2.0], &dirs));
-    assert!(!dominates(&[2.0, 2.0], &[1.0, 2.0], &dirs));
+    assert!(super::dominates(&[1.0, 2.0], &[2.0, 2.0], &dirs));
+    assert!(!super::dominates(&[2.0, 2.0], &[1.0, 2.0], &dirs));
 
     // Equal vectors: nothing is strictly better, so neither dominates. This is
     // the case a missing `strictly_better` check gets wrong.
-    assert!(!dominates(&[1.0, 2.0], &[1.0, 2.0], &dirs));
+    assert!(!super::dominates(&[1.0, 2.0], &[1.0, 2.0], &dirs));
 
     // A genuine trade-off: better in one, worse in the other.
-    assert!(!dominates(&[1.0, 3.0], &[2.0, 2.0], &dirs));
-    assert!(!dominates(&[2.0, 2.0], &[1.0, 3.0], &dirs));
+    assert!(!super::dominates(&[1.0, 3.0], &[2.0, 2.0], &dirs));
+    assert!(!super::dominates(&[2.0, 2.0], &[1.0, 3.0], &dirs));
 }
 
 /// Each objective is compared through **its own** direction.
@@ -61,14 +57,14 @@ fn dominance_is_no_worse_everywhere_and_better_somewhere() {
 fn dominance_is_direction_aware_per_objective() {
     let mixed = [Minimize, Maximize];
     // Lower loss and higher return: dominates.
-    assert!(dominates(&[0.1, 500.0], &[0.2, 400.0], &mixed));
-    assert!(!dominates(&[0.2, 400.0], &[0.1, 500.0], &mixed));
+    assert!(super::dominates(&[0.1, 500.0], &[0.2, 400.0], &mixed));
+    assert!(!super::dominates(&[0.2, 400.0], &[0.1, 500.0], &mixed));
     // Lower loss but also lower return: a trade-off.
-    assert!(!dominates(&[0.1, 300.0], &[0.2, 400.0], &mixed));
+    assert!(!super::dominates(&[0.1, 300.0], &[0.2, 400.0], &mixed));
 
     // The same numbers under all-minimize give the opposite answer on
     // objective 1, which is what proves the direction is really consulted.
-    assert!(!dominates(
+    assert!(!super::dominates(
         &[0.1, 500.0],
         &[0.2, 400.0],
         &[Minimize, Minimize]
@@ -78,10 +74,10 @@ fn dominance_is_direction_aware_per_objective() {
 /// One objective degenerates to ordinary ranking.
 #[test]
 fn a_single_objective_degenerates_to_ranking() {
-    assert!(dominates(&[1.0], &[2.0], &[Minimize]));
-    assert!(!dominates(&[2.0], &[1.0], &[Minimize]));
-    assert!(!dominates(&[1.0], &[1.0], &[Minimize]));
-    assert!(dominates(&[2.0], &[1.0], &[Maximize]));
+    assert!(super::dominates(&[1.0], &[2.0], &[Minimize]));
+    assert!(!super::dominates(&[2.0], &[1.0], &[Minimize]));
+    assert!(!super::dominates(&[1.0], &[1.0], &[Minimize]));
+    assert!(super::dominates(&[2.0], &[1.0], &[Maximize]));
 }
 
 /// A `NaN` objective must never dominate, and must never survive into the
@@ -93,24 +89,31 @@ fn nan_never_dominates_and_is_always_dominated() {
     let clean = [10.0, 10.0];
 
     assert!(
-        !dominates(&nan, &clean, &dirs),
+        !super::dominates(&nan, &clean, &dirs),
         "a NaN vector must not dominate, however good its other objective looks"
     );
     assert!(
-        dominates(&clean, &nan, &dirs),
+        super::dominates(&clean, &nan, &dirs),
         "and a well-formed vector must dominate it"
     );
-    assert!(!dominates(&nan, &nan, &dirs), "two NaNs tie at the back");
+    assert!(
+        !super::dominates(&nan, &nan, &dirs),
+        "two NaNs tie at the back"
+    );
 
     // ±inf is an ordinary float and compares normally — only NaN is special.
-    assert!(dominates(&[0.0, 0.0], &[f64::INFINITY, 0.0], &dirs));
-    assert!(dominates(&[f64::NEG_INFINITY, 0.0], &[0.0, 0.0], &dirs));
+    assert!(super::dominates(&[0.0, 0.0], &[f64::INFINITY, 0.0], &dirs));
+    assert!(super::dominates(
+        &[f64::NEG_INFINITY, 0.0],
+        &[0.0, 0.0],
+        &dirs
+    ));
 
     // The wrong arity is the same kind of rubbish as a NaN.
-    assert!(!dominates(&[1.0], &clean, &dirs));
-    assert!(dominates(&clean, &[1.0], &dirs));
+    assert!(!super::dominates(&[1.0], &clean, &dirs));
+    assert!(super::dominates(&clean, &[1.0], &dirs));
     // …and with no directions there is nothing to compare.
-    assert!(!dominates(&[1.0], &[2.0], &[]));
+    assert!(!super::dominates(&[1.0], &[2.0], &[]));
 }
 
 /// A hand-worked non-dominated sort on a population with a **known** front
@@ -204,12 +207,12 @@ fn non_dominated_sort_matches_the_hand_worked_fronts() {
         "the hand-worked front structure the doc comment derives"
     );
 
-    assert_eq!(fast_non_dominated_sort(&points, &dirs), reference);
+    assert_eq!(super::fast_non_dominated_sort(&points, &dirs), reference);
     assert_eq!(
-        non_domination_ranks(&points, &dirs),
+        super::non_domination_ranks(&points, &dirs),
         vec![0, 1, 1, 1, 2, 3, 2, 2, 4]
     );
-    assert_eq!(pareto_front_indices(&points, &dirs), vec![0]);
+    assert_eq!(super::pareto_front_indices(&points, &dirs), vec![0]);
 }
 
 /// Equal vectors share a front instead of dominating each other, and `NaN`
@@ -228,14 +231,17 @@ fn sorting_handles_ties_nans_and_the_empty_population() {
         Point::new_with_unconstrained(&broken),
     ];
     assert_eq!(
-        fast_non_dominated_sort(&points, &dirs),
+        super::fast_non_dominated_sort(&points, &dirs),
         vec![vec![0, 1], vec![2], vec![3]],
         "equal vectors tie on front 0; the NaN point is last"
     );
 
-    assert_eq!(fast_non_dominated_sort(&[], &dirs), [] as [Vec<usize>; 0]);
-    assert_eq!(pareto_front_indices(&[], &dirs), [] as [usize; 0]);
-    assert_eq!(non_domination_ranks(&[], &dirs), [] as [usize; 0]);
+    assert_eq!(
+        super::fast_non_dominated_sort(&[], &dirs),
+        [] as [Vec<usize>; 0]
+    );
+    assert_eq!(super::pareto_front_indices(&[], &dirs), [] as [usize; 0]);
+    assert_eq!(super::non_domination_ranks(&[], &dirs), [] as [usize; 0]);
 }
 
 /// A single-objective population sorts into value-ordered fronts — the
@@ -245,7 +251,7 @@ fn single_objective_sorting_is_plain_ranking() {
     let v = [[3.0], [1.0], [2.0], [1.0]];
     let points: Vec<Point<'_>> = v.iter().map(|x| Point::new_with_unconstrained(x)).collect();
     assert_eq!(
-        fast_non_dominated_sort(&points, &[Minimize]),
+        super::fast_non_dominated_sort(&points, &[Minimize]),
         vec![vec![1, 3], vec![2], vec![0]]
     );
 }
@@ -257,18 +263,25 @@ fn single_objective_sorting_is_plain_ranking() {
 /// The sign convention and the two aggregate helpers, from their definitions.
 #[test]
 fn feasibility_and_violation_follow_the_documented_convention() {
-    assert!(is_feasible(empty::<f64>()));
-    assert!(is_feasible([-1.0, 0.0, -1e-9]));
-    assert!(!is_feasible([-1.0, 1e-9]));
-    assert!(!is_feasible([f64::NAN]), "unevaluated is not satisfied");
-    assert!(is_feasible([f64::NEG_INFINITY]), "deeply satisfied");
+    assert!(super::is_feasible(iter::empty::<f64>()));
+    assert!(super::is_feasible([-1.0, 0.0, -1e-9]));
+    assert!(!super::is_feasible([-1.0, 1e-9]));
+    assert!(
+        !super::is_feasible([f64::NAN]),
+        "unevaluated is not satisfied"
+    );
+    assert!(super::is_feasible([f64::NEG_INFINITY]), "deeply satisfied");
 
-    assert_eq!(total_violation(empty::<f64>()), 0.0);
-    assert_eq!(total_violation([-5.0, -1.0]), 0.0, "slack is not rewarded");
-    // 2.0 + 0.5, the satisfied -1.0 contributing nothing.
-    assert_eq!(total_violation([2.0, -1.0, 0.5]), 2.5);
+    assert_eq!(super::total_violation(iter::empty::<f64>()), 0.0);
     assert_eq!(
-        total_violation([f64::NAN, -1.0]),
+        super::total_violation([-5.0, -1.0]),
+        0.0,
+        "slack is not rewarded"
+    );
+    // 2.0 + 0.5, the satisfied -1.0 contributing nothing.
+    assert_eq!(super::total_violation([2.0, -1.0, 0.5]), 2.5);
+    assert_eq!(
+        super::total_violation([f64::NAN, -1.0]),
         f64::INFINITY,
         "a NaN constraint is maximally violated, not silently zero"
     );
@@ -279,18 +292,18 @@ fn finite_overflow_violations_keep_their_order_in_pareto_and_quality_ranking() {
     let directions = [Minimize];
     let lower = [1.0e308, 1.0e308];
     let higher = [1.1e308, 1.1e308];
-    assert!(total_violation(lower).is_infinite());
-    assert!(total_violation(higher).is_infinite());
+    assert!(super::total_violation(lower).is_infinite());
+    assert!(super::total_violation(higher).is_infinite());
 
     let worse_objective = [100.0];
     let better_objective = [0.0];
-    assert!(constrained_dominates(
+    assert!(super::constrained_dominates(
         Point::new(&better_objective, &lower),
         Point::new(&worse_objective, &higher),
         &directions,
     ));
     assert_eq!(
-        quality_cmp(
+        super::quality_cmp(
             Point::new(&worse_objective, &higher),
             0,
             Point::new(&better_objective, &lower),
@@ -312,15 +325,15 @@ fn quality_ranks_a_wider_constraint_declaration_first() {
     let narrow_feasible = Point::new(&good, &[-1.0]);
     let wide_infeasible = Point::new(&bad, &[1.0, 1.0]);
     assert_eq!(
-        quality_cmp(wide_infeasible, 1, narrow_feasible, 0, &directions),
+        super::quality_cmp(wide_infeasible, 1, narrow_feasible, 0, &directions),
         Less
     );
     assert_eq!(
-        quality_cmp(narrow_feasible, 0, wide_infeasible, 1, &directions),
+        super::quality_cmp(narrow_feasible, 0, wide_infeasible, 1, &directions),
         Greater
     );
     assert_eq!(
-        quality_cmp(
+        super::quality_cmp(
             Point::new_with_unconstrained(&good),
             0,
             Point::new(&bad, &[1.0]),
@@ -331,7 +344,7 @@ fn quality_ranks_a_wider_constraint_declaration_first() {
         "any declaration before none"
     );
     assert_eq!(
-        quality_cmp(
+        super::quality_cmp(
             Point::new(&good, &[-1.0]),
             1,
             narrow_feasible,
@@ -348,32 +361,41 @@ fn violation_comparison_is_transitive_exact_on_overflow_and_preserves_normal_tie
     let low = [1.0e308, 1.0e308];
     let middle = [1.05e308, 1.05e308];
     let high = [1.1e308, 1.1e308];
-    assert_eq!(compare_violations(&low, &middle), cmp::Ordering::Less);
-    assert_eq!(compare_violations(&middle, &high), cmp::Ordering::Less);
-    assert_eq!(compare_violations(&low, &high), cmp::Ordering::Less);
+    assert_eq!(
+        super::compare_violations(&low, &middle),
+        cmp::Ordering::Less
+    );
+    assert_eq!(
+        super::compare_violations(&middle, &high),
+        cmp::Ordering::Less
+    );
+    assert_eq!(super::compare_violations(&low, &high), cmp::Ordering::Less);
 
     // Equal exact sums with different decompositions compare equal, including
     // carries across the high words of the fixed-limb accumulator.
     let max = [f64::MAX, f64::MAX];
     let split_max = [f64::MAX, f64::MAX / 2.0, f64::MAX / 2.0];
-    assert_eq!(compare_violations(&max, &split_max), cmp::Ordering::Equal);
+    assert_eq!(
+        super::compare_violations(&max, &split_max),
+        cmp::Ordering::Equal
+    );
 
     // Keep the existing naive-f64 rounding for healthy totals.
     let rounded_tie = [1.0, 2.0f64.powi(-53)];
-    assert_eq!(total_violation(rounded_tie), 1.0);
+    assert_eq!(super::total_violation(rounded_tie), 1.0);
     assert_eq!(
-        compare_violations(&[1.0], &rounded_tie),
+        super::compare_violations(&[1.0], &rounded_tie),
         cmp::Ordering::Equal
     );
     assert_eq!(
-        compare_violations(&[f64::NEG_INFINITY, 2.0], &[2.0]),
+        super::compare_violations(&[f64::NEG_INFINITY, 2.0], &[2.0]),
         cmp::Ordering::Equal,
     );
 
     // Every positive subnormal is one exact unit in the accumulator.
     let subnormal = f64::from_bits(1);
     assert_eq!(
-        compare_violations(&[subnormal, subnormal], &[subnormal]),
+        super::compare_violations(&[subnormal, subnormal], &[subnormal]),
         cmp::Ordering::Greater,
     );
 }
@@ -382,19 +404,19 @@ fn violation_comparison_is_transitive_exact_on_overflow_and_preserves_normal_tie
 fn violation_comparison_places_non_finite_sentinels_above_finite_overflow() {
     let finite_overflow = [f64::MAX, f64::MAX];
     assert_eq!(
-        compare_violations(&[f64::MAX], &finite_overflow),
+        super::compare_violations(&[f64::MAX], &finite_overflow),
         cmp::Ordering::Less,
     );
     assert_eq!(
-        compare_violations(&finite_overflow, &[f64::INFINITY]),
+        super::compare_violations(&finite_overflow, &[f64::INFINITY]),
         cmp::Ordering::Less,
     );
     assert_eq!(
-        compare_violations(&finite_overflow, &[f64::NAN]),
+        super::compare_violations(&finite_overflow, &[f64::NAN]),
         cmp::Ordering::Less,
     );
     assert_eq!(
-        compare_violations(&[f64::NAN], &[f64::INFINITY]),
+        super::compare_violations(&[f64::NAN], &[f64::INFINITY]),
         cmp::Ordering::Equal,
     );
 }
@@ -413,35 +435,35 @@ fn a_fans_constraints_aggregate_to_the_worst_replicate() {
     // exactly one of them, and the *last* replicate satisfies both — so the
     // trial is infeasible, and the two rules this replaces both say otherwise.
     let fan = [vec![2.0, -1.0], vec![-3.0, 0.5], vec![-1.0, -2.0]];
-    assert_eq!(worst_constraints(&fan), vec![2.0, 0.5]);
-    assert!(!is_feasible(worst_constraints(&fan)));
+    assert_eq!(super::worst_constraints(&fan), vec![2.0, 0.5]);
+    assert!(!super::is_feasible(super::worst_constraints(&fan)));
     assert!(
-        is_feasible(fan.last().unwrap()),
+        super::is_feasible(fan.last().unwrap()),
         "the last replicate alone reads as feasible, which is the bug"
     );
     assert!(
-        is_feasible([(2.0 - 3.0 - 1.0) / 3.0, (-1.0 + 0.5 - 2.0) / 3.0]),
+        super::is_feasible([(2.0 - 3.0 - 1.0) / 3.0, (-1.0 + 0.5 - 2.0) / 3.0]),
         "and so does the componentwise mean"
     );
 
     // Feasible everywhere stays feasible, at the tightest margin observed.
     assert_eq!(
-        worst_constraints(&[vec![-1.0], vec![-0.5], vec![-9.0]]),
+        super::worst_constraints(&[vec![-1.0], vec![-0.5], vec![-9.0]]),
         vec![-0.5]
     );
 
     // A NaN is maximally violated and must win the maximum whichever side it is
     // on — the plain `>` would answer `false` both ways and keep the finite one.
-    assert!(worst_constraints(&[vec![f64::NAN], vec![-1.0]])[0].is_nan());
-    assert!(worst_constraints(&[vec![-1.0], vec![f64::NAN]])[0].is_nan());
+    assert!(super::worst_constraints(&[vec![f64::NAN], vec![-1.0]])[0].is_nan());
+    assert!(super::worst_constraints(&[vec![-1.0], vec![f64::NAN]])[0].is_nan());
     assert_eq!(
-        total_violation(worst_constraints(&[vec![f64::NAN], vec![-1.0]])),
+        super::total_violation(super::worst_constraints(&[vec![f64::NAN], vec![-1.0]])),
         f64::INFINITY
     );
 
     // It accepts borrowed rows too, which is how the study loop calls it.
     let rows: Vec<&[f64]> = fan.iter().map(Vec::as_slice).collect();
-    assert_eq!(worst_constraints(&rows), vec![2.0, 0.5]);
+    assert_eq!(super::worst_constraints(&rows), vec![2.0, 0.5]);
 }
 
 /// Constraint shape is part of the aggregate's validity, not a padding rule.
@@ -453,17 +475,17 @@ fn fan_constraint_shape_matrix_is_fail_closed_and_deterministic() {
     let assert_not_rankable = |label: &str, values: &[f64]| {
         assert!(!values.is_empty(), "{label}: invalid aggregate was empty");
         assert!(
-            !is_feasible(values),
+            !super::is_feasible(values),
             "{label}: invalid aggregate was feasible"
         );
         assert_eq!(
-            total_violation(values),
+            super::total_violation(values),
             f64::INFINITY,
             "{label}: invalid aggregate did not have infinite violation"
         );
     };
     let assert_shape_invalid = |label: &str, replicates: &[Vec<f64>], expected_width: usize| {
-        let aggregate = worst_constraints(replicates);
+        let aggregate = super::worst_constraints(replicates);
         assert_eq!(
             aggregate.len(),
             expected_width,
@@ -479,9 +501,9 @@ fn fan_constraint_shape_matrix_is_fail_closed_and_deterministic() {
 
     // No fan and an all-empty fan both mean that no constraint schema was
     // declared, so they remain the unconstrained empty aggregate.
-    assert_eq!(worst_constraints::<Vec<f64>>(&[]), [] as [f64; 0]);
+    assert_eq!(super::worst_constraints::<Vec<f64>>(&[]), [] as [f64; 0]);
     let all_empty = vec![Vec::<f64>::new(), Vec::new(), Vec::new()];
-    assert_eq!(worst_constraints(&all_empty), [] as [f64; 0]);
+    assert_eq!(super::worst_constraints(&all_empty), [] as [f64; 0]);
 
     // Once width two is declared, an empty replicate is missing the whole
     // declaration and cannot be treated as contributing no violations.
@@ -507,7 +529,7 @@ fn fan_constraint_shape_matrix_is_fail_closed_and_deterministic() {
     let nan_rows = vec![vec![f64::NAN, -2.0], vec![-1.0, 0.5]];
     let nan_rows_reversed = vec![vec![-1.0, 0.5], vec![f64::NAN, -2.0]];
     for (label, replicates) in [("NaN", nan_rows), ("NaN/reversed", nan_rows_reversed)] {
-        let aggregate = worst_constraints(&replicates);
+        let aggregate = super::worst_constraints(&replicates);
         assert!(aggregate[0].is_nan(), "{label}: NaN was averaged away");
         assert_eq!(aggregate[1], 0.5, "{label}: finite maximum changed");
         assert_not_rankable(label, &aggregate);
@@ -517,7 +539,7 @@ fn fan_constraint_shape_matrix_is_fail_closed_and_deterministic() {
     // of replicate order.
     let equal_width = vec![vec![-1.0, 2.0], vec![3.0, -4.0], vec![0.0, 1.0]];
     let expected = vec![3.0, 2.0];
-    assert_eq!(worst_constraints(&equal_width), expected);
+    assert_eq!(super::worst_constraints(&equal_width), expected);
     for replicates in [
         vec![
             equal_width[2].clone(),
@@ -531,7 +553,7 @@ fn fan_constraint_shape_matrix_is_fail_closed_and_deterministic() {
         ],
     ] {
         assert_eq!(
-            worst_constraints(&replicates),
+            super::worst_constraints(&replicates),
             expected,
             "equal-width maximum depends on replicate order"
         );
@@ -571,33 +593,33 @@ fn constrained_dominance_is_feasibility_first() {
     let p_bad = Point::new(&bad_objective, &met_too); // objective 9.0, feasible
 
     // 1. Feasible beats infeasible, whatever the objectives say.
-    assert!(constrained_dominates(p_ok, p_best, &dirs));
-    assert!(!constrained_dominates(p_best, p_ok, &dirs));
-    assert!(constrained_dominates(p_bad, p_best, &dirs));
-    assert!(!constrained_dominates(p_best, p_bad, &dirs));
+    assert!(super::constrained_dominates(p_ok, p_best, &dirs));
+    assert!(!super::constrained_dominates(p_best, p_ok, &dirs));
+    assert!(super::constrained_dominates(p_bad, p_best, &dirs));
+    assert!(!super::constrained_dominates(p_best, p_bad, &dirs));
 
     // 2. Two infeasible: the smaller total violation wins (1.0 < 3.0), even
     //    though `p_best` has the better objective.
-    assert!(constrained_dominates(p_good, p_best, &dirs));
-    assert!(!constrained_dominates(p_best, p_good, &dirs));
+    assert!(super::constrained_dominates(p_good, p_best, &dirs));
+    assert!(!super::constrained_dominates(p_best, p_good, &dirs));
 
     // 3. Two feasible: ordinary Pareto dominance on the objectives (5.0 < 9.0).
-    assert!(constrained_dominates(p_ok, p_bad, &dirs));
-    assert!(!constrained_dominates(p_bad, p_ok, &dirs));
+    assert!(super::constrained_dominates(p_ok, p_bad, &dirs));
+    assert!(!super::constrained_dominates(p_bad, p_ok, &dirs));
 
     // 4. A solution that declared nothing is dominated by everything that did.
     let silent = Point::new_with_unconstrained(&best_objective);
-    assert!(constrained_dominates(p_best, silent, &dirs));
-    assert!(!constrained_dominates(silent, p_best, &dirs));
+    assert!(super::constrained_dominates(p_best, silent, &dirs));
+    assert!(!super::constrained_dominates(silent, p_best, &dirs));
     // …but two silent solutions compare by plain dominance.
     let silent_worse = Point::new_with_unconstrained(&bad_objective);
-    assert!(constrained_dominates(silent, silent_worse, &dirs));
+    assert!(super::constrained_dominates(silent, silent_worse, &dirs));
 
     // Equal violations do not dominate either way.
     let same_a = Point::new(&best_objective, &heavy);
     let same_b = Point::new(&bad_objective, &heavy);
-    assert!(!constrained_dominates(same_a, same_b, &dirs));
-    assert!(!constrained_dominates(same_b, same_a, &dirs));
+    assert!(!super::constrained_dominates(same_a, same_b, &dirs));
+    assert!(!super::constrained_dominates(same_b, same_a, &dirs));
 }
 
 /// Objective validity is a gate, not another feasibility branch.
@@ -624,7 +646,7 @@ fn constrained_dominance_rejects_invalid_objectives_before_constraints() {
         for left_constraints in constraint_statuses {
             for right_constraints in constraint_statuses {
                 assert!(
-                    !constrained_dominates(
+                    !super::constrained_dominates(
                         Point::new(bad_values, left_constraints),
                         Point::new(&valid, right_constraints),
                         &dirs,
@@ -632,7 +654,7 @@ fn constrained_dominance_rejects_invalid_objectives_before_constraints() {
                     "invalid left objective won: values={bad_values:?}, left={left_constraints:?}, right={right_constraints:?}"
                 );
                 assert!(
-                    constrained_dominates(
+                    super::constrained_dominates(
                         Point::new(&valid, left_constraints),
                         Point::new(bad_values, right_constraints),
                         &dirs,
@@ -647,8 +669,8 @@ fn constrained_dominance_rejects_invalid_objectives_before_constraints() {
     // feasible and their shapes would otherwise choose a winner.
     let nan_point = Point::new(invalid[0], &[-1.0]);
     let wrong_point = Point::new(invalid[1], &[-1.0]);
-    assert!(!constrained_dominates(nan_point, wrong_point, &dirs));
-    assert!(!constrained_dominates(wrong_point, nan_point, &dirs));
+    assert!(!super::constrained_dominates(nan_point, wrong_point, &dirs));
+    assert!(!super::constrained_dominates(wrong_point, nan_point, &dirs));
 }
 
 /// A pure relation cannot infer a shared schema for ragged constraint vectors.
@@ -658,8 +680,16 @@ fn constrained_dominance_does_not_compare_ragged_constraints() {
     let feasible_one = Point::new(&[0.0], &[-1.0]);
     let infeasible_two = Point::new(&[100.0], &[1.0, -100.0]);
 
-    assert!(!constrained_dominates(feasible_one, infeasible_two, &dirs));
-    assert!(!constrained_dominates(infeasible_two, feasible_one, &dirs));
+    assert!(!super::constrained_dominates(
+        feasible_one,
+        infeasible_two,
+        &dirs
+    ));
+    assert!(!super::constrained_dominates(
+        infeasible_two,
+        feasible_one,
+        &dirs
+    ));
 }
 
 /// A constrained population's fronts are the feasibility-first ones: the front
@@ -682,11 +712,11 @@ fn constrained_sorting_puts_the_feasible_solutions_first() {
         Point::new(&v3, &ok),
     ];
     assert_eq!(
-        fast_non_dominated_sort(&points, &dirs),
+        super::fast_non_dominated_sort(&points, &dirs),
         vec![vec![1, 2], vec![3], vec![0]],
         "the infeasible best-objective point sinks below every feasible one"
     );
-    assert_eq!(pareto_front_indices(&points, &dirs), vec![1, 2]);
+    assert_eq!(super::pareto_front_indices(&points, &dirs), vec![1, 2]);
 }
 
 // =========================================================================
@@ -743,7 +773,7 @@ fn crowding_distance_is_the_hand_computed_normalised_gap() {
     assert_eq!(expected[2], 1.1);
     assert_eq!(expected[3], 1.2);
 
-    let actual = crowding_distance(&points, &front, 2);
+    let actual = super::crowding_distance(&points, &front, 2);
     for (index, (got, want)) in actual.iter().zip(&expected).enumerate() {
         assert!(
             (got - want).abs() < 1e-12 || (got.is_infinite() && want.is_infinite()),
@@ -772,8 +802,8 @@ fn crowding_distance_is_invariant_under_rescaling_one_objective() {
         .collect();
     let front = [0, 1, 2, 3, 4];
 
-    let da = crowding_distance(&a, &front, 2);
-    let db = crowding_distance(&b, &front, 2);
+    let da = super::crowding_distance(&a, &front, 2);
+    let db = super::crowding_distance(&b, &front, 2);
     for (x, y) in da.iter().zip(&db) {
         assert!(
             (x - y).abs() < 1e-9 || (x.is_infinite() && y.is_infinite()),
@@ -794,14 +824,17 @@ fn crowding_distance_degenerate_cases_are_documented_behaviour() {
         Point::new_with_unconstrained(&three),
     ];
 
-    assert!(crowding_distance(&points, &[], 2).is_empty(), "empty front");
+    assert!(
+        super::crowding_distance(&points, &[], 2).is_empty(),
+        "empty front"
+    );
     assert_eq!(
-        crowding_distance(&points, &[0], 2),
+        super::crowding_distance(&points, &[0], 2),
         vec![f64::INFINITY],
         "a front of one is all boundary"
     );
     assert_eq!(
-        crowding_distance(&points, &[0, 1], 2),
+        super::crowding_distance(&points, &[0, 1], 2),
         vec![f64::INFINITY; 2],
         "a front of two is all boundary"
     );
@@ -814,7 +847,7 @@ fn crowding_distance_degenerate_cases_are_documented_behaviour() {
         .iter()
         .map(|v| Point::new_with_unconstrained(v))
         .collect();
-    let distance = crowding_distance(&flat_points, &[0, 1, 2], 2);
+    let distance = super::crowding_distance(&flat_points, &[0, 1, 2], 2);
     assert_eq!(distance[0], f64::INFINITY);
     assert_eq!(distance[2], f64::INFINITY);
     assert_eq!(distance[1], (4.0 - 0.0) / (4.0 - 0.0), "objective 0 only");
@@ -847,7 +880,7 @@ fn hypervolume_2d_matches_the_hand_computed_area() {
     let front = vec![vec![1.0, 3.0], vec![2.0, 2.0], vec![3.0, 1.0]];
     let expected = 3.0 + 2.0 + 1.0;
     assert_eq!(
-        hypervolume(&front, &[4.0, 4.0], &[Minimize, Minimize]).unwrap(),
+        super::hypervolume(&front, &[4.0, 4.0], &[Minimize, Minimize]).unwrap(),
         expected
     );
 
@@ -859,14 +892,14 @@ fn hypervolume_2d_matches_the_hand_computed_area() {
         vec![3.0, 3.0],
     ];
     assert_eq!(
-        hypervolume(&with_dominated, &[4.0, 4.0], &[Minimize, Minimize]).unwrap(),
+        super::hypervolume(&with_dominated, &[4.0, 4.0], &[Minimize, Minimize]).unwrap(),
         expected
     );
 
     // Order must not matter.
     let shuffled = vec![vec![3.0, 1.0], vec![1.0, 3.0], vec![2.0, 2.0]];
     assert_eq!(
-        hypervolume(&shuffled, &[4.0, 4.0], &[Minimize, Minimize]).unwrap(),
+        super::hypervolume(&shuffled, &[4.0, 4.0], &[Minimize, Minimize]).unwrap(),
         expected
     );
 
@@ -879,7 +912,7 @@ fn hypervolume_2d_matches_the_hand_computed_area() {
     //   total = 7.5
     let asymmetric = vec![vec![0.5, 3.0], vec![2.0, 1.0]];
     assert_eq!(
-        hypervolume(&asymmetric, &[4.0, 4.0], &[Minimize, Minimize]).unwrap(),
+        super::hypervolume(&asymmetric, &[4.0, 4.0], &[Minimize, Minimize]).unwrap(),
         3.5 + 4.0
     );
 }
@@ -893,14 +926,14 @@ fn hypervolume_2d_matches_the_hand_computed_area() {
 fn hypervolume_respects_directions() {
     let front = vec![vec![-1.0, -3.0], vec![-2.0, -2.0], vec![-3.0, -1.0]];
     assert_eq!(
-        hypervolume(&front, &[-4.0, -4.0], &[Maximize, Maximize]).unwrap(),
+        super::hypervolume(&front, &[-4.0, -4.0], &[Maximize, Maximize]).unwrap(),
         6.0
     );
 
     // A mixed study: minimise the first, maximise the second.
     let mixed = vec![vec![1.0, -3.0], vec![2.0, -2.0], vec![3.0, -1.0]];
     assert_eq!(
-        hypervolume(&mixed, &[4.0, -4.0], &[Minimize, Maximize]).unwrap(),
+        super::hypervolume(&mixed, &[4.0, -4.0], &[Minimize, Maximize]).unwrap(),
         6.0
     );
 }
@@ -938,19 +971,25 @@ fn hypervolume_3d_matches_the_hand_computed_volume() {
         vec![1.0, 1.0, 0.0],
     ];
     let dirs = [Minimize, Minimize, Minimize];
-    assert_eq!(hypervolume(&front, &[2.0, 2.0, 2.0], &dirs).unwrap(), 4.0);
+    assert_eq!(
+        super::hypervolume(&front, &[2.0, 2.0, 2.0], &dirs).unwrap(),
+        4.0
+    );
 
     // A single box, the simplest possible check of the sweep's bookkeeping.
     let one = vec![vec![0.5, 0.5, 0.5]];
     assert_eq!(
-        hypervolume(&one, &[1.0, 1.0, 1.0], &dirs).unwrap(),
+        super::hypervolume(&one, &[1.0, 1.0, 1.0], &dirs).unwrap(),
         0.5 * 0.5 * 0.5
     );
 
     // Two disjoint slabs: (0,0,0) and (0.5,0.5,0.5) against (1,1,1). The second
     // point is dominated by the first, so it adds nothing: volume 1.
     let nested = vec![vec![0.0, 0.0, 0.0], vec![0.5, 0.5, 0.5]];
-    assert_eq!(hypervolume(&nested, &[1.0, 1.0, 1.0], &dirs).unwrap(), 1.0);
+    assert_eq!(
+        super::hypervolume(&nested, &[1.0, 1.0, 1.0], &dirs).unwrap(),
+        1.0
+    );
 }
 
 /// A span of `1e-200 × 1e-200 × 2e308` has finite volume `2e-92`, even though
@@ -962,7 +1001,7 @@ fn hypervolume_3d_preserves_a_finite_volume_with_an_overflowed_span() {
     let front = vec![vec![1e-200, 1e-200, -1e308]];
     let reference = [2e-200, 2e-200, 1e308];
     let expected = 2e-92;
-    let actual = hypervolume(&front, &reference, &dirs).unwrap();
+    let actual = super::hypervolume(&front, &reference, &dirs).unwrap();
     assert!(
         (actual / expected - 1.0).abs() < 1e-12,
         "span product is 1e-200 × 1e-200 × 2e308 = 2e-92: {actual}"
@@ -976,7 +1015,7 @@ fn hypervolume_3d_preserves_a_finite_volume_after_product_underflow() {
     let front = vec![vec![0.0, 0.0, 0.0]];
     let reference = [1e-200, 1e-200, 1e308];
     let expected = 1e-92;
-    let actual = hypervolume(&front, &reference, &[Minimize; 3]).unwrap();
+    let actual = super::hypervolume(&front, &reference, &[Minimize; 3]).unwrap();
     assert!(
         (actual / expected - 1.0).abs() < 1e-12,
         "span product is 1e-200 × 1e-200 × 1e308 = 1e-92: {actual}"
@@ -987,7 +1026,7 @@ fn hypervolume_3d_preserves_a_finite_volume_after_product_underflow() {
 #[test]
 fn hypervolume_3d_reports_true_overflow_as_infinity() {
     let dirs = [Minimize; 3];
-    let actual = hypervolume(&[vec![-1e200; 3]], &[0.0; 3], &dirs).unwrap();
+    let actual = super::hypervolume(&[vec![-1e200; 3]], &[0.0; 3], &dirs).unwrap();
     assert_eq!(actual, f64::INFINITY);
 }
 
@@ -995,10 +1034,19 @@ fn hypervolume_3d_reports_true_overflow_as_infinity() {
 #[test]
 fn hypervolume_1d_is_the_span_to_the_reference() {
     let front = vec![vec![2.0], vec![5.0]];
-    assert_eq!(hypervolume(&front, &[10.0], &[Minimize]).unwrap(), 8.0);
-    assert_eq!(hypervolume(&front, &[10.0], &[Maximize]).unwrap(), 0.0);
+    assert_eq!(
+        super::hypervolume(&front, &[10.0], &[Minimize]).unwrap(),
+        8.0
+    );
+    assert_eq!(
+        super::hypervolume(&front, &[10.0], &[Maximize]).unwrap(),
+        0.0
+    );
     let maximised = vec![vec![7.0]];
-    assert_eq!(hypervolume(&maximised, &[1.0], &[Maximize]).unwrap(), 6.0);
+    assert_eq!(
+        super::hypervolume(&maximised, &[1.0], &[Maximize]).unwrap(),
+        6.0
+    );
 }
 
 /// The documented refusals and the silent skips.
@@ -1021,7 +1069,7 @@ fn hypervolume_1d_is_the_span_to_the_reference() {
 fn hypervolume_refuses_what_it_cannot_answer_exactly() {
     let four = vec![vec![1.0, 1.0, 1.0, 1.0]];
     let dirs4 = [Minimize; 4];
-    let err = hypervolume(&four, &[2.0; 4], &dirs4).unwrap_err();
+    let err = super::hypervolume(&four, &[2.0; 4], &dirs4).unwrap_err();
     assert!(
         matches!(&err, Error::InvalidSpace(message) if message.contains("exponential")),
         "got {err:?}"
@@ -1029,9 +1077,9 @@ fn hypervolume_refuses_what_it_cannot_answer_exactly() {
     assert_eq!(MAX_EXACT_HYPERVOLUME_DIM, 3);
 
     // No directions, a mismatched reference, a non-finite reference.
-    let _ = hypervolume(&[], &[], &[]).unwrap_err();
-    let _ = hypervolume(&[], &[1.0], &[Minimize, Minimize]).unwrap_err();
-    let _ = hypervolume(&[], &[f64::INFINITY], &[Minimize]).unwrap_err();
+    let _ = super::hypervolume(&[], &[], &[]).unwrap_err();
+    let _ = super::hypervolume(&[], &[1.0], &[Minimize, Minimize]).unwrap_err();
+    let _ = super::hypervolume(&[], &[f64::INFINITY], &[Minimize]).unwrap_err();
 
     // A malformed or hopeless *point* is skipped, not fatal.
     let mixed = vec![
@@ -1042,12 +1090,12 @@ fn hypervolume_refuses_what_it_cannot_answer_exactly() {
         vec![2.0, 0.0],      // ties the reference in objective 0
     ];
     assert_eq!(
-        hypervolume(&mixed, &[2.0, 2.0], &[Minimize, Minimize]).unwrap(),
+        super::hypervolume(&mixed, &[2.0, 2.0], &[Minimize, Minimize]).unwrap(),
         1.0,
         "only (1,1) encloses volume"
     );
     assert_eq!(
-        hypervolume(&[], &[2.0, 2.0], &[Minimize, Minimize]).unwrap(),
+        super::hypervolume(&[], &[2.0, 2.0], &[Minimize, Minimize]).unwrap(),
         0.0
     );
 
@@ -1055,18 +1103,18 @@ fn hypervolume_refuses_what_it_cannot_answer_exactly() {
     // must contribute **exactly** zero, not a negative rectangle.
     let dirs2 = [Minimize, Minimize];
     assert_eq!(
-        hypervolume(&[vec![3.0, 1.0]], &[2.0, 2.0], &dirs2).unwrap(),
+        super::hypervolume(&[vec![3.0, 1.0]], &[2.0, 2.0], &dirs2).unwrap(),
         0.0,
         "worse in objective 0, better in objective 1: outside the box, volume 0"
     );
     assert_eq!(
-        hypervolume(&[vec![1.0, 3.0]], &[2.0, 2.0], &dirs2).unwrap(),
+        super::hypervolume(&[vec![1.0, 3.0]], &[2.0, 2.0], &dirs2).unwrap(),
         0.0,
         "…and the mirror case"
     );
     // …and it must not steal volume from a point that *is* inside the box.
     assert_eq!(
-        hypervolume(&[vec![1.0, 1.0], vec![3.0, 0.5]], &[2.0, 2.0], &dirs2).unwrap(),
+        super::hypervolume(&[vec![1.0, 1.0], vec![3.0, 0.5]], &[2.0, 2.0], &dirs2).unwrap(),
         1.0,
         "the outside point contributes nothing, the inside one its full rectangle"
     );
@@ -1074,14 +1122,14 @@ fn hypervolume_refuses_what_it_cannot_answer_exactly() {
     // dimension sweep's per-slab 2-D call.
     let dirs3 = [Minimize; 3];
     assert_eq!(
-        hypervolume(&[vec![3.0, 1.0, 1.0]], &[2.0, 2.0, 2.0], &dirs3).unwrap(),
+        super::hypervolume(&[vec![3.0, 1.0, 1.0]], &[2.0, 2.0, 2.0], &dirs3).unwrap(),
         0.0,
         "worse in one of three objectives: still outside the box"
     );
     // A maximised objective is negated on the way in, so the guard has to hold
     // in that orientation too: `9` is *better* than the reference `2` there.
     assert_eq!(
-        hypervolume(&[vec![9.0, 3.0]], &[2.0, 2.0], &[Maximize, Minimize]).unwrap(),
+        super::hypervolume(&[vec![9.0, 3.0]], &[2.0, 2.0], &[Maximize, Minimize]).unwrap(),
         0.0,
         "better in the maximised objective, worse in the minimised one"
     );
@@ -1092,34 +1140,34 @@ fn hypervolume_refuses_what_it_cannot_answer_exactly() {
 fn nadir_point_is_the_componentwise_worst() {
     let points = vec![vec![1.0, 9.0], vec![4.0, 2.0], vec![3.0, 5.0]];
     assert_eq!(
-        nadir_point(&points, &[Minimize, Minimize]),
+        super::nadir_point(&points, &[Minimize, Minimize]),
         Some(vec![4.0, 9.0])
     );
     assert_eq!(
-        nadir_point(&points, &[Maximize, Maximize]),
+        super::nadir_point(&points, &[Maximize, Maximize]),
         Some(vec![1.0, 2.0])
     );
     assert_eq!(
-        nadir_point(&points, &[Minimize, Maximize]),
+        super::nadir_point(&points, &[Minimize, Maximize]),
         Some(vec![4.0, 2.0])
     );
 
     // Malformed points are skipped; nothing usable yields `None`.
     let dirty = vec![vec![1.0], vec![f64::NAN, 1.0], vec![2.0, 2.0]];
     assert_eq!(
-        nadir_point(&dirty, &[Minimize, Minimize]),
+        super::nadir_point(&dirty, &[Minimize, Minimize]),
         Some(vec![2.0, 2.0])
     );
-    assert_eq!(nadir_point(&[], &[Minimize]), None);
-    assert_eq!(nadir_point(&points, &[]), None);
+    assert_eq!(super::nadir_point(&[], &[Minimize]), None);
+    assert_eq!(super::nadir_point(&points, &[]), None);
 
     // Using the nadir as the reference makes the worst point contribute zero —
     // the documented reason a hypervolume *history* needs a fixed reference.
     let front = vec![vec![1.0, 3.0], vec![3.0, 1.0]];
-    let nadir = nadir_point(&front, &[Minimize, Minimize]).unwrap();
+    let nadir = super::nadir_point(&front, &[Minimize, Minimize]).unwrap();
     assert_eq!(nadir, vec![3.0, 3.0]);
     assert_eq!(
-        hypervolume(&front, &nadir, &[Minimize, Minimize]).unwrap(),
+        super::hypervolume(&front, &nadir, &[Minimize, Minimize]).unwrap(),
         0.0,
         "both points sit on the nadir box's boundary"
     );
@@ -1202,7 +1250,8 @@ mod quality_order_property {
     use crate::study::Direction;
     use core::cmp::Ordering;
     use core::slice;
-    use proptest::prelude::{Strategy, any, prop, prop_assert_eq, proptest};
+    use proptest::arbitrary;
+    use proptest::prelude::{Strategy, prop, prop_assert_eq, proptest};
 
     /// Objectives with ties, signed zeros, infinities and `NaN`.
     const OBJECTIVES: [f64; 7] = [
@@ -1243,7 +1292,7 @@ mod quality_order_property {
         #[test]
         fn quality_cmp_is_a_total_order_across_ragged_widths(
             candidates in candidates(),
-            maximize in any::<bool>(),
+            maximize in arbitrary::any::<bool>(),
         ) {
             let directions = [if maximize { Direction::Maximize } else { Direction::Minimize }];
             let cmp = |i: usize, j: usize| {

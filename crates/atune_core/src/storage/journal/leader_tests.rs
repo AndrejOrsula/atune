@@ -7,13 +7,10 @@
 //! writers run; a test then reads each writer's answer and the durable
 //! publications the writers made between them.
 
-use super::journal_storage::fail_apply_after;
 use super::lock::FileLock;
-use super::log::take_publications;
 use super::record::Op;
 use super::state::JournalState;
-use super::tests::temp_dir;
-use super::{JournalOptions, JournalStorage};
+use super::{JournalOptions, JournalStorage, journal_storage, log, tests};
 use crate::clock::{Clock, SystemClock};
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId, WorkerId};
@@ -100,9 +97,9 @@ fn queued_in_order<T: Send + 'static>(
         let shared = Arc::clone(storage);
         let sender = sender.clone();
         thread::spawn(move || {
-            take_publications();
+            log::take_publications();
             let answer = call(&shared);
-            let _ = sender.send((writer, answer, take_publications()));
+            let _ = sender.send((writer, answer, log::take_publications()));
         });
         wait_for_queued(storage, writer + 1);
     }
@@ -151,7 +148,7 @@ fn collect<T>(
 /// the one queued first wins. Before each winner published on its own.
 #[test]
 fn concurrent_writers_of_one_handle_share_one_publication() {
-    let dir = temp_dir("leader-share");
+    let dir = tests::temp_dir("leader-share");
     let (storage, study) = opened(&dir, JournalOptions::new());
     let trials: Vec<TrialId> = (0..WRITERS)
         .map(|_| storage.create_trial(study, None).expect("trial").id)
@@ -188,14 +185,14 @@ fn concurrent_writers_of_one_handle_share_one_publication() {
 #[test]
 fn an_apply_failure_fails_the_writers_planned_into_its_group() {
     for failing in [2, WRITERS - 1] {
-        let dir = temp_dir("leader-apply");
+        let dir = tests::temp_dir("leader-apply");
         let (storage, study) = opened(&dir, JournalOptions::new());
         let writes: Vec<Write<()>> = (0..WRITERS)
             .map(|writer| {
                 write(move |storage: &JournalStorage| {
                     // The first writer leads, and only the leader applies.
                     if writer == 0 {
-                        fail_apply_after(u32::try_from(failing).expect("small"));
+                        journal_storage::fail_apply_after(u32::try_from(failing).expect("small"));
                     }
                     storage.set_study_user_attr(study, &key(writer), serde_json::json!(writer))
                 })
@@ -224,7 +221,7 @@ fn an_apply_failure_fails_the_writers_planned_into_its_group() {
 /// the records that did not publish.
 #[test]
 fn a_failed_publication_fails_every_writer_in_its_group() {
-    let dir = temp_dir("leader-sync");
+    let dir = tests::temp_dir("leader-sync");
     let (storage, study) = opened(&dir, JournalOptions::new());
     let trial = storage.create_trial(study, None).expect("trial").id;
     let mut writes: Vec<Write<bool>> = vec![write(move |storage| {
@@ -277,7 +274,7 @@ fn superseded(storage: &JournalStorage, study: StudyId) {
 /// group again. Three publications, not one per writer.
 #[test]
 fn a_writer_deferred_by_the_byte_cap_is_planned_under_the_next_leader() {
-    let dir = temp_dir("leader-cap");
+    let dir = tests::temp_dir("leader-cap");
     let (storage, study) = opened(&dir, JournalOptions::new());
     superseded(&storage, study);
     let path = dir.join("study.jsonl");
@@ -321,7 +318,7 @@ fn a_writer_deferred_by_the_byte_cap_is_planned_under_the_next_leader() {
 /// panic poisoned, refuses the next call instead of hanging it.
 #[test]
 fn a_leader_that_panics_fails_its_followers_instead_of_hanging_them() {
-    let dir = temp_dir("leader-panic");
+    let dir = tests::temp_dir("leader-panic");
     let (storage, study) = opened(&dir, JournalOptions::new());
     let mut writes: Vec<Write<()>> = vec![write(|storage| {
         storage.mutate(|_: &JournalState, _: u64| -> Result<(Option<Op>, ())> {
@@ -358,7 +355,7 @@ fn a_leader_that_panics_fails_its_followers_instead_of_hanging_them() {
 /// succeeds.
 #[test]
 fn a_round_that_cannot_lock_fails_every_queued_writer() {
-    let dir = temp_dir("leader-lock");
+    let dir = tests::temp_dir("leader-lock");
     let options = JournalOptions::new()
         .lock_timeout_millis(200)
         .lock_grace_millis(600_000);
@@ -404,7 +401,7 @@ fn a_round_that_cannot_lock_fails_every_queued_writer() {
 fn writers_arriving_while_others_lead_all_finish() {
     const THREADS: usize = 16;
     const EACH: usize = 20;
-    let dir = temp_dir("leader-arrivals");
+    let dir = tests::temp_dir("leader-arrivals");
     let (storage, study) = opened(&dir, JournalOptions::new());
     let (sender, answers) = mpsc::channel();
     let done = Arc::new(AtomicUsize::new(0));
@@ -413,7 +410,7 @@ fn writers_arriving_while_others_lead_all_finish() {
         let sender = sender.clone();
         let done = Arc::clone(&done);
         thread::spawn(move || {
-            take_publications();
+            log::take_publications();
             let answer = (0..EACH).try_for_each(|each| {
                 let key = format!("t{thread:02}-{each:02}");
                 storage.set_study_user_attr(study, &key, serde_json::json!(each))?;
@@ -425,7 +422,7 @@ fn writers_arriving_while_others_lead_all_finish() {
                     Err(Error::Storage(format!("{key} is missing after its write")))
                 }
             });
-            let _ = sender.send((thread, answer, take_publications()));
+            let _ = sender.send((thread, answer, log::take_publications()));
         });
     }
     drop(sender);

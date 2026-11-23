@@ -11,6 +11,7 @@ use crate::study::estimate::{
 };
 use crate::study::{Direction, Recipe};
 use crate::telemetry::OperationId;
+use crate::trial::Intermediate;
 use crate::{pareto, seed_protocol};
 use core::{cmp, slice};
 
@@ -248,25 +249,7 @@ impl Study {
                 .unwrap_or_else(|| direction.worst_value());
             let (replicates, store) =
                 self.candidate_replicates(objective, &snapshot, trial, plan, test_seeds);
-            // Eligibility is a prerequisite for aggregation. A robust
-            // aggregate may trim a bad replicate, but it must never turn a
-            // failed, non-finite, or wrong-arity held-out run into evidence of
-            // success. Keep all rows in the fan below; an ineligible candidate
-            // gets the public report's existing NaN sentinel instead.
-            let eligible = replicates.len() == test_seeds as usize
-                && replicates.iter().all(|replicate| {
-                    replicate.values.len() == expected
-                        && replicate.values.iter().all(|value| value.is_finite())
-                });
-            let test_value = if eligible {
-                let values: Vec<_> = replicates
-                    .iter()
-                    .map(|replicate| replicate.values[0])
-                    .collect();
-                self.protocol.aggregate().apply(&values)?
-            } else {
-                f64::NAN
-            };
+            let test_value = self.test_value(&replicates, test_seeds, expected)?;
 
             test_constraints.push(constraint::worst_constraints(
                 &replicates
@@ -295,6 +278,32 @@ impl Study {
             best,
             entries,
         })
+    }
+
+    /// The aggregate of a candidate's held-out replicates, or `NaN` when the set
+    /// is not eligible evidence.
+    ///
+    /// Eligibility is a prerequisite for aggregation. A robust aggregate may
+    /// trim a bad replicate, but it must never turn a failed, non-finite, or
+    /// wrong-arity held-out run into evidence of success. An ineligible
+    /// candidate gets the public report's existing `NaN` sentinel instead.
+    fn test_value(
+        &self,
+        replicates: &[ReplicateResult],
+        test_seeds: u32,
+        expected: usize,
+    ) -> Result<f64> {
+        if replicates.len() != test_seeds as usize {
+            return Ok(f64::NAN);
+        }
+        let eligible_values: Option<Vec<f64>> = replicates
+            .iter()
+            .map(|replicate| eligible_first_value(replicate, expected))
+            .collect();
+        match eligible_values {
+            Some(values) => self.protocol.aggregate().apply(&values),
+            None => Ok(f64::NAN),
+        }
     }
 
     /// One candidate's test replicates: a stored set when it can be reused,
@@ -492,9 +501,7 @@ impl Study {
                 // value was actually drawn under. Prefilled so
                 // `TrialCtx::distribution` can answer during the replay — a
                 // categorical's label is unrenderable without its choices, and
-                // the record is the one honest source (nothing is invented; a
-                // 4/4-green live suite went red on exactly this gap when the
-                // oniro executors migrated to `suggest_declared`).
+                // the record is the one honest source (nothing is invented).
                 recorded: plan.recorded.clone(),
                 attempt: 0,
                 pruned: false,
@@ -537,7 +544,7 @@ impl Study {
                 replicate,
                 seed,
                 values,
-                intermediates: captured,
+                intermediates: captured.into_iter().map(Intermediate::from).collect(),
                 // Captured per replicate, never written to the finished trial:
                 // `record_constraints` routes a fan's values to the replicate.
                 constraints,
@@ -653,4 +660,46 @@ fn canonical_order(a: &FrozenTrial, b: &FrozenTrial, direction: Direction) -> cm
         b.number.get(),
         &directions,
     )
+}
+
+/// The first objective value of a held-out replicate that may count as
+/// evidence: the replicate has `expected` values and every one is finite.
+fn eligible_first_value(replicate: &ReplicateResult, expected: usize) -> Option<f64> {
+    match replicate.values.as_slice() {
+        [first, ..] if seed_protocol::is_finite_row(&replicate.values, expected) => Some(*first),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::seed_protocol::ReplicateResult;
+
+    #[test]
+    fn an_eligible_replicate_yields_its_first_objective_value() {
+        let replicate = ReplicateResult::new(0, 7, vec![1.5, -2.0]);
+        assert_eq!(super::eligible_first_value(&replicate, 2), Some(1.5));
+    }
+
+    #[test]
+    fn a_wrong_arity_replicate_is_not_evidence() {
+        for (values, arity) in [(vec![1.5], 2), (vec![1.5, 2.0, 3.0], 2), (Vec::new(), 0)] {
+            let replicate = ReplicateResult::new(0, 7, values.clone());
+            assert_eq!(
+                super::eligible_first_value(&replicate, arity),
+                None,
+                "{values:?} against arity {arity}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_finite_replicate_is_not_evidence() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let later = ReplicateResult::new(0, 7, vec![1.5, bad]);
+            assert_eq!(super::eligible_first_value(&later, 2), None, "{bad}");
+            let first = ReplicateResult::new(0, 7, vec![bad, 1.5]);
+            assert_eq!(super::eligible_first_value(&first, 2), None, "{bad}");
+        }
+    }
 }

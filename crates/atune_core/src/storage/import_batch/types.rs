@@ -3,6 +3,7 @@ use crate::error::Result;
 use crate::id::StudyId;
 use crate::storage::ParamWrite;
 use crate::study_data::StudyConfig;
+use crate::trial::Intermediate;
 use core::result;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -33,12 +34,12 @@ pub struct ImportTrial {
     /// Parameters and their source distributions, in source order.
     pub params: Vec<ParamWrite>,
     /// Accepted intermediate reports, in source order.
-    #[serde(with = "super::serialization::json_steps")]
-    pub intermediates: Vec<(u64, Vec<f64>)>,
+    #[serde(with = "crate::storage::json_float::steps")]
+    pub intermediates: Vec<Intermediate>,
     /// Portable user-owned trial attributes.
     pub user_attrs: UserAttrs,
     /// Optional typed constraint vector.
-    #[serde(with = "super::serialization::json_optional_f64_vec")]
+    #[serde(with = "crate::storage::json_float::optional_f64_vec")]
     pub constraints: Option<Vec<f64>>,
     /// The source trial's terminal or unfinished state.
     pub outcome: ImportOutcome,
@@ -69,7 +70,7 @@ impl Serialize for ImportOutcome {
         #[derive(Serialize)]
         #[serde(rename = "ImportOutcome")]
         enum Legacy<'values> {
-            Complete(#[serde(with = "super::serialization::json_f64_vec")] &'values [f64]),
+            Complete(#[serde(with = "crate::storage::json_float::f64_vec")] &'values [f64]),
             Pruned,
             Failed(&'values str),
             Unfinished,
@@ -89,7 +90,7 @@ impl<'de> Deserialize<'de> for ImportOutcome {
         #[derive(Deserialize)]
         #[serde(rename = "ImportOutcome")]
         enum Legacy {
-            Complete(#[serde(with = "super::serialization::json_f64_vec")] Vec<f64>),
+            Complete(#[serde(with = "crate::storage::json_float::f64_vec")] Vec<f64>),
             Pruned,
             Failed(String),
             Unfinished,

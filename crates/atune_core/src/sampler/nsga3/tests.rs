@@ -8,9 +8,7 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
-use super::super::niching::{
-    self, associate, das_dennis, das_dennis_count, default_reference_points, niche_select,
-};
+use super::super::niching;
 use super::{
     DEFAULT_DIVIDING_PARAMETER, Individual, MAX_REFERENCE_POINTS, Nsga3, Nsga3State, Params,
 };
@@ -99,15 +97,19 @@ fn dtlz2(genes: &[f64]) -> (Vec<f64>, f64) {
 
 #[test]
 fn das_dennis_is_the_simplex_lattice() {
-    assert_eq!(das_dennis_count(3, 3), Some(10));
-    assert_eq!(das_dennis_count(3, 12), Some(91));
-    assert_eq!(das_dennis_count(5, 6), Some(210));
-    assert_eq!(das_dennis_count(2, 4), Some(5));
-    assert_eq!(das_dennis_count(0, 4), Some(0));
+    assert_eq!(niching::das_dennis_count(3, 3), Some(10));
+    assert_eq!(niching::das_dennis_count(3, 12), Some(91));
+    assert_eq!(niching::das_dennis_count(5, 6), Some(210));
+    assert_eq!(niching::das_dennis_count(2, 4), Some(5));
+    assert_eq!(niching::das_dennis_count(0, 4), Some(0));
 
     for (m, p) in [(2_usize, 4_usize), (3, 3), (3, 12), (4, 5)] {
-        let points = das_dennis(m, p);
-        assert_eq!(Some(points.len()), das_dennis_count(m, p), "m {m} p {p}");
+        let points = niching::das_dennis(m, p);
+        assert_eq!(
+            Some(points.len()),
+            niching::das_dennis_count(m, p),
+            "m {m} p {p}"
+        );
         let mut distinct = BTreeSet::new();
         for point in &points {
             assert_eq!(point.len(), m);
@@ -127,7 +129,7 @@ fn das_dennis_is_the_simplex_lattice() {
     }
     // The two-objective lattice at four divisions, in its documented order.
     assert_eq!(
-        das_dennis(2, 4),
+        niching::das_dennis(2, 4),
         vec![
             vec![1.0, 0.0],
             vec![0.75, 0.25],
@@ -136,19 +138,19 @@ fn das_dennis_is_the_simplex_lattice() {
             vec![0.0, 1.0]
         ]
     );
-    assert_eq!(das_dennis(1, 3), vec![vec![1.0]]);
-    assert_eq!(das_dennis(3, 0), [] as [Vec<f64>; 0]);
+    assert_eq!(niching::das_dennis(1, 3), vec![vec![1.0]]);
+    assert_eq!(niching::das_dennis(3, 0), [] as [Vec<f64>; 0]);
 }
 
 #[test]
 fn an_oversized_lattice_is_built_with_fewer_divisions() {
     // Ten objectives at twelve divisions would be C(21, 12) = 293 930 points.
-    let points = default_reference_points(10, 12, MAX_REFERENCE_POINTS);
+    let points = niching::default_reference_points(10, 12, MAX_REFERENCE_POINTS);
     assert!(points.len() <= MAX_REFERENCE_POINTS);
     // C(10 + 5 − 1, 5) = 2002 fits, C(15, 6) = 5005 does not.
     assert_eq!(points.len(), 2002);
     // One division is the floor: the axis directions, even past the cap.
-    assert_eq!(default_reference_points(3, 7, 2).len(), 3);
+    assert_eq!(niching::default_reference_points(3, 7, 2).len(), 3);
     let nsga3 = Nsga3::new();
     assert_eq!(nsga3.dividing_parameter(), DEFAULT_DIVIDING_PARAMETER);
     assert_eq!(nsga3.reference_points(3).len(), 10);
@@ -325,7 +327,7 @@ fn public_survival_is_scale_invariant_with_a_maximized_objective() {
 #[test]
 fn association_is_the_perpendicular_distance_to_the_ray() {
     let references = vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![0.5, 0.5]];
-    let association = associate(
+    let association = niching::associate(
         &[
             vec![1.0, 0.0],
             vec![1.0, 1.0],
@@ -354,17 +356,17 @@ fn niching_serves_the_emptiest_reference_point_first() {
     let association = vec![(0, 0.0), (0, 0.1), (0, 0.05), (0, 0.2), (1, 0.3), (1, 0.1)];
     for seed in 0..16 {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let one = niche_select(&association, 2, 1, &mut rng);
+        let one = niching::niche_select(&association, 2, 1, &mut rng);
         assert_eq!(one, vec![5], "reference 1 is empty: its closest candidate");
 
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let two = niche_select(&association, 2, 2, &mut rng);
+        let two = niching::niche_select(&association, 2, 2, &mut rng);
         assert_eq!(two[0], 5);
         // Reference 1 now holds one, reference 0 two: reference 1 again.
         assert_eq!(two[1], 4);
 
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let all = niche_select(&association, 2, 4, &mut rng);
+        let all = niching::niche_select(&association, 2, 4, &mut rng);
         assert_eq!(
             all.iter().copied().collect::<BTreeSet<_>>(),
             BTreeSet::from([2, 3, 4, 5])
@@ -392,7 +394,7 @@ fn survival_keeps_one_member_per_reference_direction() {
         (1.0, 0.0),
         (0.95, 0.05),
     ];
-    let references = das_dennis(2, 3);
+    let references = niching::das_dennis(2, 3);
     for seed in 0..8 {
         let mut state = Nsga3State {
             population_size: 4,
@@ -448,7 +450,7 @@ fn survival_reads_a_maximized_objective_in_its_own_direction() {
         offspring: pool[4..].iter().map(|&(x, y)| member(x, y)).collect(),
         ..Nsga3State::default()
     };
-    state.survive(&[Minimize, Maximize], &das_dennis(2, 3));
+    state.survive(&[Minimize, Maximize], &niching::das_dennis(2, 3));
     let survivors: Vec<Vec<f64>> = state.elite.iter().map(|m| m.values.clone()).collect();
     assert_eq!(
         survivors,
@@ -477,7 +479,7 @@ fn survival_prefers_feasible_individuals() {
         offspring: vec![member(8.0, 9.0, -1.0), member(9.0, 8.0, -1.0)],
         ..Nsga3State::default()
     };
-    state.survive(&[Minimize, Minimize], &das_dennis(2, 3));
+    state.survive(&[Minimize, Minimize], &niching::das_dennis(2, 3));
     let survivors: Vec<Vec<f64>> = state.elite.iter().map(|m| m.values.clone()).collect();
     assert_eq!(survivors, vec![vec![8.0, 9.0], vec![9.0, 8.0]]);
 }
@@ -665,7 +667,7 @@ fn covered_directions(
         .filter(|(_, g)| *g <= threshold)
         .map(|(values, _)| values.clone())
         .collect();
-    associate(&near, references)
+    niching::associate(&near, references)
         .into_iter()
         .map(|(reference, _)| reference)
         .collect::<BTreeSet<_>>()
@@ -688,7 +690,7 @@ fn nsga3_covers_more_reference_directions_than_random_on_dtlz2() {
     const DIM: usize = 7;
     const NEAR_FRONT: f64 = 0.05;
 
-    let references = das_dennis(3, 6);
+    let references = niching::das_dennis(3, 6);
     assert_eq!(references.len(), 28);
     let (evaluated, _, _) = run_dtlz2(POPULATION, GENERATIONS, DIM);
     let nsga3 = covered_directions(&evaluated, &references, NEAR_FRONT);
@@ -882,7 +884,7 @@ fn the_fitness_cache_reuses_an_unchanged_elite_and_recomputes_a_closed_generatio
         member(0.6, 0.9, 0.2),
         member(0.8, 0.5, 0.5),
     ];
-    state.survive(&directions, &das_dennis(2, 3));
+    state.survive(&directions, &niching::das_dennis(2, 3));
     assert_eq!(state.generation, 1);
     assert_eq!(breed_both(&state), 2);
     assert_eq!(breed_both(&state), 2);

@@ -448,7 +448,7 @@ fn replicates_json(replicates: &[ReplicateResult]) -> Json {
                             replicate
                                 .intermediates
                                 .iter()
-                                .map(|(step, values)| {
+                                .map(|Intermediate { step, values }| {
                                     Json::Object(vec![
                                         (
                                             "step".into(),

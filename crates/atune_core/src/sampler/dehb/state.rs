@@ -116,101 +116,137 @@ impl DehbState {
     /// Keep this check before `Dehb::restore_state` replaces the live state: a
     /// same-ladder blob can still have malformed per-rung shapes or indices.
     pub(super) fn validate(&self, schedule: &Schedule) -> Result<()> {
-        let invalid = |why: &str| Error::Sampler(format!("invalid dehb state: {why}"));
         if self.ladder != schedule.ladder_id() {
-            return Err(invalid("fidelity ladder does not match the sampler"));
+            return Err(invalid_state("fidelity ladder does not match the sampler"));
         }
-
         if !self.initialised {
-            if self.dim != 0
-                || self.init_seed.is_some()
-                || !self.subpops.is_empty()
-                || !self.parent_counter.is_empty()
-                || self.cursor != ScheduleCursor::default()
-                || !self.promotion_queue.is_empty()
-                || !self.trial_jobs.is_empty()
-            {
-                return Err(invalid("uninitialised state contains live DE data"));
-            }
-            return Ok(());
+            return validate_uninitialised(self);
         }
-
         let n_fid = schedule.n_fid();
-        if self.dim == 0 || self.init_seed.is_none() {
-            return Err(invalid("initialised state has no dimension or seed"));
-        }
-        if self.subpops.len() != n_fid
-            || self.parent_counter.len() != n_fid
-            || self.promotion_queue.len() != n_fid
-        {
-            return Err(invalid("per-fidelity state does not match the ladder"));
-        }
-
-        let fidelity_states = self
-            .subpops
-            .iter()
-            .zip(self.parent_counter.iter().zip(&self.promotion_queue))
-            .enumerate();
-        for (i, (subpop, (counter, queue))) in fidelity_states {
-            let expected = schedule.pop_size(i);
-            if subpop.vectors.len() != expected || subpop.fitness.len() != expected {
-                return Err(invalid(
-                    "subpopulation and fitness shapes do not match the schedule",
-                ));
-            }
-            if *counter >= expected {
-                return Err(invalid("parent counter is outside its subpopulation"));
-            }
-            if queue.len() > expected {
-                return Err(invalid("promotion queue exceeds its target population"));
-            }
-            if subpop
-                .vectors
-                .iter()
-                .any(|vector| !valid_unit_vector(vector, self.dim))
-                || queue
-                    .iter()
-                    .any(|vector| !valid_unit_vector(vector, self.dim))
-            {
-                return Err(invalid(
-                    "population or promotion vector is outside the unit cube",
-                ));
-            }
-            if subpop
-                .fitness
-                .iter()
-                .flatten()
-                .any(|fitness| !fitness.is_finite())
-            {
-                return Err(invalid("fitness contains a non-finite value"));
-            }
-        }
-
-        let (indices, n_configs) = schedule.bracket(self.cursor.iteration);
-        if self.cursor.rung >= indices.len()
-            || n_configs
-                .get(self.cursor.rung)
-                .is_none_or(|limit| self.cursor.config >= *limit)
-        {
-            return Err(invalid("schedule cursor is outside its bracket"));
-        }
-        if self.cursor.iteration == u64::MAX
-            && cursor_is_last_job(self.cursor, &indices, &n_configs)
-        {
-            return Err(invalid(
-                "schedule cursor has exhausted its iteration counter",
-            ));
-        }
-
-        if self.trial_jobs.values().any(|job| {
-            job.fidelity >= n_fid
-                || job.slot >= schedule.pop_size(job.fidelity)
-                || !valid_unit_vector(&job.vector, self.dim)
-        }) {
-            return Err(invalid("pending job is outside its population shape"));
-        }
-        Ok(())
+        validate_initialised_shape(self, n_fid)?;
+        validate_fidelity_state(self, schedule)?;
+        validate_schedule_cursor(self, schedule)?;
+        validate_pending_jobs(self, schedule, n_fid)
     }
+}
+
+fn invalid_state(why: &str) -> Error {
+    Error::Sampler(format!("invalid dehb state: {why}"))
+}
+
+fn validate_uninitialised(state: &DehbState) -> Result<()> {
+    if state.dim != 0
+        || state.init_seed.is_some()
+        || !state.subpops.is_empty()
+        || !state.parent_counter.is_empty()
+        || state.cursor != ScheduleCursor::default()
+        || !state.promotion_queue.is_empty()
+        || !state.trial_jobs.is_empty()
+    {
+        return Err(invalid_state("uninitialised state contains live DE data"));
+    }
+    Ok(())
+}
+
+fn validate_initialised_shape(state: &DehbState, n_fid: usize) -> Result<()> {
+    if state.dim == 0 || state.init_seed.is_none() {
+        return Err(invalid_state("initialised state has no dimension or seed"));
+    }
+    if state.subpops.len() != n_fid
+        || state.parent_counter.len() != n_fid
+        || state.promotion_queue.len() != n_fid
+    {
+        return Err(invalid_state(
+            "per-fidelity state does not match the ladder",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_fidelity_state(state: &DehbState, schedule: &Schedule) -> Result<()> {
+    for (i, (subpop, (counter, queue))) in state
+        .subpops
+        .iter()
+        .zip(state.parent_counter.iter().zip(&state.promotion_queue))
+        .enumerate()
+    {
+        validate_fidelity(state, schedule, i, subpop, *counter, queue)?;
+    }
+    Ok(())
+}
+
+fn validate_fidelity(
+    state: &DehbState,
+    schedule: &Schedule,
+    index: usize,
+    subpop: &SubPop,
+    counter: usize,
+    queue: &[Vec<f64>],
+) -> Result<()> {
+    let expected = schedule.pop_size(index);
+    if subpop.vectors.len() != expected || subpop.fitness.len() != expected {
+        return Err(invalid_state(
+            "subpopulation and fitness shapes do not match the schedule",
+        ));
+    }
+    if counter >= expected {
+        return Err(invalid_state("parent counter is outside its subpopulation"));
+    }
+    if queue.len() > expected {
+        return Err(invalid_state(
+            "promotion queue exceeds its target population",
+        ));
+    }
+    if subpop
+        .vectors
+        .iter()
+        .any(|vector| !valid_unit_vector(vector, state.dim))
+        || queue
+            .iter()
+            .any(|vector| !valid_unit_vector(vector, state.dim))
+    {
+        return Err(invalid_state(
+            "population or promotion vector is outside the unit cube",
+        ));
+    }
+    if subpop
+        .fitness
+        .iter()
+        .flatten()
+        .any(|fitness| !fitness.is_finite())
+    {
+        return Err(invalid_state("fitness contains a non-finite value"));
+    }
+    Ok(())
+}
+
+fn validate_schedule_cursor(state: &DehbState, schedule: &Schedule) -> Result<()> {
+    let (indices, n_configs) = schedule.bracket(state.cursor.iteration);
+    if state.cursor.rung >= indices.len()
+        || n_configs
+            .get(state.cursor.rung)
+            .is_none_or(|limit| state.cursor.config >= *limit)
+    {
+        return Err(invalid_state("schedule cursor is outside its bracket"));
+    }
+    if state.cursor.iteration == u64::MAX && cursor_is_last_job(state.cursor, &indices, &n_configs)
+    {
+        return Err(invalid_state(
+            "schedule cursor has exhausted its iteration counter",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pending_jobs(state: &DehbState, schedule: &Schedule, n_fid: usize) -> Result<()> {
+    if state.trial_jobs.values().any(|job| {
+        job.fidelity >= n_fid
+            || job.slot >= schedule.pop_size(job.fidelity)
+            || !valid_unit_vector(&job.vector, state.dim)
+    }) {
+        return Err(invalid_state("pending job is outside its population shape"));
+    }
+    Ok(())
 }
 
 fn valid_unit_vector(vector: &[f64], dim: usize) -> bool {

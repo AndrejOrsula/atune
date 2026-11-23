@@ -1,7 +1,8 @@
-use super::types::TerminalOutcome;
+use super::types::{FencedMutation, TerminalOutcome};
 use crate::error::{Error, Result};
-use crate::id::TrialId;
-use crate::storage::{OutboxKey, OutboxRecord, StateBlob};
+use crate::id::{StudyId, TrialId};
+use crate::storage::finalization::FinalizationWriteKind;
+use crate::storage::{FinalizationToken, OutboxKey, OutboxRecord, Scope, StateBlob};
 use crate::trial::{FrozenTrial, TrialState};
 use std::cmp;
 
@@ -19,6 +20,46 @@ pub fn plan_state_replacement(existing: Option<&StateBlob>, replacement: &StateB
         existing.ensure_schema_compatible(replacement)?;
     }
     Ok(())
+}
+
+/// The study whose sampler or scheduler state `scope` holds, if it holds
+/// either: the two canonical state slots a lifecycle owner must fence.
+pub(crate) fn canonical_state_scope(scope: &Scope) -> Option<StudyId> {
+    match scope {
+        Scope::Sampler(study) | Scope::Scheduler(study) => Some(*study),
+        Scope::Study(_) | Scope::Trial(_) | Scope::Named(_, _) => None,
+    }
+}
+
+/// Whether `mutation` replaces a study's canonical sampler or scheduler
+/// state, which only the study's finalization owner may do.
+fn mutation_replaces_canonical_state(mutation: &FencedMutation) -> bool {
+    match mutation {
+        FencedMutation::PutState { scope, .. } => canonical_state_scope(scope).is_some(),
+        FencedMutation::PauseWithState {
+            sampler_state,
+            scheduler_state,
+        } => sampler_state.is_some() || scheduler_state.is_some(),
+        FencedMutation::WriteParams(_)
+        | FencedMutation::Report { .. }
+        | FencedMutation::SetUserAttr { .. }
+        | FencedMutation::PutConstraints { .. }
+        | FencedMutation::Pause => false,
+    }
+}
+
+pub(crate) fn validate_fenced_access(
+    owner: Option<FinalizationToken>,
+    mutation: &FencedMutation,
+    validate: impl FnOnce(Option<FinalizationToken>, FinalizationWriteKind) -> Result<()>,
+) -> Result<()> {
+    if let Some(owner) = owner {
+        validate(Some(owner), FinalizationWriteKind::Owned)
+    } else if mutation_replaces_canonical_state(mutation) {
+        validate(None, FinalizationWriteKind::CanonicalStateReplacement)
+    } else {
+        Ok(())
+    }
 }
 
 const CHECKPOINT_SCOPE_PREFIX: &str = "atune.checkpoint.";
@@ -57,6 +98,47 @@ pub fn named_trial_scope_id(name: &str) -> Option<TrialId> {
         // suffixes are not silently treated as a trial scope.
         (name == format!("{prefix}{}", trial.get())).then_some(trial)
     })
+}
+
+/// Returns the sampler and scheduler scopes of `study` whose state a
+/// lifecycle write carries, sampler first.
+///
+/// Every lifecycle backend reads these scopes before it plans a write that
+/// replaces optimizer state, so that the backends agree on which state rows
+/// the write touches; it is not a stable API.
+#[doc(hidden)]
+#[must_use]
+pub fn state_scopes(
+    study: StudyId,
+    sampler_state: Option<&StateBlob>,
+    scheduler_state: Option<&StateBlob>,
+) -> Vec<Scope> {
+    let mut scopes = Vec::new();
+    if sampler_state.is_some() {
+        scopes.push(Scope::Sampler(study));
+    }
+    if scheduler_state.is_some() {
+        scopes.push(Scope::Scheduler(study));
+    }
+    scopes
+}
+
+impl FencedMutation {
+    /// The state scopes this mutation reads before it is planned.
+    pub(crate) fn lifecycle_scopes(&self, study: StudyId) -> Vec<Scope> {
+        match self {
+            Self::PutState { scope, .. } | Self::PutConstraints { scope, .. } => {
+                vec![scope.clone()]
+            }
+            Self::PauseWithState {
+                sampler_state,
+                scheduler_state,
+            } => state_scopes(study, sampler_state.as_ref(), scheduler_state.as_ref()),
+            Self::WriteParams(_) | Self::Report { .. } | Self::SetUserAttr { .. } | Self::Pause => {
+                Vec::new()
+            }
+        }
+    }
 }
 
 /// Checks that a stored outbox record agrees with its map key and with the
@@ -104,8 +186,8 @@ pub fn validate_outbox_terminal(
 ///
 /// A complete outcome and a pruned outcome with values must carry the trial's
 /// values (IEEE equality, so `-0.0` matches `0.0` as a backend may store it,
-/// and every NaN matches every NaN);
-/// a pruned outcome without values keeps whatever the trial holds, and
+/// and every NaN matches every NaN). A pruned outcome without values keeps
+/// whatever the trial holds, and
 /// a failed outcome carries no values.
 ///
 /// # Errors
@@ -138,11 +220,41 @@ pub(crate) fn validate_outbox_trial(record: &OutboxRecord, trial: &FrozenTrial) 
 
 #[cfg(test)]
 mod shared_invariant_tests {
-    use super::{TerminalOutcome, named_trial_scope_id, validate_outbox_terminal};
+    use super::{FencedMutation, TerminalOutcome};
     use crate::error::Error;
     use crate::id::{TrialId, WorkerId};
-    use crate::storage::{FinalizationIntent, OutboxKey, OutboxPhase, OutboxRecord};
+    use crate::storage::{FinalizationIntent, OutboxKey, OutboxPhase, OutboxRecord, StateBlob};
     use crate::trial::TrialState;
+
+    fn blob() -> StateBlob {
+        StateBlob::new("canonical", 1, serde_json::json!({}))
+    }
+
+    #[test]
+    fn a_pause_carrying_either_canonical_state_replaces_it() {
+        for (sampler_state, scheduler_state) in [(Some(blob()), None), (None, Some(blob()))] {
+            let pause = FencedMutation::PauseWithState {
+                sampler_state,
+                scheduler_state,
+            };
+            assert!(
+                super::mutation_replaces_canonical_state(&pause),
+                "{pause:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pause_carrying_no_state_leaves_canonical_state_alone() {
+        let pause = FencedMutation::PauseWithState {
+            sampler_state: None,
+            scheduler_state: None,
+        };
+        assert!(!super::mutation_replaces_canonical_state(&pause));
+        assert!(!super::mutation_replaces_canonical_state(
+            &FencedMutation::Pause
+        ));
+    }
 
     #[test]
     fn named_trial_scope_id_accepts_every_canonical_kind() {
@@ -157,7 +269,7 @@ mod shared_invariant_tests {
         ] {
             for raw in [0, 7, u64::MAX] {
                 assert_eq!(
-                    named_trial_scope_id(&format!("atune.{kind}.{raw}")),
+                    super::named_trial_scope_id(&format!("atune.{kind}.{raw}")),
                     Some(TrialId::new(raw)),
                     "atune.{kind}.{raw}"
                 );
@@ -187,7 +299,7 @@ mod shared_invariant_tests {
             "Atune.fan.7",
             "x.atune.fan.7",
         ] {
-            assert_eq!(named_trial_scope_id(name), None, "{name:?}");
+            assert_eq!(super::named_trial_scope_id(name), None, "{name:?}");
         }
     }
 
@@ -209,7 +321,7 @@ mod shared_invariant_tests {
             (TerminalOutcome::Pruned(None), TrialState::Pruned),
             (TerminalOutcome::Failed("boom".into()), TrialState::Failed),
         ] {
-            validate_outbox_terminal("outbox", key, &record(key, terminal), state).unwrap();
+            super::validate_outbox_terminal("outbox", key, &record(key, terminal), state).unwrap();
         }
     }
 
@@ -217,7 +329,7 @@ mod shared_invariant_tests {
     fn validate_outbox_terminal_rejects_key_mismatch_with_label() {
         let key = OutboxKey::new(TrialId::new(4), WorkerId::new(2), 3);
         let other = OutboxKey::new(TrialId::new(4), WorkerId::new(2), 5);
-        let err = validate_outbox_terminal(
+        let err = super::validate_outbox_terminal(
             "sqlite outbox",
             key,
             &record(other, TerminalOutcome::Pruned(None)),
@@ -245,8 +357,8 @@ mod shared_invariant_tests {
             (TerminalOutcome::Failed("boom".into()), TrialState::Complete),
             (TerminalOutcome::Pruned(None), TrialState::Running),
         ] {
-            let err =
-                validate_outbox_terminal("outbox", key, &record(key, terminal), state).unwrap_err();
+            let err = super::validate_outbox_terminal("outbox", key, &record(key, terminal), state)
+                .unwrap_err();
             let Error::Conflict(message) = err else {
                 panic!("expected a conflict, got {err:?}");
             };

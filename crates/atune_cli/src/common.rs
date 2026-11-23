@@ -208,16 +208,21 @@ pub(crate) fn load_study_read_only(path: &Path, journal: &JournalArgs) -> CliRes
     if !is_remote_storage_spec(path) && !path.exists() {
         return Err(no_study_yet(path));
     }
-    let storage = match journal.options() {
-        Some(options) => {
-            atune::open_storage_read_only_with_options(spec, options).map_err(journal_cap_error)?
-        }
-        None => atune::open_storage_read_only(spec)?,
-    };
+    let storage = open_read_only_storage(spec, journal)?;
     let Some(study_id) = locate_study(storage.as_ref())? else {
         return Err(no_study_yet(path));
     };
     Ok(StudyReader::try_new(storage, study_id)?)
+}
+
+fn open_read_only_storage(spec: &str, journal: &JournalArgs) -> CliResult<Arc<dyn Storage>> {
+    match journal.options() {
+        Some(options) => {
+            Ok(atune::open_storage_read_only_with_options(spec, options)
+                .map_err(journal_cap_error)?)
+        }
+        None => Ok(atune::open_storage_read_only(spec)?),
+    }
 }
 
 /// Whether `path` is being used as a non-filesystem storage specification.

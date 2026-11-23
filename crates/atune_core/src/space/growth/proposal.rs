@@ -22,10 +22,6 @@ pub(super) enum Proposal {
 /// **pre-check**: no constructor is ever handed a bound to reject, because
 /// `validate`, `StateBlob` and the remote wire all trust the invariant that
 /// a built distribution's bounds are finite.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one arm per support shape, each carrying its `NotRepresentable` clauses inline"
-)]
 pub(super) fn propose(live: &Distribution, side: Side, factor: f64) -> Proposal {
     match *live {
         Distribution::Float {
@@ -33,294 +29,369 @@ pub(super) fn propose(live: &Distribution, side: Side, factor: f64) -> Proposal 
             high,
             log: false,
             step,
-        } => {
-            let span = high - low;
-            // Clause 1: a non-finite span (`float(-1e308, 1e308)` is legal).
-            if !span.is_finite() || span <= 0.0 {
-                return Proposal::Brake(GrowthReason::NotRepresentable);
-            }
-            let mut delta = span * (factor - 1.0);
-            if let Some(grid) = step {
-                // A whole number of steps, rounded away, at least one.
-                delta = (delta / grid).ceil().max(1.0) * grid;
-            }
-            // Clause 2: the proposed bound must stay finite.
-            let proposed = match side {
-                Side::Low => low - delta,
-                Side::High => high + delta,
-            };
-            // Sign barrier: a seed on one side of zero clamps at zero, and a
-            // move that lands exactly on zero freezes there too.
-            // Stepped supports keep their grid, so the clamp snaps to the last
-            // whole step above zero instead of exactly zero. It is checked
-            // before clause 2, so a move that crosses zero by overflowing to
-            // an infinity still stops at the barrier.
-            let crosses_zero = match side {
-                Side::Low => low > 0.0 && proposed <= 0.0,
-                Side::High => high < 0.0 && proposed >= 0.0,
-            };
-            if !crosses_zero && (!delta.is_finite() || !proposed.is_finite()) {
-                return Proposal::Brake(GrowthReason::NotRepresentable);
-            }
-            if crosses_zero {
-                let clamped = match (side, step) {
-                    (Side::Low, None) => Distribution::Float {
-                        low: 0.0,
-                        high,
-                        log: false,
-                        step,
-                    },
-                    (Side::High, None) => Distribution::Float {
-                        low,
-                        high: 0.0,
-                        log: false,
-                        step,
-                    },
-                    (Side::Low, Some(grid)) => {
-                        // The nearest grid point at or above zero, measured
-                        // from the (unmoving) high anchor-to-be: keep the
-                        // grid by stepping down from `low` a whole number
-                        // of times without crossing zero.
-                        let steps = (low / grid).floor();
-                        if steps < 1.0 {
-                            // `0 < low < step`: no whole step fits above
-                            // zero, so the bound would not move and the band
-                            // would be empty. Freeze without counting an
-                            // expansion.
-                            return Proposal::Brake(GrowthReason::SignBarrier);
-                        }
-                        let new_low = low - steps * grid;
-                        Distribution::Float {
-                            low: new_low,
-                            high,
-                            log: false,
-                            step,
-                        }
-                    }
-                    (Side::High, Some(grid)) => {
-                        let steps = (-high / grid).floor();
-                        if steps < 1.0 {
-                            // `step > -high > 0`: the mirror of the low side.
-                            return Proposal::Brake(GrowthReason::SignBarrier);
-                        }
-                        let new_high = high + steps * grid;
-                        Distribution::Float {
-                            low,
-                            high: new_high,
-                            log: false,
-                            step,
-                        }
-                    }
-                };
-                return Proposal::AtSignBarrier(clamped);
-            }
-            let grown = match side {
-                Side::Low => Distribution::Float {
-                    low: proposed,
-                    high,
-                    log: false,
-                    step,
-                },
-                Side::High => Distribution::Float {
-                    low,
-                    high: proposed,
-                    log: false,
-                    step,
-                },
-            };
-            let inner = match side {
-                Side::Low => low,
-                Side::High => high,
-            };
-            Proposal::Grow(grown, inner)
-        }
+        } => propose_linear_float(low, high, step, side, factor),
         Distribution::Float {
             low,
             high,
             log: true,
             ..
-        } => {
-            let ratio = high / low;
-            if !ratio.is_finite() || ratio <= 1.0 {
-                return Proposal::Brake(GrowthReason::NotRepresentable);
-            }
-            let multiplier = ratio_power(ratio, factor - 1.0);
-            let proposed = match side {
-                Side::Low => low / multiplier,
-                Side::High => high * multiplier,
-            };
-            // Clause 2 (finite) and clause 4 (a log `low` must stay
-            // strictly positive and normal — division underflows to +0.0
-            // within the permitted cap).
-            if !proposed.is_finite() {
-                return Proposal::Brake(GrowthReason::NotRepresentable);
-            }
-            if matches!(side, Side::Low) && !(proposed > 0.0 && proposed.is_normal()) {
-                return Proposal::Brake(GrowthReason::NotRepresentable);
-            }
-            let (new_low, new_high, inner) = match side {
-                Side::Low => (proposed, high, low),
-                Side::High => (low, proposed, high),
-            };
-            Proposal::Grow(
-                Distribution::Float {
-                    low: new_low,
-                    high: new_high,
-                    log: true,
-                    step: None,
-                },
-                inner,
-            )
-        }
+        } => propose_log_float(low, high, side, factor),
         Distribution::Int {
             low,
             high,
             log: false,
             step,
-        } => {
-            // Span, delta and bound in `i128`, narrowed checked —
-            // `contains` and `normalized` already widen the same way.
-            let span = i128::from(high) - i128::from(low);
-            let grid = i128::from(step.max(1));
-            let delta = if factor.fract() == 0.0 && (2.0..=8.0).contains(&factor) {
-                // Exact integer arithmetic for the integral factors, which
-                // keeps them platform-exact.
-                #[expect(clippy::cast_possible_truncation, reason = "guarded integral in 2..=8")]
-                let factor = factor as i128;
-                span.saturating_mul(factor - 1)
-            } else {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "a span outside f64's window makes the checked narrowing below brake"
-                )]
-                let raw = (span as f64) * (factor - 1.0);
-                if !raw.is_finite() {
-                    return Proposal::Brake(GrowthReason::NotRepresentable);
-                }
-                let Some(delta) = exact_window_i128(raw.ceil()) else {
-                    return Proposal::Brake(GrowthReason::NotRepresentable);
-                };
-                delta
-            };
-            // Whole steps, rounded away, at least one.
-            let steps = (delta + grid - 1).div_euclid(grid).max(1);
-            let Some(delta) = steps.checked_mul(grid) else {
-                return Proposal::Brake(GrowthReason::NotRepresentable);
-            };
-            // An `i128` overflow saturates: it is far outside `i64` either way.
-            let wide = match side {
-                Side::Low => i128::from(low).checked_sub(delta).unwrap_or(i128::MIN),
-                Side::High => i128::from(high).checked_add(delta).unwrap_or(i128::MAX),
-            };
-            // Sign barrier, as for floats: a move that would reach
-            // or cross zero lands on the last grid point at or short of it,
-            // judged on the wide bound so a move that also leaves `i64` still
-            // stops at the barrier.
-            let reaches_zero = match side {
-                Side::Low => low > 0 && wide <= 0,
-                Side::High => high < 0 && wide >= 0,
-            };
-            if reaches_zero {
-                // The bound and the whole steps between it and zero, in
-                // `i128` so `-high` cannot overflow.
-                let (bound, toward_zero) = match side {
-                    Side::Low => (i128::from(low), -grid),
-                    Side::High => (i128::from(high), grid),
-                };
-                let steps = bound.abs().div_euclid(grid);
-                if steps < 1 {
-                    // No grid point lies between the bound and zero: freeze
-                    // without counting an expansion.
-                    return Proposal::Brake(GrowthReason::SignBarrier);
-                }
-                // Between the bound and zero, so it narrows back to `i64`.
-                let Ok(clamped) = i64::try_from(bound + steps * toward_zero) else {
-                    return Proposal::Brake(GrowthReason::NotRepresentable);
-                };
-                let (new_low, new_high) = match side {
-                    Side::Low => (clamped, high),
-                    Side::High => (low, clamped),
-                };
-                return Proposal::AtSignBarrier(Distribution::Int {
-                    low: new_low,
-                    high: new_high,
-                    log: false,
-                    step,
-                });
-            }
-            // Clause 3: outside `i64` is the brake, not a panic or a wrap.
-            let Ok(proposed) = i64::try_from(wide) else {
-                return Proposal::Brake(GrowthReason::NotRepresentable);
-            };
-            let (new_low, new_high, inner) = match side {
-                Side::Low => (proposed, high, int_edge(low)),
-                Side::High => (low, proposed, int_edge(high)),
-            };
-            Proposal::Grow(
-                Distribution::Int {
-                    low: new_low,
-                    high: new_high,
-                    log: false,
-                    step,
-                },
-                inner,
-            )
-        }
+        } => propose_linear_int(low, high, step, side, factor),
         Distribution::Int {
             low,
             high,
             log: true,
             ..
-        } => {
-            // A log int narrows from `f64` by a checked conversion
-            // (the last `NotRepresentable` clause; `suggest_cat` spells the idiom).
-            let (Some(low_f), Some(high_f)) = (exact_window_f64(low), exact_window_f64(high))
-            else {
-                return Proposal::Brake(GrowthReason::NotRepresentable);
-            };
-            let ratio = high_f / low_f;
-            if !ratio.is_finite() || ratio <= 1.0 {
-                return Proposal::Brake(GrowthReason::NotRepresentable);
-            }
-            let multiplier = ratio_power(ratio, factor - 1.0);
-            let proposed = match side {
-                Side::Low => (low_f / multiplier).floor(),
-                Side::High => (high_f * multiplier).ceil(),
-            };
-            if matches!(side, Side::Low) && proposed < 1.0 {
-                // A log int's low cannot leave the positive integers.
-                return Proposal::Brake(GrowthReason::NotRepresentable);
-            }
-            let Some(mut proposed) = exact_window_int(proposed) else {
-                return Proposal::Brake(GrowthReason::NotRepresentable);
-            };
-            // At least one whole step away from the range.
-            proposed = match side {
-                Side::Low => proposed.min(low.saturating_sub(1)),
-                Side::High => proposed.max(high.saturating_add(1)),
-            };
-            let (new_low, new_high, inner) = match side {
-                Side::Low => (proposed, high, int_edge(low)),
-                Side::High => (low, proposed, int_edge(high)),
-            };
-            Proposal::Grow(
-                Distribution::Int {
-                    low: new_low,
-                    high: new_high,
-                    log: true,
-                    step: 1,
-                },
-                inner,
-            )
-        }
-        // Unreachable by policy validation (categoricals cannot grow);
-        // braked defensively rather than panicking.
+        } => propose_log_int(low, high, side, factor),
         Distribution::Cat { .. } | Distribution::Bool => {
+            // Unreachable by policy validation (categoricals cannot grow);
+            // braked defensively rather than panicking.
             Proposal::Brake(GrowthReason::NotRepresentable)
         }
     }
 }
 
+fn propose_linear_float(
+    low: f64,
+    high: f64,
+    step: Option<f64>,
+    side: Side,
+    factor: f64,
+) -> Proposal {
+    let span = high - low;
+    let Some(delta) = linear_float_delta(span, factor, step) else {
+        return Proposal::Brake(GrowthReason::NotRepresentable);
+    };
+    // Clause 2: the proposed bound must stay finite.
+    let proposed = float_proposed_bound(low, high, delta, side);
+    // Sign barrier: a seed on one side of zero clamps at zero, and a
+    // move that lands exactly on zero freezes there too.
+    // Stepped supports keep their grid, so the clamp snaps to the last
+    // whole step above zero instead of exactly zero. It is checked
+    // before clause 2, so a move that crosses zero by overflowing to
+    // an infinity still stops at the barrier.
+    let crosses_zero = float_crosses_zero(low, high, side, proposed);
+    if !crosses_zero && (!delta.is_finite() || !proposed.is_finite()) {
+        return Proposal::Brake(GrowthReason::NotRepresentable);
+    }
+    if crosses_zero {
+        return float_sign_barrier(low, high, step, side);
+    }
+    let grown = float_grown_distribution(low, high, proposed, step, side);
+    let inner = match side {
+        Side::Low => low,
+        Side::High => high,
+    };
+    Proposal::Grow(grown, inner)
+}
+
+fn linear_float_delta(span: f64, factor: f64, step: Option<f64>) -> Option<f64> {
+    // Clause 1: a non-finite span (`float(-1e308, 1e308)` is legal).
+    if !span.is_finite() || span <= 0.0 {
+        return None;
+    }
+    let delta = span * (factor - 1.0);
+    // A whole number of steps, rounded away, at least one.
+    Some(step.map_or(delta, |grid| (delta / grid).ceil().max(1.0) * grid))
+}
+
+fn float_proposed_bound(low: f64, high: f64, delta: f64, side: Side) -> f64 {
+    match side {
+        Side::Low => low - delta,
+        Side::High => high + delta,
+    }
+}
+
+fn float_grown_distribution(
+    low: f64,
+    high: f64,
+    proposed: f64,
+    step: Option<f64>,
+    side: Side,
+) -> Distribution {
+    match side {
+        Side::Low => Distribution::Float {
+            low: proposed,
+            high,
+            log: false,
+            step,
+        },
+        Side::High => Distribution::Float {
+            low,
+            high: proposed,
+            log: false,
+            step,
+        },
+    }
+}
+
+fn float_crosses_zero(low: f64, high: f64, side: Side, proposed: f64) -> bool {
+    match side {
+        Side::Low => low > 0.0 && proposed <= 0.0,
+        Side::High => high < 0.0 && proposed >= 0.0,
+    }
+}
+
+fn float_sign_barrier(low: f64, high: f64, step: Option<f64>, side: Side) -> Proposal {
+    let distribution = match (side, step) {
+        (Side::Low, None) => Distribution::Float {
+            low: 0.0,
+            high,
+            log: false,
+            step,
+        },
+        (Side::High, None) => Distribution::Float {
+            low,
+            high: 0.0,
+            log: false,
+            step,
+        },
+        (Side::Low, Some(grid)) => {
+            // The nearest grid point at or above zero, measured
+            // from the (unmoving) high anchor-to-be: keep the
+            // grid by stepping down from `low` a whole number
+            // of times without crossing zero.
+            let steps = (low / grid).floor();
+            if steps < 1.0 {
+                // `0 < low < step`: no whole step fits above
+                // zero, so the bound would not move and the band
+                // would be empty. Freeze without counting an
+                // expansion.
+                return Proposal::Brake(GrowthReason::SignBarrier);
+            }
+            Distribution::Float {
+                low: low - steps * grid,
+                high,
+                log: false,
+                step,
+            }
+        }
+        (Side::High, Some(grid)) => {
+            let steps = (-high / grid).floor();
+            if steps < 1.0 {
+                // `step > -high > 0`: the mirror of the low side.
+                return Proposal::Brake(GrowthReason::SignBarrier);
+            }
+            Distribution::Float {
+                low,
+                high: high + steps * grid,
+                log: false,
+                step,
+            }
+        }
+    };
+    Proposal::AtSignBarrier(distribution)
+}
+
+fn propose_log_float(low: f64, high: f64, side: Side, factor: f64) -> Proposal {
+    let ratio = high / low;
+    if !ratio.is_finite() || ratio <= 1.0 {
+        return Proposal::Brake(GrowthReason::NotRepresentable);
+    }
+    let proposed = propose_log_float_bound(low, high, side, ratio, factor);
+    // Clause 2 (finite) and clause 4 (a log `low` must stay
+    // strictly positive and normal — division underflows to +0.0
+    // within the permitted cap).
+    if !proposed.is_finite() {
+        return Proposal::Brake(GrowthReason::NotRepresentable);
+    }
+    if matches!(side, Side::Low) && !(proposed > 0.0 && proposed.is_normal()) {
+        return Proposal::Brake(GrowthReason::NotRepresentable);
+    }
+    let (new_low, new_high, inner) = match side {
+        Side::Low => (proposed, high, low),
+        Side::High => (low, proposed, high),
+    };
+    Proposal::Grow(
+        Distribution::Float {
+            low: new_low,
+            high: new_high,
+            log: true,
+            step: None,
+        },
+        inner,
+    )
+}
+
+fn propose_log_float_bound(low: f64, high: f64, side: Side, ratio: f64, factor: f64) -> f64 {
+    let multiplier = ratio_power(ratio, factor - 1.0);
+    match side {
+        Side::Low => low / multiplier,
+        Side::High => high * multiplier,
+    }
+}
+
+fn propose_linear_int(low: i64, high: i64, step: i64, side: Side, factor: f64) -> Proposal {
+    // Span, delta and bound in `i128`, narrowed checked —
+    // `contains` and `normalized` already widen the same way.
+    let span = i128::from(high) - i128::from(low);
+    let grid = i128::from(step.max(1));
+    let Some(delta) = integer_growth_delta(span, factor) else {
+        return Proposal::Brake(GrowthReason::NotRepresentable);
+    };
+    // Whole steps, rounded away, at least one.
+    let steps = (delta + grid - 1).div_euclid(grid).max(1);
+    let Some(delta) = steps.checked_mul(grid) else {
+        return Proposal::Brake(GrowthReason::NotRepresentable);
+    };
+    // An `i128` overflow saturates: it is far outside `i64` either way.
+    let wide = match side {
+        Side::Low => i128::from(low).checked_sub(delta).unwrap_or(i128::MIN),
+        Side::High => i128::from(high).checked_add(delta).unwrap_or(i128::MAX),
+    };
+    // Sign barrier, as for floats: a move that would reach
+    // or cross zero lands on the last grid point at or short of it,
+    // judged on the wide bound so a move that also leaves `i64` still
+    // stops at the barrier.
+    if let Some(barrier) = integer_sign_barrier(low, high, grid, wide, step, side) {
+        return barrier;
+    }
+    // Clause 3: outside `i64` is the brake, not a panic or a wrap.
+    let Ok(proposed) = i64::try_from(wide) else {
+        return Proposal::Brake(GrowthReason::NotRepresentable);
+    };
+    let (new_low, new_high, inner) = match side {
+        Side::Low => (proposed, high, int_edge(low)),
+        Side::High => (low, proposed, int_edge(high)),
+    };
+    Proposal::Grow(
+        Distribution::Int {
+            low: new_low,
+            high: new_high,
+            log: false,
+            step,
+        },
+        inner,
+    )
+}
+
+fn integer_growth_delta(span: i128, factor: f64) -> Option<i128> {
+    if factor.fract() == 0.0 && (2.0..=8.0).contains(&factor) {
+        // Exact integer arithmetic for the integral factors, which
+        // keeps them platform-exact.
+        #[expect(clippy::cast_possible_truncation, reason = "guarded integral in 2..=8")]
+        let factor = factor as i128;
+        Some(span.saturating_mul(factor - 1))
+    } else {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a span outside f64's window makes the checked narrowing below brake"
+        )]
+        let raw = (span as f64) * (factor - 1.0);
+        raw.is_finite()
+            .then(|| exact_window_i128(raw.ceil()))
+            .flatten()
+    }
+}
+
+fn integer_sign_barrier(
+    low: i64,
+    high: i64,
+    grid: i128,
+    wide: i128,
+    step: i64,
+    side: Side,
+) -> Option<Proposal> {
+    if !integer_reaches_zero(low, high, wide, side) {
+        return None;
+    }
+    Some(integer_barrier_distribution(low, high, grid, step, side))
+}
+
+fn integer_reaches_zero(low: i64, high: i64, wide: i128, side: Side) -> bool {
+    match side {
+        Side::Low => low > 0 && wide <= 0,
+        Side::High => high < 0 && wide >= 0,
+    }
+}
+
+fn integer_barrier_distribution(
+    low: i64,
+    high: i64,
+    grid: i128,
+    step: i64,
+    side: Side,
+) -> Proposal {
+    // The bound and the whole steps between it and zero, in
+    // `i128` so `-high` cannot overflow.
+    let (bound, toward_zero) = match side {
+        Side::Low => (i128::from(low), -grid),
+        Side::High => (i128::from(high), grid),
+    };
+    let steps = bound.abs().div_euclid(grid);
+    if steps < 1 {
+        // No grid point lies between the bound and zero: freeze
+        // without counting an expansion.
+        return Proposal::Brake(GrowthReason::SignBarrier);
+    }
+    // Between the bound and zero, so it narrows back to `i64`.
+    let Ok(clamped) = i64::try_from(bound + steps * toward_zero) else {
+        return Proposal::Brake(GrowthReason::NotRepresentable);
+    };
+    let (new_low, new_high) = match side {
+        Side::Low => (clamped, high),
+        Side::High => (low, clamped),
+    };
+    Proposal::AtSignBarrier(Distribution::Int {
+        low: new_low,
+        high: new_high,
+        log: false,
+        step,
+    })
+}
+
+fn propose_log_int(low: i64, high: i64, side: Side, factor: f64) -> Proposal {
+    // A log int narrows from `f64` by a checked conversion
+    // (the last `NotRepresentable` clause; `suggest_cat` spells the idiom).
+    let Some((low_f, high_f, ratio)) = log_int_scale(low, high) else {
+        return Proposal::Brake(GrowthReason::NotRepresentable);
+    };
+    let proposed = log_int_proposed(low_f, high_f, ratio, side, factor);
+    if matches!(side, Side::Low) && proposed < 1.0 {
+        // A log int's low cannot leave the positive integers.
+        return Proposal::Brake(GrowthReason::NotRepresentable);
+    }
+    let Some(mut proposed) = exact_window_int(proposed) else {
+        return Proposal::Brake(GrowthReason::NotRepresentable);
+    };
+    // At least one whole step away from the range.
+    proposed = match side {
+        Side::Low => proposed.min(low.saturating_sub(1)),
+        Side::High => proposed.max(high.saturating_add(1)),
+    };
+    let (new_low, new_high, inner) = match side {
+        Side::Low => (proposed, high, int_edge(low)),
+        Side::High => (low, proposed, int_edge(high)),
+    };
+    Proposal::Grow(
+        Distribution::Int {
+            low: new_low,
+            high: new_high,
+            log: true,
+            step: 1,
+        },
+        inner,
+    )
+}
+
+fn log_int_scale(low: i64, high: i64) -> Option<(f64, f64, f64)> {
+    let (low, high) = (exact_window_f64(low)?, exact_window_f64(high)?);
+    let ratio = high / low;
+    (ratio.is_finite() && ratio > 1.0).then_some((low, high, ratio))
+}
+
+fn log_int_proposed(low: f64, high: f64, ratio: f64, side: Side, factor: f64) -> f64 {
+    let multiplier = ratio_power(ratio, factor - 1.0);
+    match side {
+        Side::Low => (low / multiplier).floor(),
+        Side::High => (high * multiplier).ceil(),
+    }
+}
 /// `ratio^exponent`, as repeated multiplication for the integral exponents
 /// `1..=7` (`powf` carries no correctly-rounded guarantee, so the
 /// default `factor = 2.0` — exponent 1 — never crosses libm at all).
@@ -463,92 +534,103 @@ pub(super) fn clamp_to_limit(
     limit: Option<f64>,
 ) -> Option<Distribution> {
     let limit = limit?;
-    match (grown, side) {
-        (
-            Distribution::Float {
-                low,
-                high,
-                log,
-                step,
-            },
-            Side::Low,
-        ) if *low < limit => {
-            // A stepped side snaps to the first grid point at or above the
-            // limit, so the grid stays anchored on the seed's points.
-            let low = match step {
-                Some(grid) => {
-                    let mut cells = ((limit - low) / grid).ceil();
-                    if low + (cells - 1.0) * grid >= limit {
-                        cells -= 1.0;
-                    }
-                    low + cells * grid
-                }
-                None => limit,
-            };
-            float_through_constructor(low, *high, *log, *step)
-        }
-        (
-            Distribution::Float {
-                low,
-                high,
-                log,
-                step,
-            },
-            Side::High,
-        ) if *high > limit => {
-            let high = match step {
-                Some(grid) => {
-                    let mut cells = ((limit - low) / grid).floor();
-                    if low + (cells + 1.0) * grid <= limit {
-                        cells += 1.0;
-                    }
-                    low + cells * grid
-                }
-                None => limit,
-            };
-            float_through_constructor(*low, high, *log, *step)
-        }
-        (
-            Distribution::Int {
-                low,
-                high,
-                log,
-                step,
-            },
-            Side::Low,
-        ) => {
-            // A stepped side snaps to the grid point at or inside the limit,
-            // so every grid point the seed supported stays supported.
-            let floor = exact_window_int(limit.ceil())?;
-            if *low >= floor {
-                return None;
-            }
-            let grid = i128::from((*step).max(1));
-            let wide_low = i128::from(*low);
-            let snapped =
-                wide_low + (i128::from(floor) - wide_low + grid - 1).div_euclid(grid) * grid;
-            int_through_constructor(i64::try_from(snapped).ok()?, *high, *log, *step)
-        }
-        (
-            Distribution::Int {
-                low,
-                high,
-                log,
-                step,
-            },
-            Side::High,
-        ) => {
-            let ceiling = exact_window_int(limit.floor())?;
-            if *high <= ceiling {
-                return None;
-            }
-            let grid = i128::from((*step).max(1));
-            let wide_low = i128::from(*low);
-            let snapped = wide_low + (i128::from(ceiling) - wide_low).div_euclid(grid) * grid;
-            int_through_constructor(*low, i64::try_from(snapped).ok()?, *log, *step)
-        }
-        _ => None,
+    match grown {
+        Distribution::Float {
+            low,
+            high,
+            log,
+            step,
+        } => match side {
+            Side::Low => clamp_float_low(*low, *high, *log, *step, limit),
+            Side::High => clamp_float_high(*low, *high, *log, *step, limit),
+        },
+        Distribution::Int {
+            low,
+            high,
+            log,
+            step,
+        } => match side {
+            Side::Low => clamp_int_low(*low, *high, *log, *step, limit),
+            Side::High => clamp_int_high(*low, *high, *log, *step, limit),
+        },
+        Distribution::Cat { .. } | Distribution::Bool => None,
     }
+}
+
+fn clamp_float_low(
+    low: f64,
+    high: f64,
+    log: bool,
+    step: Option<f64>,
+    limit: f64,
+) -> Option<Distribution> {
+    if low < limit {
+        // A stepped side snaps to the first grid point at or above the
+        // limit, so the grid stays anchored on the seed's points.
+        let low = match step {
+            Some(grid) => {
+                let mut cells = ((limit - low) / grid).ceil();
+                if low + (cells - 1.0) * grid >= limit {
+                    cells -= 1.0;
+                }
+                low + cells * grid
+            }
+            None => limit,
+        };
+        float_through_constructor(low, high, log, step)
+    } else {
+        None
+    }
+}
+
+fn clamp_float_high(
+    low: f64,
+    high: f64,
+    log: bool,
+    step: Option<f64>,
+    limit: f64,
+) -> Option<Distribution> {
+    if high > limit {
+        // A stepped side snaps to the last grid point at or below the limit,
+        // so every grid point the seed supported stays supported.
+        let high = match step {
+            Some(grid) => {
+                let mut cells = ((limit - low) / grid).floor();
+                if low + (cells + 1.0) * grid <= limit {
+                    cells += 1.0;
+                }
+                low + cells * grid
+            }
+            None => limit,
+        };
+        float_through_constructor(low, high, log, step)
+    } else {
+        None
+    }
+}
+
+fn clamp_int_low(low: i64, high: i64, log: bool, step: i64, limit: f64) -> Option<Distribution> {
+    // A stepped side snaps to the grid point at or inside the limit,
+    // so every grid point the seed supported stays supported.
+    let floor = exact_window_int(limit.ceil())?;
+    if low >= floor {
+        return None;
+    }
+    let grid = i128::from(step.max(1));
+    let wide_low = i128::from(low);
+    let snapped = wide_low + (i128::from(floor) - wide_low + grid - 1).div_euclid(grid) * grid;
+    int_through_constructor(i64::try_from(snapped).ok()?, high, log, step)
+}
+
+fn clamp_int_high(low: i64, high: i64, log: bool, step: i64, limit: f64) -> Option<Distribution> {
+    let ceiling = exact_window_int(limit.floor())?;
+    if high <= ceiling {
+        return None;
+    }
+    let grid = i128::from(step.max(1));
+    let wide_low = i128::from(low);
+    let snapped = wide_low + (i128::from(ceiling) - wide_low).div_euclid(grid) * grid;
+    int_through_constructor(low, i64::try_from(snapped).ok()?, log, step)
 }
 
 /// A clamped float support, built (and normalized) through the public

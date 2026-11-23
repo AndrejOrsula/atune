@@ -86,29 +86,7 @@ pub fn hssp(
     reference: &[f64],
     directions: &[Direction],
 ) -> Result<Vec<usize>> {
-    let dim = directions.len();
-    if dim == 0 {
-        return Err(Error::InvalidSpace(
-            "hypervolume subset selection needs at least one objective direction".into(),
-        ));
-    }
-    if reference.len() != dim {
-        return Err(Error::InvalidSpace(format!(
-            "hypervolume subset selection reference point has {} coordinates for {dim} objectives",
-            reference.len()
-        )));
-    }
-    if reference.iter().any(|value| !value.is_finite()) {
-        return Err(Error::InvalidSpace(
-            "hypervolume subset selection reference point must be finite".into(),
-        ));
-    }
-    if subset_size > points.len() {
-        return Err(Error::InvalidSpace(format!(
-            "hypervolume subset selection cannot pick {subset_size} of {} points",
-            points.len()
-        )));
-    }
+    validate_selection(points, subset_size, reference, directions)?;
     if subset_size == points.len() {
         return Ok((0..points.len()).collect());
     }
@@ -117,23 +95,11 @@ pub fn hssp(
         hypervolume::minimise_indexed(points, reference, directions);
     let rows = contributing.iter().map(|(_, row)| row.as_slice());
     let scaled_arithmetic = super::arithmetic::needs_scaling(&rows, &reference);
-    let mut is_contributing = vec![false; points.len()];
-    for (index, _) in &contributing {
-        if let Some(flag) = is_contributing.get_mut(*index) {
-            *flag = true;
-        }
-    }
+    let is_contributing = contributing_flags(points.len(), &contributing);
 
     // Unique rows, lexicographically sorted, each carrying its first index.
     contributing.sort_by(|(ia, a), (ib, b)| wfg::lex_cmp(a, b).then(ia.cmp(ib)));
-    let mut unique: Vec<(usize, Vec<f64>)> = Vec::with_capacity(contributing.len());
-    let mut duplicates: Vec<usize> = Vec::new();
-    for (index, row) in contributing {
-        match unique.last() {
-            Some((_, previous)) if *previous == row => duplicates.push(index),
-            _ => unique.push((index, row)),
-        }
-    }
+    let (unique, mut duplicates) = unique_contributors(contributing);
 
     let mut selected: Vec<usize> = if unique.len() <= subset_size {
         duplicates.sort_unstable();
@@ -168,6 +134,52 @@ pub fn hssp(
     };
     selected.sort_unstable();
     Ok(selected)
+}
+
+fn validate_selection(
+    points: &[Vec<f64>],
+    subset_size: usize,
+    reference: &[f64],
+    directions: &[Direction],
+) -> Result<()> {
+    let dim = directions.len();
+    if dim == 0 {
+        return Err(Error::InvalidSpace(
+            "hypervolume subset selection needs at least one objective direction".into(),
+        ));
+    }
+    hypervolume::validate_reference(reference, directions, "hypervolume subset selection")?;
+    if subset_size > points.len() {
+        return Err(Error::InvalidSpace(format!(
+            "hypervolume subset selection cannot pick {subset_size} of {} points",
+            points.len()
+        )));
+    }
+    Ok(())
+}
+
+fn contributing_flags(point_count: usize, contributing: &[(usize, Vec<f64>)]) -> Vec<bool> {
+    let mut flags = vec![false; point_count];
+    for (index, _) in contributing {
+        if let Some(flag) = flags.get_mut(*index) {
+            *flag = true;
+        }
+    }
+    flags
+}
+
+fn unique_contributors(
+    contributing: Vec<(usize, Vec<f64>)>,
+) -> (Vec<(usize, Vec<f64>)>, Vec<usize>) {
+    let mut unique: Vec<(usize, Vec<f64>)> = Vec::with_capacity(contributing.len());
+    let mut duplicates = Vec::new();
+    for (index, row) in contributing {
+        match unique.last() {
+            Some((_, previous)) if *previous == row => duplicates.push(index),
+            _ => unique.push((index, row)),
+        }
+    }
+    (unique, duplicates)
 }
 
 /// `true` if `rows` (unique, lexicographically sorted) are two-dimensional and
@@ -315,13 +327,7 @@ fn lazy_update<V: Volume>(
         .iter()
         .map(|row| wfg::inclusive_hv::<V>(row, reference))
         .collect();
-    let contribution_bounds = contributions.iter_mut().zip(candidates).zip(&inclusive);
-    for ((bound, row), boxed) in contribution_bounds {
-        let pairwise = *boxed - wfg::inclusive_hv::<V>(&wfg::limit(row, latest), reference);
-        if (*bound).compare(pairwise) == Ordering::Greater {
-            *bound = pairwise;
-        }
-    }
+    tighten_contribution_bounds(contributions, candidates, &inclusive, latest, reference);
 
     // Largest bound first; ties by position so the visiting order is stable.
     let mut order: Vec<usize> = (0..contributions.len()).collect();
@@ -351,19 +357,60 @@ fn lazy_update<V: Volume>(
         if (*slot).compare(max_contribution) == Ordering::Less {
             continue;
         }
-        *slot = if incremental {
-            // H(T ∪ {j}) − H(T): cheap when the hypervolume is a sweep.
-            with_candidate.push(row.clone());
-            let hv_plus = wfg::hv_minimised::<V>(&with_candidate, reference);
-            with_candidate.pop();
-            hv_plus - hv_selected
-        } else {
-            // H({j}) − H(T ∩ {j}): the intersection is T limited to j.
-            let limited: Vec<Vec<f64>> = selected.iter().map(|s| wfg::limit(row, s)).collect();
-            boxed - wfg::hv_minimised::<V>(&limited, reference)
-        };
+        *slot = candidate_contribution(
+            incremental,
+            row,
+            boxed,
+            &mut with_candidate,
+            selected,
+            reference,
+            hv_selected,
+        );
         if (*slot).compare(max_contribution) == Ordering::Greater {
             max_contribution = *slot;
         }
+    }
+}
+
+/// Tightens each cached bound using its intersection with the most recent selection.
+fn tighten_contribution_bounds<V: Volume>(
+    contributions: &mut [V],
+    candidates: &[Vec<f64>],
+    inclusive: &[V],
+    latest: &[f64],
+    reference: &[f64],
+) {
+    let contribution_bounds = contributions.iter_mut().zip(candidates).zip(inclusive);
+    for ((bound, row), boxed) in contribution_bounds {
+        let pairwise = *boxed - wfg::inclusive_hv::<V>(&wfg::limit(row, latest), reference);
+        if (*bound).compare(pairwise) == Ordering::Greater {
+            *bound = pairwise;
+        }
+    }
+}
+
+/// Computes the exact contribution with the selected set's current volume.
+fn candidate_contribution<V: Volume>(
+    incremental: bool,
+    row: &[f64],
+    boxed: V,
+    with_candidate: &mut Vec<Vec<f64>>,
+    selected: &[Vec<f64>],
+    reference: &[f64],
+    hv_selected: V,
+) -> V {
+    if incremental {
+        // H(T ∪ {j}) − H(T): cheap when the hypervolume is a sweep.
+        with_candidate.push(row.to_vec());
+        let hv_plus = wfg::hv_minimised::<V>(with_candidate, reference);
+        with_candidate.pop();
+        hv_plus - hv_selected
+    } else {
+        // H({j}) − H(T ∩ {j}): the intersection is T limited to j.
+        let limited: Vec<Vec<f64>> = selected
+            .iter()
+            .map(|selected_row| wfg::limit(row, selected_row))
+            .collect();
+        boxed - wfg::hv_minimised::<V>(&limited, reference)
     }
 }

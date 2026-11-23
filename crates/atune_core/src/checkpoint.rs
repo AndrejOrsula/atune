@@ -56,8 +56,11 @@ pub const CHECKPOINT_BLOB_KIND: &str = "atune.checkpoint";
 /// ([`TrialCheckpoints`]).
 pub const CHECKPOINT_BLOB_VERSION: u32 = 1;
 
-pub(crate) const CHECKPOINT_STATE: TrialStateSpec =
-    TrialStateSpec::new(CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, false);
+pub(crate) const CHECKPOINT_STATE: TrialStateSpec = TrialStateSpec::new(
+    CHECKPOINT_BLOB_KIND,
+    CHECKPOINT_BLOB_VERSION,
+    /* legacy_shared_scope */ false,
+);
 
 /// The [`Scope`] a trial's checkpoint references are stored under.
 ///
@@ -160,10 +163,7 @@ impl TrialCheckpoints {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, CheckpointRef, TrialCheckpoints,
-        checkpoint_scope,
-    };
+    use super::{CHECKPOINT_BLOB_KIND, CHECKPOINT_BLOB_VERSION, CheckpointRef, TrialCheckpoints};
     use crate::id::{StudyId, TrialId};
     use crate::storage::{Scope, StateBlob};
 
@@ -255,8 +255,8 @@ mod tests {
     #[test]
     fn scopes_are_distinct_per_trial_and_not_scope_trial() {
         let study = StudyId::new(1);
-        let a = checkpoint_scope(study, TrialId::new(7));
-        let b = checkpoint_scope(study, TrialId::new(8));
+        let a = super::checkpoint_scope(study, TrialId::new(7));
+        let b = super::checkpoint_scope(study, TrialId::new(8));
         assert_ne!(a, b, "each trial gets its own checkpoint slot");
         assert_ne!(
             a,

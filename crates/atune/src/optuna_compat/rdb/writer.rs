@@ -5,7 +5,7 @@ use atune_core::trial::FrozenTrial;
 use rusqlite::{Connection, params};
 use std::path::Path;
 
-use crate::output::OutputPlan;
+use crate::output::{OutputPlan, StagedOutput};
 
 use super::super::{ExportTrial, mapping};
 use super::{encoding, schema};
@@ -45,6 +45,15 @@ pub(super) fn write_rdb_with_provenance(
     let plan = OutputPlan::try_new(protected, &[path])?;
     let staged = plan.stage(path)?;
 
+    write_staged_rdb(staged, config, user_attrs, trials)
+}
+
+fn write_staged_rdb(
+    staged: StagedOutput,
+    config: &StudyConfig,
+    user_attrs: &UserAttrs,
+    trials: &[ExportTrial<'_>],
+) -> Result<()> {
     let mut conn =
         Connection::open(staged.path()).map_err(|err| sql("opening the database", &err))?;
     let tx = conn

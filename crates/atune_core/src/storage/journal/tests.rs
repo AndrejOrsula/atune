@@ -35,7 +35,7 @@ use crate::storage::{
 use crate::study::runtime::LeaseGuard;
 use crate::study::{Direction, StudyConfig};
 use crate::telemetry::{ActiveTrialLeaseGauge, METRICS_TARGET, OperationId};
-use crate::trial::{TrialState, TrialTemplate};
+use crate::trial::{Intermediate, TrialState, TrialTemplate};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -681,7 +681,16 @@ fn atomic_import_under_a_tight_records_cap_refuses_with_the_typed_limit() {
         trials: vec![ImportTrial {
             study: 0,
             params: Vec::new(),
-            intermediates: vec![(0, vec![0.5]), (1, vec![0.25])],
+            intermediates: vec![
+                Intermediate {
+                    step: 0,
+                    values: vec![0.5],
+                },
+                Intermediate {
+                    step: 1,
+                    values: vec![0.25],
+                },
+            ],
             user_attrs: UserAttrs::from([(String::from("k"), serde_json::json!(1))]),
             constraints: None,
             outcome: ImportOutcome::Complete(vec![1.0]),
@@ -4852,7 +4861,8 @@ fn a_snapshot_with_unique_scopes_still_round_trips() {
 #[test]
 fn a_planted_staging_symlink_is_never_written_through() {
     use super::admission::JournalLimits;
-    use super::snapshot::{SNAPSHOT_VERSION, Snapshot, store_with_limits};
+    use super::snapshot;
+    use super::snapshot::{SNAPSHOT_VERSION, Snapshot};
     use super::state::JournalState;
 
     let dir = temp_dir("snapshot-staging-symlink");
@@ -4871,9 +4881,9 @@ fn a_planted_staging_symlink_is_never_written_through() {
     };
     let staging = super::sibling(&path, ".tmp.3.7.11");
     unix::fs::symlink(&victim, &staging).unwrap();
-    super::snapshot::stage_next_snapshot_under(11);
+    snapshot::stage_next_snapshot_under(11);
 
-    store_with_limits(&path, &snapshot, JournalLimits::default()).unwrap();
+    snapshot::store_with_limits(&path, &snapshot, JournalLimits::default()).unwrap();
 
     assert_eq!(
         fs::read(&victim).unwrap(),
@@ -4991,49 +5001,7 @@ fn a_full_outbox_traversal_visits_each_record_a_bounded_number_of_times() {
         .create_study(StudyConfig::new("outbox-page-visits-other"))
         .unwrap();
     let lifecycle = storage.trial_lifecycle().unwrap();
-    let finish = |study: StudyId, worker: u64| {
-        let reservation = match lifecycle
-            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
-            .unwrap()
-        {
-            ReservationOutcome::Created(reservation) => reservation,
-            ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
-        };
-        let token = lifecycle
-            .claim(ClaimRequest::new(
-                ClaimTarget::Reservation(reservation),
-                WorkerId::new(worker),
-                worker,
-            ))
-            .unwrap();
-        lifecycle
-            .terminal_with_intent(
-                TerminalRequest::new(token, TerminalOutcome::Failed("visits".into())),
-                FinalizationIntent::default(),
-            )
-            .unwrap()
-    };
-    let running = match lifecycle
-        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
-        .unwrap()
-    {
-        ReservationOutcome::Created(reservation) => reservation,
-        ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
-    };
-    let mut expected = Vec::new();
-    for worker in 0..RECORDS as u64 {
-        expected.push(finish(study, worker));
-        finish(other, 1000 + worker);
-        if worker == 3 {
-            lifecycle
-                .claim(ClaimRequest::new(
-                    ClaimTarget::Reservation(running),
-                    WorkerId::new(500),
-                    500,
-                ))
-                .unwrap();
-        }
-    }
+    let (expected, _running) = seed_outbox_traversal(lifecycle, study, other, RECORDS);
 
     super::state::take_outbox_visits();
     let mut seen = Vec::new();
@@ -5057,6 +5025,63 @@ fn a_full_outbox_traversal_visits_each_record_a_bounded_number_of_times() {
         visits <= 4 * RECORDS,
         "{visits} outbox visits to page {RECORDS} records"
     );
+}
+
+fn seed_outbox_traversal(
+    lifecycle: &dyn storage::TrialLifecycleStorage,
+    study: StudyId,
+    other: StudyId,
+    records: usize,
+) -> (Vec<storage::OutboxKey>, TrialReservation) {
+    let running = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
+    };
+    let mut expected = Vec::new();
+    for worker in 0..records as u64 {
+        expected.push(finish_outbox_for_visits(lifecycle, study, worker));
+        finish_outbox_for_visits(lifecycle, other, 1000 + worker);
+        if worker == 3 {
+            lifecycle
+                .claim(ClaimRequest::new(
+                    ClaimTarget::Reservation(running),
+                    WorkerId::new(500),
+                    500,
+                ))
+                .unwrap();
+        }
+    }
+    (expected, running)
+}
+
+fn finish_outbox_for_visits(
+    lifecycle: &dyn storage::TrialLifecycleStorage,
+    study: StudyId,
+    worker: u64,
+) -> storage::OutboxKey {
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
+    };
+    let token = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(worker),
+            worker,
+        ))
+        .unwrap();
+    lifecycle
+        .terminal_with_intent(
+            TerminalRequest::new(token, TerminalOutcome::Failed("visits".into())),
+            FinalizationIntent::default(),
+        )
+        .unwrap()
 }
 
 // ---------------------------------------------------------------- compaction

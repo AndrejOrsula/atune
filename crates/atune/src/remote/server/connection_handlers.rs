@@ -12,7 +12,9 @@ use super::{
     ReplayCoordinator, ReplayDecision, Request, RequestEnvelope, ResponseEnvelopeRef, SEQ_UNKNOWN,
     ServerHello, Storage, TcpStream, WIRE_VERSION, WireError, WireResult, request_handlers,
 };
-use crate::remote::wire::{self, StorageErrorEscapingCapability};
+use crate::remote::wire::{
+    self, LifecycleAttempt, LifecycleOperationId, StorageErrorEscapingCapability,
+};
 #[cfg(test)]
 use std::net::TcpListener;
 #[cfg(test)]
@@ -61,8 +63,7 @@ pub(super) fn handle_connection(
 /// statement earlier.
 #[expect(
     clippy::needless_pass_by_value,
-    clippy::too_many_lines,
-    reason = "the handler owns shared caches and its admission slot for the complete framed loop"
+    reason = "the slot and shared cache handles are consumed by the connection task"
 )]
 pub(super) fn handle_connection_with_import(
     stream: TcpStream,
@@ -97,115 +98,155 @@ pub(super) fn handle_connection_with_import(
         );
         return;
     };
-    loop {
-        let bytes = match wire::read_frame(&mut reader, MAX_FRAME_BYTES) {
-            Ok(Some(bytes)) => bytes,
-            // A clean EOF at a frame boundary: the peer is done.
-            Ok(None) => break,
-            // A torn, oversized, or timed-out frame means the byte stream is no
-            // longer trustworthy; report it once (best-effort) and close rather
-            // than guess.
-            Err(err) => {
-                tracing::warn!(
-                    target: "atune::remote",
-                    error = %err,
-                    event = "request_frame_rejected",
-                    "remote request frame rejected"
-                );
-                // The frame never parsed, so its number is unknown and the
-                // answer says so. The connection closes on the next line
-                // either way, and the client poisons on the unknown number —
-                // the correct verdict for a stream this far gone — while
-                // still reporting the reason this frame carries rather than
-                // the number it does not.
-                let response =
-                    WireResult::Err(WireError::Storage(format!("bad request frame: {err}")));
-                let _ = wire::write_frame(
-                    reader.get_ref(),
-                    &ResponseEnvelopeRef {
-                        seq: SEQ_UNKNOWN,
-                        request_id: REQUEST_ID_UNKNOWN,
-                        result: &response,
-                    },
-                );
-                break;
-            }
-        };
-        // A malformed *body* (valid frame, bad JSON) is a clean error response;
-        // the framing is intact, so the connection stays usable.
-        let (seq, request_id, mut response, atomic_import_commit) = match decode_request(&bytes) {
-            Ok(RequestEnvelope {
-                seq,
-                request_id,
-                request,
-            }) => {
-                let method = request.method();
-                let atomic_import_commit = matches!(
-                    &request,
-                    Request::AtomicImport { request } if request.is_commit()
-                );
-                let started = Instant::now();
-                let response = dispatch_with_replay_capabilities(
-                    backend,
-                    capabilities,
-                    request,
-                    &replay,
-                    &page_sessions,
-                    Some(import_sessions.as_ref()),
-                    import_owner,
-                );
-                tracing::debug!(
-                    target: "atune::remote",
-                    method,
-                    request_bytes = bytes.len(),
-                    duration_ms = started.elapsed().as_millis(),
-                    succeeded = matches!(&response, WireResult::Ok(_)),
-                    event = "request_dispatched",
-                    "remote request dispatched"
-                );
-                (seq, request_id, response, atomic_import_commit)
-            }
-            // The envelope may still have parsed even though the request inside
-            // it did not, so the number is recovered from the same bytes: this
-            // call fails, the next one succeeds, and the stream stays aligned.
-            Err(error) => (
-                recover_seq(&bytes),
-                recover_request_id(&bytes),
-                WireResult::Err(error),
-                false,
-            ),
-        };
-        if let WireResult::Err(error) = &mut response {
-            error.encode_storage_literal_for_connection(capabilities.storage_error_escaping_v1);
-        }
-        if let Err(err) =
-            wire::trim_outbox_page_response(seq, request_id, &mut response, MAX_FRAME_BYTES)
-        {
-            tracing::warn!(
-                target: "atune::remote",
-                error = %err,
-                event = "response_page_sizing_failed",
-                "remote outbox page final sizing failed"
-            );
-        }
-        // `write_response` caps the write: an over-cap `Sync`/`GetTrial` snapshot
-        // is replaced by a small aligned error frame instead of a giant one that
-        // would desync the client (FIX A).
-        let write_result = if atomic_import_commit {
-            wire::write_response_atomic_import_commit(reader.get_ref(), seq, request_id, &response)
-        } else {
-            wire::write_response(reader.get_ref(), seq, request_id, &response)
-        };
-        if let Err(err) = write_result {
-            tracing::warn!(
-                target: "atune::remote",
-                error = %err,
-                event = "response_write_failed",
-                "remote response write failed"
-            );
+    serve_connection_requests(
+        &mut reader,
+        backend,
+        capabilities,
+        &replay,
+        &page_sessions,
+        import_sessions.as_ref(),
+        import_owner,
+    );
+}
+
+fn serve_connection_requests(
+    reader: &mut BufReader<TcpStream>,
+    backend: &dyn Storage,
+    capabilities: NegotiatedCapabilities,
+    replay: &ReplayCoordinator,
+    page_sessions: &PageSessionCache,
+    import_sessions: &ImportSessionCache,
+    import_owner: u64,
+) {
+    let context = DispatchContext {
+        backend,
+        capabilities,
+        page_sessions,
+        import_sessions: Some(import_sessions),
+        import_owner,
+    };
+    while let Ok(Some(bytes)) = read_request_frame(reader) {
+        if !dispatch_request_frame(reader, &bytes, context, replay) {
             break;
         }
     }
+}
+
+fn read_request_frame(reader: &mut BufReader<TcpStream>) -> Result<Option<Vec<u8>>, ()> {
+    match wire::read_frame(reader, MAX_FRAME_BYTES) {
+        // A clean EOF at a frame boundary: the peer is done.
+        Ok(frame) => Ok(frame),
+        Err(err) => {
+            // A torn, oversized, or timed-out frame means the byte stream is no
+            // longer trustworthy; report it once (best-effort) and close rather
+            // than guess.
+            tracing::warn!(
+                target: "atune::remote",
+                error = %err,
+                event = "request_frame_rejected",
+                "remote request frame rejected"
+            );
+            // The frame never parsed, so its number is unknown and the
+            // answer says so. The connection closes on the next line
+            // either way, and the client poisons on the unknown number —
+            // the correct verdict for a stream this far gone — while
+            // still reporting the reason this frame carries rather than
+            // the number it does not.
+            let response = WireResult::Err(WireError::Storage(format!("bad request frame: {err}")));
+            let _ = wire::write_frame(
+                reader.get_ref(),
+                &ResponseEnvelopeRef {
+                    seq: SEQ_UNKNOWN,
+                    request_id: REQUEST_ID_UNKNOWN,
+                    result: &response,
+                },
+            );
+            Err(())
+        }
+    }
+}
+
+fn dispatch_request_frame(
+    reader: &mut BufReader<TcpStream>,
+    bytes: &[u8],
+    context: DispatchContext<'_>,
+    replay: &ReplayCoordinator,
+) -> bool {
+    // A malformed *body* (valid frame, bad JSON) is a clean error response;
+    // the framing is intact, so the connection stays usable.
+    let (seq, request_id, mut response, atomic_import_commit) = match decode_request(bytes) {
+        Ok(RequestEnvelope {
+            seq,
+            request_id,
+            request,
+        }) => {
+            let method = request.method();
+            let atomic_import_commit = matches!(
+                &request,
+                Request::AtomicImport { request } if request.is_commit()
+            );
+            let started = Instant::now();
+            let response = dispatch_with_replay_capabilities(
+                context.backend,
+                context.capabilities,
+                request,
+                replay,
+                context.page_sessions,
+                context.import_sessions,
+                context.import_owner,
+            );
+            tracing::debug!(
+                target: "atune::remote",
+                method,
+                request_bytes = bytes.len(),
+                duration_ms = started.elapsed().as_millis(),
+                succeeded = matches!(&response, WireResult::Ok(_)),
+                event = "request_dispatched",
+                "remote request dispatched"
+            );
+            (seq, request_id, response, atomic_import_commit)
+        }
+        // The envelope may still have parsed even though the request inside
+        // it did not, so the number is recovered from the same bytes: this
+        // call fails, the next one succeeds, and the stream stays aligned.
+        Err(error) => (
+            recover_seq(bytes),
+            recover_request_id(bytes),
+            WireResult::Err(error),
+            false,
+        ),
+    };
+    if let WireResult::Err(error) = &mut response {
+        error.encode_storage_literal_for_connection(context.capabilities.storage_error_escaping_v1);
+    }
+    if let Err(err) =
+        wire::trim_outbox_page_response(seq, request_id, &mut response, MAX_FRAME_BYTES)
+    {
+        tracing::warn!(
+            target: "atune::remote",
+            error = %err,
+            event = "response_page_sizing_failed",
+            "remote outbox page final sizing failed"
+        );
+    }
+    // `write_response` caps the write: an over-cap `Sync`/`GetTrial` snapshot
+    // is replaced by a small aligned error frame instead of a giant one that
+    // would desync the client (FIX A).
+    let write_result = if atomic_import_commit {
+        wire::write_response_atomic_import_commit(reader.get_ref(), seq, request_id, &response)
+    } else {
+        wire::write_response(reader.get_ref(), seq, request_id, &response)
+    };
+    if let Err(err) = write_result {
+        tracing::warn!(
+            target: "atune::remote",
+            error = %err,
+            event = "response_write_failed",
+            "remote response write failed"
+        );
+        return false;
+    }
+    true
 }
 
 /// Decodes one framed request, preserving the one schema incompatibility that
@@ -333,37 +374,39 @@ pub(super) fn handshake_with_capabilities(
     incarnation: u64,
 ) -> Option<NegotiatedCapabilities> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    wire::set_io_deadline(reader.get_ref(), deadline);
-    let Ok(Some(bytes)) =
-        wire::read_frame_with_deadline(reader, MAX_HANDSHAKE_FRAME_BYTES, deadline)
-    else {
-        return None;
-    };
-    wire::set_io_deadline(reader.get_ref(), deadline);
-    let Ok(client) = serde_json::from_slice::<ClientHello>(&bytes) else {
-        let hello = rejected_hello(incarnation, None);
-        wire::set_io_deadline(reader.get_ref(), deadline);
-        let _ = wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline);
-        return None;
-    };
+    let client = read_client_hello(reader, incarnation, deadline)?;
     if client.atune_wire != WIRE_VERSION {
-        let hello = rejected_hello(incarnation, None);
-        wire::set_io_deadline(reader.get_ref(), deadline);
-        if wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline).is_err() {
-            return None;
-        }
+        send_rejected_hello(reader, incarnation, None, deadline);
         return None;
     }
     let atomic_import = client
         .atomic_import
         .and_then(AtomicImportCapability::negotiate);
     if let Some(error) = unsupported_capability(&client, atomic_import.is_some()) {
-        let hello = rejected_hello(incarnation, Some(error));
-        wire::set_io_deadline(reader.get_ref(), deadline);
-        let _ = wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline);
+        send_rejected_hello(reader, incarnation, Some(error), deadline);
         return None;
     }
 
+    send_accepted_hello(
+        reader,
+        &client,
+        atomic_import,
+        backend_has_lifecycle,
+        backend_has_atomic_import,
+        incarnation,
+        deadline,
+    )
+}
+
+fn send_accepted_hello(
+    reader: &mut BufReader<TcpStream>,
+    client: &ClientHello,
+    atomic_import: Option<AtomicImportCapability>,
+    backend_has_lifecycle: bool,
+    backend_has_atomic_import: bool,
+    incarnation: u64,
+    deadline: Instant,
+) -> Option<NegotiatedCapabilities> {
     let lifecycle = backend_has_lifecycle.then_some(LifecycleCapability::CURRENT);
     let negotiated = lifecycle.is_some() && client.lifecycle.is_some();
     let hello = ServerHello {
@@ -398,6 +441,37 @@ pub(super) fn handshake_with_capabilities(
         storage_error_escaping_v1: client.storage_error_escaping.is_some(),
         role: client.role,
     })
+}
+
+fn read_client_hello(
+    reader: &mut BufReader<TcpStream>,
+    incarnation: u64,
+    deadline: Instant,
+) -> Option<ClientHello> {
+    wire::set_io_deadline(reader.get_ref(), deadline);
+    let Ok(Some(bytes)) =
+        wire::read_frame_with_deadline(reader, MAX_HANDSHAKE_FRAME_BYTES, deadline)
+    else {
+        return None;
+    };
+    wire::set_io_deadline(reader.get_ref(), deadline);
+    if let Ok(client) = serde_json::from_slice::<ClientHello>(&bytes) {
+        Some(client)
+    } else {
+        send_rejected_hello(reader, incarnation, None, deadline);
+        None
+    }
+}
+
+fn send_rejected_hello(
+    reader: &mut BufReader<TcpStream>,
+    incarnation: u64,
+    error: Option<WireError>,
+    deadline: Instant,
+) {
+    let hello = rejected_hello(incarnation, error);
+    wire::set_io_deadline(reader.get_ref(), deadline);
+    let _ = wire::write_frame_with_deadline(reader.get_ref(), &hello, deadline);
 }
 
 #[cfg(test)]
@@ -512,40 +586,54 @@ pub(super) fn dispatch_with_replay_capabilities(
     if !capabilities.role.allows_mutation() && request.is_mutation() {
         return WireResult::Err(WireError::ObserverReadOnly);
     }
-    let Some((operation_id, is_mutation, attempt)) = request.lifecycle_operation() else {
-        return match request_handlers::execute_with_capabilities(
-            backend,
-            capabilities,
-            Some(page_sessions),
-            import_sessions,
-            import_owner,
-            request,
-        ) {
-            Ok(payload) => WireResult::Ok(payload),
-            Err(err) => WireResult::Err(WireError::from_error(&err)),
-        };
+    let context = DispatchContext {
+        backend,
+        capabilities,
+        page_sessions,
+        import_sessions,
+        import_owner,
     };
-    if !operation_id.is_v1() {
-        return WireResult::Err(WireError::Incompatible {
-            param: "remote.lifecycle.operation".to_owned(),
-            reason: format!(
-                "operation-id version {} is not supported",
-                operation_id.version
-            ),
-        });
+    match request.lifecycle_operation() {
+        Some(operation) => dispatch_lifecycle(context, replay, request, operation),
+        None => execute_request(context, request),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DispatchContext<'a> {
+    backend: &'a dyn Storage,
+    capabilities: NegotiatedCapabilities,
+    page_sessions: &'a PageSessionCache,
+    import_sessions: Option<&'a ImportSessionCache>,
+    import_owner: u64,
+}
+
+fn execute_request(context: DispatchContext<'_>, request: Request) -> WireResult {
+    match request_handlers::execute_with_capabilities(
+        context.backend,
+        context.capabilities,
+        Some(context.page_sessions),
+        context.import_sessions,
+        context.import_owner,
+        request,
+    ) {
+        Ok(payload) => WireResult::Ok(payload),
+        Err(err) => WireResult::Err(WireError::from_error(&err)),
+    }
+}
+
+fn dispatch_lifecycle(
+    context: DispatchContext<'_>,
+    replay: &ReplayCoordinator,
+    request: Request,
+    lifecycle: (LifecycleOperationId, bool, LifecycleAttempt),
+) -> WireResult {
+    let (operation_id, is_mutation, attempt) = lifecycle;
+    if let Some(error) = unsupported_lifecycle_version(operation_id) {
+        return error;
     }
     if !is_mutation {
-        return match request_handlers::execute_with_capabilities(
-            backend,
-            capabilities,
-            Some(page_sessions),
-            import_sessions,
-            import_owner,
-            request,
-        ) {
-            Ok(payload) => WireResult::Ok(payload),
-            Err(err) => WireResult::Err(WireError::from_error(&err)),
-        };
+        return execute_request(context, request);
     }
 
     // The identity of a replayed operation is the *request*, not the frame that
@@ -562,12 +650,34 @@ pub(super) fn dispatch_with_replay_capabilities(
     };
     match replay.decide(operation_id, canonical_request, attempt) {
         Err(error) => WireResult::Err(error),
-        Ok(ReplayDecision::Return(response)) => *response,
-        Ok(ReplayDecision::Wait {
+        Ok(decision) => apply_replay_decision(context, request, decision),
+    }
+}
+
+fn unsupported_lifecycle_version(operation_id: LifecycleOperationId) -> Option<WireResult> {
+    (!operation_id.is_v1()).then(|| {
+        WireResult::Err(WireError::Incompatible {
+            param: "remote.lifecycle.operation".to_owned(),
+            reason: format!(
+                "operation-id version {} is not supported",
+                operation_id.version
+            ),
+        })
+    })
+}
+
+fn apply_replay_decision(
+    context: DispatchContext<'_>,
+    request: Request,
+    decision: ReplayDecision,
+) -> WireResult {
+    match decision {
+        ReplayDecision::Return(response) => *response,
+        ReplayDecision::Wait {
             inflight,
             shutdown,
             permit,
-        }) => {
+        } => {
             let response = match inflight.wait_until(permit.deadline, &shutdown) {
                 Ok(response) => response,
                 Err(error) => WireResult::Err(error),
@@ -575,18 +685,8 @@ pub(super) fn dispatch_with_replay_capabilities(
             drop(permit);
             response
         }
-        Ok(ReplayDecision::Execute(owner)) => {
-            let response = match request_handlers::execute_with_capabilities(
-                backend,
-                capabilities,
-                Some(page_sessions),
-                import_sessions,
-                import_owner,
-                request,
-            ) {
-                Ok(payload) => WireResult::Ok(payload),
-                Err(err) => WireResult::Err(WireError::from_error(&err)),
-            };
+        ReplayDecision::Execute(owner) => {
+            let response = execute_request(context, request);
             ReplayCoordinator::finish(owner, response.clone());
             response
         }

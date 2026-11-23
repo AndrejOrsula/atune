@@ -196,54 +196,9 @@ fn concurrency_worker_child() {
     };
 
     match role.as_str() {
-        "number" => {
-            for _ in 0..PER_WORKER {
-                if storage.create_trial(study, None).is_err() {
-                    process::exit(2);
-                }
-            }
-            process::exit(0);
-        }
-        "transition" => {
-            let trial = TrialId::new(0); // the single contended trial.
-            match storage.try_transition(trial, TrialState::Waiting, TrialState::Running) {
-                Ok(true) => process::exit(0),  // won
-                Ok(false) => process::exit(1), // lost — normal
-                Err(_) => process::exit(2),    // a lost race must never error
-            }
-        }
-        "lifecycle" => {
-            for _ in 0..PER_WORKER {
-                let ok = (|| -> Option<()> {
-                    let trial = storage.create_trial(study, None).ok()?.id;
-                    storage
-                        .try_transition(trial, TrialState::Waiting, TrialState::Running)
-                        .ok()?
-                        .then_some(())?;
-                    storage
-                        .write_params(
-                            trial,
-                            &[ParamWrite {
-                                name: "lr".to_owned(),
-                                distribution: Distribution::try_new_with_float(0.0, 1.0).ok()?,
-                                value: ParamValue::F64(0.5),
-                            }],
-                        )
-                        .ok()?;
-                    storage.report(trial, 1, &[0.5]).ok()?;
-                    storage.set_values(trial, &[0.5]).ok()?;
-                    storage
-                        .try_transition(trial, TrialState::Running, TrialState::Complete)
-                        .ok()?
-                        .then_some(())?;
-                    Some(())
-                })();
-                if ok.is_none() {
-                    process::exit(2);
-                }
-            }
-            process::exit(0);
-        }
+        "number" => run_number_worker(&storage, study),
+        "transition" => run_transition_worker(&storage),
+        "lifecycle" => run_lifecycle_workers(&storage, study),
         "budget" => run_budget_worker(&storage, study, worker),
         "catalog" => run_catalog_worker(&storage, &path, worker),
         other => {
@@ -251,6 +206,67 @@ fn concurrency_worker_child() {
             process::exit(4);
         }
     }
+}
+
+fn run_number_worker(storage: &JournalStorage, study: StudyId) -> ! {
+    for _ in 0..PER_WORKER {
+        if storage.create_trial(study, None).is_err() {
+            process::exit(2);
+        }
+    }
+    process::exit(0);
+}
+
+fn run_transition_worker(storage: &JournalStorage) -> ! {
+    let trial = TrialId::new(0); // the single contended trial.
+    match storage.try_transition(trial, TrialState::Waiting, TrialState::Running) {
+        Ok(true) => process::exit(0),  // won
+        Ok(false) => process::exit(1), // lost — normal
+        Err(_) => process::exit(2),    // a lost race must never error
+    }
+}
+
+fn run_lifecycle_workers(storage: &JournalStorage, study: StudyId) -> ! {
+    for _ in 0..PER_WORKER {
+        if !run_lifecycle_worker(storage, study) {
+            process::exit(2);
+        }
+    }
+    process::exit(0);
+}
+
+fn run_lifecycle_worker(storage: &JournalStorage, study: StudyId) -> bool {
+    storage
+        .create_trial(study, None)
+        .ok()
+        .and_then(|record| complete_lifecycle_trial(storage, record.id))
+        .is_some()
+}
+
+fn complete_lifecycle_trial(storage: &JournalStorage, trial: TrialId) -> Option<()> {
+    (|| -> Option<()> {
+        storage
+            .try_transition(trial, TrialState::Waiting, TrialState::Running)
+            .ok()?
+            .then_some(())?;
+        storage
+            .write_params(
+                trial,
+                &[ParamWrite {
+                    name: "lr".to_owned(),
+                    distribution: Distribution::try_new_with_float(0.0, 1.0).ok()?,
+                    value: ParamValue::F64(0.5),
+                }],
+            )
+            .ok()?;
+        storage.report(trial, 1, &[0.5]).ok()?;
+        storage.set_values(trial, &[0.5]).ok()?;
+        storage
+            .try_transition(trial, TrialState::Running, TrialState::Complete)
+            .ok()?
+            .then_some(())?;
+        Some(())
+    })()
 }
 
 /// Creates study 0 in a fresh journal and drops the handle, leaving the file

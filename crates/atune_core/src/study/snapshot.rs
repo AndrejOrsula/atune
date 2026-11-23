@@ -512,7 +512,7 @@ fn decode_fan(
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSTRAINT_BLOB_KIND, CONSTRAINT_STATE, StudySnapshot, scalar_pareto_front};
+    use super::{CONSTRAINT_BLOB_KIND, CONSTRAINT_STATE, StudySnapshot};
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::pareto::TrialConstraints;
     use crate::storage::{
@@ -914,7 +914,7 @@ mod tests {
         }
 
         let mut comparisons = 0;
-        let front = scalar_pareto_front(&view, |candidate, incumbent| {
+        let front = super::scalar_pareto_front(&view, |candidate, incumbent| {
             comparisons += 1;
             pareto::quality_cmp(candidate, 0, incumbent, 0, &directions)
         });

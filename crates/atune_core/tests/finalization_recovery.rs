@@ -3,6 +3,7 @@
 
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, TrialId, WorkerId};
+use atune_core::objective::Outcome;
 use atune_core::sampler::{Random, Sampler, SamplerState};
 use atune_core::space::{Assignment, Distribution, ParamValue, SpaceSchema};
 use atune_core::storage::{
@@ -16,6 +17,7 @@ use atune_core::study::{Budget, Study, StudyConfig, StudyView};
 use atune_core::trial::{FrozenTrial, TrialMeta, TrialRecord, TrialState, TrialTemplate};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
+use std::result::Result as StdResult;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, mpsc};
@@ -25,6 +27,22 @@ use std::{env, io, process, thread};
 mod support;
 
 const CALLBACK_MARKER: &str = "ATUNE_FINALIZATION_CALLBACK:";
+type ChildStdoutReader = (
+    mpsc::Receiver<StdResult<String, String>>,
+    thread::JoinHandle<()>,
+);
+
+/// How long the parent waits for the child to reach its callback, and then
+/// for the child's first claim renewal. Both are bounds, not delays: on an
+/// idle machine each wait ends within a second. Starting the child process
+/// and its durable writes took longer than 10 s on a machine loaded by other
+/// work, so the bound is generous.
+const CHILD_WAIT: Duration = Duration::from_secs(30);
+
+/// How long the child holds its callback open. The parent kills the child
+/// as soon as it has checked the live owner, so this only has to outlast
+/// both [`CHILD_WAIT`]s and the parent's checks.
+const CHILD_BLOCK_SECS: u64 = 120;
 
 fn is_callback_marker_line(line: &str) -> bool {
     line.split_whitespace()
@@ -66,7 +84,9 @@ fn open_journal(path: &str, worker: u64) -> Result<JournalStorage> {
         JournalOptions::new()
             .worker(WorkerId::new(worker))
             .lock_grace_millis(1_000)
-            .lock_timeout_millis(2_000),
+            // A bound on waiting for the live child's journal lock, whose
+            // durable writes outlasted 2 s on a loaded machine.
+            .lock_timeout_millis(10_000),
     )
 }
 
@@ -265,7 +285,7 @@ impl Sampler for BlockingSampler {
         if env::var_os("ATUNE_FINALIZATION_CHILD_BLOCK").is_some() {
             println!("{CALLBACK_MARKER}");
             io::stdout().flush().map_err(io_error)?;
-            for _ in 0..30 {
+            for _ in 0..CHILD_BLOCK_SECS {
                 thread::sleep(Duration::from_secs(1));
             }
         }
@@ -330,6 +350,21 @@ fn abandoned_claim_child() {
 }
 
 fn wait_for_callback(child: &mut ChildGuard) -> Result<()> {
+    let (line_rx, reader) = read_child_stdout(child)?;
+    let result = await_callback_marker(child, &line_rx);
+    if result.is_err() {
+        let _ = child.stop();
+    }
+    drop(line_rx);
+    let joined = reader
+        .join()
+        .map_err(|_| Error::Storage("child stdout reader panicked".into()));
+    result?;
+    joined?;
+    Ok(())
+}
+
+fn read_child_stdout(child: &mut ChildGuard) -> Result<ChildStdoutReader> {
     let stdout = child
         .0
         .stdout
@@ -358,46 +393,51 @@ fn wait_for_callback(child: &mut ChildGuard) -> Result<()> {
             }
         }
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let result = (|| {
-        let mut observed = Vec::new();
-        loop {
-            match line_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(Ok(line)) if is_callback_marker_line(&line) => break Ok(()),
-                Ok(Ok(line)) => observed.push(line.trim_end().to_owned()),
-                Ok(Err(error)) => {
-                    return Err(Error::Storage(format!("reading child stdout: {error}")));
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(Error::Storage(
-                        "child exited before entering finalization callback".into(),
-                    ));
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Some(status) = child.0.try_wait().map_err(io_error)? {
-                        return Err(Error::Storage(format!(
-                            "child exited before callback: {status}"
-                        )));
-                    }
-                }
-            }
-            if Instant::now() >= deadline {
+    Ok((line_rx, reader))
+}
+
+fn await_callback_marker(
+    child: &mut ChildGuard,
+    line_rx: &mpsc::Receiver<StdResult<String, String>>,
+) -> Result<()> {
+    let deadline = Instant::now() + CHILD_WAIT;
+    let mut observed = Vec::new();
+    loop {
+        if poll_callback_marker(child, line_rx, &mut observed)? {
+            break Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Storage(format!(
+                "timed out waiting for child callback; observed stdout: {observed:?}"
+            )));
+        }
+    }
+}
+
+fn poll_callback_marker(
+    child: &mut ChildGuard,
+    line_rx: &mpsc::Receiver<StdResult<String, String>>,
+    observed: &mut Vec<String>,
+) -> Result<bool> {
+    match line_rx.recv_timeout(Duration::from_millis(100)) {
+        Ok(Ok(line)) if is_callback_marker_line(&line) => Ok(true),
+        Ok(Ok(line)) => {
+            observed.push(line.trim_end().to_owned());
+            Ok(false)
+        }
+        Ok(Err(error)) => Err(Error::Storage(format!("reading child stdout: {error}"))),
+        Err(RecvTimeoutError::Disconnected) => Err(Error::Storage(
+            "child exited before entering finalization callback".into(),
+        )),
+        Err(RecvTimeoutError::Timeout) => {
+            if let Some(status) = child.0.try_wait().map_err(io_error)? {
                 return Err(Error::Storage(format!(
-                    "timed out waiting for child callback; observed stdout: {observed:?}"
+                    "child exited before callback: {status}"
                 )));
             }
+            Ok(false)
         }
-    })();
-    if result.is_err() {
-        let _ = child.stop();
     }
-    drop(line_rx);
-    let joined = reader
-        .join()
-        .map_err(|_| Error::Storage("child stdout reader panicked".into()));
-    result?;
-    joined?;
-    Ok(())
 }
 
 fn require_backpressure(result: &Result<()>, context: &str) {
@@ -438,36 +478,38 @@ fn exercise_abandoned_claim(load_after_crash: bool) -> Result<()> {
         .worker(WorkerId::new(0))
         .create(StudyConfig::new("abandoned-finalizer"))?;
     let study_id = study.id();
-    let executable = env::current_exe().map_err(io_error)?;
-    let mut child = ChildGuard(
-        Command::new(executable)
-            .arg("--exact")
-            .arg("abandoned_claim_child")
-            .arg("--nocapture")
-            .env("ATUNE_FINALIZATION_JOURNAL", &path)
-            .env("ATUNE_FINALIZATION_STUDY", study_id.get().to_string())
-            .env("ATUNE_FINALIZATION_CHILD_BLOCK", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(io_error)?,
-    );
+    let child = start_child_with_live_claim(&path, study_id)?;
+    finish_abandoned_claim(load_after_crash, &path, study_id, &study, &storage, child)
+}
+
+fn start_child_with_live_claim(path: &str, study_id: StudyId) -> Result<ChildGuard> {
+    let mut child = spawn_abandoned_claim_child(path, study_id)?;
     wait_for_callback(&mut child)?;
 
-    let initial = JournalStorage::try_new_read_only(&path)?
+    let initial = observe_finalization_claim(path, study_id)?;
+    assert!(initial.held(), "child callback must hold durable claim");
+    await_claim_renewal(path, study_id, initial)?;
+    Ok(child)
+}
+
+fn observe_finalization_claim(path: &str, study_id: StudyId) -> Result<FinalizationObservation> {
+    JournalStorage::try_new_read_only(path)?
         .trial_lifecycle()
         .ok_or_else(|| Error::Unsupported("lifecycle".into()))?
-        .observe_finalization(study_id)?;
-    assert!(initial.held(), "child callback must hold durable claim");
-    let renewal_deadline = Instant::now() + Duration::from_secs(10);
+        .observe_finalization(study_id)
+}
+
+fn await_claim_renewal(
+    path: &str,
+    study_id: StudyId,
+    initial: FinalizationObservation,
+) -> Result<()> {
+    let renewal_deadline = Instant::now() + CHILD_WAIT;
     loop {
         thread::sleep(Duration::from_millis(100));
-        let current = JournalStorage::try_new_read_only(&path)?
-            .trial_lifecycle()
-            .ok_or_else(|| Error::Unsupported("lifecycle".into()))?
-            .observe_finalization(study_id)?;
+        let current = observe_finalization_claim(path, study_id)?;
         if current.heartbeat_seq() > initial.heartbeat_seq() {
-            break;
+            return Ok(());
         }
         if Instant::now() >= renewal_deadline {
             return Err(Error::Storage(
@@ -475,9 +517,35 @@ fn exercise_abandoned_claim(load_after_crash: bool) -> Result<()> {
             ));
         }
     }
+}
 
+fn spawn_abandoned_claim_child(path: &str, study_id: StudyId) -> Result<ChildGuard> {
+    let executable = env::current_exe().map_err(io_error)?;
+    Ok(ChildGuard(
+        Command::new(executable)
+            .arg("--exact")
+            .arg("abandoned_claim_child")
+            .arg("--nocapture")
+            .env("ATUNE_FINALIZATION_JOURNAL", path)
+            .env("ATUNE_FINALIZATION_STUDY", study_id.get().to_string())
+            .env("ATUNE_FINALIZATION_CHILD_BLOCK", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(io_error)?,
+    ))
+}
+
+fn finish_abandoned_claim(
+    load_after_crash: bool,
+    path: &str,
+    study_id: StudyId,
+    study: &Study,
+    storage: &JournalStorage,
+    mut child: ChildGuard,
+) -> Result<()> {
     if load_after_crash {
-        require_load_beside_live_owner(&path, study_id)?;
+        require_load_beside_live_owner(path, study_id)?;
     } else {
         require_backpressure(&study.recover_finalizations(), "recovery");
     }
@@ -486,7 +554,7 @@ fn exercise_abandoned_claim(load_after_crash: bool) -> Result<()> {
 
     if load_after_crash {
         let recovered = Study::builder()
-            .storage(Arc::new(open_journal(&path, 4)?) as Arc<dyn Storage>)
+            .storage(Arc::new(open_journal(path, 4)?) as Arc<dyn Storage>)
             .sampler(Arc::new(BlockingSampler::default()))
             .worker(WorkerId::new(4))
             .load(study_id)?;
@@ -495,6 +563,11 @@ fn exercise_abandoned_claim(load_after_crash: bool) -> Result<()> {
         study.recover_finalizations()?;
     }
 
+    assert_recovered_claim(storage, study_id)?;
+    Ok(())
+}
+
+fn assert_recovered_claim(storage: &JournalStorage, study_id: StudyId) -> Result<()> {
     let lifecycle = storage
         .trial_lifecycle()
         .ok_or_else(|| Error::Unsupported("lifecycle".into()))?;
@@ -607,7 +680,20 @@ fn optimize_outlives_recovery_backpressure_after_a_committed_tell() -> Result<()
     let release = AtomicBool::new(false);
     let evaluated = AtomicU64::new(0);
 
-    let optimized = thread::scope(|scope| {
+    let optimized = run_optimize_with_owner(&study, lifecycle, owner, &release, &evaluated)?;
+
+    assert_optimize_outlived_backpressure(&optimized, &evaluated, &study, lifecycle)?;
+    Ok(())
+}
+
+fn run_optimize_with_owner(
+    study: &Study,
+    lifecycle: &dyn TrialLifecycleStorage,
+    owner: FinalizationToken,
+    release: &AtomicBool,
+    evaluated: &AtomicU64,
+) -> Result<Result<()>> {
+    thread::scope(|scope| {
         let holder = scope.spawn(|| -> Result<()> {
             while !release.load(Ordering::SeqCst) {
                 lifecycle.renew_finalization(owner)?;
@@ -615,21 +701,30 @@ fn optimize_outlives_recovery_backpressure_after_a_committed_tell() -> Result<()
             }
             lifecycle.release_finalization(owner)
         });
-        let optimized = study.optimize(|_ctx| {
-            // The second evaluation proves the worker outlived the first
-            // tell's recovery backpressure; the owner may now release.
-            if evaluated.fetch_add(1, Ordering::SeqCst) == 1 {
-                release.store(true, Ordering::SeqCst);
-            }
-            Ok(0.0.into())
-        });
+        let optimized = study.optimize(|_ctx| Ok(backpressure_objective(release, evaluated)));
         release.store(true, Ordering::SeqCst);
         holder
             .join()
             .map_err(|_| Error::Storage("claim holder panicked".into()))??;
         Ok::<_, Error>(optimized)
-    })?;
+    })
+}
 
+fn backpressure_objective(release: &AtomicBool, evaluated: &AtomicU64) -> Outcome {
+    // The second evaluation proves the worker outlived the first
+    // tell's recovery backpressure; the owner may now release.
+    if evaluated.fetch_add(1, Ordering::SeqCst) == 1 {
+        release.store(true, Ordering::SeqCst);
+    }
+    0.0.into()
+}
+
+fn assert_optimize_outlived_backpressure(
+    optimized: &Result<()>,
+    evaluated: &AtomicU64,
+    study: &Study,
+    lifecycle: &dyn TrialLifecycleStorage,
+) -> Result<()> {
     assert!(
         optimized.is_ok(),
         "a committed trial's recovery backpressure must not end optimize, got {optimized:?}"

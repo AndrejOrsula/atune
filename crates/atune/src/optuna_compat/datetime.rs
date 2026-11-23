@@ -46,23 +46,22 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
-    use super::millis_to_iso8601;
 
     #[test]
     fn epoch_is_the_unix_zero() {
-        assert_eq!(millis_to_iso8601(0), "1970-01-01T00:00:00.000000");
+        assert_eq!(super::millis_to_iso8601(0), "1970-01-01T00:00:00.000000");
     }
 
     #[test]
     fn renders_a_known_instant() {
         // 2021-01-01T00:00:00Z = 1_609_459_200 s.
         assert_eq!(
-            millis_to_iso8601(1_609_459_200_000),
+            super::millis_to_iso8601(1_609_459_200_000),
             "2021-01-01T00:00:00.000000"
         );
         // Add 1h 2m 3.456s.
         assert_eq!(
-            millis_to_iso8601(1_609_459_200_000 + 3_723_456),
+            super::millis_to_iso8601(1_609_459_200_000 + 3_723_456),
             "2021-01-01T01:02:03.456000"
         );
     }
@@ -71,7 +70,7 @@ mod tests {
     fn handles_a_leap_day() {
         // 2020-02-29T12:00:00Z = 1_582_977_600 s.
         assert_eq!(
-            millis_to_iso8601(1_582_977_600_000),
+            super::millis_to_iso8601(1_582_977_600_000),
             "2020-02-29T12:00:00.000000"
         );
     }

@@ -1,7 +1,6 @@
 //! value-bearing pruning and overlapping journal formats.
 
-use super::tests::temp_dir;
-use super::{JournalOptions, JournalStorage, sibling, test_support};
+use super::{JournalOptions, JournalStorage, test_support, tests};
 use crate::clock::ManualClock;
 use crate::error;
 use crate::id::{TrialId, WorkerId};
@@ -87,7 +86,7 @@ fn assert_pruned(storage: &JournalStorage, key: OutboxKey, report: bool) {
 #[test]
 fn pruned_values_survive_live_replay_and_handle_sync() {
     for report in [false, true] {
-        let dir = temp_dir("pruned-values");
+        let dir = tests::temp_dir("pruned-values");
         let path = dir.join("study.atj");
         let storage =
             JournalStorage::try_new_with_options(&path, JournalOptions::new().snapshot_every(None))
@@ -139,7 +138,7 @@ fn golden(path: &Path, name: &str, actual: &[u8]) {
 
 #[test]
 fn valueless_pruning_keeps_v7_stream_snapshot_and_compaction_bytes() {
-    let dir = temp_dir("v7-pruning-golden");
+    let dir = tests::temp_dir("v7-pruning-golden");
     let path = dir.join("study.atj");
     let options = JournalOptions::new()
         .clock(Arc::new(ManualClock::new(1000)))
@@ -155,7 +154,7 @@ fn valueless_pruning_keeps_v7_stream_snapshot_and_compaction_bytes() {
     golden(
         &path,
         "journal_pruned_v7.snapshot",
-        &fs::read(sibling(&path, ".snapshot")).unwrap(),
+        &fs::read(super::sibling(&path, ".snapshot")).unwrap(),
     );
     storage.compact().unwrap();
     golden(
@@ -169,12 +168,12 @@ fn valueless_pruning_keeps_v7_stream_snapshot_and_compaction_bytes() {
 #[test]
 fn pruned_values_survive_snapshot_reload_and_compaction() {
     for report in [false, true] {
-        let dir = temp_dir("pruned-snapshot");
+        let dir = tests::temp_dir("pruned-snapshot");
         let path = dir.join("study.atj");
         let storage = JournalStorage::try_new(&path).unwrap();
         let key = write_pruned(&storage, Some(vec![0.7, 3.0]), report);
         storage.snapshot().unwrap();
-        let snapshot_path = sibling(&path, ".snapshot");
+        let snapshot_path = super::sibling(&path, ".snapshot");
         let snapshot: serde_json::Value =
             serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
         let reopened = JournalStorage::try_new(&path).unwrap();
@@ -223,12 +222,12 @@ fn pruned_values_survive_snapshot_reload_and_compaction() {
 
 #[test]
 fn future_snapshot_version_is_a_typed_refusal() {
-    let dir = temp_dir("future-snapshot");
+    let dir = tests::temp_dir("future-snapshot");
     let path = dir.join("study.atj");
     let storage = JournalStorage::try_new(&path).unwrap();
     write_pruned(&storage, None, false);
     storage.snapshot().unwrap();
-    let snapshot_path = sibling(&path, ".snapshot");
+    let snapshot_path = super::sibling(&path, ".snapshot");
     let mut snapshot: serde_json::Value =
         serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
     snapshot["format"] = serde_json::json!(9);
@@ -242,7 +241,7 @@ fn future_snapshot_version_is_a_typed_refusal() {
 
 #[test]
 fn raw_value_bearing_pruning_requires_v8() {
-    let dir = temp_dir("raw-pruning-version");
+    let dir = tests::temp_dir("raw-pruning-version");
     let path = dir.join("study.atj");
     let storage = JournalStorage::try_new(&path).unwrap();
     let study = storage.create_study(StudyConfig::new("raw")).unwrap();
@@ -267,7 +266,7 @@ fn raw_value_bearing_pruning_requires_v8() {
 
 #[test]
 fn v7_fixture_replays_snapshots_and_appends() {
-    let dir = temp_dir("v7-append");
+    let dir = tests::temp_dir("v7-append");
     let path = dir.join("study.atj");
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens");
     test_support::write_v6(
@@ -276,7 +275,7 @@ fn v7_fixture_replays_snapshots_and_appends() {
     );
     fs::copy(
         fixtures.join("journal_pruned_v7.snapshot"),
-        sibling(&path, ".snapshot"),
+        super::sibling(&path, ".snapshot"),
     )
     .unwrap();
     let storage = JournalStorage::try_new(&path).unwrap();
@@ -302,7 +301,7 @@ fn v7_fixture_replays_snapshots_and_appends() {
 
 #[test]
 fn first_pruned_values_can_publish_with_automatic_compaction() {
-    let dir = temp_dir("pruned-auto-compact");
+    let dir = tests::temp_dir("pruned-auto-compact");
     let path = dir.join("study.atj");
     let storage = JournalStorage::try_new_with_options(
         &path,
@@ -325,7 +324,7 @@ fn first_pruned_values_can_publish_with_automatic_compaction() {
 
 #[test]
 fn a_stale_v7_writer_appends_after_another_handle_raises_the_format() {
-    let dir = temp_dir("pruned-stale-writer");
+    let dir = tests::temp_dir("pruned-stale-writer");
     let path = dir.join("study.atj");
     let options = JournalOptions::new().snapshot_every(None);
     let raiser = JournalStorage::try_new_with_options(&path, options.clone()).unwrap();
@@ -358,14 +357,16 @@ fn header_format(path: &Path) -> serde_json::Value {
 }
 
 fn snapshot_format(path: &Path) -> serde_json::Value {
-    serde_json::from_slice::<serde_json::Value>(&fs::read(sibling(path, ".snapshot")).unwrap())
-        .unwrap()["format"]
+    serde_json::from_slice::<serde_json::Value>(
+        &fs::read(super::sibling(path, ".snapshot")).unwrap(),
+    )
+    .unwrap()["format"]
         .clone()
 }
 
 #[test]
 fn complete_values_alone_keep_v7_snapshots_and_bases() {
-    let dir = temp_dir("complete-stays-v7");
+    let dir = tests::temp_dir("complete-stays-v7");
     let path = dir.join("study.atj");
     let storage = JournalStorage::try_new(&path).unwrap();
     let study = storage.create_study(StudyConfig::new("complete")).unwrap();
@@ -390,7 +391,7 @@ fn complete_values_alone_keep_v7_snapshots_and_bases() {
 
 #[test]
 fn raw_pruned_values_without_an_outbox_raise_snapshots_and_bases() {
-    let dir = temp_dir("raw-pruning-snapshot");
+    let dir = tests::temp_dir("raw-pruning-snapshot");
     let path = dir.join("study.atj");
     let storage = JournalStorage::try_new(&path).unwrap();
     let study = storage.create_study(StudyConfig::new("raw")).unwrap();
@@ -416,12 +417,12 @@ fn raw_pruned_values_without_an_outbox_raise_snapshots_and_bases() {
 
 #[test]
 fn a_newer_snapshot_of_this_journal_is_refused_and_a_foreign_one_ignored() {
-    let dir = temp_dir("newer-snapshot");
+    let dir = tests::temp_dir("newer-snapshot");
     let path = dir.join("study.atj");
     let storage = JournalStorage::try_new(&path).unwrap();
     write_pruned(&storage, Some(vec![0.7, 3.0]), false);
     storage.snapshot().unwrap();
-    let snapshot_path = sibling(&path, ".snapshot");
+    let snapshot_path = super::sibling(&path, ".snapshot");
     let mut snapshot: serde_json::Value =
         serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
     snapshot["format"] = serde_json::json!(super::snapshot::SNAPSHOT_VERSION + 1);

@@ -20,10 +20,10 @@ use atune_core::storage::{
     FinalizationIntent, ImportBatchResult, ImportTrialOutcome, OutboxCursor, OutboxKey,
     OutboxPageItem, OutboxPageRequest, OutboxPhase, OutboxRecord, SyncPage, TerminalOutcome,
 };
-use atune_core::trial::{FrozenTrial, Intermediate, TrialDelta};
+use atune_core::trial::{FrozenTrial, Intermediate, TrialDelta, TrialState};
 use atune_core::{UserAttrs, storage};
 use std::io::Cursor;
-use std::sync::mpsc::channel;
+use std::sync::mpsc;
 use std::{io, thread};
 
 /// A trial with `reports` intermediate values, the only dimension a study's
@@ -156,7 +156,10 @@ fn multi_page_trial_head_identity_preserves_nonfinite_and_signed_zero_bits() {
         Distribution::try_new_with_float(-0.0, 1.0).expect("finite distribution bounds"),
     );
     let mut replicate = ReplicateResult::new(0, 7, vec![f64::NAN, -0.0]);
-    replicate.intermediates = vec![(1, vec![f64::INFINITY, -0.0])];
+    replicate.intermediates = vec![Intermediate {
+        step: 1,
+        values: vec![f64::INFINITY, -0.0],
+    }];
     replicate.constraints = vec![f64::NEG_INFINITY, f64::NAN];
     trial.replicates = vec![replicate];
 
@@ -206,6 +209,211 @@ fn multi_page_trial_head_identity_preserves_nonfinite_and_signed_zero_bits() {
     assert!(
         nan.same_head(&same_nan),
         "the exact same NaN bits must compare equal to itself"
+    );
+}
+
+/// Continuation identity compares every replicate report: a page head whose
+/// replicate reports differ in step, in value bits, or in count is a
+/// different head.
+#[test]
+fn multi_page_trial_head_identity_compares_every_replicate_report() {
+    let mut trial = dense_trial(1, 0);
+    let mut replicate = ReplicateResult::new(0, 7, vec![0.5]);
+    replicate.intermediates = vec![
+        Intermediate {
+            step: 1,
+            values: vec![0.25, -0.0],
+        },
+        Intermediate {
+            step: 2,
+            values: vec![0.5, 1.0],
+        },
+    ];
+    trial.replicates = vec![replicate];
+    let head = FrozenTrialRepr::from(trial);
+    assert!(head.same_head(&head.clone()));
+
+    let changed = |change: fn(&mut Vec<Intermediate>)| {
+        let mut other = head.clone();
+        change(&mut other.replicates[0].intermediates);
+        other
+    };
+    let differs = [
+        ("a later step", changed(|reports| reports[1].step = 3)),
+        (
+            "a signed zero",
+            changed(|reports| reports[0].values[1] = 0.0),
+        ),
+        ("a missing report", changed(|reports| reports.truncate(1))),
+        (
+            "an extra report",
+            changed(|reports| {
+                reports.push(Intermediate {
+                    step: 3,
+                    values: vec![0.75, 1.0],
+                });
+            }),
+        ),
+    ];
+    for (what, other) in differs {
+        assert!(!head.same_head(&other), "{what} must change the head");
+        assert!(!other.same_head(&head), "{what} must change the head");
+    }
+}
+
+#[test]
+fn trial_head_identity_rejects_changed_trial_identity_and_metadata() {
+    let mut trial = dense_trial(1, 0);
+    trial.state = TrialState::Complete;
+    trial.finished_at_millis = Some(10);
+    trial.heartbeat_millis = Some(8);
+    trial.retries = 2;
+    trial.error = Some("failure detail".to_owned());
+    trial.worker = Some(WorkerId::new(3));
+    trial.parent = Some(TrialId::new(4));
+    let head = FrozenTrialRepr::from(trial);
+    assert!(head.same_head(&head.clone()));
+
+    let mut changed = head.clone();
+    changed.number = TrialNumber::new(2);
+    assert!(
+        !head.same_head(&changed),
+        "trial number is part of identity"
+    );
+    let mut changed = head.clone();
+    changed.study = StudyId::new(2);
+    assert!(!head.same_head(&changed), "study is part of identity");
+    let mut changed = head.clone();
+    changed.state = TrialState::Failed;
+    assert!(!head.same_head(&changed), "state is part of identity");
+
+    let mut changed = head.clone();
+    changed.finished_at_millis = Some(11);
+    assert!(
+        !head.same_head(&changed),
+        "finish time is immutable metadata"
+    );
+    let mut changed = head.clone();
+    changed.heartbeat_millis = Some(9);
+    assert!(!head.same_head(&changed), "heartbeat is immutable metadata");
+    let mut changed = head.clone();
+    changed.retries = 3;
+    assert!(
+        !head.same_head(&changed),
+        "retry count is immutable metadata"
+    );
+    let mut changed = head.clone();
+    changed.error = Some("different failure".to_owned());
+    assert!(!head.same_head(&changed), "error is immutable metadata");
+    let mut changed = head.clone();
+    changed.worker = Some(WorkerId::new(5));
+    assert!(!head.same_head(&changed), "worker is immutable metadata");
+    let mut changed = head.clone();
+    changed.parent = Some(TrialId::new(6));
+    assert!(!head.same_head(&changed), "parent is immutable metadata");
+}
+
+#[test]
+fn trial_head_identity_compares_distribution_variants_and_float_bits() {
+    let mut trial = dense_trial(1, 0);
+    trial.distributions.insert(
+        "float".to_owned(),
+        Distribution::try_new_with_float(0.0, 1.0).expect("valid float bounds"),
+    );
+    trial.distributions.insert(
+        "int".to_owned(),
+        Distribution::try_new_with_int(1, 5).expect("valid int bounds"),
+    );
+    trial.distributions.insert(
+        "cat".to_owned(),
+        Distribution::Cat {
+            choices: CatChoices::try_from(vec!["a".to_owned(), "b".to_owned()])
+                .expect("valid categorical choices"),
+        },
+    );
+    trial
+        .distributions
+        .insert("bool".to_owned(), Distribution::Bool);
+    let head = FrozenTrialRepr::from(trial);
+    assert!(head.same_head(&head.clone()));
+
+    let mut changed = head.clone();
+    changed.distributions.insert(
+        "float".to_owned(),
+        Distribution::try_new_with_float(-0.0, 1.0).expect("valid float bounds"),
+    );
+    assert!(
+        !head.same_head(&changed),
+        "float lower-bound bits are significant"
+    );
+    let mut changed = head.clone();
+    changed.distributions.insert(
+        "float".to_owned(),
+        Distribution::try_new_with_float(0.0, 2.0).expect("valid float bounds"),
+    );
+    assert!(
+        !head.same_head(&changed),
+        "float upper bound is significant"
+    );
+    let mut changed = head.clone();
+    changed.distributions.insert(
+        "float".to_owned(),
+        Distribution::try_new_with_log_float(0.5, 1.0).expect("valid log float bounds"),
+    );
+    assert!(!head.same_head(&changed), "float scale is significant");
+    let mut changed = head.clone();
+    changed.distributions.insert(
+        "float".to_owned(),
+        Distribution::try_new_with_stepped_float(0.5, 1.0, 0.25)
+            .expect("valid stepped float bounds"),
+    );
+    assert!(!head.same_head(&changed), "float step is significant");
+
+    let stepped = Distribution::try_new_with_stepped_float(0.0, 1.0, 0.25)
+        .expect("valid stepped float bounds");
+    let mut stepped_trial = dense_trial(1, 0);
+    stepped_trial
+        .distributions
+        .insert("float".to_owned(), stepped);
+    let stepped_head = FrozenTrialRepr::from(stepped_trial);
+    assert!(stepped_head.same_head(&stepped_head.clone()));
+    let mut changed = stepped_head.clone();
+    changed.distributions.insert(
+        "float".to_owned(),
+        Distribution::try_new_with_stepped_float(0.0, 1.0, 0.5)
+            .expect("valid stepped float bounds"),
+    );
+    assert!(
+        !stepped_head.same_head(&changed),
+        "step bits are significant"
+    );
+
+    let mut changed = head.clone();
+    changed.distributions.insert(
+        "int".to_owned(),
+        Distribution::try_new_with_int(1, 6).expect("valid int bounds"),
+    );
+    assert!(!head.same_head(&changed), "integer bounds are significant");
+    let mut changed = head.clone();
+    changed.distributions.insert(
+        "cat".to_owned(),
+        Distribution::Cat {
+            choices: CatChoices::try_from(vec!["a".to_owned(), "c".to_owned()])
+                .expect("valid categorical choices"),
+        },
+    );
+    assert!(
+        !head.same_head(&changed),
+        "categorical choices are significant"
+    );
+    let mut changed = head.clone();
+    changed.distributions.insert(
+        "bool".to_owned(),
+        Distribution::try_new_with_int(0, 1).expect("valid int bounds"),
+    );
+    assert!(
+        !head.same_head(&changed),
+        "distribution variants are significant"
     );
 }
 
@@ -673,7 +881,7 @@ fn read_frame_surfaces_a_socket_timeout_instead_of_hanging() {
     // open until the client is done, so a slow client sees its timeout, never
     // the peer's EOF. The hold is bounded: a `read_frame` that ignored the
     // timeout and blocked would otherwise hang the suite instead of failing.
-    let (done, wait) = channel::<()>();
+    let (done, wait) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
         let _held = listener.accept().unwrap();
         let _ = wait.recv_timeout(Duration::from_secs(30));
@@ -732,6 +940,17 @@ fn non_finite_floats_survive_json() {
         let back: WireF64 = serde_json::from_str(&json).unwrap();
         assert_eq!(back.0.to_bits(), value.to_bits(), "{json}");
     }
+}
+
+/// A float string other than the three non-finite spellings is refused, in
+/// the words of the codec the journal shares, so the two cannot drift.
+#[test]
+fn an_unknown_float_string_is_refused_as_not_a_json_float() {
+    let error = serde_json::from_str::<WireF64>(r#""nan""#).unwrap_err();
+    assert!(
+        error.to_string().contains(r#"not a JSON float: "nan""#),
+        "{error}"
+    );
 }
 
 /// The typed-error variants the conformance suite matches survive the wire.

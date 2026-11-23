@@ -498,7 +498,7 @@ fn the_checkpoint_estimand_evaluates_the_latest_checkpoint_without_training() {
         first_replicate
             .intermediates
             .iter()
-            .any(|(step, _)| *step == 108),
+            .any(|report| report.step == 108),
         "the replay's reports are captured on its replicate"
     );
     assert!(after.estimate(first).unwrap().recipe.is_none());

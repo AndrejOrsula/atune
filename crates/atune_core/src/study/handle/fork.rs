@@ -47,18 +47,7 @@ impl Study {
             mode.validate()?;
         }
         let inherits_checkpoint = fork.restart.is_none_or(|mode| mode.inherits_checkpoint());
-        if inherits_checkpoint {
-            for (name, value) in &fork.mutation {
-                if !is_scalar_mutation(value) {
-                    return Err(Error::InvalidSpace(format!(
-                        "fork mutation for `{name}` is {value:?}, which is not a scalar: a fork may \
-                         only perturb continuous hyperparameters — a shape (categorical/boolean) \
-                         parameter is resume-blocked because the parent checkpoint would not load \
-                         (https://andrejorsula.github.io/atune/latest/howto/population-based-training/)"
-                    )));
-                }
-            }
-        }
+        validate_fork_mutations(fork, inherits_checkpoint)?;
         let mut params = self.storage.get_trial(fork.parent)?.params;
         for (name, value) in &fork.mutation {
             params.insert(name.clone(), *value);
@@ -75,4 +64,21 @@ impl Study {
             None => replacement,
         })
     }
+}
+
+fn validate_fork_mutations(fork: &ForkRequest, inherits_checkpoint: bool) -> Result<()> {
+    if !inherits_checkpoint {
+        return Ok(());
+    }
+    for (name, value) in &fork.mutation {
+        if !is_scalar_mutation(value) {
+            return Err(Error::InvalidSpace(format!(
+                "fork mutation for `{name}` is {value:?}, which is not a scalar: a fork may \
+                 only perturb continuous hyperparameters — a shape (categorical/boolean) \
+                 parameter is resume-blocked because the parent checkpoint would not load \
+                 (https://andrejorsula.github.io/atune/latest/howto/population-based-training/)"
+            )));
+        }
+    }
+    Ok(())
 }

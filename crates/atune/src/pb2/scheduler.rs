@@ -138,6 +138,26 @@ struct Taken {
     start: Option<f64>,
 }
 
+struct DecisionContext<'a> {
+    direction: Direction,
+    members: Vec<(&'a FrozenTrial, f64)>,
+    n_bottom: usize,
+    n_top: usize,
+}
+
+struct ExplorationState<'a> {
+    view: &'a StudyView,
+    parent: &'a FrozenTrial,
+    step: u64,
+    direction: Direction,
+    axes: Vec<(String, Distribution)>,
+    parent_theta: Vec<f64>,
+    bounds: Vec<(f64, f64)>,
+    donor_start: Option<f64>,
+    taken: Vec<Taken>,
+    had_earlier: bool,
+}
+
 /// One population batch's scratch state: the proposals made so far and
 /// the GP fits they used.
 #[derive(Debug, Default)]
@@ -635,32 +655,44 @@ impl Pb2 {
     /// <code>1..=[MAX_CANDIDATES]</code> bound; refinement rounds are an intentional
     /// caller-selected work count and are not capped here.
     fn validate(&self) -> Result<()> {
-        if self.interval == 0 {
-            return Err(Error::InvalidSpace(
-                "a PB2 interval must be at least 1".into(),
-            ));
-        }
-        if self.horizon == Some(0) {
-            return Err(Error::InvalidSpace(
-                "a PB2 horizon must be at least 1: step 0 is the start line, not a final report"
-                    .into(),
-            ));
-        }
-        if !self.bottom_fraction.is_finite() || !(0.0..=1.0).contains(&self.bottom_fraction) {
-            return Err(Error::InvalidSpace(format!(
-                "PB2 bottom fraction must be finite and in [0, 1], got {}",
-                self.bottom_fraction
-            )));
-        }
-        if !self.top_fraction.is_finite() || !(0.0..=1.0).contains(&self.top_fraction) {
-            return Err(Error::InvalidSpace(format!(
-                "PB2 top fraction must be finite and in [0, 1], got {}",
-                self.top_fraction
-            )));
-        }
+        self.validate_interval()?;
+        self.validate_horizon()?;
+        self.validate_bottom_fraction()?;
+        self.validate_top_fraction()?;
+        self.validate_restart()?;
+        self.validate_beta()?;
+        self.validate_start_fitness()?;
+        self.validate_trust_region()?;
+        self.validate_candidates()
+    }
+
+    fn validate_interval(&self) -> Result<()> {
+        validate_nonzero(self.interval, "a PB2 interval must be at least 1")
+    }
+
+    fn validate_horizon(&self) -> Result<()> {
+        validate_nonzero(
+            self.horizon.unwrap_or(1),
+            "a PB2 horizon must be at least 1: step 0 is the start line, not a final report",
+        )
+    }
+
+    fn validate_bottom_fraction(&self) -> Result<()> {
+        validate_fraction("bottom", self.bottom_fraction)
+    }
+
+    fn validate_top_fraction(&self) -> Result<()> {
+        validate_fraction("top", self.top_fraction)
+    }
+
+    fn validate_restart(&self) -> Result<()> {
         if let Some(mode) = &self.restart {
             mode.validate()?;
         }
+        Ok(())
+    }
+
+    fn validate_beta(&self) -> Result<()> {
         if let Some(beta) = self.beta
             && (!beta.is_finite() || beta < 0.0)
         {
@@ -668,11 +700,19 @@ impl Pb2 {
                 "PB2 beta must be finite and non-negative, got {beta}"
             )));
         }
+        Ok(())
+    }
+
+    fn validate_start_fitness(&self) -> Result<()> {
         if self.start_fitness && !self.segments {
             return Err(Error::InvalidSpace(
                 "PB2 start fitness needs segment observations: enable with_segments(true)".into(),
             ));
         }
+        Ok(())
+    }
+
+    fn validate_trust_region(&self) -> Result<()> {
         if let Some(radius) = self.trust_region
             && !(radius.is_finite() && radius > 0.0 && radius <= 1.0)
         {
@@ -680,6 +720,10 @@ impl Pb2 {
                 "PB2 trust region must be finite and in (0, 1], got {radius}"
             )));
         }
+        Ok(())
+    }
+
+    fn validate_candidates(&self) -> Result<()> {
         if self.candidates == 0 || self.candidates > MAX_CANDIDATES {
             return Err(Error::InvalidSpace(format!(
                 "PB2 candidate count must be in 1..={MAX_CANDIDATES}, got {}",
@@ -707,85 +751,17 @@ impl Pb2 {
         value: f64,
         batch: &mut Batch,
     ) -> Decision {
-        let [direction] = view.directions() else {
+        let Some(context) = self.decision_context(view, reporter, step) else {
             return Decision::Continue;
         };
-        let direction = *direction;
-
-        if step == 0 || !step.is_multiple_of(self.interval) {
+        let direction = context.direction;
+        let members = context.members;
+        let n_bottom = context.n_bottom;
+        let n_top = context.n_top;
+        if !self.should_exploit(&members, reporter, step, value, direction, n_bottom) {
             return Decision::Continue;
         }
-        // A terminal report is recorded and ranked against; it never forks.
-        if self.horizon.is_some_and(|horizon| step >= horizon) {
-            return Decision::Continue;
-        }
-
-        // The population that reached this interval (mirrors `Pbt::decide`).
-        let members: Vec<(&FrozenTrial, f64)> = view
-            .all()
-            .filter(|trial| trial.id != reporter.id && shared::occupies_population(trial.state))
-            .filter_map(|trial| shared::value_at_step(trial, step, self.obj).map(|v| (trial, v)))
-            .collect();
-
-        let n = members.len() + 1; // + the reporter
-        let n_bottom = shared::quantile_count(self.bottom_fraction, n);
-        let n_top = shared::quantile_count(self.top_fraction, n);
-        if n_bottom == 0 || n_top == 0 {
-            return Decision::Continue;
-        }
-
-        let strictly_better = members
-            .iter()
-            .filter(|(_, other)| direction.is_better(*other, value))
-            .count();
-        // Every non-strict policy places the reporter uniformly inside its tie
-        // group (mirrors `Pbt::decide`).
-        let tied_above = if self.ties == TieBreak::Strict {
-            0
-        } else {
-            let tied = members
-                .iter()
-                .filter(|(_, other)| {
-                    !other.is_nan()
-                        && !direction.is_better(*other, value)
-                        && !direction.is_better(value, *other)
-                })
-                .count();
-            if tied == 0 {
-                0
-            } else {
-                let decision_seed = seed::seed_for(reporter.sampler_seed, step, Stream::Scheduler);
-                let mut draw =
-                    seed::rng_from_seed(seed::seed_for(decision_seed, 1, Stream::Scheduler));
-                draw.random_range(0..=tied)
-            }
-        };
-        let is_underperformer = value.is_nan() || strictly_better + tied_above >= n - n_bottom;
-        if !is_underperformer {
-            return Decision::Continue;
-        }
-
-        // FIRE-PBT: don't exploit a deficit that is within the fitness noise.
-        if self.variance_aware
-            && !value.is_nan()
-            && within_fitness_noise(&members, value, direction)
-        {
-            return Decision::Continue;
-        }
-
-        // The top set (best `n_top` finite members), mirroring `Pbt::decide`.
-        let top: Vec<&FrozenTrial> = members
-            .iter()
-            .filter(|(_, v)| !v.is_nan())
-            .filter(|(_, v)| {
-                members
-                    .iter()
-                    .filter(|(_, other)| direction.is_better(*other, *v))
-                    .count()
-                    < n_top
-            })
-            .map(|(trial, _)| *trial)
-            .collect();
+        let top = Self::top_members(&members, direction, n_top);
         if top.is_empty() {
             return Decision::Continue;
         }
@@ -817,6 +793,139 @@ impl Pb2 {
                 mutation,
             },
         }
+    }
+
+    fn decision_context<'a>(
+        &self,
+        view: &'a StudyView,
+        reporter: &TrialMeta,
+        step: u64,
+    ) -> Option<DecisionContext<'a>> {
+        let [direction] = view.directions() else {
+            return None;
+        };
+        // A terminal report is recorded and ranked against; it never forks.
+        if !self.decision_step(step) {
+            return None;
+        }
+        let members = self.members_at_step(view, reporter, step);
+        let (n_bottom, n_top) = self.quantile_sizes(members.len())?;
+        Some(DecisionContext {
+            direction: *direction,
+            members,
+            n_bottom,
+            n_top,
+        })
+    }
+
+    fn decision_step(&self, step: u64) -> bool {
+        step != 0
+            && step.is_multiple_of(self.interval)
+            && self.horizon.is_none_or(|horizon| step < horizon)
+    }
+
+    fn members_at_step<'a>(
+        &self,
+        view: &'a StudyView,
+        reporter: &TrialMeta,
+        step: u64,
+    ) -> Vec<(&'a FrozenTrial, f64)> {
+        // The population that reached this interval (mirrors `Pbt::decide`).
+        view.all()
+            .filter(|trial| trial.id != reporter.id && shared::occupies_population(trial.state))
+            .filter_map(|trial| {
+                shared::value_at_step(trial, step, self.obj).map(|value| (trial, value))
+            })
+            .collect()
+    }
+
+    fn quantile_sizes(&self, member_count: usize) -> Option<(usize, usize)> {
+        let population = member_count + 1; // + the reporter
+        let bottom = shared::quantile_count(self.bottom_fraction, population);
+        let top = shared::quantile_count(self.top_fraction, population);
+        (bottom > 0 && top > 0).then_some((bottom, top))
+    }
+
+    fn is_underperformer(
+        &self,
+        members: &[(&FrozenTrial, f64)],
+        reporter: &TrialMeta,
+        step: u64,
+        value: f64,
+        direction: Direction,
+        n_bottom: usize,
+    ) -> bool {
+        let strictly_better = members
+            .iter()
+            .filter(|(_, other)| direction.is_better(*other, value))
+            .count();
+        // Every non-strict policy places the reporter uniformly inside its tie
+        // group (mirrors `Pbt::decide`).
+        let tied_above = self.tied_above(members, reporter, step, value, direction);
+        value.is_nan() || strictly_better + tied_above >= members.len() + 1 - n_bottom
+    }
+
+    fn should_exploit(
+        &self,
+        members: &[(&FrozenTrial, f64)],
+        reporter: &TrialMeta,
+        step: u64,
+        value: f64,
+        direction: Direction,
+        n_bottom: usize,
+    ) -> bool {
+        if !self.is_underperformer(members, reporter, step, value, direction, n_bottom) {
+            return false;
+        }
+        // FIRE-PBT: don't exploit a deficit that is within the fitness noise.
+        !self.variance_aware || value.is_nan() || !within_fitness_noise(members, value, direction)
+    }
+
+    fn tied_above(
+        &self,
+        members: &[(&FrozenTrial, f64)],
+        reporter: &TrialMeta,
+        step: u64,
+        value: f64,
+        direction: Direction,
+    ) -> usize {
+        if self.ties == TieBreak::Strict {
+            return 0;
+        }
+        let tied = members
+            .iter()
+            .filter(|(_, other)| {
+                !other.is_nan()
+                    && !direction.is_better(*other, value)
+                    && !direction.is_better(value, *other)
+            })
+            .count();
+        if tied == 0 {
+            return 0;
+        }
+        let decision_seed = seed::seed_for(reporter.sampler_seed, step, Stream::Scheduler);
+        let mut draw = seed::rng_from_seed(seed::seed_for(decision_seed, 1, Stream::Scheduler));
+        draw.random_range(0..=tied)
+    }
+
+    fn top_members<'a>(
+        members: &[(&'a FrozenTrial, f64)],
+        direction: Direction,
+        n_top: usize,
+    ) -> Vec<&'a FrozenTrial> {
+        // The top set (best `n_top` finite members), mirroring `Pbt::decide`.
+        members
+            .iter()
+            .filter(|(_, value)| !value.is_nan())
+            .filter(|(_, value)| {
+                members
+                    .iter()
+                    .filter(|(_, other)| direction.is_better(*other, *value))
+                    .count()
+                    < n_top
+            })
+            .map(|(trial, _)| *trial)
+            .collect()
     }
 
     /// Records `mutation` among the batch's earlier proposals so its later
@@ -957,14 +1066,39 @@ impl Pb2 {
         batch: &mut Batch,
         rng: &mut ChaCha8Rng,
     ) -> Assignment {
+        let Some(state) = self.exploration_state(view, parent, step, direction, members, batch)
+        else {
+            return Assignment::new();
+        };
+        let ranked = self.rank_exploration_candidates(&state, batch, rng);
+        let mutation = self.select_exploration_mutation(&state, ranked);
+        if self.sibling_diversity {
+            batch.earlier.push(Taken {
+                theta: snapped_theta(&state.axes, &mutation, &state.parent_theta),
+                params: mutation.clone(),
+                start: state.donor_start,
+            });
+        }
+        mutation
+    }
+
+    fn exploration_state<'a>(
+        &self,
+        view: &'a StudyView,
+        parent: &'a FrozenTrial,
+        step: u64,
+        direction: Direction,
+        members: &[(&FrozenTrial, f64)],
+        batch: &Batch,
+    ) -> Option<ExplorationState<'a>> {
         let axes = tunable_axes(parent, &self.frozen);
         if axes.is_empty() {
-            return Assignment::new();
+            return None;
         }
         let had_earlier = !batch.earlier.is_empty();
         let parent_theta = theta_of(parent, &axes).unwrap_or_else(|| vec![0.5; axes.len()]);
         let radius = self.trust_region.unwrap_or(1.0);
-        let bounds: Vec<(f64, f64)> = parent_theta
+        let bounds = parent_theta
             .iter()
             .map(|&u| ((u - radius).max(0.0), (u + radius).min(1.0)))
             .collect();
@@ -973,37 +1107,53 @@ impl Pb2 {
             .find(|(trial, _)| trial.id == parent.id)
             .map(|(_, v)| oriented(*v, direction))
             .filter(|v| v.is_finite());
-        let members_taken: Vec<Taken> = if self.sibling_diversity {
+        let mut taken: Vec<Taken> = if self.sibling_diversity {
             members
                 .iter()
-                .filter_map(|(trial, v)| {
+                .filter_map(|(trial, value)| {
                     let theta = theta_of(trial, &axes)?;
                     Some(Taken {
                         params: assemble_mutation(&axes, &theta),
                         theta,
-                        start: Some(oriented(*v, direction)).filter(|s| s.is_finite()),
+                        start: Some(oriented(*value, direction)).filter(|s| s.is_finite()),
                     })
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        let taken: Vec<Taken> = members_taken
-            .into_iter()
-            .chain(batch.earlier.iter().cloned())
-            .collect();
+        taken.extend(batch.earlier.iter().cloned());
+        Some(ExplorationState {
+            view,
+            parent,
+            step,
+            direction,
+            axes,
+            parent_theta,
+            bounds,
+            donor_start,
+            taken,
+            had_earlier,
+        })
+    }
 
+    fn rank_exploration_candidates(
+        &self,
+        state: &ExplorationState<'_>,
+        batch: &mut Batch,
+        rng: &mut ChaCha8Rng,
+    ) -> Vec<Vec<f64>> {
         let mut ranked = if self.gp_exploit {
             self.gp_ranked(
-                view,
-                parent,
-                step,
-                direction,
-                &axes,
-                &parent_theta,
-                &bounds,
-                donor_start,
-                &taken,
+                state.view,
+                state.parent,
+                state.step,
+                state.direction,
+                &state.axes,
+                &state.parent_theta,
+                &state.bounds,
+                state.donor_start,
+                &state.taken,
                 &mut batch.fits,
                 rng,
             )
@@ -1012,42 +1162,41 @@ impl Pb2 {
         }
         .unwrap_or_default();
         if ranked.is_empty() {
-            let tries = if self.sibling_diversity || had_earlier {
+            let tries = if self.sibling_diversity || state.had_earlier {
                 DUPLICATE_RETRIES
             } else {
                 1
             };
             ranked = (0..tries)
-                .map(|_| perturb_within(&parent_theta, &bounds, rng))
+                .map(|_| perturb_within(&state.parent_theta, &state.bounds, rng))
                 .collect();
         }
+        ranked
+    }
 
+    fn select_exploration_mutation(
+        &self,
+        state: &ExplorationState<'_>,
+        ranked: Vec<Vec<f64>>,
+    ) -> Assignment {
         // Without sibling diversity or earlier proposals the best-ranked
         // candidate wins outright; otherwise the first whose rounded
         // configuration is new, else the best.
         let mut first: Option<Assignment> = None;
         let mut fresh: Option<Assignment> = None;
         for theta in ranked.into_iter().take(DUPLICATE_RETRIES) {
-            let mutation = assemble_mutation(&axes, &theta);
-            if (!self.sibling_diversity && !had_earlier)
-                || !taken.iter().any(|t| t.params == mutation)
+            let mutation = assemble_mutation(&state.axes, &theta);
+            if (!self.sibling_diversity && !state.had_earlier)
+                || !state.taken.iter().any(|t| t.params == mutation)
             {
                 fresh = Some(mutation);
                 break;
             }
             first.get_or_insert(mutation);
         }
-        let mutation = fresh
+        fresh
             .or(first)
-            .unwrap_or_else(|| assemble_mutation(&axes, &parent_theta));
-        if self.sibling_diversity {
-            batch.earlier.push(Taken {
-                theta: snapped_theta(&axes, &mutation, &parent_theta),
-                params: mutation.clone(),
-                start: donor_start,
-            });
-        }
-        mutation
+            .unwrap_or_else(|| assemble_mutation(&state.axes, &state.parent_theta))
     }
 
     /// Candidate `θ`s ordered by GP-UCB, best first (the refined maximizer,
@@ -1247,6 +1396,22 @@ impl Pb2 {
         }
         best_x
     }
+}
+
+fn validate_fraction(name: &str, fraction: f64) -> Result<()> {
+    if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
+        return Err(Error::InvalidSpace(format!(
+            "PB2 {name} fraction must be finite and in [0, 1], got {fraction}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_nonzero(value: u64, message: &str) -> Result<()> {
+    if value == 0 {
+        return Err(Error::InvalidSpace(message.into()));
+    }
+    Ok(())
 }
 
 impl Scheduler for Pb2 {

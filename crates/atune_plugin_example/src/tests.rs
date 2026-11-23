@@ -2,7 +2,7 @@ use super::Antithetic;
 use atune_core::error::{Error, Result};
 use atune_core::sampler::Sampler;
 use atune_core::space::{Distribution, ParamSpec, Scale, SpaceSchema};
-use atune_core::study::{Budget, Study, StudyConfig};
+use atune_core::study::{Budget, Study, StudyConfig, StudyView};
 use std::sync::Arc;
 
 /// The bounds of both parameters.
@@ -54,6 +54,10 @@ fn run(sampler: Arc<dyn Sampler>) -> Result<Vec<(u64, f64)>> {
     let distribution = space
         .distribution("x")
         .ok_or_else(|| broken("the space has no `x`".to_owned()))?;
+    completed_x_units(&view, distribution)
+}
+
+fn completed_x_units(view: &StudyView, distribution: &Distribution) -> Result<Vec<(u64, f64)>> {
     let mut units: Vec<(u64, f64)> = Vec::new();
     for trial in view.completed() {
         let value = trial

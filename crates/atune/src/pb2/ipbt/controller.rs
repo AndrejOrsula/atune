@@ -427,55 +427,92 @@ impl Ipbt {
     fn advance(&mut self) -> Result<Vec<Action>> {
         let mut actions = Vec::new();
         let oversampled = self.state.evaluate_start;
-        let cost = self.state.step
+        let cost = self.interval_cost(oversampled);
+        let end = (self.state.clock + cost).min(self.config.budget);
+        self.commit_member_fitness();
+        if oversampled {
+            self.start_oversampled_slots(&mut actions)?;
+        }
+        self.record_final_rows(end);
+        if let Some(span) = self.state.spans.last_mut() {
+            span.1 = end;
+        }
+        self.advance_round_counter()?;
+        let mut rng = seed::rng_from_seed(seed::seed_for(
+            self.config.seed,
+            self.state.round,
+            Stream::Scheduler,
+        ));
+        let restarting = self.advance_search(cost, end, &mut actions, &mut rng)?;
+        self.state.clock = end;
+        self.clear_reports();
+        self.state.evaluate_start = restarting;
+        self.adjust_step(restarting);
+        Ok(actions)
+    }
+
+    fn interval_cost(&self, oversampled: bool) -> f64 {
+        self.state.step
             * if oversampled {
                 linalg::count_as_f64(self.config.oversample)
             } else {
                 1.0
-            };
-        let end = (self.state.clock + cost).min(self.config.budget);
+            }
+    }
+
+    fn commit_member_fitness(&mut self) {
         for member in &mut self.state.members {
             if member.active {
                 member.fitness = member.final_report.and_then(Report::fitness);
             }
         }
-        if oversampled {
-            let rank = self.rank();
-            for &slot in rank.iter().take(rank.len() - self.config.members) {
-                self.state.members[slot].active = false;
-                actions.push(Action::Retire { slot });
-            }
-            for slot in self.active() {
-                let trial = self.allocate_trial()?;
-                let member = &mut self.state.members[slot];
-                let source = self.state.sources.len();
-                member.source = Some(source);
-                member.trial = trial;
-                // Infeasible finals also suppress their pre-training row.
-                let start = member
-                    .start
-                    .and_then(Report::fitness)
-                    .filter(|_| member.fitness.is_some());
-                self.state.sources.push(Source {
-                    restart: self.state.restart,
-                    theta: member.theta.clone(),
-                    start,
-                    best: member
-                        .fitness
-                        .map(|final_reward| start.map_or(final_reward, |r| r.max(final_reward))),
-                });
-                if let Some(reward) = start {
-                    self.state.rows.push(Row {
-                        trial: member.trial,
-                        time: self.state.clock,
-                        theta: member.theta.clone(),
-                        reward,
-                        source,
-                        bo: self.state.restart != 0,
-                    });
-                }
-            }
+    }
+
+    fn start_oversampled_slots(&mut self, actions: &mut Vec<Action>) -> Result<()> {
+        let rank = self.rank();
+        for &slot in rank.iter().take(rank.len() - self.config.members) {
+            self.state.members[slot].active = false;
+            actions.push(Action::Retire { slot });
         }
+        for slot in self.active() {
+            self.create_source(slot)?;
+        }
+        Ok(())
+    }
+
+    fn create_source(&mut self, slot: usize) -> Result<()> {
+        let trial = self.allocate_trial()?;
+        let member = &mut self.state.members[slot];
+        let source = self.state.sources.len();
+        member.source = Some(source);
+        member.trial = trial;
+        // Infeasible finals also suppress their pre-training row.
+        let start = member
+            .start
+            .and_then(Report::fitness)
+            .filter(|_| member.fitness.is_some());
+        self.state.sources.push(Source {
+            restart: self.state.restart,
+            theta: member.theta.clone(),
+            start,
+            best: member
+                .fitness
+                .map(|final_reward| start.map_or(final_reward, |r| r.max(final_reward))),
+        });
+        if let Some(reward) = start {
+            self.state.rows.push(Row {
+                trial: member.trial,
+                time: self.state.clock,
+                theta: member.theta.clone(),
+                reward,
+                source,
+                bo: self.state.restart != 0,
+            });
+        }
+        Ok(())
+    }
+
+    fn record_final_rows(&mut self, end: f64) {
         for slot in self.active() {
             let member = &self.state.members[slot];
             if let (Some(reward), Some(source)) = (member.fitness, member.source) {
@@ -491,21 +528,26 @@ impl Ipbt {
                 stats.best = Some(stats.best.map_or(reward, |best| best.max(reward)));
             }
         }
-        if let Some(span) = self.state.spans.last_mut() {
-            span.1 = end;
-        }
+    }
+
+    fn advance_round_counter(&mut self) -> Result<()> {
         self.state.round = self
             .state
             .round
             .checked_add(1)
             .ok_or_else(|| invalid("round counter exhausted"))?;
-        let mut rng = seed::rng_from_seed(seed::seed_for(
-            self.config.seed,
-            self.state.round,
-            Stream::Scheduler,
-        ));
-        let mut restarting = false;
+        Ok(())
+    }
+
+    fn advance_search(
+        &mut self,
+        cost: f64,
+        end: f64,
+        actions: &mut Vec<Action>,
+        rng: &mut ChaCha8Rng,
+    ) -> Result<bool> {
         // Reference tests old clock against the effective (multiplied) interval.
+        let mut restarting = false;
         if self.state.clock < self.config.budget - cost {
             self.adjust_tr(end);
             self.stagnation();
@@ -513,20 +555,20 @@ impl Ipbt {
                 self.state.patience_disabled = true;
             }
             if !self.state.patience_disabled && self.state.failures >= self.config.patience {
-                self.restart(&mut actions, &mut rng)?;
+                self.restart(actions, rng)?;
                 restarting = true;
             } else {
-                self.exploit(&mut actions, &mut rng)?;
+                self.exploit(actions, rng)?;
             }
         }
-        self.state.clock = end;
+        Ok(restarting)
+    }
+
+    fn clear_reports(&mut self) {
         for member in &mut self.state.members {
             member.start = None;
             member.final_report = None;
         }
-        self.state.evaluate_start = restarting;
-        self.adjust_step(restarting);
-        Ok(actions)
     }
 
     fn adjust_step(&mut self, restarting: bool) {
@@ -748,6 +790,21 @@ impl Ipbt {
     fn restart(&mut self, actions: &mut Vec<Action>, rng: &mut ChaCha8Rng) -> Result<()> {
         let rank = self.rank();
         let donors = self.donors(&rank);
+        self.archive_ranked_winner(&rank, actions);
+        self.copy_restart_donors(&donors, actions, rng);
+        let (data, centre, context) = self.restart_data();
+        let time = self
+            .state
+            .spans
+            .last()
+            .map_or(self.state.clock, |span| span.1);
+        self.propose_restart_members(&data, &centre, context, time, rng)?;
+        let (weights, fresh) = self.random_weight_slots(rng);
+        self.emit_reinitializations(&weights, fresh, actions);
+        self.finish_restart(time)
+    }
+
+    fn archive_ranked_winner(&mut self, rank: &[usize], actions: &mut Vec<Action>) {
         if let Some(&slot) = rank
             .iter()
             .rev()
@@ -761,6 +818,14 @@ impl Ipbt {
                 self.state.archives.push((self.state.restart, fitness));
             }
         }
+    }
+
+    fn copy_restart_donors(
+        &mut self,
+        donors: &[usize],
+        actions: &mut Vec<Action>,
+        rng: &mut ChaCha8Rng,
+    ) {
         for recipient in 0..self.slots() {
             if !donors.contains(&recipient) && !donors.is_empty() {
                 let donor = donors[rng.random_range(0..donors.len())];
@@ -769,19 +834,23 @@ impl Ipbt {
             }
             self.state.members[recipient].active = true;
         }
-        let (data, centre, context) = self.restart_data();
-        let time = self
-            .state
-            .spans
-            .last()
-            .map_or(self.state.clock, |span| span.1);
+    }
+
+    fn propose_restart_members(
+        &mut self,
+        data: &[TrainingRow],
+        centre: &[f64],
+        context: f64,
+        time: f64,
+        rng: &mut ChaCha8Rng,
+    ) -> Result<()> {
         let mut pending = Vec::new();
         let random = rounded_count(self.config.random_params, self.slots());
         for slot in 0..self.slots() {
             let (params, theta, _) = if slot < random {
                 self.uniform(rng)?
             } else {
-                self.propose(&data, &centre, Query { context, time }, 0.4, &pending, rng)?
+                self.propose(data, centre, Query { context, time }, 0.4, &pending, rng)?
             };
             pending.push(theta.clone());
             let member = &mut self.state.members[slot];
@@ -790,6 +859,10 @@ impl Ipbt {
             member.fitness = None;
             member.source = None;
         }
+        Ok(())
+    }
+
+    fn random_weight_slots(&self, rng: &mut ChaCha8Rng) -> (Vec<usize>, usize) {
         let mut weights: Vec<usize> = (0..self.slots()).collect();
         let fresh = rounded_count(self.config.random_weights, self.slots());
         // Partial Fisher-Yates: exactly fresh unique slots, fixed draw order.
@@ -797,6 +870,10 @@ impl Ipbt {
             let chosen = rng.random_range(i..weights.len());
             weights.swap(i, chosen);
         }
+        (weights, fresh)
+    }
+
+    fn emit_reinitializations(&self, weights: &[usize], fresh: usize, actions: &mut Vec<Action>) {
         for slot in 0..self.slots() {
             let (shrink, perturb) = if weights[..fresh].contains(&slot) {
                 (0.0, 1.0)
@@ -809,6 +886,9 @@ impl Ipbt {
                 perturb,
             });
         }
+    }
+
+    fn finish_restart(&mut self, time: f64) -> Result<()> {
         self.state.restart = self
             .state
             .restart
@@ -960,100 +1040,169 @@ impl Ipbt {
 
     fn validate_state(&self, state: &State) -> result::Result<(), String> {
         let fail = || "malformed snapshot state".to_owned();
-        let theta_ok = |theta: &[f64]| {
-            theta.len() == self.config.axes.len() && theta.iter().all(|u| (0.0..=1.0).contains(u))
-        };
-        let fitness_ok = |v: Option<f64>| v.is_none_or(f64::is_finite);
-        if state.members.len() != self.slots()
-            || !state.clock.is_finite()
-            || !(0.0..=self.config.budget).contains(&state.clock)
-            || !state.step.is_finite()
-            || state.step <= 0.0
-            || !(0.15..=1.0).contains(&state.tr_length)
-            || state.successes >= 3
-            || state.tr_failures >= 10
-            // `spans.len() == restart + 1`, written so a crafted
-            // `restart = u32::MAX` cannot overflow a 32-bit `usize`.
-            || state.spans.len().checked_sub(1).map(u32::try_from) != Some(Ok(state.restart))
-            || state.round == u64::MAX
-            || state.next_trial == u64::MAX
-            || u64::from(state.restart) > state.round
-        {
-            return Err(fail());
-        }
-        let active = state.members.iter().filter(|m| m.active).count();
-        if active
-            != if state.evaluate_start {
-                self.slots()
-            } else {
-                self.members()
-            }
-        {
-            return Err(fail());
-        }
-        for member in &state.members {
-            let theta = encode(&self.config.axes, &member.params).map_err(|_| fail())?;
-            if theta != member.theta
-                || !fitness_ok(member.fitness)
-                || !fitness_ok(member.start.and_then(Report::fitness))
-                || !fitness_ok(member.final_report.and_then(Report::fitness))
-                || member.source.is_some_and(|s| s >= state.sources.len())
-                || (!state.evaluate_start && member.active && member.source.is_none())
-                || (!member.active && (member.start.is_some() || member.final_report.is_some()))
-                || (!state.evaluate_start
-                    && member.active
-                    && member
-                        .source
-                        .is_some_and(|s| state.sources[s].restart != state.restart))
-                || (member.active && member.trial >= state.next_trial && !state.evaluate_start)
-                || (!state.evaluate_start && member.start.is_some())
-                || (state.evaluate_start && member.final_report.is_some() && member.start.is_none())
-            {
-                return Err(fail());
-            }
-        }
-        for (i, &(start, end)) in state.spans.iter().enumerate() {
-            if !start.is_finite()
-                || !end.is_finite()
-                || start > end
-                || end > state.clock
-                || start < 0.0
-                || (i == 0 && start != 0.0)
-                || (i > 0 && !start.total_cmp(&state.spans[i - 1].1).is_eq())
-            {
-                return Err(fail());
-            }
-        }
-        if state
-            .spans
-            .last()
-            .is_none_or(|s| !s.1.total_cmp(&state.clock).is_eq())
-        {
-            return Err(fail());
-        }
-        if state.sources.iter().any(|s| {
-            s.restart > state.restart
-                || !theta_ok(&s.theta)
-                || !fitness_ok(s.start)
-                || !fitness_ok(s.best)
-        }) || state.rows.iter().any(|r| {
-            !theta_ok(&r.theta)
-                || !r.reward.is_finite()
-                || !r.time.is_finite()
-                || r.time < state.spans.last().map_or(0.0, |s| s.0)
-                || r.time > state.clock
-                || r.trial >= state.next_trial
-                || r.source >= state.sources.len()
-                || state.sources[r.source].restart != state.restart
-        }) || state
-            .archives
-            .iter()
-            .any(|&(r, f)| r >= state.restart || !f.is_finite())
+        if !self.state_values_valid(state)
+            || !Self::state_counters_valid(state)
+            || !self.state_members_valid(state)
+            || !Self::state_spans_valid(state)
+            || !self.state_history_valid(state)
         {
             return Err(fail());
         }
         Ok(())
     }
+
+    fn state_values_valid(&self, state: &State) -> bool {
+        state.clock.is_finite()
+            && (0.0..=self.config.budget).contains(&state.clock)
+            && state.step.is_finite()
+            && state.step > 0.0
+            && (0.15..=1.0).contains(&state.tr_length)
+            && state.successes < 3
+            && state.tr_failures < 10
+    }
+
+    fn state_counters_valid(state: &State) -> bool {
+        // `spans.len() == restart + 1`, written so a crafted
+        // `restart = u32::MAX` cannot overflow a 32-bit `usize`.
+        state.spans.len().checked_sub(1).map(u32::try_from) == Some(Ok(state.restart))
+            && state.round != u64::MAX
+            && state.next_trial != u64::MAX
+            && u64::from(state.restart) <= state.round
+    }
+
+    fn state_members_valid(&self, state: &State) -> bool {
+        if state.members.len() != self.slots() {
+            return false;
+        }
+        let active = state.members.iter().filter(|m| m.active).count();
+        if active
+            != (if state.evaluate_start {
+                self.slots()
+            } else {
+                self.members()
+            })
+        {
+            return false;
+        }
+        state
+            .members
+            .iter()
+            .all(|member| self.state_member_valid(state, member))
+    }
+
+    fn state_member_valid(&self, state: &State, member: &Member) -> bool {
+        let Ok(theta) = encode(&self.config.axes, &member.params) else {
+            return false;
+        };
+        theta == member.theta
+            && member_values_valid(member)
+            && member_source_valid(state, member)
+            && member_reports_valid(state, member)
+    }
+
+    fn state_spans_valid(state: &State) -> bool {
+        for (i, &(start, end)) in state.spans.iter().enumerate() {
+            if !span_valid(start, end, state.clock)
+                || !span_continues(state, i, start)
+                || (i == 0 && start != 0.0)
+            {
+                return false;
+            }
+        }
+        state
+            .spans
+            .last()
+            .is_some_and(|span| span.1.total_cmp(&state.clock).is_eq())
+    }
+
+    fn state_history_valid(&self, state: &State) -> bool {
+        state
+            .sources
+            .iter()
+            .all(|source| source_valid(self, state, source))
+            && state.rows.iter().all(|row| row_valid(self, state, row))
+            && state
+                .archives
+                .iter()
+                .all(|&(restart, fitness)| restart < state.restart && fitness.is_finite())
+    }
+}
+
+fn member_values_valid(member: &Member) -> bool {
+    member.fitness.is_none_or(f64::is_finite)
+        && member
+            .start
+            .and_then(Report::fitness)
+            .is_none_or(f64::is_finite)
+        && member
+            .final_report
+            .and_then(Report::fitness)
+            .is_none_or(f64::is_finite)
+}
+
+fn member_source_valid(state: &State, member: &Member) -> bool {
+    member
+        .source
+        .is_none_or(|source| source < state.sources.len())
+        && (state.evaluate_start || !member.active || member.source.is_some())
+        && (state.evaluate_start
+            || !member.active
+            || member
+                .source
+                .is_none_or(|source| state.sources[source].restart == state.restart))
+}
+
+fn member_reports_valid(state: &State, member: &Member) -> bool {
+    inactive_reports_valid(member)
+        && start_report_valid(state, member)
+        && final_report_valid(state, member)
+        && trial_valid(state, member)
+}
+
+fn inactive_reports_valid(member: &Member) -> bool {
+    member.active || (member.start.is_none() && member.final_report.is_none())
+}
+
+fn start_report_valid(state: &State, member: &Member) -> bool {
+    state.evaluate_start || member.start.is_none()
+}
+
+fn final_report_valid(state: &State, member: &Member) -> bool {
+    !state.evaluate_start || member.final_report.is_none() || member.start.is_some()
+}
+
+fn trial_valid(state: &State, member: &Member) -> bool {
+    !member.active || state.evaluate_start || member.trial < state.next_trial
+}
+
+fn span_valid(start: f64, end: f64, clock: f64) -> bool {
+    start.is_finite() && end.is_finite() && start <= end && end <= clock && start >= 0.0
+}
+
+fn span_continues(state: &State, index: usize, start: f64) -> bool {
+    index == 0 || start.total_cmp(&state.spans[index - 1].1).is_eq()
+}
+
+fn source_valid(controller: &Ipbt, state: &State, source: &Source) -> bool {
+    source.restart <= state.restart
+        && theta_valid(controller, &source.theta)
+        && source.start.is_none_or(f64::is_finite)
+        && source.best.is_none_or(f64::is_finite)
+}
+
+fn theta_valid(controller: &Ipbt, theta: &[f64]) -> bool {
+    theta.len() == controller.config.axes.len() && theta.iter().all(|u| (0.0..=1.0).contains(u))
+}
+
+fn row_valid(controller: &Ipbt, state: &State, row: &Row) -> bool {
+    theta_valid(controller, &row.theta)
+        && row.reward.is_finite()
+        && row.time.is_finite()
+        && row.time >= state.spans.last().map_or(0.0, |span| span.0)
+        && row.time <= state.clock
+        && row.trial < state.next_trial
+        && row.source < state.sources.len()
+        && state.sources[row.source].restart == state.restart
 }
 
 /// Configures IPBT; defaults are the authors' `config/algo/ipbt.yaml`.
@@ -1145,59 +1294,13 @@ impl IpbtBuilder {
     /// non-numeric spaces, more than 1024 total slots, or non-positive/non-finite
     /// budget/interval. Initial interval must not exceed budget.
     pub fn build(mut self) -> Result<Ipbt> {
-        let c = &mut self.config;
-        if c.members == 0
-            || c.oversample == 0
-            || c.members.checked_mul(c.oversample).is_none_or(|n| n > 1024)
-        {
-            return Err(invalid(
-                "members and oversample must be positive, total slots at most 1024",
-            ));
-        }
-        if !c.budget.is_finite()
-            || c.budget <= 0.0
-            || !c.initial_step.is_finite()
-            || c.initial_step <= 0.0
-            || c.initial_step > c.budget
-        {
-            return Err(invalid(
-                "budget and step must be finite and positive, step <= budget",
-            ));
-        }
-        if !(c.quantile > 0.0 && c.quantile <= 0.5)
-            || c.patience == 0
-            || c.slow_window < 2
-            || ![c.shrink, c.perturb, c.random_params, c.random_weights]
-                .iter()
-                .all(|v| (0.0..=1.0).contains(v))
-            || !c.step_multiplier.is_finite()
-            || c.step_multiplier < 1.0
-            || !(1..=1024).contains(&c.history)
-            || !(1..=4096).contains(&c.candidates)
-        {
-            return Err(invalid(
-                "invalid quantile, patience, window, fraction, weight multiplier, interval multiplier, history or candidates",
-            ));
-        }
-        if self.space.is_empty() {
-            return Err(invalid("space has no axes"));
-        }
-        for spec in &self.space {
-            if !matches!(
-                spec.distribution(),
-                Distribution::Float { .. } | Distribution::Int { .. }
-            ) {
-                return Err(invalid(format!(
-                    "axis `{}` must be Float or Int",
-                    spec.name()
-                )));
-            }
-            spec.distribution().validate().map_err(invalid)?;
-            c.axes
-                .push((spec.name().to_owned(), spec.distribution().clone()));
-        }
-        let count = c.members * c.oversample;
-        let step = c.initial_step;
+        self.validate_population_size()?;
+        self.validate_budget()?;
+        self.validate_settings()?;
+        self.config.axes = self.validated_axes()?;
+
+        let count = self.config.members * self.config.oversample;
+        let step = self.config.initial_step;
         let mut controller = Ipbt {
             config: self.config,
             state: State {
@@ -1240,6 +1343,90 @@ impl IpbtBuilder {
             });
         }
         Ok(controller)
+    }
+
+    fn validate_population_size(&self) -> Result<()> {
+        let c = &self.config;
+        if c.members == 0
+            || c.oversample == 0
+            || c.members.checked_mul(c.oversample).is_none_or(|n| n > 1024)
+        {
+            return Err(invalid(
+                "members and oversample must be positive, total slots at most 1024",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_budget(&self) -> Result<()> {
+        let c = &self.config;
+        if !c.budget.is_finite()
+            || c.budget <= 0.0
+            || !c.initial_step.is_finite()
+            || c.initial_step <= 0.0
+            || c.initial_step > c.budget
+        {
+            return Err(invalid(
+                "budget and step must be finite and positive, step <= budget",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_settings(&self) -> Result<()> {
+        if !self.valid_patience_settings()
+            || !self.valid_restart_fractions()
+            || !self.valid_proposal_settings()
+        {
+            return Err(invalid(
+                "invalid quantile, patience, window, fraction, weight multiplier, interval multiplier, history or candidates",
+            ));
+        }
+        Ok(())
+    }
+
+    fn valid_patience_settings(&self) -> bool {
+        let c = &self.config;
+        c.quantile > 0.0 && c.quantile <= 0.5 && c.patience > 0 && c.slow_window >= 2
+    }
+
+    fn valid_restart_fractions(&self) -> bool {
+        [
+            self.config.shrink,
+            self.config.perturb,
+            self.config.random_params,
+            self.config.random_weights,
+        ]
+        .iter()
+        .all(|value| (0.0..=1.0).contains(value))
+    }
+
+    fn valid_proposal_settings(&self) -> bool {
+        self.config.step_multiplier.is_finite()
+            && self.config.step_multiplier >= 1.0
+            && (1..=1024).contains(&self.config.history)
+            && (1..=4096).contains(&self.config.candidates)
+    }
+
+    fn validated_axes(&self) -> Result<Vec<(String, Distribution)>> {
+        if self.space.is_empty() {
+            return Err(invalid("space has no axes"));
+        }
+        let mut axes = Vec::with_capacity(self.space.len());
+        for spec in &self.space {
+            if !matches!(
+                spec.distribution(),
+                Distribution::Float { .. } | Distribution::Int { .. }
+            ) {
+                return Err(invalid(format!(
+                    "axis `{}` must be Float or Int",
+                    spec.name()
+                )));
+            }
+            spec.distribution().validate().map_err(invalid)?;
+            axes.push((spec.name().to_owned(), spec.distribution().clone()));
+        }
+        Ok(axes)
     }
 }
 

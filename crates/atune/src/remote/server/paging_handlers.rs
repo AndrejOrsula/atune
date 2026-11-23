@@ -1022,9 +1022,7 @@ mod tests {
     use super::{
         ActiveTrialProgress, ChunkOwner, PageFill, PageSessionCache, PageSessionProgress,
         PageToken, PageWork, Payload, SnapshotRequest, SnapshotRequestRepr, SyncResume,
-        TrialResume, check_resume_point, chunk_page_item, page_snapshot, page_sync, page_trial,
-        page_trial_deltas, read_sync_batch, retain_after_page, side_entry_bytes,
-        snapshot_session_bytes, trials_left, wire,
+        TrialResume, wire,
     };
     use atune_core::error::Error;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -1055,7 +1053,7 @@ mod tests {
     fn a_sync_continuation_with_a_changed_page_limit_is_a_conflict() {
         let (backend, study) = store(3);
         let sessions = PageSessionCache::new_with_limits(9, 4, usize::MAX, Duration::from_mins(1));
-        let first = page_sync(
+        let first = super::page_sync(
             &backend,
             &sessions,
             study,
@@ -1072,7 +1070,7 @@ mod tests {
         else {
             panic!("three trials at one per page must leave a continuation");
         };
-        let changed = page_sync(
+        let changed = super::page_sync(
             &backend,
             &sessions,
             study,
@@ -1094,7 +1092,7 @@ mod tests {
             backend.report(trial, step, &[1.0]).unwrap();
         }
         let sessions = PageSessionCache::new_with_limits(9, 4, usize::MAX, Duration::from_mins(1));
-        let first = page_trial(&backend, &sessions, trial, 0, one_report(), None);
+        let first = super::page_trial(&backend, &sessions, trial, 0, one_report(), None);
         let Ok(Payload::Trial(chunk)) = first else {
             panic!("the first chunk must be served");
         };
@@ -1164,9 +1162,12 @@ mod tests {
 
     #[test]
     fn side_entries_follow_trials_only_under_the_trial_bound() {
-        assert!(trials_left(trial_limit(0), 99), "zero means no trial bound");
-        assert!(trials_left(trial_limit(2), 1));
-        assert!(!trials_left(trial_limit(2), 2));
+        assert!(
+            super::trials_left(trial_limit(0), 99),
+            "zero means no trial bound"
+        );
+        assert!(super::trials_left(trial_limit(2), 1));
+        assert!(!super::trials_left(trial_limit(2), 2));
     }
 
     #[test]
@@ -1178,10 +1179,10 @@ mod tests {
             expected_from,
         };
         assert!(
-            check_resume_point(&at(0), 0).is_ok(),
+            super::check_resume_point(&at(0), 0).is_ok(),
             "no reports: the end is 0"
         );
-        let past = check_resume_point(&at(1), 1);
+        let past = super::check_resume_point(&at(1), 1);
         assert!(matches!(
             past,
             Err(Error::Conflict(message)) if message.contains("past its immutable length at 1")
@@ -1212,7 +1213,8 @@ mod tests {
         let mut work = PageWork::default();
         let token = PageToken::new(9, 1);
         let (chunks, used, _) =
-            page_trial_deltas(deltas, &mut next, &mut active, limit, token, &mut work).unwrap();
+            super::page_trial_deltas(deltas, &mut next, &mut active, limit, token, &mut work)
+                .unwrap();
         assert!(active.is_none(), "every trial here fits a page whole");
         assert_eq!(chunks.len(), next);
         assert!(used <= limit.budget());
@@ -1226,7 +1228,7 @@ mod tests {
         let sizes: Vec<usize> = deltas
             .iter()
             .map(|delta| {
-                chunk_page_item(&delta.trial, PageLimit::default(), None, &mut work)
+                super::chunk_page_item(&delta.trial, PageLimit::default(), None, &mut work)
                     .unwrap()
                     .expect("a first item is always taken")
                     .1
@@ -1258,12 +1260,12 @@ mod tests {
         );
         let limit = byte_limit(1);
         let mut work = PageWork::default();
-        let first = chunk_page_item(&delta.trial, limit, None, &mut work);
+        let first = super::chunk_page_item(&delta.trial, limit, None, &mut work);
         assert!(matches!(
             first,
             Err(Error::Storage(message)) if message.starts_with(wire::PAGE_ITEM_TOO_LARGE_PREFIX)
         ));
-        let later = chunk_page_item(&delta.trial, limit, Some(limit.budget()), &mut work);
+        let later = super::chunk_page_item(&delta.trial, limit, Some(limit.budget()), &mut work);
         assert!(
             matches!(later, Ok(None)),
             "a page with items leaves it for the next page"
@@ -1297,10 +1299,10 @@ mod tests {
             + 1
             + wire::encoded_len(&(&state.0, &state.1)).unwrap()
             + 1;
-        assert_eq!(snapshot_session_bytes(&snapshot).unwrap(), expected);
+        assert_eq!(super::snapshot_session_bytes(&snapshot).unwrap(), expected);
 
         let mut work = PageWork::default();
-        let entry = side_entry_bytes(&(&state.0, &state.1), &mut work).unwrap();
+        let entry = super::side_entry_bytes(&(&state.0, &state.1), &mut work).unwrap();
         assert_eq!(entry, wire::encoded_len(&(&state.0, &state.1)).unwrap() + 1);
         assert_eq!(work.encoded_components, 1, "one component was measured");
     }
@@ -1360,7 +1362,7 @@ mod tests {
             let repr = LifecycleOutboxRecordRepr::from(outbox.clone());
             expected += wire::encoded_len(&repr).unwrap() + 1;
         }
-        assert_eq!(snapshot_session_bytes(&snapshot).unwrap(), expected);
+        assert_eq!(super::snapshot_session_bytes(&snapshot).unwrap(), expected);
     }
 
     #[test]
@@ -1368,7 +1370,7 @@ mod tests {
         let (backend, study) = store(0);
         let sessions = PageSessionCache::new_with_limits(9, 4, usize::MAX, Duration::from_mins(1));
         let request = snapshot_request(study, Vec::new());
-        let page = page_snapshot(&backend, &sessions, &request, trial_limit(1), None);
+        let page = super::page_snapshot(&backend, &sessions, &request, trial_limit(1), None);
         assert!(matches!(
             page,
             Ok(Payload::Snapshot(page)) if !page.more && page.session.is_none()
@@ -1381,13 +1383,13 @@ mod tests {
         let (backend, study) = store(2);
         let sessions = PageSessionCache::new_with_limits(9, 4, usize::MAX, Duration::from_mins(1));
         let request = snapshot_request(study, Vec::new());
-        let first = page_snapshot(&backend, &sessions, &request, trial_limit(1), None);
+        let first = super::page_snapshot(&backend, &sessions, &request, trial_limit(1), None);
         let Ok(Payload::Snapshot(first)) = first else {
             panic!("two trials at one per page must be served");
         };
         let token = first.session.expect("more pages leave a session");
         conflict(
-            &page_snapshot(&backend, &sessions, &request, trial_limit(2), Some(token)),
+            &super::page_snapshot(&backend, &sessions, &request, trial_limit(2), Some(token)),
             "different request or page limit",
         );
         assert_eq!(
@@ -1395,7 +1397,7 @@ mod tests {
             1,
             "a refusal must not end the session"
         );
-        let last = page_snapshot(&backend, &sessions, &request, trial_limit(1), Some(token));
+        let last = super::page_snapshot(&backend, &sessions, &request, trial_limit(1), Some(token));
         assert!(matches!(last, Ok(Payload::Snapshot(page)) if !page.more));
         assert_eq!(sessions.len().unwrap(), 0, "the last page ends the session");
     }
@@ -1411,7 +1413,7 @@ mod tests {
             .unwrap();
         let sessions = PageSessionCache::new_with_limits(9, 4, usize::MAX, Duration::from_mins(1));
         let request = snapshot_request(study, vec![Scope::Study(study)]);
-        let page = page_snapshot(&backend, &sessions, &request, byte_limit(1), None);
+        let page = super::page_snapshot(&backend, &sessions, &request, byte_limit(1), None);
         assert!(matches!(
             page,
             Err(Error::Storage(message)) if message.starts_with(wire::PAGE_ITEM_TOO_LARGE_PREFIX)
@@ -1433,7 +1435,7 @@ mod tests {
             .unwrap();
         let sessions = PageSessionCache::new_with_limits(9, 4, usize::MAX, Duration::from_mins(1));
         let request = snapshot_request(study, vec![Scope::Study(study)]);
-        let first = page_snapshot(&backend, &sessions, &request, one_report(), None);
+        let first = super::page_snapshot(&backend, &sessions, &request, one_report(), None);
         let Ok(Payload::Snapshot(first)) = first else {
             panic!("the first page must be served");
         };
@@ -1443,12 +1445,12 @@ mod tests {
             "side state waits for the trial to finish"
         );
         conflict(
-            &page_trial(&backend, &sessions, trial, 1, trial_limit(7), Some(token)),
+            &super::page_trial(&backend, &sessions, trial, 1, trial_limit(7), Some(token)),
             "remote snapshot trial page token was used with a different page limit",
         );
-        let rest = page_trial(&backend, &sessions, trial, 1, one_report(), Some(token));
+        let rest = super::page_trial(&backend, &sessions, trial, 1, one_report(), Some(token));
         assert!(matches!(rest, Ok(Payload::Trial(chunk)) if chunk.is_complete()));
-        let last = page_snapshot(&backend, &sessions, &request, one_report(), Some(token));
+        let last = super::page_snapshot(&backend, &sessions, &request, one_report(), Some(token));
         assert!(matches!(
             last,
             Ok(Payload::Snapshot(page)) if !page.more && page.states.len() == 1
@@ -1460,19 +1462,19 @@ mod tests {
         let (backend, trial, sessions, token) = chunked_trial();
         let other = TrialId::new(trial.get() + 1);
         conflict(
-            &page_trial(&backend, &sessions, other, 1, one_report(), Some(token)),
+            &super::page_trial(&backend, &sessions, other, 1, one_report(), Some(token)),
             "names a different trial",
         );
         conflict(
-            &page_trial(&backend, &sessions, trial, 1, trial_limit(7), Some(token)),
+            &super::page_trial(&backend, &sessions, trial, 1, trial_limit(7), Some(token)),
             "different page limit",
         );
         conflict(
-            &page_trial(&backend, &sessions, trial, 2, one_report(), Some(token)),
+            &super::page_trial(&backend, &sessions, trial, 2, one_report(), Some(token)),
             "expected from 1, got 2",
         );
         // The refused requests left the walk where it was.
-        let next = page_trial(&backend, &sessions, trial, 1, one_report(), Some(token));
+        let next = super::page_trial(&backend, &sessions, trial, 1, one_report(), Some(token));
         assert!(matches!(next, Ok(Payload::Trial(chunk)) if chunk.session == Some(token)));
     }
 
@@ -1483,7 +1485,7 @@ mod tests {
         backend.report(trial, 0, &[1.0]).unwrap();
         backend.report(trial, 1, &[2.0]).unwrap();
         let sessions = PageSessionCache::new_with_limits(9, 4, usize::MAX, Duration::from_mins(1));
-        let page = page_sync(
+        let page = super::page_sync(
             &backend,
             &sessions,
             study,
@@ -1500,18 +1502,18 @@ mod tests {
         };
         let other = TrialId::new(trial.get() + 1);
         conflict(
-            &page_trial(&backend, &sessions, other, 1, one_report(), Some(token)),
+            &super::page_trial(&backend, &sessions, other, 1, one_report(), Some(token)),
             "remote sync page token names a different trial",
         );
         conflict(
-            &page_trial(&backend, &sessions, trial, 1, trial_limit(7), Some(token)),
+            &super::page_trial(&backend, &sessions, trial, 1, trial_limit(7), Some(token)),
             "remote sync trial page token was used with a different page limit",
         );
-        let last = page_trial(&backend, &sessions, trial, 1, one_report(), Some(token));
+        let last = super::page_trial(&backend, &sessions, trial, 1, one_report(), Some(token));
         assert!(matches!(last, Ok(Payload::Trial(chunk)) if chunk.is_complete()));
         // The trial is finished, so the token no longer has a chunk to serve.
         conflict(
-            &page_trial(&backend, &sessions, trial, 2, one_report(), Some(token)),
+            &super::page_trial(&backend, &sessions, trial, 2, one_report(), Some(token)),
             "remote sync page has no active trial chunk",
         );
     }
@@ -1527,7 +1529,7 @@ mod tests {
             max_intermediates: 1,
             ..PageLimit::default()
         };
-        let page = page_sync(&backend, &sessions, study, Cursor::BEGIN, limit, None);
+        let page = super::page_sync(&backend, &sessions, study, Cursor::BEGIN, limit, None);
         assert!(matches!(
             page,
             Ok(Payload::Sync {
@@ -1546,7 +1548,8 @@ mod tests {
             retained: deltas(&[1, 1]),
         };
         let (batch, more) =
-            read_sync_batch(&backend, study, Cursor::new(1), trial_limit(2), resume).unwrap();
+            super::read_sync_batch(&backend, study, Cursor::new(1), trial_limit(2), resume)
+                .unwrap();
         assert_eq!((ids(&batch), more), (vec![0, 1], true));
     }
 
@@ -1558,7 +1561,8 @@ mod tests {
             retained: deltas(&[1]),
         };
         let (batch, more) =
-            read_sync_batch(&backend, study, Cursor::new(1), trial_limit(2), resume).unwrap();
+            super::read_sync_batch(&backend, study, Cursor::new(1), trial_limit(2), resume)
+                .unwrap();
         assert_eq!(batch.iter().map(|d| d.seq).collect::<Vec<_>>(), vec![1, 2]);
         assert!(more, "sequences 3 and 4 are still owed");
     }
@@ -1571,7 +1575,8 @@ mod tests {
             retained: deltas(&[1]),
         };
         let (batch, more) =
-            read_sync_batch(&backend, study, Cursor::new(1), trial_limit(2), resume).unwrap();
+            super::read_sync_batch(&backend, study, Cursor::new(1), trial_limit(2), resume)
+                .unwrap();
         assert_eq!(batch.iter().map(|d| d.seq).collect::<Vec<_>>(), vec![1]);
         assert!(!more, "everything after the epoch belongs to the next sync");
     }
@@ -1596,7 +1601,8 @@ mod tests {
     #[test]
     fn a_page_ending_inside_a_tie_retains_the_unserved_tie_mates_only() {
         // Served 0 and 1 (seq 5); 2 and 3 share seq 5, 4 is later.
-        let (retained, progress) = retain_after_page(deltas(&[3, 5, 5, 5, 7]), 2, None, Some(5));
+        let (retained, progress) =
+            super::retain_after_page(deltas(&[3, 5, 5, 5, 7]), 2, None, Some(5));
         assert_eq!(ids(&retained), vec![2, 3]);
         assert!(matches!(
             progress,
@@ -1609,9 +1615,9 @@ mod tests {
 
     #[test]
     fn a_page_ending_between_sequences_retains_nothing() {
-        let (retained, _) = retain_after_page(deltas(&[3, 5, 7]), 2, None, Some(5));
+        let (retained, _) = super::retain_after_page(deltas(&[3, 5, 7]), 2, None, Some(5));
         assert!(retained.is_empty(), "later deltas are read again");
-        let (retained, _) = retain_after_page(deltas(&[]), 0, None, None);
+        let (retained, _) = super::retain_after_page(deltas(&[]), 0, None, None);
         assert!(retained.is_empty());
     }
 
@@ -1622,7 +1628,7 @@ mod tests {
             next_from: 4,
         };
         let (retained, progress) =
-            retain_after_page(deltas(&[3, 5, 5, 7]), 2, Some(active), Some(5));
+            super::retain_after_page(deltas(&[3, 5, 5, 7]), 2, Some(active), Some(5));
         assert_eq!(ids(&retained), vec![1, 2]);
         assert!(matches!(
             progress,

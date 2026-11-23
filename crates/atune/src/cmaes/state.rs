@@ -137,21 +137,7 @@ impl Constants {
         } else {
             f64::midpoint(lambda_f, 1.0)
         };
-        let raw: Vec<f64> = (1..=mu)
-            .map(|i| {
-                let i_f = f64::from(u16::try_from(i).unwrap_or(u16::MAX));
-                weight_base.ln() - i_f.ln()
-            })
-            .collect();
-        let sum: f64 = raw.iter().sum();
-        let weights: Vec<f64> = if sum > 0.0 && sum.is_finite() {
-            raw.iter().map(|w| w / sum).collect()
-        } else {
-            // Reachable only at λ = 2, where the single raw weight is
-            // ln(1.5) − ln(1) > 0, so this is the belt for a future λ = 1.
-            let uniform = 1.0 / f64::from(u16::try_from(mu).unwrap_or(1));
-            vec![uniform; mu]
-        };
+        let weights = recombination_weights(mu, weight_base);
         let sum_squares: f64 = weights.iter().map(|w| w * w).sum();
         let mu_eff = if sum_squares > 0.0 {
             1.0 / sum_squares
@@ -159,42 +145,8 @@ impl Constants {
             1.0
         };
 
-        let c_sigma = (mu_eff + 2.0) / (n + mu_eff + if separable { 3.0 } else { 5.0 });
-        let d_sigma = 1.0 + c_sigma + 2.0 * (((mu_eff - 1.0) / (n + 1.0)).sqrt() - 1.0).max(0.0);
-        let c_c = if separable {
-            4.0 / (n + 4.0)
-        } else {
-            (4.0 + mu_eff / n) / (n + 4.0 + 2.0 * mu_eff / n)
-        };
-        // α_cov = 2 throughout, as in the tutorial and the reference.
-        let c_1 = 2.0 / ((n + 1.3).powi(2) + mu_eff);
-        let c_mu =
-            (1.0 - c_1).min(2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((n + 2.0).powi(2) + mu_eff));
-        let c_mu = c_mu.max(0.0);
-        let (c_1, c_mu) = if separable {
-            // Ros & Hansen (2008): a diagonal model has d, not d(d+1)/2, free
-            // parameters, so it can learn (d + 2)/3 times faster. Exactly 1 at
-            // d = 1, where the two models coincide.
-            let factor = (n + 2.0) / 3.0;
-            let cmu_full = 2.0 / mu_eff / ((n + 2.0_f64.sqrt()).powi(2))
-                + (1.0 - 1.0 / mu_eff)
-                    * 1.0_f64.min((2.0 * mu_eff - 1.0) / ((n + 2.0).powi(2) + mu_eff));
-            // Keep the covariance decay `1 - c₁ - c_μ` non-negative after
-            // scaling. pycma bounds its separable rate the same way
-            // (`cmu_sep = min(1 - c1_sep, ...)` in `cma/options_parameters.py`);
-            // the `cmaes` library's `_sepcma.py` leaves it unbounded, so the
-            // two references differ only where this cap binds (large λ).
-            (c_1, (cmu_full * factor).min(1.0 - c_1))
-        } else {
-            (c_1, c_mu)
-        };
-        let (c_1, c_mu) = if settings.active {
-            // Hansen's active CMA-ES reserves 1e-8 headroom for the negative
-            // rank-μ weights. The default path retains its historical formula.
-            (c_1, c_mu.min(1.0 - c_1 - 1e-8).max(0.0))
-        } else {
-            (c_1, c_mu)
-        };
+        let (c_sigma, d_sigma, c_c, c_1, c_mu) =
+            learning_rates(n, mu_eff, separable, settings.active);
         let chi_n = n.sqrt() * (1.0 - 1.0 / (4.0 * n) + 1.0 / (21.0 * n * n));
 
         // The standard O(n²)-amortization rule: postpone the O(n³)
@@ -229,6 +181,59 @@ impl Constants {
             weight_sum,
         }
     }
+}
+
+fn learning_rates(n: f64, mu_eff: f64, separable: bool, active: bool) -> (f64, f64, f64, f64, f64) {
+    let c_sigma = (mu_eff + 2.0) / (n + mu_eff + if separable { 3.0 } else { 5.0 });
+    let d_sigma = 1.0 + c_sigma + 2.0 * (((mu_eff - 1.0) / (n + 1.0)).sqrt() - 1.0).max(0.0);
+    let c_c = if separable {
+        4.0 / (n + 4.0)
+    } else {
+        (4.0 + mu_eff / n) / (n + 4.0 + 2.0 * mu_eff / n)
+    };
+    // α_cov = 2 throughout, as in the tutorial and the reference.
+    let c_1 = 2.0 / ((n + 1.3).powi(2) + mu_eff);
+    let full_c_mu =
+        (1.0 - c_1).min(2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((n + 2.0).powi(2) + mu_eff));
+    let c_mu = full_c_mu.max(0.0);
+    let c_mu = separable_c_mu(n, mu_eff, c_1, c_mu, separable);
+    let c_mu = if active {
+        // Hansen's active CMA-ES reserves 1e-8 headroom for the negative
+        // rank-μ weights. The default path retains its historical formula.
+        c_mu.min(1.0 - c_1 - 1e-8).max(0.0)
+    } else {
+        c_mu
+    };
+    (c_sigma, d_sigma, c_c, c_1, c_mu)
+}
+
+fn separable_c_mu(n: f64, mu_eff: f64, c_1: f64, c_mu: f64, separable: bool) -> f64 {
+    if !separable {
+        return c_mu;
+    }
+    // Ros & Hansen (2008): a diagonal model has d, not d(d+1)/2, free
+    // parameters, so it can learn (d + 2)/3 times faster. Exactly 1 at
+    // d = 1, where the two models coincide.
+    let factor = (n + 2.0) / 3.0;
+    let full = 2.0 / mu_eff / ((n + 2.0_f64.sqrt()).powi(2))
+        + (1.0 - 1.0 / mu_eff) * 1.0_f64.min((2.0 * mu_eff - 1.0) / ((n + 2.0).powi(2) + mu_eff));
+    // Keep the covariance decay `1 - c₁ - c_μ` non-negative after
+    // scaling. pycma bounds its separable rate the same way
+    // (`cmu_sep = min(1 - c1_sep, ...)` in `cma/options_parameters.py`);
+    // the `cmaes` library's `_sepcma.py` leaves it unbounded, so the
+    // two references differ only where this cap binds (large λ).
+    (full * factor).min(1.0 - c_1)
+}
+
+fn recombination_weights(mu: usize, base: f64) -> Vec<f64> {
+    let raw: Vec<f64> = (1..=mu)
+        .map(|i| {
+            let index = f64::from(u16::try_from(i).unwrap_or(u16::MAX));
+            base.ln() - index.ln()
+        })
+        .collect();
+    let sum: f64 = raw.iter().sum();
+    raw.iter().map(|weight| weight / sum).collect()
 }
 
 /// The active update's negative weights for ranks `μ…λ−1` and the resulting
@@ -557,20 +562,28 @@ impl CmaesState {
         self.dim == 0
             && self.lambda == 0
             && self.mu == 0
-            && self.driven.is_empty()
+            && self.has_no_distribution()
+            && self.settings.is_default()
+            // `initialise` rebuilds every field above but keeps the reset
+            // counter, so a forged count would survive the first sample.
+            && self.resets == 0
+    }
+
+    fn has_no_distribution(&self) -> bool {
+        self.empty_optimizer_state()
+            && self.population.is_empty()
+            && self.pending.is_empty()
+            && self.margin_scale.is_empty()
+    }
+
+    fn empty_optimizer_state(&self) -> bool {
+        self.driven.is_empty()
             && self.mean.is_empty()
             && self.cov.is_empty()
             && self.basis.is_empty()
             && self.scales.is_empty()
             && self.p_sigma.is_empty()
             && self.p_c.is_empty()
-            && self.population.is_empty()
-            && self.pending.is_empty()
-            && self.settings.is_default()
-            && self.margin_scale.is_empty()
-            // `initialise` rebuilds every field above but keeps the reset
-            // counter, so a forged count would survive the first sample.
-            && self.resets == 0
     }
 
     /// Validates a decoded blob before it is adopted.
@@ -590,27 +603,67 @@ impl CmaesState {
         // process from an attacker-supplied integer. That is exactly the trap
         // the DEHB review closed for the initialised path and it used to
         // reappear here through the early return.
+        if !self.validate_initialization()? {
+            return Ok(());
+        }
+        self.validate_header(config)?;
+        if self.eigen_generation > self.generation {
+            return fail(&format!(
+                "the cached eigendecomposition is stamped at generation {} but only {} \
+                 generation(s) have completed: the lazy-update rule refreshes when \
+                 `generation - eigen_generation >= interval`, and that saturating \
+                 difference is zero until the counter catches up — at u64::MAX it never \
+                 does, so `B`, `D` and `C^(-1/2)` would describe the restored covariance \
+                 for the rest of the search while `C` itself kept moving",
+                self.eigen_generation, self.generation
+            ));
+        }
+        if !self.sigma.is_finite() || self.sigma <= 0.0 {
+            return fail(&format!(
+                "step size {} is not finite and positive",
+                self.sigma
+            ));
+        }
+        self.validate_shapes()?;
+        self.validate_settings_shapes()?;
+        self.constants = Some(Constants::new_with_settings(
+            dim,
+            self.lambda,
+            self.settings,
+        ));
+        Ok(())
+    }
+
+    fn validate_initialization(&self) -> Result<bool> {
+        let dim = self.dim;
+        let fail = |what: &str| Err(Error::Sampler(format!("cma-es state is invalid: {what}")));
         if dim > MAX_DIMENSION || (self.initialised && dim == 0) {
             return fail(&format!("dimension {dim} is outside 1..={MAX_DIMENSION}"));
         }
-        if !self.initialised {
-            // A blob written before the first sample carries no distribution —
-            // so it must carry nothing at all. A blob whose `initialised` flag
-            // disagrees with its contents is not a state this sampler ever
-            // wrote, and the flag is the one field that decides whether the
-            // rest is checked; trusting it to be honest about a payload it
-            // contradicts is how "there is nothing to check" turns into
-            // "nothing was checked".
-            if !self.is_blank() {
-                return fail(
-                    "an uninitialised state must be blank (no dimension, no population, no \
-                     mean, no covariance, no basis, no scales, no paths, no covariance resets \
-                     and nothing in flight), but this one carries a distribution it claims \
-                     not to have",
-                );
-            }
-            return Ok(());
+        if self.initialised {
+            return Ok(true);
         }
+        // A blob written before the first sample carries no distribution —
+        // so it must carry nothing at all. A blob whose `initialised` flag
+        // disagrees with its contents is not a state this sampler ever
+        // wrote, and the flag is the one field that decides whether the
+        // rest is checked; trusting it to be honest about a payload it
+        // contradicts is how "there is nothing to check" turns into
+        // "nothing was checked".
+        if !self.is_blank() {
+            return fail(
+                "an uninitialised state must be blank (no dimension, no population, no \
+                 mean, no covariance, no basis, no scales, no paths, no covariance resets \
+                 and nothing in flight), but this one carries a distribution it claims \
+                 not to have",
+            );
+        }
+        Ok(false)
+    }
+
+    fn validate_header(&self, config: &Config) -> Result<()> {
+        let fail = |what: &str| Err(Error::Sampler(format!("cma-es state is invalid: {what}")));
+        let dim = self.dim;
         if self.driven.len() != dim {
             return fail(&format!(
                 "{} driven parameter name(s) for {dim} dimension(s)",
@@ -647,30 +700,6 @@ impl CmaesState {
                 self.settings, config.settings
             ));
         }
-        if self.eigen_generation > self.generation {
-            return fail(&format!(
-                "the cached eigendecomposition is stamped at generation {} but only {} \
-                 generation(s) have completed: the lazy-update rule refreshes when \
-                 `generation - eigen_generation >= interval`, and that saturating \
-                 difference is zero until the counter catches up — at u64::MAX it never \
-                 does, so `B`, `D` and `C^(-1/2)` would describe the restored covariance \
-                 for the rest of the search while `C` itself kept moving",
-                self.eigen_generation, self.generation
-            ));
-        }
-        if !self.sigma.is_finite() || self.sigma <= 0.0 {
-            return fail(&format!(
-                "step size {} is not finite and positive",
-                self.sigma
-            ));
-        }
-        self.validate_shapes()?;
-        self.validate_settings_shapes()?;
-        self.constants = Some(Constants::new_with_settings(
-            dim,
-            self.lambda,
-            self.settings,
-        ));
         Ok(())
     }
 
@@ -682,11 +711,15 @@ impl CmaesState {
     ///
     /// [`Error::Sampler`] with a message naming the failed check.
     pub(super) fn validate_settings_shapes(&self) -> Result<()> {
+        self.validate_margin_shape()?;
+        self.validate_separable_shape()
+    }
+
+    fn validate_margin_shape(&self) -> Result<()> {
         let dim = self.dim;
-        let fail = |what: &str| Err(Error::Sampler(format!("cma-es state is invalid: {what}")));
         if self.settings.margin {
             if self.margin_scale.len() != dim {
-                return fail(&format!(
+                return invalid_state(&format!(
                     "margin_scale has {} entries for {dim} dimension(s)",
                     self.margin_scale.len()
                 ));
@@ -696,21 +729,28 @@ impl CmaesState {
                 .iter()
                 .any(|a| !a.is_finite() || *a <= 0.0)
             {
-                return fail("a margin axis scale is not finite and strictly positive");
+                return invalid_state("a margin axis scale is not finite and strictly positive");
             }
         } else if !self.margin_scale.is_empty() {
-            return fail("margin_scale is present but margin is off");
+            return invalid_state("margin_scale is present but margin is off");
         }
+        Ok(())
+    }
+
+    fn validate_separable_shape(&self) -> Result<()> {
+        let dim = self.dim;
         if self.settings.separable {
             for i in 0..dim {
                 for j in 0..dim {
                     if i != j && linalg::at(&self.cov, dim, i, j) != 0.0 {
-                        return fail("a separable covariance has a non-zero off-diagonal entry");
+                        return invalid_state(
+                            "a separable covariance has a non-zero off-diagonal entry",
+                        );
                     }
                 }
             }
             if self.basis != linalg::identity(dim) {
-                return fail("a separable state's basis is not the identity");
+                return invalid_state("a separable state's basis is not the identity");
             }
         }
         Ok(())
@@ -723,6 +763,12 @@ impl CmaesState {
     ///
     /// [`Error::Sampler`] with a message naming the failed check.
     pub(super) fn validate_shapes(&self) -> Result<()> {
+        self.validate_vectors()?;
+        self.validate_matrices()?;
+        self.validate_offspring_shapes()
+    }
+
+    fn validate_vectors(&self) -> Result<()> {
         let dim = self.dim;
         let fail = |what: &str| Err(Error::Sampler(format!("cma-es state is invalid: {what}")));
 
@@ -745,6 +791,12 @@ impl CmaesState {
         if self.scales.iter().any(|s| *s <= 0.0) {
             return fail("an axis scale is not strictly positive");
         }
+        Ok(())
+    }
+
+    fn validate_matrices(&self) -> Result<()> {
+        let dim = self.dim;
+        let fail = |what: &str| Err(Error::Sampler(format!("cma-es state is invalid: {what}")));
         let square = dim.saturating_mul(dim);
         for (what, matrix) in [("covariance", &self.cov), ("basis", &self.basis)] {
             if matrix.len() != square {
@@ -757,6 +809,17 @@ impl CmaesState {
                 return fail(&format!("{what} carries a non-finite entry"));
             }
         }
+        Ok(())
+    }
+
+    fn validate_offspring_shapes(&self) -> Result<()> {
+        self.validate_population_shapes()?;
+        self.validate_pending_shapes()
+    }
+
+    fn validate_population_shapes(&self) -> Result<()> {
+        let dim = self.dim;
+        let fail = |what: &str| Err(Error::Sampler(format!("cma-es state is invalid: {what}")));
         if self.population.len() > self.lambda {
             return fail(&format!(
                 "{} scored offspring for a population of {}",
@@ -769,6 +832,12 @@ impl CmaesState {
                 return fail("a scored offspring is malformed");
             }
         }
+        Ok(())
+    }
+
+    fn validate_pending_shapes(&self) -> Result<()> {
+        let dim = self.dim;
+        let fail = |what: &str| Err(Error::Sampler(format!("cma-es state is invalid: {what}")));
         if self.pending.len() > MAX_PENDING {
             return fail(&format!(
                 "{} in-flight offspring exceeds the {MAX_PENDING} cap",
@@ -782,6 +851,10 @@ impl CmaesState {
         }
         Ok(())
     }
+}
+
+fn invalid_state(what: &str) -> Result<()> {
+    Err(Error::Sampler(format!("cma-es state is invalid: {what}")))
 }
 
 /// `max(1, ⌊1/rate⌋)`, the lazy-eigendecomposition interval in generations.

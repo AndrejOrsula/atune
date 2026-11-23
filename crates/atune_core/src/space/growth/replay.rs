@@ -193,7 +193,7 @@ fn quality(candidates: &[Candidate], a: usize, b: usize, direction: Direction) -
 }
 
 /// The candidates' constraint front, maintained as each candidate arrives so
-/// a decision point reads its top set instead of re-sorting every candidate
+/// a decision point reads its top set instead of re-sorting every candidate.
 ///
 /// Membership is [`pareto::constraint_front_indices`]'s: per declared width,
 /// its feasible candidates once any is feasible, else those at its least
@@ -401,7 +401,7 @@ impl GrowthReplay {
     /// replay to the seed and re-consumes everything, which
     /// is what makes `warm == cold` unconditional. Not rare: with several
     /// workers, trials finish out of number order, and each that lands
-    /// below the watermark resets (open).
+    /// below the watermark resets.
     ///
     /// Incremental: the gap test compares the view's finished count through
     /// the watermark with the consumed count in `O(log n)`, and only
@@ -727,9 +727,19 @@ impl GrowthReplay {
         let Some(param) = self.params.get_mut(name) else {
             return;
         };
+        Self::fire_param(&mut self.decisions, param, name, side, completed);
+    }
+
+    fn fire_param(
+        decisions: &mut Vec<GrowthDecision>,
+        param: &mut ParamState,
+        name: &str,
+        side: Side,
+        completed: u64,
+    ) {
         if param.side(side).expansions >= param.open.max_expansions_value() {
             Self::freeze(
-                &mut self.decisions,
+                decisions,
                 param,
                 name,
                 side,
@@ -746,36 +756,34 @@ impl GrowthReplay {
                     (live, inner_edge, true)
                 }
                 Proposal::Brake(reason) => {
-                    Self::freeze(&mut self.decisions, param, name, side, completed, reason);
+                    Self::freeze(decisions, param, name, side, completed, reason);
                     return;
                 }
             };
-        // Brake 1: a proposal past the limit lands ON the limit (a limit is
-        // attainable) — on a stepped side, on the last grid point inside it —
-        // and freezes. A limit short of zero binds before the sign barrier
-        // does.
-        let limit = match side {
-            Side::Low => param.open.limit_low(),
-            Side::High => param.open.limit_high(),
-        };
-        let (live, capped) = match proposal::clamp_to_limit(&live, side, limit) {
-            Some(clamped) => (clamped, true),
-            None => (live, false),
-        };
-        if capped && live == param.live {
-            // The last grid point inside the limit is the current bound:
-            // nothing moved, so freeze without counting an expansion or
-            // recording an empty band.
-            Self::freeze(
-                &mut self.decisions,
-                param,
-                name,
-                side,
-                completed,
-                GrowthReason::LimitReached,
-            );
+        Self::finish_fire(
+            decisions,
+            param,
+            name,
+            side,
+            completed,
+            (live, inner_edge, barred),
+        );
+    }
+
+    fn finish_fire(
+        decisions: &mut Vec<GrowthDecision>,
+        param: &mut ParamState,
+        name: &str,
+        side: Side,
+        completed: u64,
+        proposal: (Distribution, f64, bool),
+    ) {
+        let (live, inner_edge, barred) = proposal;
+        let Some((live, capped)) =
+            Self::clamped_live(decisions, param, name, side, completed, live)
+        else {
             return;
-        }
+        };
         let reason = if capped {
             GrowthReason::LimitReached
         } else if barred {
@@ -793,13 +801,50 @@ impl GrowthReplay {
         if capped || barred {
             state.frozen = Some(reason);
         }
-        self.decisions.push(GrowthDecision {
+        decisions.push(GrowthDecision {
             completed,
             name: name.to_owned(),
             side,
             reason,
             live,
         });
+    }
+
+    fn clamped_live(
+        decisions: &mut Vec<GrowthDecision>,
+        param: &mut ParamState,
+        name: &str,
+        side: Side,
+        completed: u64,
+        proposed: Distribution,
+    ) -> Option<(Distribution, bool)> {
+        // Brake 1: a proposal past the limit lands ON the limit (a limit is
+        // attainable) — on a stepped side, on the last grid point inside it —
+        // and freezes. A limit short of zero binds before the sign barrier
+        // does.
+        let limit = match side {
+            Side::Low => param.open.limit_low(),
+            Side::High => param.open.limit_high(),
+        };
+        let (live, capped) = match proposal::clamp_to_limit(&proposed, side, limit) {
+            Some(clamped) => (clamped, true),
+            None => (proposed, false),
+        };
+        if capped && live == param.live {
+            // The last grid point inside the limit is the current bound:
+            // nothing moved, so freeze without counting an expansion or
+            // recording an empty band.
+            Self::freeze(
+                decisions,
+                param,
+                name,
+                side,
+                completed,
+                GrowthReason::LimitReached,
+            );
+            return None;
+        }
+        Some((live, capped))
     }
 
     fn freeze(
@@ -869,14 +914,7 @@ pub fn widen_with(
         let live = replay.live(name)?;
         Some(live)
     };
-    let mut changed = false;
-    for spec in &space {
-        if let Some(live) = live_of(spec.name())
-            && live != spec.distribution()
-        {
-            changed = true;
-        }
-    }
+    let changed = has_live_distribution_change(replay, &space);
     let injected: Vec<(&str, &Distribution)> = policy
         .iter()
         .filter(|(name, _)| space.distribution(name).is_none())
@@ -903,6 +941,14 @@ pub fn widen_with(
         specs.push(ParamSpec::try_new(name, dist.clone()).map_err(|_| rebuild_error(name))?);
     }
     SpaceSchema::try_new(specs).map_err(|_| rebuild_error("<schema>"))
+}
+
+fn has_live_distribution_change(replay: &GrowthReplay, space: &SpaceSchema) -> bool {
+    space.iter().any(|spec| {
+        replay
+            .live(spec.name())
+            .is_some_and(|live| live != spec.distribution())
+    })
 }
 
 #[cfg(test)]

@@ -33,7 +33,24 @@ async fn run() -> Result<(), String> {
     let document = window.document().ok_or("no document")?;
     let canvas: HtmlCanvasElement = element(&document, "atune_canvas")?;
     let dom = Rc::new(RefCell::new(Dom::try_new(&document)?));
+    let egui_ctx: Shared<Option<egui::Context>> = Rc::new(RefCell::new(None));
+    let session = new_session(&window, &dom, &egui_ctx)?;
+    dom.borrow_mut().sync(&session.borrow());
+    dom.borrow_mut()
+        .set_controls_enabled(false, &session.borrow());
+    start_renderer(canvas.clone(), &session, &dom, &egui_ctx).await?;
+    wire_ready(&window, &document, &canvas, &dom, &egui_ctx)?;
+    events::wire_controls(&document, &dom, &session, &egui_ctx)?;
+    dom.borrow_mut()
+        .set_controls_enabled(true, &session.borrow());
+    Ok(())
+}
 
+fn new_session(
+    window: &Window,
+    dom: &Shared<Dom>,
+    egui_ctx: &Shared<Option<egui::Context>>,
+) -> Result<Shared<Session>, String> {
     let request = query::requested(&window.location().search().unwrap_or_default());
     let reduced_motion = window
         .match_media("(prefers-reduced-motion: reduce)")
@@ -54,19 +71,21 @@ async fn run() -> Result<(), String> {
             .notice
             .replace(Some(request.problems.join(" ")));
     }
-    let session = Rc::new(RefCell::new(session));
-    let egui_ctx: Shared<Option<egui::Context>> = Rc::new(RefCell::new(None));
     if let Some(worker) = WorkerService::new(Rc::clone(&egui_ctx)) {
-        session.borrow_mut().set_model_service(Box::new(worker));
+        session.set_model_service(Box::new(worker));
     }
+    Ok(Rc::new(RefCell::new(session)))
+}
 
-    dom.borrow_mut().sync(&session.borrow());
-    dom.borrow_mut()
-        .set_controls_enabled(false, &session.borrow());
-
-    let app_session = Rc::clone(&session);
-    let app_dom = Rc::clone(&dom);
-    let app_ctx = Rc::clone(&egui_ctx);
+async fn start_renderer(
+    canvas: HtmlCanvasElement,
+    session: &Shared<Session>,
+    dom: &Shared<Dom>,
+    egui_ctx: &Shared<Option<egui::Context>>,
+) -> Result<(), String> {
+    let app_session = Rc::clone(session);
+    let app_dom = Rc::clone(dom);
+    let app_ctx = Rc::clone(egui_ctx);
     WebRunner::new()
         .start(
             canvas.clone(),
@@ -94,31 +113,37 @@ async fn run() -> Result<(), String> {
             }),
         )
         .await
-        .map_err(|error| format!("the renderer failed to start: {error:?}"))?;
+        .map_err(|error| format!("the renderer failed to start: {error:?}"))
+}
 
-    super::frame::release_keyboard(&window, &canvas)?;
-    let ready_dom = Rc::clone(&dom);
+fn wire_ready(
+    window: &Window,
+    document: &Document,
+    canvas: &HtmlCanvasElement,
+    dom: &Shared<Dom>,
+    egui_ctx: &Shared<Option<egui::Context>>,
+) -> Result<(), String> {
+    super::frame::release_keyboard(window, canvas)?;
+    let ready_dom = Rc::clone(dom);
     let ready_document = document.clone();
-    let ready_ctx = Rc::clone(&egui_ctx);
-    after_two_frames(&window, move || {
+    let ready_canvas = canvas.clone();
+    let ready_ctx = Rc::clone(egui_ctx);
+    after_two_frames(window, move || {
         if !ready_dom.borrow().controls_enabled {
             return;
         }
-        super::frame::release_focus(&ready_document, &canvas);
+        super::frame::release_focus(&ready_document, &ready_canvas);
         // The font the drawn frames' text used, for the browser check.
         if let Some(font) = ready_ctx.borrow().as_ref().and_then(app::canvas_font) {
-            let _ = canvas.set_attribute("data-canvas-font", &font);
+            let _ = ready_canvas.set_attribute("data-canvas-font", &font);
         }
-        let _ = canvas.set_attribute("data-atune-ready", "true");
+        let _ = ready_canvas.set_attribute("data-atune-ready", "true");
         super::status::post_to_parent(&[
             ("type", "wasm-demo-ready"),
             ("build", super::status::BUILD),
         ]);
     })?;
 
-    events::wire_controls(&document, &dom, &session, &egui_ctx)?;
-    dom.borrow_mut()
-        .set_controls_enabled(true, &session.borrow());
     Ok(())
 }
 

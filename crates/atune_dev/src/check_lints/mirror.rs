@@ -182,41 +182,17 @@ pub(crate) fn run() -> result::Result<(), Vec<Error>> {
     };
 
     let mut failures: Vec<Error> = Vec::new();
-    let mut mirrored = 0_usize;
-    for table in TABLES {
-        // The workspace side is nested one level deeper (`[workspace.lints.x]`
-        // against the crate's `[lints.x]`), which is the whole reason the two
-        // cannot simply be the same table.
-        let expected = match lints(&workspace, &["workspace", "lints", table], &workspace_path) {
-            Ok(lints) => lints,
-            Err(error) => {
-                failures.push(error);
-                continue;
-            }
-        };
-        let actual = match lints(&mirror, &["lints", table], &mirror_path) {
-            Ok(lints) => lints,
-            Err(error) => {
-                failures.push(error);
-                continue;
-            }
-        };
-        mirrored += expected.len();
-        failures.extend(compare(table, &expected, &actual));
-    }
+    let mirrored = compare_tables(
+        &workspace,
+        &mirror,
+        &workspace_path,
+        &mirror_path,
+        &mut failures,
+    );
 
     // The second half. Run even when the table has drifted: the two answer
     // different questions, and a reviewer looking at one wants the other.
-    match unsafe_inventory::inventory(&root.join(MIRROR_SRC)) {
-        Ok(found) => failures.extend(unsafe_inventory::compare_operations(&found)),
-        Err(error) => failures.push(error),
-    }
-
-    match ratchet::check_tree(&root.join("crates")) {
-        Ok(Some(note)) => println!("{note}"),
-        Ok(None) => {}
-        Err(errors) => failures.extend(errors),
-    }
+    check_inventory(root, &mut failures);
 
     if failures.is_empty() {
         // Printed, like every other command's summary, because a check that says
@@ -231,6 +207,51 @@ pub(crate) fn run() -> result::Result<(), Vec<Error>> {
         Ok(())
     } else {
         Err(failures)
+    }
+}
+
+fn compare_tables(
+    workspace: &DocumentMut,
+    mirror: &DocumentMut,
+    workspace_path: &Path,
+    mirror_path: &Path,
+    failures: &mut Vec<Error>,
+) -> usize {
+    let mut mirrored = 0_usize;
+    for table in TABLES {
+        // The workspace side is nested one level deeper (`[workspace.lints.x]`
+        // against the crate's `[lints.x]`), which is the whole reason the two
+        // cannot simply be the same table.
+        let expected = match lints(workspace, &["workspace", "lints", table], workspace_path) {
+            Ok(lints) => lints,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
+        let actual = match lints(mirror, &["lints", table], mirror_path) {
+            Ok(lints) => lints,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
+        mirrored += expected.len();
+        failures.extend(compare(table, &expected, &actual));
+    }
+    mirrored
+}
+
+fn check_inventory(root: &Path, failures: &mut Vec<Error>) {
+    match unsafe_inventory::inventory(&root.join(MIRROR_SRC)) {
+        Ok(found) => failures.extend(unsafe_inventory::compare_operations(&found)),
+        Err(error) => failures.push(error),
+    }
+
+    match ratchet::check_tree(&root.join("crates")) {
+        Ok(Some(note)) => println!("{note}"),
+        Ok(None) => {}
+        Err(errors) => failures.extend(errors),
     }
 }
 

@@ -12,7 +12,7 @@ use super::{
 use crate::belief::{self, ModelMap};
 use crate::cartpole;
 use crate::chart::{self, ChartKind, Palette};
-use crate::controller::SamplerChoice;
+use crate::controller::{SamplerChoice, TrialRecord};
 use crate::heatmap::{self, Ramp};
 use crate::landscape::{BrushKind, MAX_STROKE};
 use crate::problem::Problem;
@@ -228,39 +228,10 @@ impl Session {
             .model
             .shown
             .is_some_and(|key| key.generation == self.controller.generation() && key.map == map);
-        let subtitle = match &self.model.picture {
-            Some(picture) => {
-                let whose = if self.controller.config().sampler == SamplerChoice::GpEi {
-                    "GP-EI's model"
-                } else {
-                    "a GP"
-                };
-                format!(
-                    "{whose} · {} trials · {}",
-                    picture.points,
-                    paint::learner_text(&problem, map.reading())
-                )
-            }
-            None if ready => format!("appears after {} completed trials", belief::MIN_POINTS),
-            None => "fitting…".to_owned(),
-        };
+        let subtitle = self.model_subtitle(&problem, map, ready);
         let title = paint::learner_text(&problem, map.title());
         paint::titles(&painter, area, plot, &title, &subtitle, palette);
-        let ramp = match map {
-            ModelMap::Deviation => Ramp::Deviation,
-            ModelMap::Improvement => Ramp::Improvement,
-            ModelMap::Mean | ModelMap::Off => Ramp::Value,
-        };
-        if let Some(picture) = &self.model.picture {
-            painter.image(picture.texture.id(), plot, UNIT_UV, Color32::WHITE);
-            if self.view.contours {
-                paint::paint_contours(&painter, plot, &picture.contours, palette.contour);
-            }
-        } else {
-            painter.rect_filled(plot, 0.0, palette.empty);
-        }
-        paint::frame_and_axes(&painter, plot, &problem, palette);
-        paint::colorbar(&painter, plot, ramp);
+        self.paint_model_background(&painter, plot, &problem, map, palette);
         let to_screen = paint::screen_mapper(&problem, plot);
         let records = self.controller.records();
         paint::paint_trials(&painter, records, &to_screen, false);
@@ -272,29 +243,92 @@ impl Session {
             paint::diamond(&painter, at, 7.0);
         }
         let response = ui.interact(plot, ui.scope_id().with("atune-model-map"), Sense::hover());
-        let reading = response.hover_pos().and_then(|pointer| {
-            self.model.picture.as_ref()?;
-            if let Some(record) = paint::nearest(records, &problem, plot, pointer) {
-                let lines = paint::trial_lines(&problem, record);
-                let unit = heatmap::unit_point(&problem, &record.params)?;
-                let at = lines.len();
-                return Some((lines, unit, at));
+        let reading = response
+            .hover_pos()
+            .and_then(|pointer| self.model_hover_reading(&problem, plot, pointer, records));
+        self.paint_model_hover(ui, response, reading);
+    }
+
+    fn model_subtitle(&self, problem: &Problem, map: ModelMap, ready: bool) -> String {
+        match &self.model.picture {
+            Some(picture) => {
+                let whose = if self.controller.config().sampler == SamplerChoice::GpEi {
+                    "GP-EI's model"
+                } else {
+                    "a GP"
+                };
+                format!(
+                    "{whose} · {} trials · {}",
+                    picture.points,
+                    paint::learner_text(problem, map.reading())
+                )
             }
-            let point = paint::pointer_params(&problem, plot, pointer)?;
-            let unit = heatmap::unit_point(&problem, &point)?;
-            Some((
-                vec![
-                    paint::point_line(&problem, point),
-                    format!(
-                        "{} = {}",
-                        paint::value_name(&problem),
-                        super::compact(problem.evaluate(&point))
-                    ),
-                ],
-                unit,
-                1,
-            ))
-        });
+            None if ready => format!("appears after {} completed trials", belief::MIN_POINTS),
+            None => "fitting…".to_owned(),
+        }
+    }
+
+    fn paint_model_background(
+        &self,
+        painter: &Painter,
+        plot: Rect,
+        problem: &Problem,
+        map: ModelMap,
+        palette: Colors,
+    ) {
+        let ramp = match map {
+            ModelMap::Deviation => Ramp::Deviation,
+            ModelMap::Improvement => Ramp::Improvement,
+            ModelMap::Mean | ModelMap::Off => Ramp::Value,
+        };
+        if let Some(picture) = &self.model.picture {
+            painter.image(picture.texture.id(), plot, UNIT_UV, Color32::WHITE);
+            if self.view.contours {
+                paint::paint_contours(painter, plot, &picture.contours, palette.contour);
+            }
+        } else {
+            painter.rect_filled(plot, 0.0, palette.empty);
+        }
+        paint::frame_and_axes(painter, plot, problem, palette);
+        paint::colorbar(painter, plot, ramp);
+    }
+
+    fn model_hover_reading(
+        &self,
+        problem: &Problem,
+        plot: Rect,
+        pointer: Pos2,
+        records: &[TrialRecord],
+    ) -> Option<(Vec<String>, [f64; 2], usize)> {
+        self.model.picture.as_ref()?;
+        if let Some(record) = paint::nearest(records, problem, plot, pointer) {
+            let lines = paint::trial_lines(problem, record);
+            let unit = heatmap::unit_point(problem, &record.params)?;
+            let at = lines.len();
+            return Some((lines, unit, at));
+        }
+        let point = paint::pointer_params(problem, plot, pointer)?;
+        let unit = heatmap::unit_point(problem, &point)?;
+        Some((
+            vec![
+                paint::point_line(problem, point),
+                format!(
+                    "{} = {}",
+                    paint::value_name(problem),
+                    super::compact(problem.evaluate(&point))
+                ),
+            ],
+            unit,
+            1,
+        ))
+    }
+
+    fn paint_model_hover(
+        &mut self,
+        ui: &Ui,
+        response: Response,
+        reading: Option<(Vec<String>, [f64; 2], usize)>,
+    ) {
         if let Some((mut lines, unit, at)) = reading {
             let prediction = self.model_prediction(unit);
             self.model.hover.reading = prediction;
@@ -327,32 +361,7 @@ impl Session {
         // CARBS minimizes value and cost together, so its study has two
         // objectives and no single best-so-far line.
         let pareto = config.sampler.has_cost();
-        let reference = if problem.is_learner() {
-            "0, the lower bound"
-        } else if problem.optimum_is_known() {
-            "the global minimum"
-        } else {
-            "the grid's lowest value"
-        };
-        let params = match problem.bounds() {
-            [bx, by] if problem.is_learner() => format!("{} and {} per trial", bx.label, by.label),
-            _ => "x and y per trial; dashed = the minimizers' coordinates".to_owned(),
-        };
-        let (title, subtitle) = match self.view.chart {
-            ChartKind::Values if pareto => (
-                "Value against cost".to_owned(),
-                "objective 1 = value, objective 2 = cost; highlighted = Pareto front".to_owned(),
-            ),
-            ChartKind::Values => (
-                "Value per trial".to_owned(),
-                "dots = trial values; line = best so far".to_owned(),
-            ),
-            ChartKind::Gap => (
-                "Gap to the minimum".to_owned(),
-                format!("value − {reference}, log scale; line = best so far"),
-            ),
-            ChartKind::Params => ("Where each trial looked".to_owned(), params),
-        };
+        let (title, subtitle) = Self::chart_heading(problem, self.view.chart, pareto);
         painter.text(
             egui::pos2(area.left() + 4.0, area.top() + 2.0),
             Align2::LEFT_TOP,
@@ -410,6 +419,56 @@ impl Session {
             }
         }
         Some(area)
+    }
+
+    fn chart_heading(problem: &Problem, chart: ChartKind, pareto: bool) -> (String, String) {
+        match chart {
+            ChartKind::Values => Self::value_heading(pareto),
+            ChartKind::Gap => (
+                "Gap to the minimum".to_owned(),
+                format!(
+                    "value − {}, log scale; line = best so far",
+                    Self::chart_reference(problem)
+                ),
+            ),
+            ChartKind::Params => (
+                "Where each trial looked".to_owned(),
+                Self::chart_params(problem),
+            ),
+        }
+    }
+
+    fn chart_reference(problem: &Problem) -> &'static str {
+        if problem.is_learner() {
+            "0, the lower bound"
+        } else if problem.optimum_is_known() {
+            "the global minimum"
+        } else {
+            "the grid's lowest value"
+        }
+    }
+
+    fn chart_params(problem: &Problem) -> String {
+        match problem.bounds() {
+            [bx, by] if problem.is_learner() => {
+                format!("{} and {} per trial", bx.label, by.label)
+            }
+            _ => "x and y per trial; dashed = the minimizers' coordinates".to_owned(),
+        }
+    }
+
+    fn value_heading(pareto: bool) -> (String, String) {
+        if pareto {
+            (
+                "Value against cost".to_owned(),
+                "objective 1 = value, objective 2 = cost; highlighted = Pareto front".to_owned(),
+            )
+        } else {
+            (
+                "Value per trial".to_owned(),
+                "dots = trial values; line = best so far".to_owned(),
+            )
+        }
     }
 
     /// The policy panel: the best completed trial's policy balancing the pole

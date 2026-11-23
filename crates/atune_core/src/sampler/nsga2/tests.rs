@@ -67,6 +67,25 @@ fn completed(number: u64, params: &Assignment, values: Vec<f64>) -> FrozenTrial 
     trial
 }
 
+fn expected_sbx_child(x1: f64, x2: f64, u: f64, eta: f64) -> f64 {
+    let exponent = 1.0 / (eta + 1.0);
+    let beta = if u <= 0.5 {
+        (2.0 * u).powf(exponent)
+    } else {
+        (1.0 / (2.0 * (1.0 - u))).powf(exponent)
+    };
+    0.5 * ((1.0 + beta) * x1 + (1.0 - beta) * x2)
+}
+
+fn expected_polynomial_delta(u: f64, eta: f64) -> f64 {
+    let exponent = 1.0 / (eta + 1.0);
+    if u < 0.5 {
+        (2.0 * u).powf(exponent) - 1.0
+    } else {
+        1.0 - (2.0 * (1.0 - u)).powf(exponent)
+    }
+}
+
 // =========================================================================
 // SBX — the exact golden
 // =========================================================================
@@ -84,17 +103,11 @@ fn completed(number: u64, params: &Assignment, values: Vec<f64>) -> FrozenTrial 
 #[test]
 fn sbx_is_the_hand_computed_child() {
     let eta = 20.0_f64;
-    let exponent = 1.0 / (eta + 1.0);
     let (x1, x2) = (0.25_f64, 0.75_f64);
 
     for u in [0.0_f64, 0.1, 0.25, 0.5, 0.500_000_1, 0.75, 0.9, 0.999] {
         // The published definition, applied here and nowhere else.
-        let beta = if u <= 0.5 {
-            (2.0 * u).powf(exponent)
-        } else {
-            (1.0 / (2.0 * (1.0 - u))).powf(exponent)
-        };
-        let expected = 0.5 * ((1.0 + beta) * x1 + (1.0 - beta) * x2);
+        let expected = expected_sbx_child(x1, x2, u, eta);
         let got = variation::sbx_child(x1, x2, u, eta);
         assert!(
             (got - expected.clamp(0.0, 1.0)).abs() < 1e-15,
@@ -163,14 +176,9 @@ fn a_larger_crossover_eta_keeps_children_closer_to_their_parent() {
 #[test]
 fn polynomial_mutation_is_the_hand_computed_delta() {
     let eta = 20.0_f64;
-    let exponent = 1.0 / (eta + 1.0);
 
     for u in [0.0_f64, 0.1, 0.25, 0.4999, 0.5, 0.75, 0.9, 0.999] {
-        let expected = if u < 0.5 {
-            (2.0 * u).powf(exponent) - 1.0
-        } else {
-            1.0 - (2.0 * (1.0 - u)).powf(exponent)
-        };
+        let expected = expected_polynomial_delta(u, eta);
         assert!(
             (variation::polynomial_delta(u, eta) - expected).abs() < 1e-15,
             "u = {u}"
@@ -213,6 +221,57 @@ fn polynomial_mutation_is_the_hand_computed_delta() {
 /// draw (the RNG stream then desynchronises, exactly the defect DEHB's
 /// `crossover_bin` documents), and when a categorical gene is blended instead of
 /// copied.
+/// The documented crossover stream: one draw per gene, SBX for a numeric
+/// gene and a swap coin for a categorical one.
+fn reference_crossover(
+    rng: &mut ChaCha8Rng,
+    kinds: &[GeneKind],
+    parent_a: &[f64],
+    parent_b: &[f64],
+    eta_c: f64,
+    swap: f64,
+) -> Vec<f64> {
+    let mut expected: Vec<f64> = Vec::new();
+    for (index, kind) in kinds.iter().enumerate() {
+        let u = rng.random::<f64>();
+        let (x1, x2) = (parent_a[index], parent_b[index]);
+        expected.push(match kind {
+            GeneKind::Numeric => expected_sbx_child(x1, x2, u, eta_c).clamp(0.0, 1.0),
+            GeneKind::Categorical => {
+                if u < swap {
+                    x2
+                } else {
+                    x1
+                }
+            }
+        });
+    }
+    expected
+}
+
+/// The documented mutation stream over `expected`.
+fn reference_mutation(
+    rng: &mut ChaCha8Rng,
+    kinds: &[GeneKind],
+    expected: &mut [f64],
+    eta_m: f64,
+    rate: f64,
+) {
+    // Mutation: exactly two draws per gene, whether or not the coin fires.
+    for (index, kind) in kinds.iter().enumerate() {
+        let coin = rng.random::<f64>();
+        let u = rng.random::<f64>();
+        if coin >= rate {
+            continue;
+        }
+        let delta = expected_polynomial_delta(u, eta_m);
+        expected[index] = match kind {
+            GeneKind::Numeric => (expected[index] + delta).clamp(0.0, 1.0),
+            GeneKind::Categorical => u,
+        };
+    }
+}
+
 #[test]
 fn crossover_and_mutation_follow_the_documented_rng_stream() {
     let kinds = [
@@ -230,47 +289,15 @@ fn crossover_and_mutation_follow_the_documented_rng_stream() {
 
     // ---- the reference, computed here from the documented stream ----------
     let mut reference_rng = ChaCha8Rng::seed_from_u64(20_260_721);
-    let mut expected: Vec<f64> = Vec::new();
-    for (index, kind) in kinds.iter().enumerate() {
-        let u = reference_rng.random::<f64>();
-        let (x1, x2) = (parent_a[index], parent_b[index]);
-        expected.push(match kind {
-            GeneKind::Numeric => {
-                let exponent = 1.0 / (eta_c + 1.0);
-                let beta = if u <= 0.5 {
-                    (2.0 * u).powf(exponent)
-                } else {
-                    (1.0 / (2.0 * (1.0 - u))).powf(exponent)
-                };
-                (0.5 * ((1.0 + beta) * x1 + (1.0 - beta) * x2)).clamp(0.0, 1.0)
-            }
-            GeneKind::Categorical => {
-                if u < swap {
-                    x2
-                } else {
-                    x1
-                }
-            }
-        });
-    }
-    // Mutation: exactly two draws per gene, whether or not the coin fires.
-    for (index, kind) in kinds.iter().enumerate() {
-        let coin = reference_rng.random::<f64>();
-        let u = reference_rng.random::<f64>();
-        if coin >= rate {
-            continue;
-        }
-        let exponent = 1.0 / (eta_m + 1.0);
-        let delta = if u < 0.5 {
-            (2.0 * u).powf(exponent) - 1.0
-        } else {
-            1.0 - (2.0 * (1.0 - u)).powf(exponent)
-        };
-        expected[index] = match kind {
-            GeneKind::Numeric => (expected[index] + delta).clamp(0.0, 1.0),
-            GeneKind::Categorical => u,
-        };
-    }
+    let mut expected = reference_crossover(
+        &mut reference_rng,
+        &kinds,
+        &parent_a,
+        &parent_b,
+        eta_c,
+        swap,
+    );
+    reference_mutation(&mut reference_rng, &kinds, &mut expected, eta_m, rate);
 
     // ---- the production path ---------------------------------------------
     let mut rng = ChaCha8Rng::seed_from_u64(20_260_721);
@@ -595,30 +622,19 @@ fn breeding_one_child_is_the_hand_worked_composition() {
     let parent_a = state.elite[first].genes.clone();
     let parent_b = state.elite[second].genes.clone();
 
-    let exponent_c = 1.0 / (DEFAULT_CROSSOVER_ETA + 1.0);
     let mut expected: Vec<f64> = Vec::new();
     for gene in 0..2_usize {
         let u = reference.random::<f64>();
-        let beta = if u <= 0.5 {
-            (2.0 * u).powf(exponent_c)
-        } else {
-            (1.0 / (2.0 * (1.0 - u))).powf(exponent_c)
-        };
-        let child = 0.5 * ((1.0 + beta) * parent_a[gene] + (1.0 - beta) * parent_b[gene]);
+        let child = expected_sbx_child(parent_a[gene], parent_b[gene], u, DEFAULT_CROSSOVER_ETA);
         expected.push(child.clamp(0.0, 1.0));
     }
-    let exponent_m = 1.0 / (DEFAULT_MUTATION_ETA + 1.0);
     for gene in &mut expected {
         let coin = reference.random::<f64>();
         let u = reference.random::<f64>();
         if coin >= 0.5 {
             continue; // rate = 1/d = 1/2
         }
-        let delta = if u < 0.5 {
-            (2.0 * u).powf(exponent_m) - 1.0
-        } else {
-            1.0 - (2.0 * (1.0 - u)).powf(exponent_m)
-        };
+        let delta = expected_polynomial_delta(u, DEFAULT_MUTATION_ETA);
         *gene = (*gene + delta).clamp(0.0, 1.0);
     }
 

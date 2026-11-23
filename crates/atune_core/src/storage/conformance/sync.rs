@@ -5,7 +5,7 @@ use super::support;
 use crate::direction::Direction;
 #[cfg(all(feature = "system", not(target_family = "wasm")))]
 use crate::error::Result;
-use crate::id::StudyId;
+use crate::id::{StudyId, TrialId};
 use crate::storage::{Cursor, Storage, SyncPage};
 use crate::study::StudyView;
 use crate::trial::{Intermediate, TrialDelta, TrialState};
@@ -207,47 +207,87 @@ fn check_sync_pages_after_cursor(check: &str, storage: &dyn Storage, study: Stud
         expected.len() == 3,
         &format!("{expected:?}"),
     );
+    check_pages_after_cursor(check, storage, study, before, &expected, head, active.len());
+}
+
+fn check_pages_after_cursor(
+    check: &str,
+    storage: &dyn Storage,
+    study: StudyId,
+    before: Cursor,
+    expected: &[&TrialDelta],
+    head: Cursor,
+    trials: usize,
+) {
     for page_size in [0_usize, 1, 2, 3, 10] {
-        let mut cursor = before;
-        let mut paged = Vec::new();
-        for _ in 0..=active.len() {
-            let page = support::expect_ok(
-                check,
-                "page after nonzero cursor",
-                storage.sync_limited(study, cursor, page_size),
-            );
-            support::expect_true(
-                check,
-                "bounded page and strict sequence order",
-                (page_size == 0 || page.deltas.len() <= page_size)
-                    && page.deltas.iter().all(|delta| delta.seq > cursor.get())
-                    && page.deltas.windows(2).all(|pair| pair[0].seq < pair[1].seq),
-                &format!("{page:?}"),
-            );
-            support::expect_true(
-                check,
-                "continuations advance",
-                !page.more || page.cursor > cursor,
-                &format!("{page:?}"),
-            );
-            cursor = page.cursor;
-            paged.extend(page.deltas);
-            if !page.more {
-                break;
-            }
-        }
-        support::expect_true(
-            check,
-            "pages after cursor equal the filtered full feed",
-            cursor == head
-                && paged.len() == expected.len()
-                && paged
-                    .iter()
-                    .zip(&expected)
-                    .all(|(a, b)| a.seq == b.seq && a.trial == b.trial),
-            &format!("page_size={page_size}: {paged:?} vs {expected:?}"),
-        );
+        let (paged, cursor) =
+            fold_pages_after_cursor(check, storage, study, before, page_size, trials);
+        check_pages_match_filtered_feed(check, page_size, &paged, cursor, expected, head);
     }
+}
+
+fn fold_pages_after_cursor(
+    check: &str,
+    storage: &dyn Storage,
+    study: StudyId,
+    before: Cursor,
+    page_size: usize,
+    trials: usize,
+) -> (Vec<TrialDelta>, Cursor) {
+    let mut cursor = before;
+    let mut paged = Vec::new();
+    for _ in 0..=trials {
+        let page = support::expect_ok(
+            check,
+            "page after nonzero cursor",
+            storage.sync_limited(study, cursor, page_size),
+        );
+        check_sync_page_after_cursor(check, &page, cursor, page_size);
+        cursor = page.cursor;
+        paged.extend(page.deltas);
+        if !page.more {
+            break;
+        }
+    }
+    (paged, cursor)
+}
+
+fn check_sync_page_after_cursor(check: &str, page: &SyncPage, cursor: Cursor, page_size: usize) {
+    support::expect_true(
+        check,
+        "bounded page and strict sequence order",
+        (page_size == 0 || page.deltas.len() <= page_size)
+            && page.deltas.iter().all(|delta| delta.seq > cursor.get())
+            && page.deltas.windows(2).all(|pair| pair[0].seq < pair[1].seq),
+        &format!("{page:?}"),
+    );
+    support::expect_true(
+        check,
+        "continuations advance",
+        !page.more || page.cursor > cursor,
+        &format!("{page:?}"),
+    );
+}
+
+fn check_pages_match_filtered_feed(
+    check: &str,
+    page_size: usize,
+    paged: &[TrialDelta],
+    cursor: Cursor,
+    expected: &[&TrialDelta],
+    head: Cursor,
+) {
+    support::expect_true(
+        check,
+        "pages after cursor equal the filtered full feed",
+        cursor == head
+            && paged.len() == expected.len()
+            && paged
+                .iter()
+                .zip(expected.iter())
+                .all(|(a, b)| a.seq == b.seq && a.trial == b.trial),
+        &format!("page_size={page_size}: {paged:?} vs {expected:?}"),
+    );
 }
 
 /// A sync that has nothing new returns no deltas and the same cursor, however
@@ -472,40 +512,31 @@ pub fn check_sync_coalesces_latest_snapshot_per_changed_trial(
         "first heartbeat again",
         storage.heartbeat(first, 100),
     );
+    check_coalesced_latest_snapshot(CHECK, storage.as_ref(), study, first, second, cursor);
+}
 
+fn check_coalesced_latest_snapshot(
+    check: &str,
+    storage: &dyn Storage,
+    study: StudyId,
+    first: TrialId,
+    second: TrialId,
+    cursor: Cursor,
+) {
     let SyncPage {
         deltas,
         cursor: next,
         more,
-    } = support::expect_ok(CHECK, "coalesced sync", storage.sync(study, cursor));
+    } = support::expect_ok(check, "coalesced sync", storage.sync(study, cursor));
     support::expect_true(
-        CHECK,
+        check,
         "many unseen mutations coalesce to one complete snapshot per changed trial",
         deltas.len() == 2 && !more,
         &format!("expected 2 changed trials, got {deltas:?}"),
     );
+    check_coalesced_delta_details(check, &deltas, first, second);
     support::expect_true(
-        CHECK,
-        "deltas are ordered by each trial's latest mutation",
-        deltas.first().is_some_and(|delta| delta.trial.id == second)
-            && deltas.last().is_some_and(|delta| delta.trial.id == first),
-        &format!("{deltas:?}"),
-    );
-    let latest_first = deltas.iter().find(|delta| delta.trial.id == first);
-    support::expect_true(
-        CHECK,
-        "the coalesced snapshot contains every accepted write",
-        latest_first.is_some_and(|delta| {
-            delta.trial.params.contains("lr")
-                && delta.trial.intermediates == [Intermediate::from((1, vec![0.5]))]
-                && delta.trial.values == Some(vec![0.5])
-                && delta.trial.error.as_deref() == Some("note")
-                && delta.trial.heartbeat_millis == Some(100)
-        }),
-        &format!("{latest_first:?}"),
-    );
-    support::expect_true(
-        CHECK,
+        check,
         "the cursor advances to cover all coalesced mutations",
         next > cursor && deltas.last().is_some_and(|delta| next.get() >= delta.seq),
         &format!("{cursor} -> {next}, {deltas:?}"),
@@ -515,12 +546,40 @@ pub fn check_sync_coalesces_latest_snapshot_per_changed_trial(
         deltas: empty,
         cursor: same,
         more,
-    } = support::expect_ok(CHECK, "head sync", storage.sync(study, next));
+    } = support::expect_ok(check, "head sync", storage.sync(study, next));
     support::expect_true(
-        CHECK,
+        check,
         "repeating at the returned cursor is empty and idempotent",
         empty.is_empty() && !more && same == next,
         &format!("{empty:?}, {next} -> {same}"),
+    );
+}
+
+fn check_coalesced_delta_details(
+    check: &str,
+    deltas: &[TrialDelta],
+    first: TrialId,
+    second: TrialId,
+) {
+    support::expect_true(
+        check,
+        "deltas are ordered by each trial's latest mutation",
+        deltas.first().is_some_and(|delta| delta.trial.id == second)
+            && deltas.last().is_some_and(|delta| delta.trial.id == first),
+        &format!("{deltas:?}"),
+    );
+    let latest_first = deltas.iter().find(|delta| delta.trial.id == first);
+    support::expect_true(
+        check,
+        "the coalesced snapshot contains every accepted write",
+        latest_first.is_some_and(|delta| {
+            delta.trial.params.contains("lr")
+                && delta.trial.intermediates == [Intermediate::from((1, vec![0.5]))]
+                && delta.trial.values == Some(vec![0.5])
+                && delta.trial.error.as_deref() == Some("note")
+                && delta.trial.heartbeat_millis == Some(100)
+        }),
+        &format!("{latest_first:?}"),
     );
 }
 
@@ -651,14 +710,25 @@ pub fn check_sync_limited_pages_fold_to_one_full_sync(new_storage: &dyn Fn() -> 
         &format!("expected {TRIALS}, got {}", full.len()),
     );
 
+    check_sync_limited_boundaries(CHECK, storage.as_ref(), study, &full, head, TRIALS);
+}
+
+fn check_sync_limited_boundaries(
+    check: &str,
+    storage: &dyn Storage,
+    study: StudyId,
+    full: &[TrialDelta],
+    head: Cursor,
+    trials: usize,
+) {
     // An unbounded page is exactly a full sync, and never claims more.
     let unbounded = support::expect_ok(
-        CHECK,
+        check,
         "sync_limited(0) must succeed",
         storage.sync_limited(study, Cursor::BEGIN, 0),
     );
     support::expect_true(
-        CHECK,
+        check,
         "max_trials == 0 is the unbounded feed",
         !unbounded.more
             && unbounded.cursor == head
@@ -673,23 +743,46 @@ pub fn check_sync_limited_pages_fold_to_one_full_sync(new_storage: &dyn Fn() -> 
 
     // A bound larger than the feed does not invent a continuation.
     let roomy = support::expect_ok(
-        CHECK,
+        check,
         "sync_limited(large) must succeed",
-        storage.sync_limited(study, Cursor::BEGIN, TRIALS + 1),
+        storage.sync_limited(study, Cursor::BEGIN, trials + 1),
     );
     support::expect_true(
-        CHECK,
+        check,
         "a page that fits is not marked as truncated",
-        !roomy.more && roomy.cursor == head && roomy.deltas.len() == TRIALS,
+        !roomy.more && roomy.cursor == head && roomy.deltas.len() == trials,
         &format!("more={}, {} -> {:?}", roomy.more, head, roomy.cursor),
     );
-    check_exactly_full_pages_are_complete(CHECK, storage.as_ref(), study, &full, head);
+    check_exactly_full_pages_are_complete(check, storage, study, full, head);
+    check_folded_pages(check, storage, study, full, head, trials);
 
+    // Paging at the head is empty, idempotent and never claims more.
+    let at_head = support::expect_ok(
+        check,
+        "paged head sync",
+        storage.sync_limited(study, head, 1),
+    );
+    support::expect_true(
+        check,
+        "a bounded sync at the head is empty and idempotent",
+        at_head.deltas.is_empty() && !at_head.more && at_head.cursor == head,
+        &format!("{at_head:?}"),
+    );
+}
+
+fn check_folded_pages(
+    check: &str,
+    storage: &dyn Storage,
+    study: StudyId,
+    full: &[TrialDelta],
+    head: Cursor,
+    trials: usize,
+) {
     // Page it a few sizes at a time and fold.
-    for page_size in [1_usize, 2, TRIALS] {
-        let (folded, cursor) = fold_paged_sync(CHECK, storage.as_ref(), study, page_size, TRIALS);
+    for page_size in [1_usize, 2, trials] {
+        let (folded, cursor) = fold_paged_sync(check, storage, study, page_size, trials);
         support::expect_true(
-            CHECK,
+            check,
             "folding the pages reproduces the unbounded feed exactly",
             folded.len() == full.len()
                 && folded
@@ -699,25 +792,12 @@ pub fn check_sync_limited_pages_fold_to_one_full_sync(new_storage: &dyn Fn() -> 
             &format!("page_size={page_size}: {folded:?} vs {full:?}"),
         );
         support::expect_true(
-            CHECK,
+            check,
             "the final page lands on the head cursor",
             cursor == head,
             &format!("page_size={page_size}: {cursor} vs {head}"),
         );
     }
-
-    // Paging at the head is empty, idempotent and never claims more.
-    let at_head = support::expect_ok(
-        CHECK,
-        "paged head sync",
-        storage.sync_limited(study, head, 1),
-    );
-    support::expect_true(
-        CHECK,
-        "a bounded sync at the head is empty and idempotent",
-        at_head.deltas.is_empty() && !at_head.more && at_head.cursor == head,
-        &format!("{at_head:?}"),
-    );
 }
 
 /// [`Storage::sync_head`] is exactly the cursor a full [`Storage::sync`]

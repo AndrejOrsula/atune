@@ -34,8 +34,8 @@ use atune::scheduler::{AshaPruner, Pbt};
 use atune::seed_protocol::{Aggregate, Pairing, SeedProtocol};
 use atune::space::{Distribution, Scale, SpaceSchema, dsl};
 use atune::storage::{MemStorage, ParamWrite, Storage};
-use atune::study::{Budget, Direction, Study, StudyConfig};
-use atune::trial::TrialState;
+use atune::study::{Budget, Direction, Study, StudyConfig, StudyLoadOutcome, StudyLocator};
+use atune::trial::{FrozenTrial, TrialState};
 use atune::{Random, Sampler, Scheduler};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -518,8 +518,8 @@ use atune::id::WorkerId;
 use atune::sampler::SamplerState;
 use atune::space::{Assignment, ParamValue};
 use atune::storage;
-use atune::study::StudyView;
-use atune::trial::{FrozenTrial, TrialMeta};
+use atune::study::{FinalReport, StudyView};
+use atune::trial::TrialMeta;
 use std::path::Path;
 use std::{env, fs, io};
 #[cfg(feature = "system")]
@@ -1337,7 +1337,6 @@ fn the_oniro_facade_v2_additions_drive_a_located_constrained_study() {
     use atune::id::WorkerId;
     use atune::space::ParamValue;
     use atune::storage::FailoverPolicy;
-    use atune::study::{StudyLoadOutcome, StudyLocator};
 
     let named = dsl::parse_named("lr = loguniform(1e-4, 1e-1)").unwrap();
     assert_eq!(named.name, "lr");
@@ -1360,10 +1359,7 @@ fn the_oniro_facade_v2_additions_drive_a_located_constrained_study() {
     assert!(!policy.is_empty());
     assert_eq!(schema.names().collect::<Vec<_>>(), ["lr", "opt", "fixed"]);
     assert!(schema.contains("lr") && !schema.contains("missing"));
-    for spec in &schema {
-        let single = spec.distribution().is_single_valued();
-        assert_eq!(single, spec.name() == "fixed", "{}", spec.name());
-    }
+    assert_schema_specs(&schema);
     let opt = schema.distribution("opt").unwrap();
     let Distribution::Cat { choices } = opt else {
         panic!("choice() is categorical, got {opt:?}");
@@ -1388,8 +1384,7 @@ fn the_oniro_facade_v2_additions_drive_a_located_constrained_study() {
         .with_test_seeds(2)
         .with_pairing(Pairing::Paired)
         .with_aggregate(Aggregate::Mean);
-    assert_eq!(protocol.test_seeds(), 2);
-    assert_eq!(protocol.aggregate().apply(&[1.0, 3.0]).unwrap(), 2.0);
+    assert_seed_protocol(&protocol);
     let held_out = protocol.test_seed(3, 0, 1);
 
     let storage: Arc<dyn Storage> = atune::open_storage(":memory:").unwrap();
@@ -1415,7 +1410,7 @@ fn the_oniro_facade_v2_additions_drive_a_located_constrained_study() {
                     .with_seed(3)
                     .with_directions([Direction::Maximize])
                     .unwrap()
-                    .with_space(schema.clone())
+                    .with_space(schema)
                     .with_seed_protocol(protocol),
             )
             .unwrap(),
@@ -1449,35 +1444,14 @@ fn the_oniro_facade_v2_additions_drive_a_located_constrained_study() {
     assert_eq!(id, study.id());
     let resumed = builder().load(id).unwrap();
     let view = resumed.view().unwrap();
-    assert_eq!(view.all().count(), 4);
-    assert_eq!(view.completed().count(), 4);
-    for trial in view.completed() {
-        assert_eq!(trial.state, TrialState::Complete);
-        assert!(trial.number.get() < 4);
-        assert!(matches!(trial.params.get("lr"), Some(ParamValue::F64(_))));
-        assert!(trial.distributions.contains_key("lr"));
-        assert_eq!(trial.values.as_ref().map(Vec::len), Some(1));
-        assert!(trial.intermediates.is_empty());
-        assert_eq!(
-            resumed.trial_constraints(trial.id).unwrap().as_deref(),
-            Some(&[-1.0][..])
-        );
-    }
+    assert_completed_trials(&resumed, &view);
 
     // The held-out stage reranks on test constraints and reports per entry.
     let report = resumed.reevaluate(objective, 4).unwrap();
     let [_, _, _, _] = report.entries.as_slice() else {
         panic!("expected exactly four report entries");
     };
-    for entry in &report.entries {
-        assert!(entry.number.get() < 4);
-        assert!(entry.tune_value.is_finite() && entry.test_value.is_finite());
-        assert!(entry.overfit_gap.is_finite());
-    }
-    // Every candidate violates on a held-out seed and ties on violation, so
-    // the earliest tune-ranked entry stays the best.
-    assert_eq!(report.best, Some(report.entries[0].number));
-    assert!(!report.best_changed_under_test());
+    assert_reevaluation_report(&report);
 
     // Failover runs, or reports a typed capability gap.
     let failover = FailoverPolicy::new(1, WorkerId::new(u64::MAX));
@@ -1512,6 +1486,47 @@ fn the_oniro_facade_v2_additions_drive_a_located_constrained_study() {
         ParamValue::Bool(true),
         Distribution::Bool,
     );
+}
+
+fn assert_reevaluation_report(report: &FinalReport) {
+    for entry in &report.entries {
+        assert!(entry.number.get() < 4);
+        assert!(entry.tune_value.is_finite() && entry.test_value.is_finite());
+        assert!(entry.overfit_gap.is_finite());
+    }
+    // Every candidate violates on a held-out seed and ties on violation, so
+    // the earliest tune-ranked entry stays the best.
+    assert_eq!(report.best, Some(report.entries[0].number));
+    assert!(!report.best_changed_under_test());
+}
+
+fn assert_completed_trials(resumed: &Study, view: &StudyView) {
+    assert_eq!(view.all().count(), 4);
+    assert_eq!(view.completed().count(), 4);
+    for trial in view.completed() {
+        assert_eq!(trial.state, TrialState::Complete);
+        assert!(trial.number.get() < 4);
+        assert!(matches!(trial.params.get("lr"), Some(ParamValue::F64(_))));
+        assert!(trial.distributions.contains_key("lr"));
+        assert_eq!(trial.values.as_ref().map(Vec::len), Some(1));
+        assert!(trial.intermediates.is_empty());
+        assert_eq!(
+            resumed.trial_constraints(trial.id).unwrap().as_deref(),
+            Some(&[-1.0][..])
+        );
+    }
+}
+
+fn assert_schema_specs(schema: &SpaceSchema) {
+    for spec in schema {
+        let single = spec.distribution().is_single_valued();
+        assert_eq!(single, spec.name() == "fixed", "{}", spec.name());
+    }
+}
+
+fn assert_seed_protocol(protocol: &SeedProtocol) {
+    assert_eq!(protocol.test_seeds(), 2);
+    assert_eq!(protocol.aggregate().apply(&[1.0, 3.0]).unwrap(), 2.0);
 }
 
 // The v2 additions from the later producer-queue rows: stop handle, target

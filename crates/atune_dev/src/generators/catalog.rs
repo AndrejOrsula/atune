@@ -570,10 +570,7 @@ fn check_flat_list_agrees(lib: &SourceFile, modules: &BTreeMap<String, Vec<Expor
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Catalog, Declaration, Export, GENERATOR, cell, facade_modules, implementors, scope_of,
-        summary_for,
-    };
+    use super::{Catalog, Declaration, Export, GENERATOR};
     use crate::generated_doc::GeneratedDoc;
     use crate::rust_source;
     use std::collections::BTreeMap;
@@ -600,14 +597,18 @@ mod tests {
                 unreadable: Some("a link it cannot classify".to_owned()),
             }],
         );
-        let error = summary_for(&entry, &declarations).unwrap_err().to_string();
+        let error = super::summary_for(&entry, &declarations)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("cannot rewrite"), "{error}");
         assert!(error.contains("a link it cannot classify"), "{error}");
         assert!(!error.contains("has no doc comment"), "{error}");
 
         // …and a genuinely undocumented type still says exactly that.
         declarations.get_mut("Storage").unwrap()[0].unreadable = None;
-        let error = summary_for(&entry, &declarations).unwrap_err().to_string();
+        let error = super::summary_for(&entry, &declarations)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("has no doc comment"), "{error}");
     }
 
@@ -617,7 +618,7 @@ mod tests {
         // the facade module exports must be the same set of names.
         let facade = rust_source::walk(GENERATOR, "crates/atune/src").unwrap();
         let core = rust_source::walk(GENERATOR, "crates/atune_core/src").unwrap();
-        let found = implementors(&facade, &core);
+        let found = super::implementors(&facade, &core);
         let schedulers = &found["Scheduler"];
         assert!(schedulers.contains("FreezeThaw"), "{schedulers:?}");
         assert!(schedulers.contains("Pbt"), "{schedulers:?}");
@@ -628,7 +629,7 @@ mod tests {
             .iter()
             .find(|file| file.path == "crates/atune/src/lib.rs")
             .unwrap();
-        let modules = facade_modules(lib);
+        let modules = super::facade_modules(lib);
         let listed: Vec<&str> = modules["scheduler"]
             .iter()
             .map(|export| export.name.as_str())
@@ -661,15 +662,15 @@ mod tests {
 
     #[test]
     fn a_pipe_in_a_summary_cannot_break_the_table() {
-        assert_eq!(cell("a | b"), "a \\| b");
+        assert_eq!(super::cell("a | b"), "a \\| b");
     }
 
     #[test]
     fn a_re_export_path_resolves_to_its_directory() {
         assert_eq!(
-            scope_of("atune_core::sampler"),
+            super::scope_of("atune_core::sampler"),
             "crates/atune_core/src/sampler"
         );
-        assert_eq!(scope_of("crate::gp"), "crates/atune/src/gp");
+        assert_eq!(super::scope_of("crate::gp"), "crates/atune/src/gp");
     }
 }

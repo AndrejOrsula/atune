@@ -29,8 +29,8 @@
 // the trial lifecycle and fail-over — `docs/concepts/study-and-trial.md`.
 
 use super::record::{
-    FencedMutationOp, JsonF64, LifecycleStateWrite, Op, OutboxEffectKeyRepr, OutboxKeyRepr,
-    ParamEntry, ParamValueRepr, TerminalOutcomeOp, TrialTemplateRepr,
+    FencedMutationOp, LifecycleStateWrite, Op, OutboxEffectKeyRepr, OutboxKeyRepr, ParamEntry,
+    ParamValueRepr, SafeF64, TerminalOutcomeOp, TrialTemplateRepr,
 };
 use crate::attrs::UserAttrs;
 use crate::error::{Error, Result};
@@ -71,9 +71,8 @@ use state_model::{LifecycleEntry, StudyEntry, TrialEntry};
 #[cfg(test)]
 use std::cell::Cell;
 use validation::{
-    apply_param_entries, canonical_state_scope, corrupt, finalization_blob,
-    mutation_replaces_canonical_state, no_study, no_trial, outbox_write_kind, overflow,
-    unsupported, validate_finalization_access, validate_replayed_transition,
+    apply_param_entries, corrupt, finalization_blob, no_study, no_trial, outbox_write_kind,
+    overflow, unsupported, validate_finalization_access, validate_replayed_transition,
     validate_replayed_values, validate_state_owner,
 };
 

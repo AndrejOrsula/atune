@@ -502,29 +502,11 @@ impl Distribution {
                     log: seed_log,
                     step: seed_step,
                 },
-            ) => {
-                if log != seed_log || step.is_some() != seed_step.is_some() {
-                    return false;
-                }
-                if *low > *seed_low || *high < *seed_high {
-                    return false;
-                }
-                match (step, seed_step) {
-                    (Some(step), Some(seed_step)) => {
-                        // Same grid pitch (compared as the stored bits, not
-                        // as arithmetic — the pitch is frozen, never
-                        // derived), and the anchor moved by a whole number
-                        // of steps (or not at all). The cell test alone
-                        // accepts a shift below `f64::EPSILON` of a coarse
-                        // step, so the live grid must also contain the
-                        // seed's anchor.
-                        step.to_bits() == seed_step.to_bits()
-                            && is_representable_cell(cells_between(*seed_low, *low, *step))
-                            && self.contains(&ParamValue::F64(*seed_low))
-                    }
-                    _ => true,
-                }
-            }
+            ) => Self::float_is_expansion(
+                (*low, *high, *log, *step),
+                (*seed_low, *seed_high, *seed_log, *seed_step),
+                self,
+            ),
             (
                 Self::Int {
                     low,
@@ -538,19 +520,54 @@ impl Distribution {
                     log: seed_log,
                     step: seed_step,
                 },
-            ) => {
-                log == seed_log
-                    && step == seed_step
-                    && *low <= *seed_low
-                    && *high >= *seed_high
-                    && (i128::from(*seed_low) - i128::from(*low))
-                        .rem_euclid(i128::from((*step).max(1)))
-                        == 0
-            }
+            ) => Self::int_is_expansion(
+                (*low, *high, *log, *step),
+                (*seed_low, *seed_high, *seed_log, *seed_step),
+            ),
             // A categorical or boolean support cannot grow at all, so
             // the only "expansion" is identity.
             (a, b) => a == b,
         }
+    }
+
+    fn float_is_expansion(
+        live: (f64, f64, bool, Option<f64>),
+        seed: (f64, f64, bool, Option<f64>),
+        distribution: &Self,
+    ) -> bool {
+        let (low, high, log, step) = live;
+        let (seed_low, seed_high, baseline_log, seed_step) = seed;
+        if log != baseline_log || step.is_some() != seed_step.is_some() {
+            return false;
+        }
+        if low > seed_low || high < seed_high {
+            return false;
+        }
+        match (step, seed_step) {
+            (Some(step), Some(seed_step)) => {
+                // Same grid pitch (compared as the stored bits, not
+                // as arithmetic — the pitch is frozen, never
+                // derived), and the anchor moved by a whole number
+                // of steps (or not at all). The cell test alone
+                // accepts a shift below `f64::EPSILON` of a coarse
+                // step, so the live grid must also contain the
+                // seed's anchor.
+                step.to_bits() == seed_step.to_bits()
+                    && is_representable_cell(cells_between(seed_low, low, step))
+                    && distribution.contains(&ParamValue::F64(seed_low))
+            }
+            _ => true,
+        }
+    }
+
+    fn int_is_expansion(live: (i64, i64, bool, i64), seed: (i64, i64, bool, i64)) -> bool {
+        let (low, high, log, step) = live;
+        let (seed_low, seed_high, baseline_log, seed_step) = seed;
+        log == baseline_log
+            && step == seed_step
+            && low <= seed_low
+            && high >= seed_high
+            && (i128::from(seed_low) - i128::from(low)).rem_euclid(i128::from(step.max(1))) == 0
     }
 
     /// `true` if `log` scaling is in effect.
@@ -585,69 +602,83 @@ impl Distribution {
                 high,
                 log,
                 step,
-            } => {
-                if !low.is_finite() || !high.is_finite() {
-                    return Err(Error::InvalidSpace(format!(
-                        "float bounds must be finite, got [{low}, {high}]"
-                    )));
-                }
-                if low > high {
-                    return Err(Error::InvalidSpace(format!(
-                        "float low must not exceed high, got [{low}, {high}]"
-                    )));
-                }
-                if let Some(step) = step {
-                    if !step.is_finite() || *step <= 0.0 {
-                        return Err(Error::InvalidSpace(format!(
-                            "float step must be finite and positive, got {step}"
-                        )));
-                    }
-                    if *log {
-                        return Err(Error::InvalidSpace(
-                            "a float distribution cannot be both logarithmic and stepped".into(),
-                        ));
-                    }
-                }
-                if *log && *low <= 0.0 {
-                    return Err(Error::InvalidSpace(format!(
-                        "a logarithmic float needs a strictly positive low, got {low}"
-                    )));
-                }
-                Ok(())
-            }
+            } => Self::validate_float(*low, *high, *log, *step),
             Self::Int {
                 low,
                 high,
                 log,
                 step,
-            } => {
-                if low > high {
-                    return Err(Error::InvalidSpace(format!(
-                        "int low must not exceed high, got [{low}, {high}]"
-                    )));
-                }
-                if *step < 1 {
-                    return Err(Error::InvalidSpace(format!(
-                        "int step must be at least 1, got {step}"
-                    )));
-                }
-                if *log {
-                    if *low <= 0 {
-                        return Err(Error::InvalidSpace(format!(
-                            "a logarithmic int needs a strictly positive low, got {low}"
-                        )));
-                    }
-                    if *step != 1 {
-                        return Err(Error::InvalidSpace(format!(
-                            "a logarithmic int must have step 1, got {step}"
-                        )));
-                    }
-                }
-                Ok(())
-            }
+            } => Self::validate_int(*low, *high, *log, *step),
             // `CatChoices` cannot be constructed empty or with duplicates.
             Self::Cat { .. } | Self::Bool => Ok(()),
         }
+    }
+
+    fn validate_float(low: f64, high: f64, log: bool, step: Option<f64>) -> Result<()> {
+        if !low.is_finite() || !high.is_finite() {
+            return Err(Error::InvalidSpace(format!(
+                "float bounds must be finite, got [{low}, {high}]"
+            )));
+        }
+        if low > high {
+            return Err(Error::InvalidSpace(format!(
+                "float low must not exceed high, got [{low}, {high}]"
+            )));
+        }
+        Self::validate_float_step(log, step)?;
+        if log && low <= 0.0 {
+            return Err(Error::InvalidSpace(format!(
+                "a logarithmic float needs a strictly positive low, got {low}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_float_step(log: bool, step: Option<f64>) -> Result<()> {
+        if let Some(step) = step {
+            if !step.is_finite() || step <= 0.0 {
+                return Err(Error::InvalidSpace(format!(
+                    "float step must be finite and positive, got {step}"
+                )));
+            }
+            if log {
+                return Err(Error::InvalidSpace(
+                    "a float distribution cannot be both logarithmic and stepped".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_int(low: i64, high: i64, log: bool, step: i64) -> Result<()> {
+        if low > high {
+            return Err(Error::InvalidSpace(format!(
+                "int low must not exceed high, got [{low}, {high}]"
+            )));
+        }
+        if step < 1 {
+            return Err(Error::InvalidSpace(format!(
+                "int step must be at least 1, got {step}"
+            )));
+        }
+        Self::validate_log_int(low, log, step)
+    }
+
+    fn validate_log_int(low: i64, log: bool, step: i64) -> Result<()> {
+        if !log {
+            return Ok(());
+        }
+        if low <= 0 {
+            return Err(Error::InvalidSpace(format!(
+                "a logarithmic int needs a strictly positive low, got {low}"
+            )));
+        }
+        if step != 1 {
+            return Err(Error::InvalidSpace(format!(
+                "a logarithmic int must have step 1, got {step}"
+            )));
+        }
+        Ok(())
     }
 
     /// `true` if `value` lies in this distribution's support.
@@ -673,45 +704,50 @@ impl Distribution {
                     low, high, step, ..
                 },
                 ParamValue::F64(v),
-            ) => {
-                if !v.is_finite() || v < low || v > high {
-                    return false;
-                }
-                step.is_none_or(|step| {
-                    // `from_unit` deliberately leaves this range unsnapped:
-                    // its full cell count cannot be represented, so every
-                    // in-range f64 belongs to the effective support.
-                    if float_grid(*low, *high, step).is_none() {
-                        return true;
-                    }
-                    let cells = cells_between(*v, *low, step);
-                    if !cells.is_finite() {
-                        // The grid is finer than `f64` can index (a subnormal
-                        // step overflows the division to infinity, and
-                        // `inf - inf` is NaN, which would compare false and
-                        // make the distribution contain *nothing* — not even
-                        // the values its own `from_unit` returns). Treat it as
-                        // `cardinality` and `from_unit` already do: every
-                        // in-range value is on such a grid.
-                        return true;
-                    }
-                    float_grid_match(*v, cells.round().mul_add(step, *low), step)
-                })
-            }
+            ) => Self::float_contains(*low, *high, *step, *v),
             (
                 Self::Int {
                     low, high, step, ..
                 },
                 ParamValue::I64(v),
-            ) => {
-                v >= low
-                    && v <= high
-                    && (i128::from(*v) - i128::from(*low)) % i128::from(*step) == 0
-            }
+            ) => Self::int_contains(*low, *high, *step, *v),
             (Self::Cat { choices }, ParamValue::Cat(index)) => *index < choices.count(),
             (Self::Bool, ParamValue::Bool(_)) => true,
             _ => false,
         }
+    }
+
+    fn float_contains(low: f64, high: f64, step: Option<f64>, value: f64) -> bool {
+        if !value.is_finite() || value < low || value > high {
+            return false;
+        }
+        let Some(step) = step else {
+            return true;
+        };
+        // `from_unit` deliberately leaves this range unsnapped:
+        // its full cell count cannot be represented, so every
+        // in-range f64 belongs to the effective support.
+        if float_grid(low, high, step).is_none() {
+            return true;
+        }
+        let cells = cells_between(value, low, step);
+        if !cells.is_finite() {
+            // The grid is finer than `f64` can index (a subnormal
+            // step overflows the division to infinity, and
+            // `inf - inf` is NaN, which would compare false and
+            // make the distribution contain *nothing* — not even
+            // the values its own `from_unit` returns). Treat it as
+            // `cardinality` and `from_unit` already do: every
+            // in-range value is on such a grid.
+            return true;
+        }
+        float_grid_match(value, cells.round().mul_add(step, low), step)
+    }
+
+    fn int_contains(low: i64, high: i64, step: i64, value: i64) -> bool {
+        value >= low
+            && value <= high
+            && (i128::from(value) - i128::from(low)) % i128::from(step) == 0
     }
 
     /// The number of distinct values, or `None` for a continuous float.
@@ -779,37 +815,46 @@ impl Distribution {
         match self {
             Self::Float {
                 low, high, step, ..
-            } => {
-                let step = (*step)?;
-                let (_, last) = float_grid(*low, *high, step)?;
-                let mut values = Vec::with_capacity(count);
-                // Every cell but the last is computed from `low`; the last one
-                // is taken verbatim so that it cannot drift off the bound.
-                for cell in 0..count.saturating_sub(1) {
-                    // The cast is exact for every `cell` a grid can hold at all
-                    // (`MAX_GRID_POINTS` is far below 2^53); the clamp keeps the
-                    // value inside the support regardless of rounding.
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        reason = "grid index to float; see comment"
-                    )]
-                    let value = (cell as f64).mul_add(step, *low).min(last);
-                    values.push(ParamValue::F64(value));
-                }
-                values.push(ParamValue::F64(last));
-                Some(values)
-            }
-            Self::Int { low, step, .. } => {
-                let mut values = Vec::with_capacity(count);
-                for cell in 0..count {
-                    let value = i128::from(*low) + (cell as i128) * i128::from(*step);
-                    values.push(ParamValue::I64(i64::try_from(value).ok()?));
-                }
-                Some(values)
-            }
+            } => Self::float_grid_values(*low, *high, *step, count),
+            Self::Int { low, step, .. } => Self::int_grid_values(*low, *step, count),
             Self::Cat { choices } => Some((0..choices.count()).map(ParamValue::Cat).collect()),
             Self::Bool => Some(vec![ParamValue::Bool(false), ParamValue::Bool(true)]),
         }
+    }
+
+    fn float_grid_values(
+        low: f64,
+        high: f64,
+        step: Option<f64>,
+        count: usize,
+    ) -> Option<Vec<ParamValue>> {
+        let step = step?;
+        let (_, last) = float_grid(low, high, step)?;
+        let mut values = Vec::with_capacity(count);
+        // Every cell but the last is computed from `low`; the last one
+        // is taken verbatim so that it cannot drift off the bound.
+        for cell in 0..count.saturating_sub(1) {
+            // The cast is exact for every `cell` a grid can hold at all
+            // (`MAX_GRID_POINTS` is far below 2^53); the clamp keeps the
+            // value inside the support regardless of rounding.
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "bounded grid index; see comment"
+            )]
+            let value = (cell as f64).mul_add(step, low).min(last);
+            values.push(ParamValue::F64(value));
+        }
+        values.push(ParamValue::F64(last));
+        Some(values)
+    }
+
+    fn int_grid_values(low: i64, step: i64, count: usize) -> Option<Vec<ParamValue>> {
+        let mut values = Vec::with_capacity(count);
+        for cell in 0..count {
+            let value = i128::from(low) + (cell as i128) * i128::from(step);
+            values.push(ParamValue::I64(i64::try_from(value).ok()?));
+        }
+        Some(values)
     }
 
     /// Whether two distributions may describe the same parameter of one study.
@@ -875,70 +920,7 @@ impl Distribution {
     ///   the bounds.
     pub fn to_unit(&self, value: &ParamValue) -> Result<f64> {
         self.validate()?;
-        let unit = match (self, value) {
-            (Self::Float { low, high, log, .. }, ParamValue::F64(v)) => {
-                if !v.is_finite() || v < low || v > high {
-                    return Err(out_of_range(format!(
-                        "expected a float in [{low}, {high}], got {v}"
-                    )));
-                }
-                if *log {
-                    ratio(v.ln(), low.ln(), high.ln())
-                } else {
-                    ratio(*v, *low, *high)
-                }
-            }
-            (Self::Int { low, high, log, .. }, ParamValue::I64(v)) => {
-                if v < low || v > high {
-                    return Err(out_of_range(format!(
-                        "expected an integer in [{low}, {high}], got {v}"
-                    )));
-                }
-                if v == low {
-                    0.0
-                } else if v == high {
-                    1.0
-                } else if *log {
-                    if int_exactly_f64(*low)
-                        && int_exactly_f64(*high)
-                        && int_to_f64(*low).ln().to_bits() != int_to_f64(*high).ln().to_bits()
-                    {
-                        ratio(
-                            int_to_f64(*v).ln(),
-                            int_to_f64(*low).ln(),
-                            int_to_f64(*high).ln(),
-                        )
-                    } else {
-                        ratio(
-                            int_relative_log(*v, *low),
-                            0.0,
-                            int_relative_log(*high, *low),
-                        )
-                    }
-                } else if int_exactly_f64(*low) && int_exactly_f64(*high) && int_exactly_f64(*v) {
-                    ratio(int_to_f64(*v), int_to_f64(*low), int_to_f64(*high))
-                } else {
-                    int_relative_ratio(*v, *low, *high)
-                }
-            }
-            (Self::Cat { choices }, ParamValue::Cat(index)) => {
-                if *index >= choices.count() {
-                    return Err(out_of_range(format!(
-                        "expected a choice index below {}, got {index}",
-                        choices.count()
-                    )));
-                }
-                cell_centre(u64::from(*index), u64::from(choices.count()))
-            }
-            (Self::Bool, ParamValue::Bool(v)) => cell_centre(u64::from(*v), 2),
-            (_, _) => {
-                return Err(out_of_range(format!(
-                    "expected a {:?} value, got {:?}",
-                    self.value_kind(),
-                    value.kind()
-                )));
-            }
-        };
+        let unit = transform_to_unit(self, value)?;
         Ok(unit.clamp(0.0, 1.0))
     }
 
@@ -979,92 +961,189 @@ impl Distribution {
                 high,
                 log,
                 step,
-            } => {
-                let raw = if *log {
-                    log_lerp(*low, *high, u)
-                } else {
-                    lerp(*low, *high, u)
-                };
-                let snapped = match step {
-                    // Snap to the nearest cell, clamping the cell *index* to
-                    // `0..=n` (as the `Int` arm does) so that the result is a
-                    // grid point and never merely a value-clamped bound.
-                    Some(step) => match float_grid(*low, *high, *step) {
-                        Some((max_cells, last)) => {
-                            // Neither operand can be NaN: `raw`, `low` and
-                            // `step` are finite and `step > 0` (validated), and
-                            // `float_grid` only returns finite counts.
-                            let cells = cells_between(raw, *low, *step)
-                                .clamp(0.0, max_cells)
-                                .round();
-                            if cells >= max_cells {
-                                last
-                            } else {
-                                cells.mul_add(*step, *low)
-                            }
-                        }
-                        // A grid too fine for `f64` to index: every value in
-                        // range is on it for all practical purposes.
-                        None => raw,
-                    },
-                    None => raw,
-                };
-                // `clamp` panics on NaN operands; the bounds are finite and
-                // ordered here because `validate` succeeded, and `snapped` is
-                // finite because every input to it was.
-                ParamValue::F64(snapped.clamp(*low, *high))
-            }
+            } => float_from_unit(*low, *high, *log, *step, u),
             Self::Int {
                 low,
                 high,
                 log,
                 step,
-            } => {
-                if u <= 0.0 {
-                    ParamValue::I64(*low)
-                } else if u >= 1.0 {
-                    let max_cells = (i128::from(*high) - i128::from(*low)) / i128::from(*step);
-                    let last = i128::from(*low) + max_cells * i128::from(*step);
-                    ParamValue::I64(i128_to_i64_clamped(last, *low, *high))
-                } else if *log
-                    && (!int_exactly_f64(*low)
-                        || !int_exactly_f64(*high)
-                        || int_to_f64(*low).ln().to_bits() == int_to_f64(*high).ln().to_bits())
-                {
-                    let relative_span = int_relative_log(*high, *low);
-                    let offset = int_to_f64(*low) * (u * relative_span).exp_m1();
-                    let cells = f64_to_i128_saturating((offset / int_to_f64(*step)).round()).clamp(
-                        0,
-                        (i128::from(*high) - i128::from(*low)) / i128::from(*step),
-                    );
-                    let snapped = i128::from(*low) + cells * i128::from(*step);
-                    ParamValue::I64(i128_to_i64_clamped(snapped, *low, *high))
-                } else if !*log && (!int_exactly_f64(*low) || !int_exactly_f64(*high)) {
-                    let max_cells = (i128::from(*high) - i128::from(*low)) / i128::from(*step);
-                    let cells = f64_to_i128_saturating((int_to_f64_i128(max_cells) * u).round())
-                        .clamp(0, max_cells);
-                    let snapped = i128::from(*low) + cells * i128::from(*step);
-                    ParamValue::I64(i128_to_i64_clamped(snapped, *low, *high))
-                } else {
-                    let raw = if *log {
-                        log_lerp(int_to_f64(*low), int_to_f64(*high), u)
-                    } else {
-                        lerp(int_to_f64(*low), int_to_f64(*high), u)
-                    };
-                    let cells = ((raw - int_to_f64(*low)) / int_to_f64(*step))
-                        .round()
-                        .max(0.0);
-                    let max_cells = (i128::from(*high) - i128::from(*low)) / i128::from(*step);
-                    let cells = f64_to_i128_saturating(cells).clamp(0, max_cells);
-                    let snapped = i128::from(*low) + cells * i128::from(*step);
-                    ParamValue::I64(i128_to_i64_clamped(snapped, *low, *high))
-                }
-            }
+            } => int_from_unit(*low, *high, *log, *step, u),
             Self::Cat { choices } => ParamValue::Cat(cell_index(u, choices.count())),
             Self::Bool => ParamValue::Bool(cell_index(u, 2) == 1),
         };
         Ok(value)
     }
+}
+
+fn float_to_unit(low: f64, high: f64, log: bool, value: f64) -> Result<f64> {
+    if !value.is_finite() || value < low || value > high {
+        return Err(out_of_range(format!(
+            "expected a float in [{low}, {high}], got {value}"
+        )));
+    }
+    Ok(if log {
+        ratio(value.ln(), low.ln(), high.ln())
+    } else {
+        ratio(value, low, high)
+    })
+}
+
+fn transform_to_unit(dist: &Distribution, value: &ParamValue) -> Result<f64> {
+    match (dist, value) {
+        (Distribution::Float { low, high, log, .. }, ParamValue::F64(value)) => {
+            float_to_unit(*low, *high, *log, *value)
+        }
+        (Distribution::Int { low, high, log, .. }, ParamValue::I64(value)) => {
+            int_to_unit(*low, *high, *log, *value)
+        }
+        (Distribution::Cat { choices }, ParamValue::Cat(index)) => cat_to_unit(choices, *index),
+        (Distribution::Bool, ParamValue::Bool(value)) => Ok(cell_centre(u64::from(*value), 2)),
+        _ => Err(out_of_range(format!(
+            "expected a {:?} value, got {:?}",
+            dist.value_kind(),
+            value.kind()
+        ))),
+    }
+}
+
+fn int_to_unit(low: i64, high: i64, log: bool, value: i64) -> Result<f64> {
+    if value < low || value > high {
+        return Err(out_of_range(format!(
+            "expected an integer in [{low}, {high}], got {value}"
+        )));
+    }
+    if value == low {
+        return Ok(0.0);
+    }
+    if value == high {
+        return Ok(1.0);
+    }
+    Ok(if log {
+        int_log_to_unit(low, high, value)
+    } else if int_exactly_f64(low) && int_exactly_f64(high) && int_exactly_f64(value) {
+        ratio(int_to_f64(value), int_to_f64(low), int_to_f64(high))
+    } else {
+        int_relative_ratio(value, low, high)
+    })
+}
+
+fn int_log_to_unit(low: i64, high: i64, value: i64) -> f64 {
+    if int_exactly_f64(low)
+        && int_exactly_f64(high)
+        && int_to_f64(low).ln().to_bits() != int_to_f64(high).ln().to_bits()
+    {
+        ratio(
+            int_to_f64(value).ln(),
+            int_to_f64(low).ln(),
+            int_to_f64(high).ln(),
+        )
+    } else {
+        ratio(
+            int_relative_log(value, low),
+            0.0,
+            int_relative_log(high, low),
+        )
+    }
+}
+
+fn cat_to_unit(choices: &CatChoices, index: u32) -> Result<f64> {
+    if index >= choices.count() {
+        return Err(out_of_range(format!(
+            "expected a choice index below {}, got {index}",
+            choices.count()
+        )));
+    }
+    Ok(cell_centre(u64::from(index), u64::from(choices.count())))
+}
+
+fn float_from_unit(low: f64, high: f64, log: bool, step: Option<f64>, u: f64) -> ParamValue {
+    let raw = if log {
+        log_lerp(low, high, u)
+    } else {
+        lerp(low, high, u)
+    };
+    let snapped = match step {
+        Some(step) => snap_float_grid(raw, low, high, step),
+        None => raw,
+    };
+    // `clamp` panics on NaN operands; the bounds are finite and
+    // ordered here because `validate` succeeded, and `snapped` is
+    // finite because every input to it was.
+    ParamValue::F64(snapped.clamp(low, high))
+}
+
+fn snap_float_grid(raw: f64, low: f64, high: f64, step: f64) -> f64 {
+    // Snap to the nearest cell, clamping the cell *index* to
+    // `0..=n` (as the `Int` arm does) so that the result is a
+    // grid point and never merely a value-clamped bound.
+    match float_grid(low, high, step) {
+        Some((max_cells, last)) => {
+            // Neither operand can be NaN: `raw`, `low` and
+            // `step` are finite and `step > 0` (validated), and
+            // `float_grid` only returns finite counts.
+            let cells = cells_between(raw, low, step).clamp(0.0, max_cells).round();
+            if cells >= max_cells {
+                last
+            } else {
+                cells.mul_add(step, low)
+            }
+        }
+        // A grid too fine for `f64` to index: every value in
+        // range is on it for all practical purposes.
+        None => raw,
+    }
+}
+
+fn int_from_unit(low: i64, high: i64, log: bool, step: i64, u: f64) -> ParamValue {
+    if u <= 0.0 {
+        return ParamValue::I64(low);
+    }
+    let max_cells = (i128::from(high) - i128::from(low)) / i128::from(step);
+    if u >= 1.0 {
+        return ParamValue::I64(i128_to_i64_clamped(
+            i128::from(low) + max_cells * i128::from(step),
+            low,
+            high,
+        ));
+    }
+    let cells = int_interior_cells(low, high, log, step, max_cells, u);
+    ParamValue::I64(i128_to_i64_clamped(
+        i128::from(low) + cells * i128::from(step),
+        low,
+        high,
+    ))
+}
+
+fn int_interior_cells(low: i64, high: i64, log: bool, step: i64, max_cells: i128, u: f64) -> i128 {
+    let use_relative_log = log
+        && (!int_exactly_f64(low)
+            || !int_exactly_f64(high)
+            || int_to_f64(low).ln().to_bits() == int_to_f64(high).ln().to_bits());
+    if use_relative_log {
+        relative_log_cells(low, high, step, max_cells, u)
+    } else if !log && (!int_exactly_f64(low) || !int_exactly_f64(high)) {
+        f64_to_i128_saturating((int_to_f64_i128(max_cells) * u).round()).clamp(0, max_cells)
+    } else {
+        ordinary_int_cells(low, high, step, max_cells, log, u)
+    }
+}
+
+fn relative_log_cells(low: i64, high: i64, step: i64, max_cells: i128, u: f64) -> i128 {
+    let relative_span = int_relative_log(high, low);
+    let offset = int_to_f64(low) * (u * relative_span).exp_m1();
+    f64_to_i128_saturating((offset / int_to_f64(step)).round()).clamp(0, max_cells)
+}
+
+fn ordinary_int_cells(low: i64, high: i64, step: i64, max_cells: i128, log: bool, u: f64) -> i128 {
+    let raw = if log {
+        log_lerp(int_to_f64(low), int_to_f64(high), u)
+    } else {
+        lerp(int_to_f64(low), int_to_f64(high), u)
+    };
+    let cells = ((raw - int_to_f64(low)) / int_to_f64(step))
+        .round()
+        .max(0.0);
+    f64_to_i128_saturating(cells).clamp(0, max_cells)
 }
 
 /// `(v - low) / (high - low)`, degenerating to `0.0` when `high == low`.
@@ -2390,6 +2469,185 @@ mod tests {
         assert!(!valid.is_expansion_of(&reversed));
         assert!(!valid.is_expansion_of(&nonfinite));
         assert!(!nonfinite.is_expansion_of(&valid));
+    }
+
+    #[test]
+    fn expansion_requires_matching_float_and_integer_supports() {
+        let float_seed = Distribution::try_new_with_stepped_float(0.0, 10.0, 2.0).unwrap();
+        let float_expansion = Distribution::try_new_with_stepped_float(-2.0, 12.0, 2.0).unwrap();
+        assert!(float_expansion.is_expansion_of(&float_seed));
+
+        let int_seed = Distribution::try_new_with_stepped_int(0, 10, 2).unwrap();
+        let int_expansion = Distribution::try_new_with_stepped_int(-2, 12, 2).unwrap();
+        assert!(int_expansion.is_expansion_of(&int_seed));
+
+        let linear_scale = Distribution::try_new_with_int_options(1, 10, Scale::Linear, 1).unwrap();
+        let log_scale = Distribution::try_new_with_int_options(1, 10, Scale::Log, 1).unwrap();
+        assert!(!log_scale.is_expansion_of(&linear_scale));
+
+        let float_seed = Distribution::try_new_with_float(0.0, 10.0).unwrap();
+        let mismatched_step = Distribution::try_new_with_stepped_float(0.0, 10.0, 2.0).unwrap();
+        assert!(!float_seed.is_expansion_of(&mismatched_step));
+
+        let stepped_seed = Distribution::try_new_with_stepped_float(0.0, 10.0, 2.0).unwrap();
+        for narrower in [
+            Distribution::try_new_with_stepped_float(1.0, 10.0, 2.0).unwrap(),
+            Distribution::try_new_with_stepped_float(0.0, 9.0, 2.0).unwrap(),
+        ] {
+            assert!(!narrower.is_expansion_of(&stepped_seed), "{narrower:?}");
+        }
+
+        let int_cases = [
+            Distribution::try_new_with_stepped_int(0, 10, 3).unwrap(),
+            Distribution::try_new_with_stepped_int(2, 10, 2).unwrap(),
+            Distribution::try_new_with_stepped_int(0, 8, 2).unwrap(),
+            Distribution::try_new_with_stepped_int(-1, 11, 2).unwrap(),
+        ];
+        for candidate in int_cases {
+            assert!(!candidate.is_expansion_of(&int_seed), "{candidate:?}");
+        }
+    }
+
+    #[test]
+    fn transforms_enforce_integer_and_choice_bounds() {
+        let ints = Distribution::try_new_with_int(0, 10).unwrap();
+        assert!(matches!(
+            ints.to_unit(&i(-1)),
+            Err(Error::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            ints.to_unit(&i(11)),
+            Err(Error::OutOfRange { .. })
+        ));
+
+        let choices = Distribution::try_new_with_categorical_labels(["a", "b"]).unwrap();
+        assert!(matches!(
+            choices.to_unit(&ParamValue::Cat(2)),
+            Err(Error::OutOfRange { .. })
+        ));
+
+        let stepped = Distribution::try_new_with_stepped_int(0, 10, 3).unwrap();
+        assert_eq!(stepped.from_unit(0.0).unwrap(), i(0));
+        assert_eq!(stepped.from_unit(1.0).unwrap(), i(9));
+    }
+
+    #[test]
+    fn integer_transforms_keep_large_integer_precision() {
+        let low = (1_i64 << 53) + 1;
+        let high = low + 101;
+        let linear = Distribution::try_new_with_int(low, high).unwrap();
+        for value in [low + 1, low + 50, high - 1] {
+            let unit = linear.to_unit(&i(value)).unwrap();
+            let back = linear.from_unit(unit).unwrap();
+            assert_eq!(back, i(value), "{linear:?} at {value} via {unit}");
+        }
+
+        let exact_low = 1_i64 << 53;
+        let inexact_low = exact_low + 1;
+        let exact_high = exact_low + 4;
+        let exact_value = exact_low + 2;
+        let mixed_low = Distribution::try_new_with_int(inexact_low, exact_high).unwrap();
+        let unit = mixed_low.to_unit(&i(exact_value)).unwrap();
+        assert!((unit - 1.0 / 3.0).abs() < 1e-12, "{mixed_low:?}: {unit}");
+
+        let boundary_mixed = Distribution::try_new_with_int(exact_low - 2, exact_low + 3).unwrap();
+        let unit = boundary_mixed.to_unit(&i(exact_low)).unwrap();
+        assert!((unit - 0.4).abs() < 1e-12, "{boundary_mixed:?}: {unit}");
+
+        let inexact_high = exact_low + 3;
+        let mixed = Distribution::try_new_with_int(exact_low, inexact_high).unwrap();
+        let value = exact_low + 2;
+        let unit = mixed.to_unit(&i(value)).unwrap();
+        assert!((unit - 2.0 / 3.0).abs() < 1e-12, "{mixed:?}: {unit}");
+
+        let exact_bounds = Distribution::try_new_with_int(exact_low, exact_high).unwrap();
+        let inexact_value = exact_low + 3;
+        assert_eq!(exact_bounds.to_unit(&i(inexact_value)).unwrap(), 0.75);
+
+        let linear_high_inexact =
+            Distribution::try_new_with_int(9_007_199_254_740_894, 9_007_199_254_740_993).unwrap();
+        assert_eq!(
+            linear_high_inexact.from_unit(0.07).unwrap(),
+            i(9_007_199_254_740_901)
+        );
+
+        let linear_low_inexact =
+            Distribution::try_new_with_int(9_007_199_254_740_993, 9_007_199_254_740_994).unwrap();
+        assert_eq!(
+            linear_low_inexact.from_unit(0.41).unwrap(),
+            i(9_007_199_254_740_993)
+        );
+
+        let linear_exact =
+            Distribution::try_new_with_int(9_007_199_254_640_992, 9_007_199_254_640_994).unwrap();
+        assert_eq!(
+            linear_exact.from_unit(0.18).unwrap(),
+            i(9_007_199_254_640_993)
+        );
+
+        let linear_large = Distribution::try_new_with_int(low, low + 101).unwrap();
+        assert_eq!(linear_large.from_unit(0.001).unwrap(), i(low));
+        assert_eq!(linear_large.from_unit(0.5).unwrap(), i(low + 51));
+    }
+
+    #[test]
+    fn log_integer_transforms_preserve_rounding_edges() {
+        let low = (1_i64 << 53) + 1;
+        let exact_low = 1_i64 << 53;
+        let rounded_logs = Distribution::try_new_with_log_int(exact_low, exact_low + 2).unwrap();
+        let unit = rounded_logs.to_unit(&i(exact_low + 1)).unwrap();
+        assert!(unit.is_finite() && (0.0..=1.0).contains(&unit), "{unit}");
+
+        let large_log = Distribution::try_new_with_log_int(low, low + 100).unwrap();
+        for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let value = large_log.from_unit(u).unwrap();
+            assert!(
+                large_log.contains(&value),
+                "{large_log:?} at {u}: {value:?}"
+            );
+        }
+
+        let scale_sensitive =
+            Distribution::try_new_with_log_int(9_007_199_254_740_892, 9_007_199_254_740_993)
+                .unwrap();
+        assert_eq!(
+            scale_sensitive.from_unit(0.01).unwrap(),
+            i(9_007_199_254_740_893)
+        );
+        assert!(
+            (scale_sensitive.to_unit(&i(9_007_199_254_740_893)).unwrap() - 1.0 / 101.0).abs()
+                < 1e-12
+        );
+
+        let equal_rounded_logs =
+            Distribution::try_new_with_log_int(9_007_199_254_739_994, 9_007_199_254_739_996)
+                .unwrap();
+        assert_eq!(
+            equal_rounded_logs.from_unit(0.75).unwrap(),
+            i(9_007_199_254_739_995)
+        );
+        let unit = equal_rounded_logs
+            .to_unit(&i(9_007_199_254_739_995))
+            .unwrap();
+        assert!((unit - 0.5).abs() < 1e-12, "{unit}");
+
+        let exact_log_bounds = Distribution::try_new_with_log_int(10, 20).unwrap();
+        let unit = exact_log_bounds.to_unit(&i(15)).unwrap();
+        // ln(15/10) / ln(20/10) = ln(1.5) / ln(2).
+        assert!((unit - 0.584_962_500_721_156_2).abs() < 1e-12, "{unit}");
+        assert_eq!(exact_log_bounds.from_unit(0.5).unwrap(), i(14));
+
+        let large_log_step =
+            Distribution::try_new_with_int_options(low, low + 1_000, Scale::Log, 1).unwrap();
+        assert_eq!(large_log_step.from_unit(1e-6).unwrap(), i(low));
+        assert_eq!(large_log_step.from_unit(0.5).unwrap(), i(low + 500));
+        assert_eq!(
+            Distribution::try_new_with_log_int(1, i64::MAX)
+                .unwrap()
+                .from_unit(1.0)
+                .unwrap(),
+            i(i64::MAX)
+        );
     }
 
     // ----------------------------------------------------------------- serde

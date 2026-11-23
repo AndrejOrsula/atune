@@ -1529,6 +1529,8 @@ pub(crate) enum LifecycleV1Request {
 
 impl LifecycleV1Request {
     /// Stable operation name used only for tracing.
+    ///
+    /// Each wire variant has one stable, reviewable name.
     pub(crate) const fn method(&self) -> &'static str {
         match self {
             Self::ReserveAndCreate { .. } => "lifecycle.reserve_and_create",

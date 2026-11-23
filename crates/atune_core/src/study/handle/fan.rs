@@ -2,9 +2,12 @@ use super::{
     BTreeMap, CONSTRAINT_STATE, Error, FAN_STATE, FencedMutation, FrozenTrial, Objective,
     ReplicateFan, ReplicateResult, Result, Study, TrialConstraints, TrialCtx, TrialId,
 };
+use crate::objective::Outcome;
 use crate::pareto::constraint;
 use crate::seed_protocol;
 use crate::telemetry::OperationId;
+use crate::trial::Intermediate;
+use core::result;
 
 impl Study {
     /// The per-seed replicate fan of a multi-seed trial, if it has one.
@@ -85,14 +88,8 @@ impl Study {
     /// With [`fan_sync_steps`](crate::study::StudyBuilder::fan_sync_steps) the
     /// replicates run in segments instead ([`run_synced_fan`](Self::run_synced_fan)).
     pub(super) fn run_fan(&self, objective: &dyn Objective, mut ctx: TrialCtx<'_>) -> Result<()> {
-        if !self.fan_sync.is_empty() {
-            return self.run_synced_fan(objective, ctx);
-        }
         let attempt = ctx.attempt();
         let trial = ctx.meta().id;
-        let number = ctx.meta().number.get();
-        let expected = self.config.directions().len();
-        let k = self.protocol.effective_tune_seeds();
         let base = match self.fork_base(trial) {
             Ok(base) => base,
             Err(error) => {
@@ -100,6 +97,12 @@ impl Study {
                 return self.fail(ctx, &message, trial, attempt);
             }
         };
+        if !self.fan_sync.is_empty() {
+            return self.run_synced_fan(objective, ctx, base, trial, attempt);
+        }
+        let number = ctx.meta().number.get();
+        let expected = self.config.directions().len();
+        let k = self.protocol.effective_tune_seeds();
 
         // Where each replicate run so far started and the highest step it
         // reported, taken the moment its capture is, so the charge is correct
@@ -118,40 +121,17 @@ impl Study {
             let recorded = ctx.take_replicate_constraints();
             let highest = captured.iter().map(|(step, _)| *step).max().unwrap_or(0);
             runs.push((start, highest));
-            match result {
-                Ok(outcome) if outcome.len() == expected => {
-                    replicates.push(ReplicateResult {
-                        replicate: index,
-                        seed,
-                        values: outcome.into_values(),
-                        intermediates: captured,
-                        constraints: recorded.unwrap_or_default(),
-                    });
-                }
-                Ok(outcome) => {
-                    let message = format!(
-                        "objective returned {} value(s) for a study with {expected} direction(s) \
-                         (replicate {index})",
-                        outcome.len()
-                    );
-                    Self::charge_fan_fidelity(&ctx, consumed(&runs), expected);
-                    return self.fail(ctx, &message, trial, attempt);
-                }
-                // A replicate that signals a prune cuts the whole fan short.
-                // Persist an empty-valued consumption marker first: fidelity
-                // accounting reads the step, while `FrozenTrial` deliberately
-                // does not treat an empty report as an objective value.
-                Err(err) if err.is_pruned() => {
-                    if let Err(error) = Self::charge_pruned_fan_fidelity(&ctx, consumed(&runs)) {
-                        let message = format!("could not persist pruned fan fidelity: {error}");
-                        return self.fail(ctx, &message, trial, attempt);
-                    }
-                    return self.tell_pruned(ctx);
-                }
-                Err(err) => {
-                    let message = format!("replicate {index}: {err}");
-                    Self::charge_fan_fidelity(&ctx, consumed(&runs), expected);
-                    return self.fail(ctx, &message, trial, attempt);
+            match replicate_end(result, expected, index) {
+                Ok(values) => replicates.push(ReplicateResult {
+                    replicate: index,
+                    seed,
+                    values,
+                    intermediates: captured.into_iter().map(Intermediate::from).collect(),
+                    constraints: recorded.unwrap_or_default(),
+                }),
+                Err(exit) => {
+                    let consumed = consumed(&runs);
+                    return self.finish_lane_exit(ctx, exit, consumed, expected, trial, attempt);
                 }
             }
         }
@@ -174,21 +154,9 @@ impl Study {
     /// A fan cut short at a sync step stores no fan and no constraint
     /// aggregate, as a sequential fan pruned mid-replicate does: there is no
     /// complete replicate set to aggregate.
-    fn run_synced_fan(&self, objective: &dyn Objective, ctx: TrialCtx<'_>) -> Result<()> {
-        let attempt = ctx.attempt();
-        let trial = ctx.meta().id;
-        let base = match self.fork_base(trial) {
-            Ok(base) => base,
-            Err(error) => {
-                let message = format!("could not read the fan's fidelity charge base: {error}");
-                return self.fail(ctx, &message, trial, attempt);
-            }
-        };
-        self.run_synced_fan_from_base(objective, ctx, base, trial, attempt)
-    }
-
-    /// Runs the synchronized fan after resolving its fidelity charge base.
-    fn run_synced_fan_from_base(
+    ///
+    /// `base` is the fan's fidelity charge base, which the caller resolved.
+    fn run_synced_fan(
         &self,
         objective: &dyn Objective,
         mut ctx: TrialCtx<'_>,
@@ -222,7 +190,7 @@ impl Study {
         for boundary in boundaries {
             let exit = run_synced_boundary(objective, &mut ctx, &mut lanes, boundary, expected);
             if let Some(exit) = exit {
-                return self.finish_synced_lane_exit(
+                return self.finish_lane_exit(
                     ctx,
                     exit,
                     consumed(&lanes),
@@ -263,8 +231,13 @@ impl Study {
         self.conclude_fan(ctx, &replicates, consumed, reported_through, last_aligned)
     }
 
-    /// Persists a terminal lane exit and ends the fan.
-    fn finish_synced_lane_exit(
+    /// Persists a terminal replicate exit and ends the fan.
+    ///
+    /// A replicate that signals a prune cuts the whole fan short: an
+    /// empty-valued consumption marker is persisted first, since fidelity
+    /// accounting reads the step while `FrozenTrial` deliberately does not
+    /// treat an empty report as an objective value.
+    fn finish_lane_exit(
         &self,
         ctx: TrialCtx<'_>,
         exit: LaneExit,
@@ -344,67 +317,20 @@ impl Study {
     ) -> Result<()> {
         let attempt = ctx.attempt();
         let trial = ctx.meta().id;
-        let expected = self.config.directions().len();
-        // Aggregate per objective dimension, then persist the fan and tell.
-        let rows: Vec<Vec<f64>> = replicates.iter().map(|r| r.values.clone()).collect();
-        let aggregate = match seed_protocol::aggregate_columns(&rows, self.protocol.aggregate()) {
-            Ok(values) => values,
-            Err(err) => {
-                let message = err.to_string();
-                Self::charge_fan_fidelity(&ctx, consumed, expected);
-                return self.fail(ctx, &message, trial, attempt);
-            }
-        };
-        // A synced fan the scheduler stopped at its last sync step has no
-        // further aggregate to hand it.
-        let reported = if ctx.is_pruned() || ctx.is_paused() {
-            Ok(None)
-        } else {
-            self.report_aligned_fan(&mut ctx, replicates, reported_through, None)
-        };
-        let last_aligned = match reported {
-            Ok(last) => last.or(prior_aligned),
-            Err(err) => {
-                let message = err.to_string();
-                Self::charge_fan_fidelity(&ctx, consumed, expected);
-                return self.fail(ctx, &message, trial, attempt);
-            }
-        };
-        // Record the fan's total consumed fidelity as one trial-level
-        // intermediate so a `max_fidelity_units` budget — an env-step cap, the
-        // first-class RL knob (`docs/extending/objective-and-executor.md`) — counts all `k` replicates. Per-replicate
-        // reports live on the fan blob and never reach storage, so without this
-        // a fanned study's fidelity budget is a silent no-op (a `k`-fan actually
-        // burns `k`× the steps). Guarded by `> 0` so a fan that reported no
-        // intermediate steps records nothing.
-        if !ctx.is_paused()
-            && consumed > 0
-            && let Err(err) = ctx.fenced_mutate(FencedMutation::Report {
-                step: consumed,
-                values: if ctx.is_pruned() {
-                    last_aligned.unwrap_or_else(|| aggregate.clone())
-                } else {
-                    aggregate.clone()
-                },
-            })
-        {
-            let message = err.to_string();
-            return self.fail(ctx, &message, trial, attempt);
-        }
-        // The fan's constraint aggregate, written **before** the tell — `finish`
-        // reads the trial's constraint blob to fill `FrozenTrial::constraints`
-        // for `after_trial`, so a sampler that ranks feasibility-first must find
-        // the aggregate already there.
-        // No `charge_fan_fidelity` on this path — the report above already
-        // recorded the fan's consumed steps, and charging twice would overwrite
-        // that intermediate with the `NaN` marker.
-        if let Err(err) = Self::store_fan_constraints(&ctx, replicates) {
-            let message = err.to_string();
-            return self.fail(ctx, &message, trial, attempt);
-        }
-        if let Err(err) =
-            Self::store_live_fan(&ctx, &ReplicateFan::new_with_tune(replicates.to_vec()))
-        {
+        let aggregate =
+            match self.aggregate_fan(&mut ctx, replicates, reported_through, prior_aligned) {
+                Ok(aggregate) => aggregate,
+                Err(err) => {
+                    let message = err.to_string();
+                    let expected = self.config.directions().len();
+                    Self::charge_fan_fidelity(&ctx, consumed, expected);
+                    return self.fail(ctx, &message, trial, attempt);
+                }
+            };
+        // A persistence error never charges fidelity: when the consumed
+        // report was written, charging would overwrite it with the `NaN`
+        // marker, and when storage refused it, the charge would be refused too.
+        if let Err(err) = Self::persist_fan(&ctx, replicates, consumed, &aggregate) {
             let message = err.to_string();
             return self.fail(ctx, &message, trial, attempt);
         }
@@ -414,7 +340,64 @@ impl Study {
         if ctx.is_paused() {
             return self.tell_paused(ctx);
         }
-        self.tell(ctx, aggregate.into())
+        self.tell(ctx, aggregate.values.into())
+    }
+
+    /// The fan's aggregate per objective dimension, after handing the
+    /// scheduler each aligned step past `reported_through`.
+    fn aggregate_fan(
+        &self,
+        ctx: &mut TrialCtx<'_>,
+        replicates: &[ReplicateResult],
+        reported_through: Option<u64>,
+        prior_aligned: Option<Vec<f64>>,
+    ) -> Result<FanAggregate> {
+        let rows: Vec<Vec<f64>> = replicates.iter().map(|r| r.values.clone()).collect();
+        let values = seed_protocol::aggregate_columns(&rows, self.protocol.aggregate())?;
+        // A synced fan the scheduler stopped at its last sync step has no
+        // further aggregate to hand it.
+        let reported = if ctx.is_pruned() || ctx.is_paused() {
+            None
+        } else {
+            self.report_aligned_fan(ctx, replicates, reported_through, None)?
+        };
+        Ok(FanAggregate {
+            values,
+            last_aligned: reported.or(prior_aligned),
+        })
+    }
+
+    /// Writes a concluded fan's consumed fidelity, constraint aggregate and
+    /// replicates, in that order.
+    fn persist_fan(
+        ctx: &TrialCtx<'_>,
+        replicates: &[ReplicateResult],
+        consumed: u64,
+        aggregate: &FanAggregate,
+    ) -> Result<()> {
+        // Record the fan's total consumed fidelity as one trial-level
+        // intermediate so a `max_fidelity_units` budget — an env-step cap, the
+        // first-class RL knob (`docs/extending/objective-and-executor.md`) — counts all `k` replicates. Per-replicate
+        // reports live on the fan blob and never reach storage, so without this
+        // a fanned study's fidelity budget is a silent no-op (a `k`-fan actually
+        // burns `k`× the steps). Guarded by `> 0` so a fan that reported no
+        // intermediate steps records nothing.
+        if !ctx.is_paused() && consumed > 0 {
+            let values = match &aggregate.last_aligned {
+                Some(last) if ctx.is_pruned() => last.clone(),
+                _ => aggregate.values.clone(),
+            };
+            ctx.fenced_mutate(FencedMutation::Report {
+                step: consumed,
+                values,
+            })?;
+        }
+        // The fan's constraint aggregate, written **before** the tell — `finish`
+        // reads the trial's constraint blob to fill `FrozenTrial::constraints`
+        // for `after_trial`, so a sampler that ranks feasibility-first must find
+        // the aggregate already there.
+        Self::store_fan_constraints(ctx, replicates)?;
+        Self::store_live_fan(ctx, &ReplicateFan::new_with_tune(replicates.to_vec()))
     }
 
     /// Aggregates only resource steps reported by every fan replicate, in
@@ -429,50 +412,10 @@ impl Study {
         after: Option<u64>,
         through: Option<u64>,
     ) -> Result<Option<Vec<f64>>> {
-        let in_window = |step: u64| {
-            after.is_none_or(|after| step > after) && through.is_none_or(|through| step <= through)
-        };
-        let expected_values = self.config.directions().len();
-        let mut rows = Vec::with_capacity(replicates.len());
-        for replicate in replicates {
-            let mut row = BTreeMap::new();
-            for (step, values) in &replicate.intermediates {
-                if values.len() != expected_values || values.iter().any(|value| !value.is_finite())
-                {
-                    return Err(Error::Conflict(format!(
-                        "fan replicate {} reported invalid objective values at step {step}",
-                        replicate.replicate
-                    )));
-                }
-                if in_window(*step) {
-                    row.insert(*step, values.as_slice());
-                }
-            }
-            rows.push(row);
-        }
-        let Some(first) = rows.first() else {
-            return Ok(None);
-        };
-        let aligned_steps: Vec<_> = first.keys().copied().collect();
-        if rows
-            .iter()
-            .skip(1)
-            .any(|row| row.keys().copied().ne(aligned_steps.iter().copied()))
-        {
-            return Err(Error::Conflict(
-                "fan replicates must report the same resource steps".into(),
-            ));
-        }
+        let window = StepWindow { after, through };
+        let columns = aligned_window(replicates, self.config.directions().len(), window)?;
         let mut last_aggregate = None;
-        for step in aligned_steps {
-            let values: Vec<_> = rows
-                .iter()
-                .map(|row| {
-                    row.get(&step).map(|values| values.to_vec()).ok_or_else(|| {
-                        Error::Conflict("fan alignment changed during aggregation".into())
-                    })
-                })
-                .collect::<Result<_>>()?;
+        for StepColumn { step, values } in columns {
             let aggregate = seed_protocol::aggregate_columns(&values, self.protocol.aggregate())?;
             last_aggregate = Some(aggregate.clone());
             match ctx.report_fan_aggregate(step, &aggregate) {
@@ -504,10 +447,7 @@ impl Study {
                 "fan replicates recorded different constraint dimensions".into(),
             ));
         }
-        let arity = u32::try_from(worst.len()).map_err(|_| Error::OutOfRange {
-            param: "constraints".into(),
-            detail: "constraint vector has more than u32::MAX dimensions".into(),
-        })?;
+        let arity = constraint::arity(worst.len())?;
         let constraints = TrialConstraints::new(worst);
         let (scope, blob) = ctx.prepare_trial_state(CONSTRAINT_STATE, &constraints)?;
         ctx.fenced_mutate(FencedMutation::PutConstraints { scope, blob, arity })
@@ -620,11 +560,31 @@ struct SyncLane {
 }
 
 /// A replicate segment that ends the whole fan.
+#[derive(Debug)]
 enum LaneExit {
     /// The objective signalled a prune.
     Pruned,
     /// The objective failed or returned the wrong arity; the message says how.
     Failed(String),
+}
+
+/// How one replicate's objective call ends: its values when it returned
+/// `expected` of them, otherwise the exit that ends the whole fan.
+fn replicate_end(
+    result: Result<Outcome>,
+    expected: usize,
+    index: u32,
+) -> result::Result<Vec<f64>, LaneExit> {
+    match result {
+        Ok(outcome) if outcome.len() == expected => Ok(outcome.into_values()),
+        Ok(outcome) => Err(LaneExit::Failed(format!(
+            "objective returned {} value(s) for a study with {expected} direction(s) \
+             (replicate {index})",
+            outcome.len()
+        ))),
+        Err(err) if err.is_pruned() => Err(LaneExit::Pruned),
+        Err(err) => Err(LaneExit::Failed(format!("replicate {index}: {err}"))),
+    }
 }
 
 /// The scheduler action at a synchronized fan boundary.
@@ -713,20 +673,15 @@ impl SyncLane {
             self.resume = checkpoint;
         }
         match result {
-            Ok(outcome) if outcome.len() == expected => {
-                self.values = Some(outcome.into_values());
-                None
-            }
-            Ok(outcome) => Some(LaneExit::Failed(format!(
-                "objective returned {} value(s) for a study with {expected} direction(s) \
-                 (replicate {})",
-                outcome.len(),
-                self.index
-            ))),
             // Yielding at the sync step is the expected end of a segment.
             Err(err) if yielded && err.is_paused() => None,
-            Err(err) if err.is_pruned() => Some(LaneExit::Pruned),
-            Err(err) => Some(LaneExit::Failed(format!("replicate {}: {err}", self.index))),
+            result => match replicate_end(result, expected, self.index) {
+                Ok(values) => {
+                    self.values = Some(values);
+                    None
+                }
+                Err(exit) => Some(exit),
+            },
         }
     }
 
@@ -739,7 +694,10 @@ impl SyncLane {
             intermediates: self
                 .intermediates
                 .iter()
-                .map(|(step, values)| (*step, values.clone()))
+                .map(|(step, values)| Intermediate {
+                    step: *step,
+                    values: values.clone(),
+                })
                 .collect(),
             constraints: self.constraints.clone().unwrap_or_default(),
         }
@@ -751,8 +709,251 @@ impl SyncLane {
             replicate: self.index,
             seed: self.seed,
             values: self.values.unwrap_or_default(),
-            intermediates: self.intermediates.into_iter().collect(),
+            intermediates: self
+                .intermediates
+                .into_iter()
+                .map(Intermediate::from)
+                .collect(),
             constraints: self.constraints.unwrap_or_default(),
         }
+    }
+}
+/// The resource steps a fan report aggregates: after `after` and up to
+/// `through`; `None` leaves that side open.
+#[derive(Debug, Clone, Copy)]
+struct StepWindow {
+    after: Option<u64>,
+    through: Option<u64>,
+}
+
+impl StepWindow {
+    fn contains(self, step: u64) -> bool {
+        self.after.is_none_or(|after| step > after)
+            && self.through.is_none_or(|through| step <= through)
+    }
+}
+
+/// A concluded fan's aggregate, with the last aggregate the scheduler saw.
+#[derive(Debug, PartialEq)]
+struct FanAggregate {
+    /// One aggregate per objective dimension: the trial's objective.
+    values: Vec<f64>,
+    /// The aggregate of the last aligned step reported to the scheduler,
+    /// which a pruned fan records in place of `values`.
+    last_aligned: Option<Vec<f64>>,
+}
+
+/// The values every replicate reported at one aligned resource step, one
+/// row per replicate in replicate order.
+#[derive(Debug, PartialEq)]
+struct StepColumn {
+    step: u64,
+    values: Vec<Vec<f64>>,
+}
+
+/// The per-replicate values at each step in `window`, in sorted step order,
+/// after checking that every report has `expected_values` finite values and
+/// that the replicates report the same steps in the window.
+fn aligned_window(
+    replicates: &[ReplicateResult],
+    expected_values: usize,
+    window: StepWindow,
+) -> Result<Vec<StepColumn>> {
+    let mut rows = Vec::with_capacity(replicates.len());
+    for replicate in replicates {
+        rows.push(window_row(replicate, expected_values, window)?);
+    }
+    let Some((first, rest)) = rows.split_first() else {
+        return Ok(Vec::new());
+    };
+    if rest.iter().any(|row| row.keys().ne(first.keys())) {
+        return Err(Error::Conflict(
+            "fan replicates must report the same resource steps".into(),
+        ));
+    }
+    let mut columns: Vec<StepColumn> = first
+        .keys()
+        .map(|&step| StepColumn {
+            step,
+            values: Vec::with_capacity(rows.len()),
+        })
+        .collect();
+    for row in &rows {
+        for (column, values) in columns.iter_mut().zip(row.values()) {
+            column.values.push(values.to_vec());
+        }
+    }
+    Ok(columns)
+}
+
+/// One replicate's reports in `window`, keyed by step, after checking that
+/// every report (in the window or not) has `expected_values` finite values.
+fn window_row(
+    replicate: &ReplicateResult,
+    expected_values: usize,
+    window: StepWindow,
+) -> Result<BTreeMap<u64, &[f64]>> {
+    let mut row = BTreeMap::new();
+    for Intermediate { step, values } in &replicate.intermediates {
+        if !seed_protocol::is_finite_row(values, expected_values) {
+            return Err(Error::Conflict(format!(
+                "fan replicate {} reported invalid objective values at step {step}",
+                replicate.replicate
+            )));
+        }
+        if window.contains(*step) {
+            row.insert(*step, values.as_slice());
+        }
+    }
+    Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LaneExit, StepColumn, StepWindow};
+    use crate::error::Error;
+    use crate::objective::Outcome;
+    use crate::seed_protocol::ReplicateResult;
+    use crate::trial::Intermediate;
+
+    fn exit_message(exit: Result<Vec<f64>, LaneExit>) -> Option<String> {
+        match exit {
+            Err(LaneExit::Failed(message)) => Some(message),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn replicate_end_keeps_values_of_the_study_arity() {
+        let values = super::replicate_end(Ok(Outcome::from(vec![0.5, 1.5])), 2, 0);
+        assert!(matches!(values, Ok(ref v) if *v == [0.5, 1.5]));
+    }
+
+    #[test]
+    fn a_replicate_with_the_wrong_arity_fails_the_fan() {
+        assert_eq!(
+            exit_message(super::replicate_end(Ok(Outcome::from(0.5)), 2, 3)).as_deref(),
+            Some("objective returned 1 value(s) for a study with 2 direction(s) (replicate 3)")
+        );
+    }
+
+    #[test]
+    fn a_pruned_replicate_prunes_the_fan() {
+        let exit = super::replicate_end(Err(Error::TrialPruned), 1, 0);
+        assert!(matches!(exit, Err(LaneExit::Pruned)), "{exit:?}");
+    }
+
+    #[test]
+    fn a_failed_replicate_fails_the_fan_under_its_index() {
+        let failed = super::replicate_end(Err(Error::Conflict("boom".into())), 1, 4);
+        let message = exit_message(failed).unwrap();
+        assert!(message.starts_with("replicate 4: "), "{message}");
+        assert!(message.contains("boom"), "{message}");
+    }
+
+    /// Steps up to and including 1.
+    const THROUGH_ONE: StepWindow = StepWindow {
+        after: None,
+        through: Some(1),
+    };
+
+    /// Two replicates that agree on step 1 only.
+    fn misaligned() -> [ReplicateResult; 2] {
+        [
+            replicate(0, &[(1, 0.1), (2, 0.2)]),
+            replicate(1, &[(1, 1.1)]),
+        ]
+    }
+
+    fn conflict(result: Result<Vec<StepColumn>, Error>) -> String {
+        match result {
+            Err(Error::Conflict(message)) => message,
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    fn replicate(index: u32, reports: &[(u64, f64)]) -> ReplicateResult {
+        let mut row = ReplicateResult::new(index, u64::from(index), vec![0.0]);
+        row.intermediates = reports
+            .iter()
+            .map(|&(step, value)| Intermediate {
+                step,
+                values: vec![value],
+            })
+            .collect();
+        row
+    }
+
+    /// A step column of single-objective replicate values.
+    fn column(step: u64, values: &[f64]) -> StepColumn {
+        StepColumn {
+            step,
+            values: values.iter().map(|&value| vec![value]).collect(),
+        }
+    }
+
+    const OPEN: StepWindow = StepWindow {
+        after: None,
+        through: None,
+    };
+
+    #[test]
+    fn aligned_window_transposes_shared_steps_in_the_window() {
+        let replicates = [
+            replicate(0, &[(3, 0.3), (1, 0.1), (2, 0.2)]),
+            replicate(1, &[(1, 1.1), (2, 1.2), (3, 1.3)]),
+        ];
+        let window = StepWindow {
+            after: Some(1),
+            through: Some(2),
+        };
+        assert_eq!(
+            super::aligned_window(&replicates, 1, window).unwrap(),
+            vec![column(2, &[0.2, 1.2])]
+        );
+        assert_eq!(
+            super::aligned_window(&replicates, 1, OPEN).unwrap(),
+            vec![
+                column(1, &[0.1, 1.1]),
+                column(2, &[0.2, 1.2]),
+                column(3, &[0.3, 1.3]),
+            ]
+        );
+    }
+
+    #[test]
+    fn aligned_window_of_no_replicates_has_no_columns() {
+        assert_eq!(super::aligned_window(&[], 1, OPEN).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn aligned_window_refuses_steps_that_differ_inside_the_window() {
+        assert_eq!(
+            conflict(super::aligned_window(&misaligned(), 1, OPEN)),
+            "fan replicates must report the same resource steps"
+        );
+    }
+
+    #[test]
+    fn aligned_window_ignores_steps_that_differ_outside_the_window() {
+        let columns = super::aligned_window(&misaligned(), 1, THROUGH_ONE).unwrap();
+        assert_eq!(columns.len(), 1, "{columns:?}");
+    }
+
+    #[test]
+    fn aligned_window_refuses_a_non_finite_report_outside_the_window() {
+        let malformed = [replicate(0, &[(1, 0.1), (5, f64::NAN)])];
+        assert_eq!(
+            conflict(super::aligned_window(&malformed, 1, THROUGH_ONE)),
+            "fan replicate 0 reported invalid objective values at step 5"
+        );
+    }
+
+    #[test]
+    fn aligned_window_refuses_a_report_with_the_wrong_arity() {
+        assert_eq!(
+            conflict(super::aligned_window(&[replicate(2, &[(1, 0.1)])], 2, OPEN)),
+            "fan replicate 2 reported invalid objective values at step 1"
+        );
     }
 }

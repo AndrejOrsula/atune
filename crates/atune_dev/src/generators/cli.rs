@@ -205,6 +205,15 @@ fn render_metadata(out: &mut String, arg: &Arg) {
             .collect()
     };
     let any_described = values.iter().any(|(_, help)| help.is_some());
+    render_possible_values(out, &mut facts, &values, any_described);
+}
+
+fn render_possible_values(
+    out: &mut String,
+    facts: &mut Vec<String>,
+    values: &[(String, Option<String>)],
+    any_described: bool,
+) {
     if !values.is_empty() && !any_described {
         let spelled: Vec<String> = values.iter().map(|(name, _)| format!("`{name}`")).collect();
         facts.push(format!("One of: {}.", spelled.join(", ")));
@@ -214,7 +223,7 @@ fn render_metadata(out: &mut String, arg: &Arg) {
     }
     if !values.is_empty() && any_described {
         let _ = writeln!(out, "\n    One of:\n");
-        for (name, help) in &values {
+        for (name, help) in values {
             match help {
                 Some(help) => {
                     let _ = writeln!(out, "    - `{name}` — {}", markdown::one_line(help));
@@ -242,8 +251,35 @@ fn spelling(arg: &Arg) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::render_command;
     use clap::{Arg, ArgAction, Command};
+
+    #[test]
+    fn possible_values_without_descriptions_render_as_one_of_fact() {
+        let values = vec![("fast".to_owned(), None), ("safe".to_owned(), None)];
+        let mut facts = vec!["Required.".to_owned()];
+        let mut markdown = String::new();
+
+        super::render_possible_values(&mut markdown, &mut facts, &values, false);
+
+        assert_eq!(markdown, "\n    Required. One of: `fast`, `safe`.\n");
+    }
+
+    #[test]
+    fn described_possible_values_render_descriptions_and_undescribed_values() {
+        let values = vec![
+            ("fast".to_owned(), Some("Quick\n  path".to_owned())),
+            ("safe".to_owned(), None),
+        ];
+        let mut facts = vec!["Default: `fast`.".to_owned()];
+        let mut markdown = String::new();
+
+        super::render_possible_values(&mut markdown, &mut facts, &values, true);
+
+        assert_eq!(
+            markdown,
+            "\n    Default: `fast`.\n\n    One of:\n\n    - `fast` — Quick path\n    - `safe`\n"
+        );
+    }
 
     #[test]
     fn renders_visible_command_markdown_and_skips_hidden_surface() {
@@ -270,7 +306,7 @@ mod tests {
         command.build();
 
         let mut markdown = String::new();
-        render_command(&mut markdown, &mut command, "");
+        super::render_command(&mut markdown, &mut command, "");
 
         assert!(markdown.contains("## `atune`\n"), "{markdown}");
         assert!(markdown.contains("Also spelled `tune`.\n"), "{markdown}");
@@ -303,7 +339,7 @@ mod tests {
         command.build();
 
         let mut markdown = String::new();
-        render_command(&mut markdown, &mut command, "parent");
+        super::render_command(&mut markdown, &mut command, "parent");
 
         assert!(markdown.contains("## `parent quiet`\n"), "{markdown}");
         assert!(

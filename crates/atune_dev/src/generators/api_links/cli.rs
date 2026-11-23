@@ -64,11 +64,10 @@ fn collect_commands(
 
 #[cfg(test)]
 mod tests {
-    use super::cli_symbols;
 
     #[test]
     fn every_command_of_the_real_cli_is_in_the_map() {
-        let cli = cli_symbols().unwrap();
+        let cli = super::cli_symbols().unwrap();
         assert_eq!(
             cli.get("atune run").map(String::as_str),
             Some("reference/cli.md#atune-run")

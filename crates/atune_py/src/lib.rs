@@ -138,12 +138,21 @@ fn add_registered_submodule<'py>(
 #[pymodule]
 fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
+    register_root_errors(module, py)?;
+    register_root_enums(module, py)?;
+    register_root_classes(module)?;
+    register_root_functions(module)?;
+    register_samplers(module)?;
+    register_schedulers(module)?;
+    register_pb2(module)?;
+    Ok(())
+}
 
+fn register_root_errors(module: &Bound<'_, PyModule>, py: Python<'_>) -> PyResult<()> {
     // Sourced from the crate version at compile time, so the string a bug report
     // quotes cannot drift from the wheel it came out of: maturin builds the wheel
     // from this same manifest.
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
-
     module.add("AtuneError", py.get_type::<AtuneError>())?;
     module.add("Pruned", py.get_type::<Pruned>())?;
     module.add("Paused", py.get_type::<Paused>())?;
@@ -157,10 +166,16 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // and `raise atune.TrialPruned()` must be the sentinel `optimize` records as
     // a prune. Two classes with the same name would do neither.
     module.add("TrialPruned", py.get_type::<Pruned>())?;
+    Ok(())
+}
 
+fn register_root_enums(module: &Bound<'_, PyModule>, py: Python<'_>) -> PyResult<()> {
     module.add("TrialState", enums::trial_state_type(py)?)?;
     module.add("StudyDirection", enums::study_direction_type(py)?)?;
+    Ok(())
+}
 
+fn register_root_classes(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Study>()?;
     module.add_class::<Trial>()?;
     module.add_class::<FrozenTrial>()?;
@@ -169,10 +184,18 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<report::LineageNode>()?;
     module.add_class::<report::ResourceLedger>()?;
     module.add_class::<report::LedgerEntry>()?;
+    register_controller_classes(module)
+}
+
+fn register_controller_classes(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Mabc>()?;
     module.add_class::<PbtLite>()?;
     module.add_class::<OnlineTuner>()?;
     module.add_class::<OptunaImportReport>()?;
+    Ok(())
+}
+
+fn register_root_functions(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(callback::max_trials_callback, module)?)?;
     module.add_function(wrap_pyfunction!(history::create_trial, module)?)?;
     module.add_function(wrap_pyfunction!(create_study, module)?)?;
@@ -181,7 +204,10 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
         optuna_interop::import_optuna_journal,
         module
     )?)?;
+    Ok(())
+}
 
+fn register_samplers(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let samplers = add_registered_submodule(
         module,
         "samplers",
@@ -193,18 +219,25 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
          see the study seed.",
     )?;
     samplers.add_class::<Sampler>()?;
-    samplers.add_function(wrap_pyfunction!(sampler::random, &samplers)?)?;
-    samplers.add_function(wrap_pyfunction!(sampler::grid, &samplers)?)?;
-    samplers.add_function(wrap_pyfunction!(sampler::tpe, &samplers)?)?;
-    samplers.add_function(wrap_pyfunction!(sampler::qmc, &samplers)?)?;
-    samplers.add_function(wrap_pyfunction!(sampler::dehb, &samplers)?)?;
-    samplers.add_function(wrap_pyfunction!(sampler::nsga2, &samplers)?)?;
-    samplers.add_function(wrap_pyfunction!(sampler::nsga3, &samplers)?)?;
-    samplers.add_function(wrap_pyfunction!(sampler::cmaes, &samplers)?)?;
-    samplers.add_function(wrap_pyfunction!(sampler::gp_ei, &samplers)?)?;
-    samplers.add_function(wrap_pyfunction!(sampler::carbs, &samplers)?)?;
-    samplers.add_function(wrap_pyfunction!(sampler::auto, &samplers)?)?;
+    register_sampler_factories(&samplers)
+}
 
+fn register_sampler_factories(samplers: &Bound<'_, PyModule>) -> PyResult<()> {
+    samplers.add_function(wrap_pyfunction!(sampler::random, samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::grid, samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::tpe, samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::qmc, samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::dehb, samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::nsga2, samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::nsga3, samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::cmaes, samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::gp_ei, samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::carbs, samplers)?)?;
+    samplers.add_function(wrap_pyfunction!(sampler::auto, samplers)?)?;
+    Ok(())
+}
+
+fn register_schedulers(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let schedulers = add_registered_submodule(
         module,
         "schedulers",
@@ -214,16 +247,23 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
          running, is pruned or is paused.",
     )?;
     schedulers.add_class::<Scheduler>()?;
-    schedulers.add_function(wrap_pyfunction!(scheduler::median, &schedulers)?)?;
-    schedulers.add_function(wrap_pyfunction!(scheduler::percentile, &schedulers)?)?;
-    schedulers.add_function(wrap_pyfunction!(scheduler::asha, &schedulers)?)?;
-    schedulers.add_function(wrap_pyfunction!(scheduler::hyperband, &schedulers)?)?;
-    schedulers.add_function(wrap_pyfunction!(scheduler::patient, &schedulers)?)?;
-    schedulers.add_function(wrap_pyfunction!(scheduler::wilcoxon, &schedulers)?)?;
-    schedulers.add_function(wrap_pyfunction!(scheduler::pbt, &schedulers)?)?;
-    schedulers.add_function(wrap_pyfunction!(scheduler::pb2, &schedulers)?)?;
-    schedulers.add_function(wrap_pyfunction!(scheduler::freeze_thaw, &schedulers)?)?;
+    register_scheduler_factories(&schedulers)
+}
 
+fn register_scheduler_factories(schedulers: &Bound<'_, PyModule>) -> PyResult<()> {
+    schedulers.add_function(wrap_pyfunction!(scheduler::median, schedulers)?)?;
+    schedulers.add_function(wrap_pyfunction!(scheduler::percentile, schedulers)?)?;
+    schedulers.add_function(wrap_pyfunction!(scheduler::asha, schedulers)?)?;
+    schedulers.add_function(wrap_pyfunction!(scheduler::hyperband, schedulers)?)?;
+    schedulers.add_function(wrap_pyfunction!(scheduler::patient, schedulers)?)?;
+    schedulers.add_function(wrap_pyfunction!(scheduler::wilcoxon, schedulers)?)?;
+    schedulers.add_function(wrap_pyfunction!(scheduler::pbt, schedulers)?)?;
+    schedulers.add_function(wrap_pyfunction!(scheduler::pb2, schedulers)?)?;
+    schedulers.add_function(wrap_pyfunction!(scheduler::freeze_thaw, schedulers)?)?;
+    Ok(())
+}
+
+fn register_pb2(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let pb2 = add_registered_submodule(
         module,
         "pb2",
@@ -231,7 +271,6 @@ fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     pb2.add_class::<InRunPopulation>()?;
     pb2.add_class::<Ipbt>()?;
-
     Ok(())
 }
 

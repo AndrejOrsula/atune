@@ -294,23 +294,31 @@ fn atune_params(trial: &FrozenTrial) -> BTreeMap<String, Value> {
         .params
         .iter()
         .map(|(name, value)| {
-            let json = match value {
-                ParamValue::F64(v) => serde_json::json!(v),
-                ParamValue::I64(v) => serde_json::json!(v),
-                ParamValue::Bool(b) => serde_json::json!(b),
-                ParamValue::Cat(index) => match trial.distributions.get(name) {
-                    Some(Distribution::Cat { choices }) => match choices.value(*index).unwrap() {
-                        CatChoiceValue::Bool(value) => serde_json::json!(value),
-                        CatChoiceValue::I64(value) => serde_json::json!(value),
-                        CatChoiceValue::F64(value) => serde_json::json!(value),
-                        CatChoiceValue::String(value) => serde_json::json!(value),
-                    },
-                    _ => panic!("categorical param without a Cat distribution"),
-                },
-            };
+            let json = param_value_json(trial, name, value);
             (name.clone(), json)
         })
         .collect()
+}
+
+fn param_value_json(trial: &FrozenTrial, name: &str, value: &ParamValue) -> Value {
+    match value {
+        ParamValue::F64(v) => serde_json::json!(v),
+        ParamValue::I64(v) => serde_json::json!(v),
+        ParamValue::Bool(b) => serde_json::json!(b),
+        ParamValue::Cat(index) => categorical_value_json(trial, name, *index),
+    }
+}
+
+fn categorical_value_json(trial: &FrozenTrial, name: &str, index: u32) -> Value {
+    match trial.distributions.get(name) {
+        Some(Distribution::Cat { choices }) => match choices.value(index).unwrap() {
+            CatChoiceValue::Bool(value) => serde_json::json!(value),
+            CatChoiceValue::I64(value) => serde_json::json!(value),
+            CatChoiceValue::F64(value) => serde_json::json!(value),
+            CatChoiceValue::String(value) => serde_json::json!(value),
+        },
+        _ => panic!("categorical param without a Cat distribution"),
+    }
 }
 
 fn state_name(state: TrialState) -> &'static str {

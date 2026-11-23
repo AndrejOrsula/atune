@@ -2,7 +2,7 @@ use super::{ImportBatch, ImportBatchResult, ImportOutcome, ImportTrial, ImportTr
 use crate::attrs::UserAttrs;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, WorkerId};
-use crate::pareto::{CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints};
+use crate::pareto::{CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, TrialConstraints, constraint};
 use crate::storage::outbox::OutboxKey;
 use crate::storage::{
     AbandonRequest, ClaimRequest, ClaimTarget, FencedMutation, FencedMutationRequest,
@@ -10,6 +10,7 @@ use crate::storage::{
     ReserveAndCreateRequest, StateBlob, Storage, TerminalOutcome, TerminalRequest,
     TrialLifecycleStorage, TrialOwnerToken, TrialReservation,
 };
+use crate::trial::Intermediate;
 use crate::{attrs, pareto};
 use core::result;
 
@@ -87,13 +88,8 @@ fn validate_batch(batch: &ImportBatch) -> Result<()> {
 /// arity against its study's `arity`.
 fn validate_trial(index: usize, trial: &ImportTrial, arity: usize) -> Result<()> {
     validate_attrs(&trial.user_attrs, &format!("trial {index}"))?;
-    if let Some(constraints) = &trial.constraints
-        && u32::try_from(constraints.len()).is_err()
-    {
-        return Err(Error::OutOfRange {
-            param: "constraints".into(),
-            detail: "constraint vector has more than u32::MAX dimensions".into(),
-        });
+    if let Some(constraints) = &trial.constraints {
+        constraint::arity(constraints.len())?;
     }
     if let ImportOutcome::Complete(values) | ImportOutcome::Pruned(Some(values)) = &trial.outcome
         && values.len() != arity
@@ -193,10 +189,7 @@ fn put_constraints(
     token: TrialOwnerToken,
     values: &[f64],
 ) -> Result<()> {
-    let arity = u32::try_from(values.len()).map_err(|_| Error::OutOfRange {
-        param: "constraints".into(),
-        detail: "constraint vector has more than u32::MAX dimensions".into(),
-    })?;
+    let arity = constraint::arity(values.len())?;
     let blob = StateBlob::encode(
         CONSTRAINT_BLOB_KIND,
         CONSTRAINT_BLOB_VERSION,
@@ -229,7 +222,7 @@ fn write_side_data(
             value: value.clone(),
         })?;
     }
-    for (step, values) in &trial.intermediates {
+    for Intermediate { step, values } in &trial.intermediates {
         mutate(FencedMutation::Report {
             step: *step,
             values: values.clone(),
@@ -344,7 +337,6 @@ fn finish_empty_outbox(lifecycle: &dyn TrialLifecycleStorage, key: OutboxKey) ->
 
 #[cfg(test)]
 mod tests {
-    use super::cleanup_failure;
     use crate::error::Error;
 
     fn limit(resource: &str, limit: usize) -> Error {
@@ -359,7 +351,7 @@ mod tests {
     #[test]
     fn a_cleanup_refused_by_the_same_limit_keeps_the_typed_limit() {
         assert!(matches!(
-            cleanup_failure(limit("journal records", 2), &limit("journal records", 2)),
+            super::cleanup_failure(limit("journal records", 2), &limit("journal records", 2)),
             Error::ResourceLimit { resource, limit: 2 } if resource == "journal records"
         ));
         for (original, cleanup) in [
@@ -368,7 +360,7 @@ mod tests {
             (limit("journal records", 2), Error::Storage("disk".into())),
             (Error::Storage("disk".into()), limit("journal records", 2)),
         ] {
-            let error = cleanup_failure(original, &cleanup);
+            let error = super::cleanup_failure(original, &cleanup);
             assert!(
                 matches!(&error, Error::Storage(reason) if reason.contains("cleanup failed")),
                 "{error}"

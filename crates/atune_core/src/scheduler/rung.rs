@@ -417,10 +417,7 @@ pub fn bracket_of(study: StudyId, number: TrialNumber, n_brackets: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        RungLadder, RungTable, bracket_of, competitors_at_rung, crc32_ieee, is_promotable,
-        occupies_population, value_at_step,
-    };
+    use super::{RungLadder, RungTable};
     use crate::direction::Direction;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::storage::StateBlob;
@@ -459,7 +456,7 @@ mod tests {
             (TrialState::Pruned, true),
             (TrialState::Failed, false),
         ] {
-            assert_eq!(occupies_population(state), occupies, "{state:?}");
+            assert_eq!(super::occupies_population(state), occupies, "{state:?}");
         }
     }
 
@@ -482,11 +479,15 @@ mod tests {
                 values: vec![0.9, 8.0],
             },
         ];
-        assert_eq!(value_at_step(&t, 2, 0), Some(0.5));
-        assert_eq!(value_at_step(&t, 2, 1), Some(7.0));
-        assert_eq!(value_at_step(&t, 4, 0), Some(0.25));
-        assert_eq!(value_at_step(&t, 4, 1), None, "missing objective column");
-        assert_eq!(value_at_step(&t, 3, 0), None, "no report at step 3");
+        assert_eq!(super::value_at_step(&t, 2, 0), Some(0.5));
+        assert_eq!(super::value_at_step(&t, 2, 1), Some(7.0));
+        assert_eq!(super::value_at_step(&t, 4, 0), Some(0.25));
+        assert_eq!(
+            super::value_at_step(&t, 4, 1),
+            None,
+            "missing objective column"
+        );
+        assert_eq!(super::value_at_step(&t, 3, 0), None, "no report at step 3");
     }
 
     // ---- the ladder --------------------------------------------------------
@@ -550,14 +551,14 @@ mod tests {
         let good = 5.0;
         let mut with_good = existing.to_vec();
         with_good.push(good);
-        assert!(is_promotable(&with_good, good, dir, 3));
+        assert!(super::is_promotable(&with_good, good, dir, 3));
 
         // A poor candidate: threshold is the 2nd best (20.0); 45.0 is worse ->
         // prune.
         let poor = 45.0;
         let mut with_poor = existing.to_vec();
         with_poor.push(poor);
-        assert!(!is_promotable(&with_poor, poor, dir, 3));
+        assert!(!super::is_promotable(&with_poor, poor, dir, 3));
     }
 
     #[test]
@@ -568,10 +569,10 @@ mod tests {
         // is the 2nd largest (40.0). 45.0 beats it -> promote; 15.0 -> prune.
         let mut a = existing.to_vec();
         a.push(45.0);
-        assert!(is_promotable(&a, 45.0, dir, 3));
+        assert!(super::is_promotable(&a, 45.0, dir, 3));
         let mut b = existing.to_vec();
         b.push(15.0);
-        assert!(!is_promotable(&b, 15.0, dir, 3));
+        assert!(!super::is_promotable(&b, 15.0, dir, 3));
     }
 
     #[test]
@@ -579,14 +580,19 @@ mod tests {
         // n < reduction_factor -> promoted == 0 -> everyone promoted, so a rung
         // baseline can form. One lone trial (the degenerate "one trial") is
         // clean, not a panic.
-        assert!(is_promotable(&[7.0], 7.0, Direction::Minimize, 3));
-        assert!(is_promotable(&[7.0, 100.0], 100.0, Direction::Minimize, 3));
+        assert!(super::is_promotable(&[7.0], 7.0, Direction::Minimize, 3));
+        assert!(super::is_promotable(
+            &[7.0, 100.0],
+            100.0,
+            Direction::Minimize,
+            3
+        ));
     }
 
     #[test]
     fn a_nan_candidate_is_never_promoted_but_nan_competitors_do_not_block() {
         // A diverged candidate is pruned.
-        assert!(!is_promotable(
+        assert!(!super::is_promotable(
             &[1.0, 2.0, 3.0, f64::NAN],
             f64::NAN,
             Direction::Minimize,
@@ -594,7 +600,7 @@ mod tests {
         ));
         // A diverged competitor sorts worst and does not push a good candidate
         // out of the promotable set.
-        assert!(is_promotable(
+        assert!(super::is_promotable(
             &[f64::NAN, 2.0, 3.0, 1.0],
             1.0,
             Direction::Minimize,
@@ -604,7 +610,12 @@ mod tests {
 
     #[test]
     fn a_direct_zero_reduction_factor_is_rejected_without_panicking() {
-        assert!(!is_promotable(&[1.0, 2.0], 1.0, Direction::Minimize, 0));
+        assert!(!super::is_promotable(
+            &[1.0, 2.0],
+            1.0,
+            Direction::Minimize,
+            0
+        ));
     }
 
     // ---- rung recovery from the view ---------------------------------------
@@ -626,17 +637,17 @@ mod tests {
         view.upsert(trial(3, TrialState::Waiting, &[]));
 
         // At rung 3: complete + running occupy it; failed is excluded.
-        let mut at3 = competitors_at_rung(&view, 3, 0, |_| true);
+        let mut at3 = super::competitors_at_rung(&view, 3, 0, |_| true);
         at3.sort_by(f64::total_cmp);
         assert_eq!(at3, [0.4, 0.6]);
         // At rung 9: only the completed trial reported there.
-        assert_eq!(competitors_at_rung(&view, 9, 0, |_| true), [0.3]);
+        assert_eq!(super::competitors_at_rung(&view, 9, 0, |_| true), [0.3]);
         assert_eq!(
-            value_at_step(view.get(TrialNumber::new(0)).unwrap(), 3, 0),
+            super::value_at_step(view.get(TrialNumber::new(0)).unwrap(), 3, 0),
             Some(0.4)
         );
         assert_eq!(
-            value_at_step(view.get(TrialNumber::new(0)).unwrap(), 4, 0),
+            super::value_at_step(view.get(TrialNumber::new(0)).unwrap(), 4, 0),
             None
         );
     }
@@ -673,8 +684,8 @@ mod tests {
     /// `crc32`, so the bracket golden below is reproducible with any zlib.
     #[test]
     fn crc32_matches_the_standard_check_value() {
-        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
-        assert_eq!(crc32_ieee(b""), 0);
+        assert_eq!(super::crc32_ieee(b"123456789"), 0xcbf4_3926);
+        assert_eq!(super::crc32_ieee(b""), 0);
     }
 
     #[test]
@@ -685,14 +696,14 @@ mod tests {
         let mut bytes = [0_u8; 16];
         bytes[..8].copy_from_slice(&1_u64.to_be_bytes());
         bytes[8..].copy_from_slice(&7_u64.to_be_bytes());
-        let expected = crc32_ieee(&bytes) % 4;
-        assert_eq!(bracket_of(study, number, 4), expected);
+        let expected = super::crc32_ieee(&bytes) % 4;
+        assert_eq!(super::bracket_of(study, number, 4), expected);
         // A single bracket is always 0, whatever the ids.
-        assert_eq!(bracket_of(study, number, 1), 0);
-        assert_eq!(bracket_of(study, number, 0), 0);
+        assert_eq!(super::bracket_of(study, number, 1), 0);
+        assert_eq!(super::bracket_of(study, number, 0), 0);
         // And every bracket is in range.
         for n in 0..64_u64 {
-            assert!(bracket_of(study, TrialNumber::new(n), 5) < 5);
+            assert!(super::bracket_of(study, TrialNumber::new(n), 5) < 5);
         }
     }
 }

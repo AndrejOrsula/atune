@@ -86,7 +86,6 @@ fn pair(trial: &FrozenTrial) -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::pareto_geometry;
     use crate::demo;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
     use atune_core::study::{Direction, StudyView};
@@ -116,7 +115,7 @@ mod tests {
         view.upsert(point(1, 1.0, 3.0));
         view.upsert(point(2, 2.0, 2.0));
         view.upsert(point(3, 3.0, 3.0));
-        let geo = pareto_geometry(&view);
+        let geo = super::pareto_geometry(&view);
         assert_eq!(geo.all.len(), 4, "every completed trial is a point");
         assert_eq!(
             geo.front.len(),
@@ -135,7 +134,7 @@ mod tests {
         let mut t = point(0, 1.0, 2.0);
         t.values = Some(vec![1.0]);
         view.upsert(t);
-        let geo = pareto_geometry(&view);
+        let geo = super::pareto_geometry(&view);
         assert!(geo.all.is_empty() && geo.front.is_empty());
     }
 
@@ -143,7 +142,7 @@ mod tests {
     fn the_demo_multiobjective_study_has_a_front() {
         // Study index 1 is the two-objective demo.
         let data = &demo::demo_studies()[1];
-        let geo = pareto_geometry(&data.view);
+        let geo = super::pareto_geometry(&data.view);
         assert!(geo.front.len() >= 2, "a spread-out demo front");
         assert!(geo.all.len() > geo.front.len(), "and some dominated trials");
     }
@@ -175,7 +174,7 @@ mod tests {
         }];
         view.upsert(pruned);
 
-        let geo = pareto_geometry(&view);
+        let geo = super::pareto_geometry(&view);
         // The pruned point is on the front (3 non-dominated of 3).
         assert_eq!(geo.front.len(), 3, "the pruned trial reaches the front");
         // Every scatter/front point (incl. the pruned one) is a backed, in-box

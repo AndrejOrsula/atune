@@ -36,6 +36,25 @@ fn check_run(config: &RunConfig) -> Controller {
     let mut run = controller(config.clone());
     run_to_end(&mut run);
     assert_eq!(run.status(), &Status::Done, "{key}");
+    check_trial_count(config, &run, &key);
+    let mut checks = RunChecks::default();
+    for record in run.records() {
+        check_record(config, record, &key, &mut checks);
+    }
+    let best = run.best().map(|best| best.value);
+    assert_eq!(
+        best.map(f64::to_bits),
+        checks.observed_min.map(f64::to_bits),
+        "{key}"
+    );
+    check_snapshot(config, &run, best);
+    // The budget is spent; further ticks do nothing.
+    assert!(!run.tick());
+    assert!(!run.step());
+    run
+}
+
+fn check_trial_count(config: &RunConfig, run: &Controller, key: &str) {
     if config.sampler == SamplerChoice::Grid {
         // Grid ends once its lattice is spent; forks may add trials.
         let lattice = config.grid_side() * config.grid_side();
@@ -51,92 +70,116 @@ fn check_run(config: &RunConfig) -> Controller {
     } else {
         assert_eq!(run.trials_created(), config.budget, "{key}");
     }
-    let mut observed_min: Option<f64> = None;
-    let mut numbers = BTreeSet::new();
-    for record in run.records() {
-        assert_eq!(record.params.len(), config.problem.bounds().len());
-        for (value, bound) in record.params.iter().zip(config.problem.bounds()) {
-            // Grid's stepped lattice may land a rounding past a bound
-            // (`-2.5 + 7 · (2.5 / 7)` is `5.6e-17`), which atune's
-            // `Distribution::contains` allows.
-            let slack = 1e-12 * (bound.high - bound.low);
-            assert!(
-                (bound.low - slack..=bound.high + slack).contains(value),
-                "{key}: {value} outside {bound:?}"
-            );
-        }
-        // Recompute independently of the controller's evaluation call.
-        let f = reference(&config.problem, &record.params);
-        let tolerance = 1e-9 * f.abs().max(1.0);
-        assert_eq!(
-            record.policy.is_some(),
-            config.problem.is_learner(),
-            "{key}"
-        );
-        if config.problem.is_learner() {
-            // Real training reports any value in [0, 500]; a fresh,
-            // full-length run is the same fixed-seed training as the
-            // heatmap's, so it ends bit for bit at f.
-            assert!((0.0..=500.0).contains(&record.value), "{key}: {record:?}");
-            let full = record.outcome == TrialOutcome::Complete
-                && record.origin == TrialOrigin::Fresh
-                && config.sampler != SamplerChoice::Dehb;
-            if full {
-                assert_eq!(record.value.to_bits(), f.to_bits(), "{key}: {record:?}");
-            }
-            if !config.trains() {
-                assert_eq!(record.outcome, TrialOutcome::Complete, "{key}");
-            }
-        } else if config.trains() {
-            // Reports never fall below f, and a full run ends exactly at it.
-            assert!(record.value >= f - tolerance, "{key}: {record:?}");
-            let full = config.sampler != SamplerChoice::Dehb || record.origin != TrialOrigin::Fresh;
-            if record.outcome == TrialOutcome::Complete && full {
-                assert!((record.value - f).abs() <= tolerance, "{key}: {record:?}");
-            }
-        } else {
-            assert_eq!(record.outcome, TrialOutcome::Complete, "{key}");
-            assert!((record.value - f).abs() <= tolerance, "{key}: {record:?}");
-        }
-        if record.origin == TrialOrigin::Resume {
-            assert!(
-                numbers.contains(&record.number),
-                "{key}: resumed an unseen trial"
-            );
-        } else {
-            assert!(
-                numbers.insert(record.number),
-                "{key}: trial {} twice",
-                record.number
-            );
-        }
-        assert_eq!(record.cost.is_some(), config.sampler.has_cost(), "{key}");
-        if let Some(cost) = record.cost {
-            assert_eq!(
-                cost.to_bits(),
-                super::cost_at(&config.problem, &record.params).to_bits()
-            );
-        }
-        if record.outcome == TrialOutcome::Complete {
-            observed_min = Some(observed_min.map_or(record.value, |m| m.min(record.value)));
-        }
-        assert_eq!(
-            record.best_so_far.map(f64::to_bits),
-            observed_min.map(f64::to_bits),
-            "{key}"
+}
+
+#[derive(Default)]
+struct RunChecks {
+    observed_min: Option<f64>,
+    numbers: BTreeSet<u64>,
+}
+
+fn check_record(config: &RunConfig, record: &TrialRecord, key: &str, checks: &mut RunChecks) {
+    assert_eq!(record.params.len(), config.problem.bounds().len());
+    for (value, bound) in record.params.iter().zip(config.problem.bounds()) {
+        // Grid's stepped lattice may land a rounding past a bound
+        // (`-2.5 + 7 · (2.5 / 7)` is `5.6e-17`), which atune's
+        // `Distribution::contains` allows.
+        let slack = 1e-12 * (bound.high - bound.low);
+        assert!(
+            (bound.low - slack..=bound.high + slack).contains(value),
+            "{key}: {value} outside {bound:?}"
         );
     }
-    let best = run.best().map(|best| best.value);
+    // Recompute independently of the controller's evaluation call.
+    let f = reference(&config.problem, &record.params);
+    let tolerance = 1e-9 * f.abs().max(1.0);
     assert_eq!(
-        best.map(f64::to_bits),
-        observed_min.map(f64::to_bits),
+        record.policy.is_some(),
+        config.problem.is_learner(),
         "{key}"
     );
-    check_snapshot(config, &run, best);
-    // The budget is spent; further ticks do nothing.
-    assert!(!run.tick());
-    assert!(!run.step());
-    run
+    check_record_value(config, record, key, f, tolerance);
+    check_trial_origin(record, key, &mut checks.numbers);
+    assert_eq!(record.cost.is_some(), config.sampler.has_cost(), "{key}");
+    if let Some(cost) = record.cost {
+        assert_eq!(
+            cost.to_bits(),
+            super::cost_at(&config.problem, &record.params).to_bits()
+        );
+    }
+    if record.outcome == TrialOutcome::Complete {
+        checks.observed_min = Some(
+            checks
+                .observed_min
+                .map_or(record.value, |minimum| minimum.min(record.value)),
+        );
+    }
+    assert_eq!(
+        record.best_so_far.map(f64::to_bits),
+        checks.observed_min.map(f64::to_bits),
+        "{key}"
+    );
+}
+
+fn check_record_value(config: &RunConfig, record: &TrialRecord, key: &str, f: f64, tolerance: f64) {
+    if config.problem.is_learner() {
+        check_learner_value(config, record, key, f);
+    } else if config.trains() {
+        check_training_value(config, record, key, f, tolerance);
+    } else {
+        check_objective_value(record, key, f, tolerance);
+    }
+}
+
+fn check_learner_value(config: &RunConfig, record: &TrialRecord, key: &str, f: f64) {
+    // Real training reports any value in [0, 500]; a fresh,
+    // full-length run is the same fixed-seed training as the
+    // heatmap's, so it ends bit for bit at f.
+    assert!((0.0..=500.0).contains(&record.value), "{key}: {record:?}");
+    let full = record.outcome == TrialOutcome::Complete
+        && record.origin == TrialOrigin::Fresh
+        && config.sampler != SamplerChoice::Dehb;
+    if full {
+        assert_eq!(record.value.to_bits(), f.to_bits(), "{key}: {record:?}");
+    }
+    if !config.trains() {
+        assert_eq!(record.outcome, TrialOutcome::Complete, "{key}");
+    }
+}
+
+fn check_training_value(
+    config: &RunConfig,
+    record: &TrialRecord,
+    key: &str,
+    f: f64,
+    tolerance: f64,
+) {
+    // Reports never fall below f, and a full run ends exactly at it.
+    assert!(record.value >= f - tolerance, "{key}: {record:?}");
+    let full = config.sampler != SamplerChoice::Dehb || record.origin != TrialOrigin::Fresh;
+    if record.outcome == TrialOutcome::Complete && full {
+        assert!((record.value - f).abs() <= tolerance, "{key}: {record:?}");
+    }
+}
+
+fn check_objective_value(record: &TrialRecord, key: &str, f: f64, tolerance: f64) {
+    assert_eq!(record.outcome, TrialOutcome::Complete, "{key}");
+    assert!((record.value - f).abs() <= tolerance, "{key}: {record:?}");
+}
+
+fn check_trial_origin(record: &TrialRecord, key: &str, numbers: &mut BTreeSet<u64>) {
+    if record.origin == TrialOrigin::Resume {
+        assert!(
+            numbers.contains(&record.number),
+            "{key}: resumed an unseen trial"
+        );
+    } else {
+        assert!(
+            numbers.insert(record.number),
+            "{key}: trial {} twice",
+            record.number
+        );
+    }
 }
 
 /// The finished run's study holds exactly its trials, none failed, with

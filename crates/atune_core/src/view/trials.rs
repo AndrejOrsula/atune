@@ -359,55 +359,12 @@ impl Trials {
         &'a self,
         name: &'a str,
     ) -> impl Iterator<Item = (u64, TrialState, Option<f64>, ViolationRank, Option<f64>)> + 'a {
-        // Bound each rebuild to 128 rows. Immutable blocks survive view clones
-        // and unrelated path updates; large nodes are traversal boundaries.
-        const BLOCK_ROWS: usize = 128;
         let mut stack = Vec::new();
         if let Some(root) = self.root.as_deref() {
             stack.push((root, false));
         }
         let mut block: Option<slice::Iter<'a, ScalarEntry>> = None;
-        iter::from_fn(move || {
-            loop {
-                if let Some(rows) = &mut block {
-                    if let Some(entry) = rows.next() {
-                        return Some(scalar_value(entry, name));
-                    }
-                    block = None;
-                }
-                let (node, visited) = stack.pop()?;
-                if visited {
-                    return Some(scalar_value(&scalar_entry(node), name));
-                }
-                if node.len <= BLOCK_ROWS {
-                    let rows = node.scalar_block.get_or_init(|| {
-                        let mut rows = Vec::with_capacity(node.len);
-                        collect_scalar(node, &mut rows);
-                        // Share names within the bounded block. Scans read
-                        // a few name allocations rather than one per trial.
-                        let mut names: BTreeMap<Arc<str>, Arc<str>> = BTreeMap::new();
-                        for row in &mut rows {
-                            if let Some((name, _)) = &mut row.scalar.float {
-                                let shared = names
-                                    .entry(Arc::clone(name))
-                                    .or_insert_with(|| Arc::clone(name));
-                                *name = Arc::clone(shared);
-                            }
-                        }
-                        Arc::new(rows)
-                    });
-                    block = Some(rows.iter());
-                } else {
-                    if let Some(right) = node.right.as_deref() {
-                        stack.push((right, false));
-                    }
-                    stack.push((node, true));
-                    if let Some(left) = node.left.as_deref() {
-                        stack.push((left, false));
-                    }
-                }
-            }
-        })
+        iter::from_fn(move || next_scalar_float(&mut stack, &mut block, name))
     }
 
     pub(super) fn pending_values(&self) -> impl Iterator<Item = &FrozenTrial> {
@@ -422,6 +379,88 @@ impl Trials {
     pub(super) fn values(&self) -> impl Iterator<Item = &FrozenTrial> {
         self.iter().map(|(_, trial)| trial)
     }
+}
+
+// Bound each rebuild to 128 rows. Immutable blocks survive view clones
+// and unrelated path updates; large nodes are traversal boundaries.
+const SCALAR_BLOCK_ROWS: usize = 128;
+type ScalarFloatHistoryItem = (u64, TrialState, Option<f64>, ViolationRank, Option<f64>);
+
+fn next_scalar_float<'a>(
+    stack: &mut Vec<(&'a Node, bool)>,
+    block: &mut Option<slice::Iter<'a, ScalarEntry>>,
+    name: &str,
+) -> Option<ScalarFloatHistoryItem> {
+    loop {
+        if let Some(value) = next_scalar_block_value(block, name) {
+            return Some(value);
+        }
+        let (node, visited) = stack.pop()?;
+        if let Some(value) = scalar_node_value(node, visited, stack, block, name) {
+            return Some(value);
+        }
+    }
+}
+
+fn next_scalar_block_value(
+    block: &mut Option<slice::Iter<'_, ScalarEntry>>,
+    name: &str,
+) -> Option<ScalarFloatHistoryItem> {
+    let rows = block.as_mut()?;
+    let Some(entry) = rows.next() else {
+        *block = None;
+        return None;
+    };
+    Some(scalar_value(entry, name))
+}
+
+fn scalar_node_value<'a>(
+    node: &'a Node,
+    visited: bool,
+    stack: &mut Vec<(&'a Node, bool)>,
+    block: &mut Option<slice::Iter<'a, ScalarEntry>>,
+    name: &str,
+) -> Option<ScalarFloatHistoryItem> {
+    if visited {
+        return Some(scalar_value(&scalar_entry(node), name));
+    }
+    if node.len <= SCALAR_BLOCK_ROWS {
+        *block = Some(scalar_block(node));
+    } else {
+        queue_scalar_children(node, stack);
+    }
+    None
+}
+
+fn queue_scalar_children<'a>(node: &'a Node, stack: &mut Vec<(&'a Node, bool)>) {
+    if let Some(right) = node.right.as_deref() {
+        stack.push((right, false));
+    }
+    stack.push((node, true));
+    if let Some(left) = node.left.as_deref() {
+        stack.push((left, false));
+    }
+}
+
+fn scalar_block(node: &Node) -> slice::Iter<'_, ScalarEntry> {
+    node.scalar_block
+        .get_or_init(|| {
+            let mut rows = Vec::with_capacity(node.len);
+            collect_scalar(node, &mut rows);
+            // Share names within the bounded block. Scans read
+            // a few name allocations rather than one per trial.
+            let mut names: BTreeMap<Arc<str>, Arc<str>> = BTreeMap::new();
+            for row in &mut rows {
+                if let Some((name, _)) = &mut row.scalar.float {
+                    let shared = names
+                        .entry(Arc::clone(name))
+                        .or_insert_with(|| Arc::clone(name));
+                    *name = Arc::clone(shared);
+                }
+            }
+            Arc::new(rows)
+        })
+        .iter()
 }
 
 struct Iter<'trials> {

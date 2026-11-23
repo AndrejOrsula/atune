@@ -52,32 +52,39 @@ impl SqliteStorage {
             );
             result
         };
-        match result {
-            Ok(value) => {
-                let commit = lock_import_transaction(&transaction)?.commit();
-                match commit {
-                    Ok(()) => Ok(value),
-                    Err(err) => {
-                        // A commit error may be reported after SQLite has made
-                        // the transaction durable. Rollback is only cleanup for
-                        // the still-open case; the caller receives the typed
-                        // uncertainty, never an invitation to blindly retry.
-                        let _ = lock_import_transaction(&transaction)?.rollback();
-                        Err(Error::OutcomeUncertain(format!(
-                            "sqlite: atomic import commit failed: {err}"
-                        )))
-                    }
+        finish_import_transaction(&transaction, result)
+    }
+}
+
+fn finish_import_transaction(
+    transaction: &Mutex<OpenImportTransaction<'_>>,
+    result: Result<ImportBatchResult>,
+) -> Result<ImportBatchResult> {
+    match result {
+        Ok(value) => {
+            let commit = lock_import_transaction(transaction)?.commit();
+            match commit {
+                Ok(()) => Ok(value),
+                Err(err) => {
+                    // A commit error may be reported after SQLite has made
+                    // the transaction durable. Rollback is only cleanup for
+                    // the still-open case; the caller receives the typed
+                    // uncertainty, never an invitation to blindly retry.
+                    let _ = lock_import_transaction(transaction)?.rollback();
+                    Err(Error::OutcomeUncertain(format!(
+                        "sqlite: atomic import commit failed: {err}"
+                    )))
                 }
             }
-            Err(error) => {
-                let rollback_result = lock_import_transaction(&transaction)?.rollback();
-                if let Err(rollback) = rollback_result {
-                    return Err(Error::Storage(format!(
-                        "sqlite: atomic import failed ({error}); rollback failed ({rollback})"
-                    )));
-                }
-                Err(error)
+        }
+        Err(error) => {
+            let rollback_result = lock_import_transaction(transaction)?.rollback();
+            if let Err(rollback) = rollback_result {
+                return Err(Error::Storage(format!(
+                    "sqlite: atomic import failed ({error}); rollback failed ({rollback})"
+                )));
             }
+            Err(error)
         }
     }
 }

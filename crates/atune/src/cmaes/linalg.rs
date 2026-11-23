@@ -192,7 +192,38 @@ pub(super) fn decompose(cov: &[f64], dim: usize) -> Option<Decomposition> {
     let vectors = eigen.U();
 
     let mut eigenvalues: Vec<f64> = (0..dim).map(|i| spectrum[i]).collect();
-    if !all_finite(&eigenvalues) {
+    let repaired = repair_eigenvalues(&mut eigenvalues)?;
+    let vector_values = eigenvector_values(dim, |i, j| vectors[(i, j)]);
+    if !all_finite(&vector_values) {
+        return None;
+    }
+    let basis = vector_values;
+    let scales = axis_scales(&eigenvalues)?;
+
+    // Rebuild `C` from the floored spectrum only when flooring actually moved
+    // it: an untouched spectrum must leave `C` bit-identical, or a decomposition
+    // would silently perturb a study that had nothing wrong with it.
+    let rebuilt = repaired.then(|| rebuild_covariance(&basis, &eigenvalues, dim));
+
+    Some(Decomposition {
+        basis,
+        scales,
+        repaired: rebuilt,
+    })
+}
+
+fn eigenvector_values(dim: usize, mut value_at: impl FnMut(usize, usize) -> f64) -> Vec<f64> {
+    let mut values = Vec::with_capacity(dim * dim);
+    for i in 0..dim {
+        for j in 0..dim {
+            values.push(value_at(i, j));
+        }
+    }
+    values
+}
+
+fn repair_eigenvalues(eigenvalues: &mut [f64]) -> Option<bool> {
+    if !all_finite(eigenvalues) {
         return None;
     }
     // `faer` returns the eigenvalues in nondecreasing order; take the maximum
@@ -204,58 +235,41 @@ pub(super) fn decompose(cov: &[f64], dim: usize) -> Option<Decomposition> {
     if !largest.is_finite() || largest <= 0.0 {
         return None;
     }
-
     let floor = largest / MAX_CONDITION;
     let mut repaired = false;
-    for value in &mut eigenvalues {
+    for value in eigenvalues {
         if *value < floor {
             *value = floor;
             repaired = true;
         }
     }
+    Some(repaired)
+}
 
-    let mut basis = vec![0.0; dim * dim];
-    for i in 0..dim {
-        for j in 0..dim {
-            if let Some(slot) = basis.get_mut(i * dim + j) {
-                *slot = vectors[(i, j)];
-            }
-        }
-    }
-    if !all_finite(&basis) {
-        return None;
-    }
-
+fn axis_scales(eigenvalues: &[f64]) -> Option<Vec<f64>> {
     let scales: Vec<f64> = eigenvalues.iter().map(|v| v.sqrt()).collect();
     if !all_finite(&scales) || scales.iter().any(|s| *s <= 0.0) {
-        return None;
+        None
+    } else {
+        Some(scales)
     }
+}
 
-    // Rebuild `C` from the floored spectrum only when flooring actually moved
-    // it: an untouched spectrum must leave `C` bit-identical, or a decomposition
-    // would silently perturb a study that had nothing wrong with it.
-    let rebuilt = repaired.then(|| {
-        let mut out = vec![0.0; dim * dim];
-        for i in 0..dim {
-            for j in 0..dim {
-                let mut acc = 0.0;
-                for k in 0..dim {
-                    acc += at(&basis, dim, i, k)
-                        * at(&basis, dim, j, k)
-                        * eigenvalues.get(k).copied().unwrap_or(0.0);
-                }
-                if let Some(slot) = out.get_mut(i * dim + j) {
-                    *slot = acc;
-                }
+fn rebuild_covariance(basis: &[f64], eigenvalues: &[f64], dim: usize) -> Vec<f64> {
+    let mut out = vec![0.0; dim * dim];
+    for i in 0..dim {
+        for j in 0..dim {
+            let mut acc = 0.0;
+            for k in 0..dim {
+                acc += at(basis, dim, i, k)
+                    * at(basis, dim, j, k)
+                    * eigenvalues.get(k).copied().unwrap_or(0.0);
+            }
+            if let Some(slot) = out.get_mut(i * dim + j) {
+                *slot = acc;
             }
         }
-        symmetrize(&mut out, dim);
-        out
-    });
-
-    Some(Decomposition {
-        basis,
-        scales,
-        repaired: rebuilt,
-    })
+    }
+    symmetrize(&mut out, dim);
+    out
 }

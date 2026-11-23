@@ -5,7 +5,7 @@ use crate::gp::ehvi::{self, NonDominatedBoxes};
 use crate::gp::{
     ACQ_STREAM, DEPTH_ARD, DEPTH_CONSTRAINTS, DEPTH_MIXED, DEPTH_MULTI, DEPTH_OPTUNA_SEARCH,
     DEPTH_PENDING, Gp, GpEi, GpKernel, HyperFit, INITIAL_REFINE_STEP, MAX_TRAIN,
-    OPTUNA_LOCAL_STARTS, OPTUNA_STARTUP_TRIALS, Result, kernel, linalg,
+    OPTUNA_LOCAL_STARTS, OPTUNA_STARTUP_TRIALS, Posterior, Result, kernel, linalg,
 };
 use crate::{gp, sampler_utils};
 use atune_core::sampler::{Random, Sampler};
@@ -109,7 +109,7 @@ impl Axes {
     /// Optuna searches finite axes discretely, with half-step padded numeric
     /// bounds, even when the independent mixed-space setting is off.
     pub(in crate::gp) fn new_with_optuna(space: &SpaceSchema) -> Self {
-        let mut axes = Self::new(space, true);
+        let mut axes = Self::new(space, /* mixed */ true);
         axes.padding = axes.dists.iter().map(Self::padded_transform).collect();
         for (axis, kind) in axes.kinds.iter_mut().enumerate() {
             if let AxisKind::Discrete { choices, .. } = kind
@@ -125,12 +125,28 @@ impl Axes {
 
     /// Affine mapping from the distribution's native normalization to
     /// Optuna `search_space.py`'s bounds padded before any logarithm.
+    fn padded_transform(dist: &Distribution) -> Option<(f64, f64)> {
+        let (low, high, step, log) = Self::padded_bounds(dist)?;
+        let (padded_low, padded_high) = (low - 0.5 * step, high + 0.5 * step);
+        if !Self::padded_bounds_valid(low, high, padded_low, padded_high, log) {
+            return None;
+        }
+        let (low, high, padded_low, padded_high) =
+            Self::log_bounds(low, high, padded_low, padded_high, log);
+        let span = padded_high - padded_low;
+        if !span.is_finite() || span <= 0.0 {
+            return None;
+        }
+        Some(((low - padded_low) / span, (high - low) / span))
+    }
+
+    /// Returns the legal numeric grid and whether its bounds use logarithms.
     #[expect(
         clippy::cast_precision_loss,
         reason = "integer bounds are guarded below 2^52 before exact conversion to double GP coordinates"
     )]
-    fn padded_transform(dist: &Distribution) -> Option<(f64, f64)> {
-        let (low, high, step, log) = match dist {
+    fn padded_bounds(dist: &Distribution) -> Option<(f64, f64, f64, bool)> {
+        Some(match dist {
             Distribution::Float {
                 low,
                 high,
@@ -149,26 +165,35 @@ impl Axes {
                 (*low as f64, *high as f64, *step as f64, *log)
             }
             _ => return None,
-        };
-        let (padded_low, padded_high) = (low - 0.5 * step, high + 0.5 * step);
-        if !padded_low.is_finite()
-            || !padded_high.is_finite()
-            || padded_low >= low
-            || padded_high <= high
-            || (log && padded_low <= 0.0)
-        {
-            return None;
-        }
-        let (low, high, padded_low, padded_high) = if log {
+        })
+    }
+
+    fn padded_bounds_valid(
+        low: f64,
+        high: f64,
+        padded_low: f64,
+        padded_high: f64,
+        log: bool,
+    ) -> bool {
+        padded_low.is_finite()
+            && padded_high.is_finite()
+            && padded_low < low
+            && padded_high > high
+            && (!log || padded_low > 0.0)
+    }
+
+    fn log_bounds(
+        low: f64,
+        high: f64,
+        padded_low: f64,
+        padded_high: f64,
+        log: bool,
+    ) -> (f64, f64, f64, f64) {
+        if log {
             (low.ln(), high.ln(), padded_low.ln(), padded_high.ln())
         } else {
             (low, high, padded_low, padded_high)
-        };
-        let span = padded_high - padded_low;
-        if !span.is_finite() || span <= 0.0 {
-            return None;
         }
-        Some(((low - padded_low) / span, (high - low) / span))
     }
 
     /// Records and choices use the same normalization as acquisition search.
@@ -218,6 +243,29 @@ struct Observations {
     values: Vec<Vec<f64>>,
     /// Recorded constraint vectors (empty when the trial recorded none).
     constraints: Vec<Vec<f64>>,
+}
+
+struct SearchModels {
+    axes: Axes,
+    observations: Observations,
+    objectives: Vec<Gp>,
+    constraints: Vec<Gp>,
+    feasible: Vec<bool>,
+}
+
+struct SearchPlan {
+    axes: Axes,
+    acquisition: Acquisition,
+    starts: Vec<Vec<f64>>,
+}
+
+fn decode_assignment(space: &SpaceSchema, axes: &Axes, winner: &[f64]) -> Result<Assignment> {
+    let mut assignment = Assignment::new();
+    for (axis, spec) in space.into_iter().enumerate() {
+        let coord = winner.get(axis).copied().unwrap_or(0.5);
+        assignment.insert(spec.name(), axes.decode(axis, coord)?);
+    }
+    Ok(assignment)
 }
 
 /// The unit coordinates of a trial's parameters, or `None` when one is missing
@@ -401,13 +449,71 @@ fn multi_target(
     seed: u64,
     starts: &mut Vec<Vec<f64>>,
 ) -> Option<Target> {
-    let signs: Vec<f64> = directions
+    let signs = objective_signs(directions);
+    let (front_inputs, front_values) = feasible_front(objectives, feasible, obs, &signs);
+    if front_values.is_empty() {
+        return Some(Target::FeasibilityOnly);
+    }
+    // Feasible believed rows join the front (not the warm starts, which pair
+    // with `front_inputs`), so a running trial's region stops promising volume.
+    let box_values = feasible_box_values(objectives, constraints, &front_values, &signs);
+    let reference = ehvi::reference_point(&box_values, directions.len());
+    let boxes = NonDominatedBoxes::new(&box_values, &reference)?;
+    append_nondominated_starts(&front_inputs, &front_values, starts);
+    Some(Target::Multi {
+        boxes,
+        samples: ehvi::base_samples(seed, directions.len()),
+        signs,
+    })
+}
+
+fn objective_signs(directions: &[Direction]) -> Vec<f64> {
+    directions
         .iter()
         .map(|d| match d {
             Direction::Maximize => 1.0,
             Direction::Minimize => -1.0,
         })
-        .collect();
+        .collect()
+}
+
+fn acquisition_target(
+    directions: &[Direction],
+    objectives: &[Gp],
+    constraints: &[Gp],
+    feasible: &[bool],
+    obs: &Observations,
+    seed: u64,
+    starts: &mut Vec<Vec<f64>>,
+) -> Option<Target> {
+    if let ([direction], Some(objective)) = (directions, objectives.first()) {
+        Some(single_target(
+            objective,
+            constraints,
+            feasible,
+            obs,
+            *direction,
+            starts,
+        ))
+    } else {
+        multi_target(
+            objectives,
+            constraints,
+            feasible,
+            obs,
+            directions,
+            seed,
+            starts,
+        )
+    }
+}
+
+fn feasible_front(
+    objectives: &[Gp],
+    feasible: &[bool],
+    obs: &Observations,
+    signs: &[f64],
+) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     let mut front_inputs = Vec::new();
     let mut front_values = Vec::new();
     for (index, ok) in feasible.iter().enumerate() {
@@ -416,7 +522,7 @@ fn multi_target(
         }
         let row: Option<Vec<f64>> = objectives
             .iter()
-            .zip(&signs)
+            .zip(signs)
             .map(|(gp, sign)| gp.targets.get(index).map(|t| sign * t))
             .collect();
         if let (Some(row), Some(input)) = (row, obs.inputs.get(index)) {
@@ -424,20 +530,30 @@ fn multi_target(
             front_inputs.push(input.clone());
         }
     }
-    if front_values.is_empty() {
-        return Some(Target::FeasibilityOnly);
-    }
-    // Feasible believed rows join the front (not the warm starts, which pair
-    // with `front_inputs`), so a running trial's region stops promising volume.
-    let mut box_values = front_values.clone();
+    (front_inputs, front_values)
+}
+
+fn feasible_box_values(
+    objectives: &[Gp],
+    constraints: &[Gp],
+    front_values: &[Vec<f64>],
+    signs: &[f64],
+) -> Vec<Vec<f64>> {
+    let mut box_values = front_values.to_vec();
     for k in 0..fantasy_count(objectives) {
         if let Some(row) = believed_row(objectives, constraints, k) {
-            box_values.push(row.iter().zip(&signs).map(|(t, sign)| sign * t).collect());
+            box_values.push(row.iter().zip(signs).map(|(t, sign)| sign * t).collect());
         }
     }
-    let reference = ehvi::reference_point(&box_values, directions.len());
-    let boxes = NonDominatedBoxes::new(&box_values, &reference)?;
-    for (input, value) in front_inputs.iter().zip(&front_values) {
+    box_values
+}
+
+fn append_nondominated_starts(
+    front_inputs: &[Vec<f64>],
+    front_values: &[Vec<f64>],
+    starts: &mut Vec<Vec<f64>>,
+) {
+    for (input, value) in front_inputs.iter().zip(front_values) {
         let dominated = front_values.iter().any(|other| {
             other.iter().zip(value).all(|(a, b)| a >= b)
                 && other.iter().zip(value).any(|(a, b)| a > b)
@@ -446,11 +562,6 @@ fn multi_target(
             starts.push(input.clone());
         }
     }
-    Some(Target::Multi {
-        boxes,
-        samples: ehvi::base_samples(seed, directions.len()),
-        signs,
-    })
 }
 
 /// The input of the observation with the least total constraint violation
@@ -489,6 +600,21 @@ enum Target {
     },
     /// No feasible observation yet: only the feasibility terms count.
     FeasibilityOnly,
+}
+
+struct BestCandidate {
+    point: Vec<f64>,
+    value: f64,
+}
+
+impl BestCandidate {
+    fn consider(&mut self, acquisition: &Acquisition, point: Vec<f64>) {
+        let value = acquisition.eval(&point);
+        if value > self.value {
+            self.value = value;
+            self.point = point;
+        }
+    }
 }
 
 /// A fully assembled acquisition function over the unit hypercube.
@@ -596,6 +722,8 @@ impl Acquisition {
 
     /// The acquisition value at unit-space `x` (larger is better).
     fn eval(&self, x: &[f64]) -> f64 {
+        // A constant acquisition carries no information, so downstream search
+        // must keep deterministic start and tie behavior.
         let mut total = match &self.target {
             Target::Single { best, direction } => {
                 self.objectives.first().map_or(f64::NEG_INFINITY, |gp| {
@@ -612,7 +740,7 @@ impl Acquisition {
                     .iter()
                     .zip(signs)
                     .map(|(gp, sign)| {
-                        let (mean, variance) = gp.posterior_standardized(x);
+                        let Posterior { mean, variance } = gp.posterior_standardized(x);
                         (sign * mean, (variance + STABILIZING_NOISE).sqrt())
                     })
                     .collect();
@@ -746,92 +874,136 @@ impl GpEi {
             return sampler_utils::warmup_draw(study, trial, space);
         }
         let dim = space.len();
-        let mut axes = if self.config.has(DEPTH_OPTUNA_SEARCH) {
+        let seed = trial.sampler_seed;
+        let Some(models) = self.fit_search_models(study, trial, space, n_objectives, seed) else {
+            return sampler_utils::warmup_draw(study, trial, space);
+        };
+        let Some(mut plan) = self.build_search_plan(models, directions, seed) else {
+            return sampler_utils::warmup_draw(study, trial, space);
+        };
+        let winner = if self.config.has(DEPTH_OPTUNA_SEARCH) {
+            plan.axes.lengthscales = plan
+                .acquisition
+                .objectives
+                .first()
+                .map_or_else(|| vec![1.0; dim], Gp::lengthscales);
+            Self::maximize_optuna(
+                &plan.acquisition,
+                &plan.axes,
+                plan.starts,
+                study,
+                space,
+                dim,
+                seed,
+            )?
+        } else {
+            self.maximize_extended(&plan.acquisition, &plan.axes, plan.starts, dim, seed)
+        };
+        decode_assignment(space, &plan.axes, &winner)
+    }
+
+    fn fit_search_models(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        space: &SpaceSchema,
+        n_objectives: usize,
+        seed: u64,
+    ) -> Option<SearchModels> {
+        let dim = space.len();
+        let axes = if self.config.has(DEPTH_OPTUNA_SEARCH) {
             Axes::new_with_optuna(space)
         } else {
             Axes::new(space, self.config.has(DEPTH_MIXED))
         };
-        let obs = observations(study, space, &axes, n_objectives);
-        if !self.config.has(DEPTH_OPTUNA_SEARCH) && obs.inputs.len() < self.warmup(dim).max(2) {
-            return sampler_utils::warmup_draw(study, trial, space);
+        let observations = observations(study, space, &axes, n_objectives);
+        if !self.config.has(DEPTH_OPTUNA_SEARCH)
+            && observations.inputs.len() < self.warmup(dim).max(2)
+        {
+            return None;
         }
-        let seed = trial.sampler_seed;
-
-        let Some(mut objectives) = self.fit_objectives(&obs, &axes, n_objectives, seed) else {
-            return sampler_utils::warmup_draw(study, trial, space);
-        };
-        let feasible: Vec<bool> = obs
+        let objectives = self.fit_objectives(&observations, &axes, n_objectives, seed)?;
+        let feasible = observations
             .constraints
             .iter()
             .map(|c| !self.config.has(DEPTH_CONSTRAINTS) || pareto::is_feasible(c))
             .collect();
-        let Some(mut constraints) = self.fit_constraints(&obs, &axes, seed) else {
-            return sampler_utils::warmup_draw(study, trial, space);
-        };
+        let constraints = self.fit_constraints(&observations, &axes, seed)?;
+        let (objectives, constraints) =
+            self.condition_pending(study, trial, space, &axes, objectives, constraints);
+        Some(SearchModels {
+            axes,
+            observations,
+            objectives,
+            constraints,
+            feasible,
+        })
+    }
+
+    fn condition_pending(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        space: &SpaceSchema,
+        axes: &Axes,
+        objectives: Vec<Gp>,
+        constraints: Vec<Gp>,
+    ) -> (Vec<Gp>, Vec<Gp>) {
         if self.config.has(DEPTH_PENDING) {
-            let pending = pending_points(study, space, &axes, trial);
+            let pending = pending_points(study, space, axes, trial);
             if !pending.is_empty() {
-                objectives = condition_all(objectives, &pending);
-                constraints = condition_all(constraints, &pending);
+                return (
+                    condition_all(objectives, &pending),
+                    condition_all(constraints, &pending),
+                );
             }
         }
+        (objectives, constraints)
+    }
 
-        let mut starts: Vec<Vec<f64>> = Vec::new();
-        let target = if let ([direction], Some(objective)) = (directions, objectives.first()) {
-            single_target(
-                objective,
-                &constraints,
-                &feasible,
-                &obs,
-                *direction,
-                &mut starts,
-            )
-        } else {
-            let Some(target) = multi_target(
-                &objectives,
-                &constraints,
-                &feasible,
-                &obs,
-                directions,
-                seed,
-                &mut starts,
-            ) else {
-                return sampler_utils::warmup_draw(study, trial, space);
-            };
-            target
-        };
+    fn build_search_plan(
+        &self,
+        models: SearchModels,
+        directions: &[Direction],
+        seed: u64,
+    ) -> Option<SearchPlan> {
+        let SearchModels {
+            axes,
+            observations,
+            objectives,
+            constraints,
+            feasible,
+        } = models;
+        let mut starts = Vec::new();
+        let target = acquisition_target(
+            directions,
+            &objectives,
+            &constraints,
+            &feasible,
+            &observations,
+            seed,
+            &mut starts,
+        )?;
         if matches!(target, Target::FeasibilityOnly) {
             if constraints.is_empty() {
                 // A constant acquisition carries no information.
-                return sampler_utils::warmup_draw(study, trial, space);
+                return None;
             }
             if !self.config.has(DEPTH_OPTUNA_SEARCH)
-                && let Some(input) = least_violating(&obs)
+                && let Some(input) = least_violating(&observations)
             {
                 starts.push(input);
             }
         }
-
-        let acquisition = Acquisition {
-            objectives,
-            target,
-            constraints,
-        };
-        let winner = if self.config.has(DEPTH_OPTUNA_SEARCH) {
-            axes.lengthscales = acquisition
-                .objectives
-                .first()
-                .map_or_else(|| vec![1.0; dim], Gp::lengthscales);
-            Self::maximize_optuna(&acquisition, &axes, starts, study, space, dim, seed)?
-        } else {
-            self.maximize_extended(&acquisition, &axes, starts, dim, seed)
-        };
-        let mut assignment = Assignment::new();
-        for (axis, spec) in space.into_iter().enumerate() {
-            let coord = winner.get(axis).copied().unwrap_or(0.5);
-            assignment.insert(spec.name(), axes.decode(axis, coord)?);
-        }
-        Ok(assignment)
+        Some(SearchPlan {
+            axes,
+            acquisition: Acquisition {
+                objectives,
+                target,
+                constraints,
+            },
+            starts,
+        })
     }
 
     /// Optuna-style acquisition search: a seeded scrambled Sobol design and
@@ -902,76 +1074,376 @@ impl GpEi {
         seed: u64,
     ) -> Vec<f64> {
         let mut rng = seed::rng_from_seed(seed::seed_for_name(seed, ACQ_STREAM));
-        let mut starts = starts.into_iter();
-        let mut best_x = starts.next().unwrap_or_else(|| vec![0.5; dim]);
-        axes.snap_point(&mut best_x);
-        let mut best_acq = acquisition.eval(&best_x);
-        for mut start in starts {
-            axes.snap_point(&mut start);
-            let acq = acquisition.eval(&start);
-            if acq > best_acq {
-                best_acq = acq;
-                best_x = start;
-            }
-        }
+        let mut best = initial_candidate(
+            acquisition,
+            axes,
+            starts,
+            dim,
+            self.config.candidates,
+            &mut rng,
+        );
+        refine_candidate(
+            acquisition,
+            axes,
+            &mut best,
+            dim,
+            self.config.refinement_rounds,
+        );
+        best.point
+    }
+}
 
-        for _ in 0..self.config.candidates {
-            let mut candidate: Vec<f64> = (0..dim).map(|_| rng.random::<f64>()).collect();
-            axes.snap_point(&mut candidate);
-            let acq = acquisition.eval(&candidate);
-            if acq > best_acq {
-                best_acq = acq;
-                best_x = candidate;
-            }
-        }
+fn initial_candidate(
+    acquisition: &Acquisition,
+    axes: &Axes,
+    starts: Vec<Vec<f64>>,
+    dim: usize,
+    candidate_count: usize,
+    rng: &mut impl RngExt,
+) -> BestCandidate {
+    let mut starts = starts.into_iter();
+    let mut point = starts.next().unwrap_or_else(|| vec![0.5; dim]);
+    axes.snap_point(&mut point);
+    let mut best = BestCandidate {
+        value: acquisition.eval(&point),
+        point,
+    };
+    for mut start in starts {
+        axes.snap_point(&mut start);
+        best.consider(acquisition, start);
+    }
+    for _ in 0..candidate_count {
+        let mut candidate: Vec<f64> = (0..dim).map(|_| rng.random::<f64>()).collect();
+        axes.snap_point(&mut candidate);
+        best.consider(acquisition, candidate);
+    }
+    best
+}
 
-        let mut step = INITIAL_REFINE_STEP;
-        for _ in 0..self.config.refinement_rounds {
-            for axis in 0..dim {
-                match axes.kinds.get(axis) {
-                    Some(AxisKind::Discrete {
-                        choices,
-                        categorical,
-                    }) if *categorical || choices.len() <= MAX_EXHAUSTIVE => {
-                        let current = best_x.get(axis).copied().unwrap_or(0.5);
-                        for &choice in choices {
-                            if (choice - current).abs() <= CHOICE_TOL {
-                                continue;
-                            }
-                            let mut candidate = best_x.clone();
-                            if let Some(slot) = candidate.get_mut(axis) {
-                                *slot = choice;
-                            }
-                            let acq = acquisition.eval(&candidate);
-                            if acq > best_acq {
-                                best_acq = acq;
-                                best_x = candidate;
-                            }
-                        }
-                    }
-                    _ => {
-                        for &delta in &[step, -step] {
-                            let mut candidate = best_x.clone();
-                            if let Some(slot) = candidate.get_mut(axis) {
-                                *slot = axes.snap(axis, (*slot + delta).clamp(0.0, 1.0));
-                            }
-                            let acq = acquisition.eval(&candidate);
-                            if acq > best_acq {
-                                best_acq = acq;
-                                best_x = candidate;
-                            }
-                        }
-                    }
+fn refine_candidate(
+    acquisition: &Acquisition,
+    axes: &Axes,
+    best: &mut BestCandidate,
+    dim: usize,
+    refinement_rounds: usize,
+) {
+    let mut step = INITIAL_REFINE_STEP;
+    for _ in 0..refinement_rounds {
+        for axis in 0..dim {
+            refine_axis(acquisition, axes, best, axis, step);
+        }
+        step *= 0.5;
+    }
+}
+
+fn refine_axis(
+    acquisition: &Acquisition,
+    axes: &Axes,
+    best: &mut BestCandidate,
+    axis_index: usize,
+    step: f64,
+) {
+    match axes.kinds.get(axis_index) {
+        Some(AxisKind::Discrete {
+            choices,
+            categorical,
+        }) if *categorical || choices.len() <= MAX_EXHAUSTIVE => {
+            let current = best.point.get(axis_index).copied().unwrap_or(0.5);
+            for &choice in choices {
+                if (choice - current).abs() <= CHOICE_TOL {
+                    continue;
                 }
+                let mut candidate = best.point.clone();
+                if let Some(slot) = candidate.get_mut(axis_index) {
+                    *slot = choice;
+                }
+                best.consider(acquisition, candidate);
             }
-            step *= 0.5;
         }
-        best_x
+        _ => {
+            for &delta in &[step, -step] {
+                let mut candidate = best.point.clone();
+                if let Some(slot) = candidate.get_mut(axis_index) {
+                    *slot = axes.snap(axis_index, (*slot + delta).clamp(0.0, 1.0));
+                }
+                best.consider(acquisition, candidate);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod search_tests {
+    use super::{Acquisition, BestCandidate, Target};
+    use crate::gp::{Gp, GpEi};
+    use atune_core::id::{StudyId, TrialId, TrialNumber};
+    use atune_core::seed;
+    use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, Scale, SpaceSchema};
+    use atune_core::study::{Direction, StudyView};
+    use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
+
+    /// Builds a one-objective minimization acquisition for fixed observations.
+    fn scalar_acquisition(inputs: &[Vec<f64>], targets: &[f64]) -> Acquisition {
+        Acquisition {
+            objectives: vec![Gp::try_new(inputs, targets).expect("fixed observations are valid")],
+            target: Target::Single {
+                best: 0.0,
+                direction: Direction::Minimize,
+            },
+            constraints: Vec::new(),
+        }
+    }
+
+    /// Builds a valid one-dimensional study history with ascending values.
+    fn populated_view(count: usize) -> (StudyView, SpaceSchema) {
+        let study_id = StudyId::new(1);
+        let space = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float(0.0, 1.0).expect("the unit interval is valid"),
+        )
+        .expect("x is a valid parameter")])
+        .expect("one parameter forms a valid space");
+        let mut view = StudyView::new(study_id, vec![Direction::Minimize], Some(space.clone()));
+        for number in 0..count {
+            let mut trial = FrozenTrial::new(
+                TrialId::new(u64::try_from(number).expect("fixture index fits u64") + 1),
+                TrialNumber::new(u64::try_from(number).expect("fixture index fits u64")),
+                study_id,
+                0,
+            );
+            trial.state = TrialState::Complete;
+            trial.distributions.insert(
+                "x".to_owned(),
+                space
+                    .into_iter()
+                    .next()
+                    .expect("the fixture has one parameter")
+                    .distribution()
+                    .clone(),
+            );
+            let mut params = Assignment::new();
+            params.insert(
+                "x",
+                ParamValue::F64(
+                    f64::from(u32::try_from(number).expect("fixture index fits u32"))
+                        / f64::from(u32::try_from(count.max(1)).expect("fixture count fits u32")),
+                ),
+            );
+            trial.params = params;
+            trial.values = Some(vec![f64::from(
+                u32::try_from(number).expect("fixture index fits u32"),
+            )]);
+            view.upsert(trial);
+        }
+        (view, space)
+    }
+
+    #[test]
+    fn optuna_model_fit_bypasses_the_same_below_warmup_history() {
+        let (view, space) = populated_view(3);
+        let trial = TrialMeta::new_with_study_seed(TrialId::new(4), TrialNumber::new(3), 17);
+
+        let ordinary = GpEi::new()
+            .with_optuna_search(false)
+            .with_warmup(10)
+            .fit_search_models(&view, &trial, &space, 1, 17);
+        assert!(ordinary.is_none(), "ordinary GP-EI keeps its warmup gate");
+
+        let optuna = GpEi::new()
+            .with_optuna_search(true)
+            .fit_search_models(&view, &trial, &space, 1, 17);
+
+        let models = optuna.expect("Optuna search fits after its startup gate");
+        let left = models.objectives[0].posterior(&[0.1]);
+        let right = models.objectives[0].posterior(&[0.8]);
+        assert!(left.mean.is_finite() && right.mean.is_finite());
+        assert!(left.variance.is_finite() && left.variance > 0.0);
+        assert!(
+            (left.variance - right.variance).abs() > 1e-12,
+            "the fitted posterior varies between probes"
+        );
+    }
+
+    #[test]
+    fn configured_warm_start_is_the_initial_candidate() {
+        let acquisition = scalar_acquisition(&[vec![0.0], vec![1.0]], &[0.0, 1.0]);
+        let space = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float(0.0, 1.0).expect("the unit interval is valid"),
+        )
+        .expect("x is a valid parameter")])
+        .expect("one parameter forms a valid space");
+        let axes = super::Axes::new(&space, false);
+        let candidate = vec![0.25];
+        assert!(acquisition.eval(&candidate) > acquisition.eval(&[0.5]));
+        let mut rng = seed::rng_from_seed(seed::seed_for_name(17, super::ACQ_STREAM));
+
+        let best =
+            super::initial_candidate(&acquisition, &axes, vec![candidate.clone()], 1, 0, &mut rng);
+
+        assert_eq!(best.point, candidate);
+    }
+
+    /// Runs one exhaustive mixed-axis refinement and returns its decoded value.
+    fn refined_value(acquisition: &Acquisition, distribution: Distribution) -> ParamValue {
+        let parameter = ParamSpec::try_new("x", distribution).expect("the parameter is valid");
+        let space = SpaceSchema::try_new([parameter]).expect("one parameter forms a valid space");
+        let axes = super::Axes::new(&space, true);
+        let mut best = BestCandidate {
+            point: vec![0.5],
+            value: acquisition.eval(&[0.5]),
+        };
+
+        super::refine_axis(acquisition, &axes, &mut best, 0, 0.001);
+
+        let assignment = super::decode_assignment(&space, &axes, &best.point)
+            .expect("the winning point decodes");
+        *assignment.get("x").expect("the assignment contains x")
+    }
+
+    #[test]
+    fn exhaustive_refinement_selects_the_known_improving_assignment() {
+        let acquisition = Acquisition {
+            objectives: vec![
+                Gp::try_new(&[vec![0.0], vec![0.5], vec![1.0]], &[1.0, 0.0, 1.0])
+                    .expect("the three observations define a model"),
+            ],
+            target: Target::Single {
+                best: 0.0,
+                direction: Direction::Maximize,
+            },
+            constraints: Vec::new(),
+        };
+        let stepped = Distribution::try_new_with_float_options(0.0, 1.0, Scale::Linear, Some(0.5))
+            .expect("the three-point float grid is valid");
+        let categorical =
+            Distribution::try_new_with_categorical_labels(["left", "middle", "right"])
+                .expect("three categorical choices are valid");
+
+        // The GP observations and EI are symmetric; the two endpoint choices
+        // tie above the center, so ordered choices retain the left endpoint.
+        // Mutation equivalence at refine_axis: only maximize_extended calls
+        // it, with Axes::new (Optuna's padded axes use another optimizer).
+        // This caller snaps every incumbent, and Axes::new deduplicates
+        // coordinates within CHOICE_TOL. Linear grids have at most 15
+        // intervals, hence spacing >= 1/15; log grids have at most 15
+        // intervals across at most 1455 natural-log units, hence spacing >
+        // ln(16/15)/1455 > 4e-5; u32-indexed categories have spacing >
+        // 1/(2^32-1) > 2e-10. Round-trip error is below 1e-12 at these unit
+        // coordinates. Thus <= and < skip the same snapped choice. The
+        // minus-to-plus mutant may reevaluate that identical choice, but
+        // BestCandidate::consider rejects equal scores.
+        assert_eq!(refined_value(&acquisition, stepped), ParamValue::F64(0.0));
+        assert_eq!(refined_value(&acquisition, categorical), ParamValue::Cat(0));
+    }
+
+    #[test]
+    fn symmetric_refinement_tie_keeps_the_positive_step_first() {
+        let acquisition = scalar_acquisition(&[vec![0.5]], &[0.0]);
+        let space = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float(0.0, 1.0).expect("the unit interval is valid"),
+        )
+        .expect("x is a valid parameter")])
+        .expect("one parameter forms a valid space");
+        let axes = super::Axes::new(&space, false);
+        let mut best = BestCandidate {
+            point: vec![0.5],
+            value: acquisition.eval(&[0.5]),
+        };
+
+        super::refine_axis(&acquisition, &axes, &mut best, 0, 0.25);
+
+        assert_eq!(best.point, vec![0.75]);
+    }
+
+    #[test]
+    fn optuna_axis_normalization_and_decoding_use_the_half_step_padding() {
+        let distribution =
+            Distribution::try_new_with_float_options(1.0, 3.0, Scale::Linear, Some(1.0))
+                .expect("the stepped float grid is valid");
+        let parameter = ParamSpec::try_new("x", distribution).expect("the parameter is valid");
+        let space = SpaceSchema::try_new([parameter]).expect("one parameter forms a valid space");
+        let axes = super::Axes::new_with_optuna(&space);
+
+        // Padding [1, 3] to [0.5, 3.5] puts 2 at the exact midpoint.
+        let midpoint = axes
+            .normalize(0, &ParamValue::F64(2.0))
+            .expect("the midpoint is legal");
+        assert!((midpoint - 0.5).abs() < 1e-15);
+        assert_eq!(
+            axes.decode(0, midpoint).expect("the midpoint decodes"),
+            ParamValue::F64(2.0)
+        );
+        let low = axes
+            .normalize(0, &ParamValue::F64(1.0))
+            .expect("the low endpoint is legal");
+        assert!((low - (1.0 / 6.0)).abs() < 1e-15);
+    }
+
+    #[test]
+    fn tied_candidate_keeps_the_first_proposal() {
+        let acquisition = Acquisition {
+            objectives: Vec::new(),
+            target: Target::FeasibilityOnly,
+            constraints: Vec::new(),
+        };
+        let mut best = BestCandidate {
+            point: vec![0.25],
+            value: 0.0,
+        };
+
+        best.consider(&acquisition, vec![0.75]);
+
+        assert_eq!(best.point, vec![0.25]);
+
+        let improving = scalar_acquisition(&[vec![0.0], vec![1.0]], &[0.0, 1.0]);
+        assert!(improving.eval(&[0.75]).is_finite());
+        let mut candidate = BestCandidate {
+            point: vec![0.25],
+            value: f64::NEG_INFINITY,
+        };
+        candidate.consider(&improving, vec![0.75]);
+        assert_eq!(
+            candidate.point,
+            vec![0.75],
+            "an improving proposal is considered"
+        );
+    }
+
+    #[test]
+    fn optuna_log_integer_normalization_stays_finite_when_log_span_collapses() {
+        let low = 1_i64 << 51;
+        let distribution = Distribution::try_new_with_int_options(low, low + 1, Scale::Log, 1)
+            .expect("the adjacent log integers are valid");
+        let parameter = ParamSpec::try_new("x", distribution).expect("the parameter is valid");
+        let space = SpaceSchema::try_new([parameter]).expect("one parameter forms a valid space");
+        let axes = super::Axes::new_with_optuna(&space);
+
+        let normalized_low = axes
+            .normalize(0, &ParamValue::I64(low))
+            .expect("the low endpoint is legal");
+        let normalized_high = axes
+            .normalize(0, &ParamValue::I64(low + 1))
+            .expect("the high endpoint is legal");
+        assert!(normalized_low.is_finite() && normalized_low.abs() <= f64::EPSILON);
+        assert!(normalized_high.is_finite() && (normalized_high - 1.0).abs() <= f64::EPSILON);
+    }
+
+    #[test]
+    fn fantasy_box_values_apply_the_objective_sign_to_zero_exactly() {
+        let objective = Gp::try_new(&[vec![0.0]], &[0.0])
+            .expect("one finite observation defines a model")
+            .condition_on_pending(&[vec![0.5]])
+            .expect("the pending point is inside the unit box");
+
+        let values = super::feasible_box_values(&[objective], &[], &[], &[-1.0]);
+
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].len(), 1);
+        assert_eq!(values[0][0].to_bits(), (-0.0_f64).to_bits());
+    }
+
     #[test]
     fn least_violating_orders_finite_vectors_when_sums_overflow() {
         let obs = super::Observations {
@@ -996,7 +1468,7 @@ mod search_tests {
             1.0,
             3,
         )
-        .unwrap();
+        .expect("the independent ARD fixture is valid");
         // Independent 60-digit mpmath kernel matrix, linear solve and
         // differentiation of the normal EI integral (not Rust equations).
         let (mean, variance, dmean, dvariance) = gp.posterior_gradient(&[0.42, 0.38]);
@@ -1012,7 +1484,7 @@ mod search_tests {
         }
         let minimize = gp
             .log_ei_gradient(&[0.42, 0.38], Direction::Minimize, -1.0)
-            .unwrap();
+            .expect("the finite minimizing gradient exists");
         assert!((minimize[0] + 0.442_251_460_605_953_7).abs() < 1e-12);
         assert!((minimize[1] + 2.503_811_059_378_118).abs() < 1e-12);
         let negated = Gp::try_new_with_gp_kernel(
@@ -1024,10 +1496,10 @@ mod search_tests {
             1.0,
             3,
         )
-        .unwrap();
+        .expect("negating the fixed targets keeps the model valid");
         let maximize = negated
             .log_ei_gradient(&[0.42, 0.38], Direction::Maximize, 1.0)
-            .unwrap();
+            .expect("the finite maximizing gradient exists");
         assert_eq!(
             minimize.iter().map(|g| g.to_bits()).collect::<Vec<_>>(),
             maximize.iter().map(|g| g.to_bits()).collect::<Vec<_>>()
@@ -1035,7 +1507,7 @@ mod search_tests {
         for best in [-1.0, -20.0, -1e7] {
             let gradient = gp
                 .log_ei_gradient(&[0.42, 0.38], Direction::Minimize, best)
-                .unwrap();
+                .expect("the finite minimizing gradient exists");
             for axis in 0..2 {
                 let mut left = vec![0.42, 0.38];
                 let mut right = left.clone();

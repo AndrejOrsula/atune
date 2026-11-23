@@ -3,8 +3,9 @@
 use std::collections::hash_map::DefaultHasher;
 
 use atune_facade::space::{Distribution, ParamValue};
+use pyo3::prelude;
 use pyo3::prelude::{
-    Bound, PyAnyMethods, PyDictMethods, PyListMethods, PyResult, Python, pyclass, pymethods,
+    Bound, PyAnyMethods, PyDictMethods, PyListMethods, PyResult, Python, pymethods,
 };
 use pyo3::types::{PyAny, PyDict, PyList};
 
@@ -20,7 +21,7 @@ use atune_facade::trial::TrialState;
 /// spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)); reading one back
 /// resolves that label to a Python scalar of the type it was suggested as, under
 /// the rule [`params`](FrozenTrial::params) documents.
-#[pyclass(name = "FrozenTrial", frozen, module = "atune")]
+#[prelude::pyclass(name = "FrozenTrial", frozen, module = "atune")]
 pub(crate) struct FrozenTrial {
     pub(crate) inner: trial::FrozenTrial,
     detached: bool,
@@ -186,34 +187,7 @@ impl FrozenTrial {
     pub(crate) fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
         for (name, value) in &self.inner.params {
-            match value {
-                ParamValue::F64(v) => dict.set_item(name, *v)?,
-                ParamValue::I64(v) => dict.set_item(name, *v)?,
-                ParamValue::Bool(v) => dict.set_item(name, *v)?,
-                ParamValue::Cat(index) => {
-                    let choices = self
-                        .inner
-                        .distributions
-                        .get(name)
-                        .and_then(|dist| match dist {
-                            Distribution::Cat { choices } => Some(choices),
-                            _ => None,
-                        });
-                    // The resolution lives in one helper shared with
-                    // `Study.trials_dataframe`, so the two reads of the same
-                    // categorical can never disagree about its type.
-                    let resolved = match choices {
-                        Some(choices) => convert::categorical_value(py, choices, *index)?,
-                        None => None,
-                    };
-                    match resolved {
-                        Some(value) => dict.set_item(name, value)?,
-                        // No recorded choice set to resolve against: fall back to
-                        // the raw index rather than dropping the parameter.
-                        None => dict.set_item(name, *index)?,
-                    }
-                }
-            }
+            set_trial_param(py, &dict, &self.inner, name, value)?;
         }
         Ok(dict)
     }
@@ -422,5 +396,46 @@ impl FrozenTrial {
         self.inner.id.get().hash(&mut hasher);
         self.inner.number.get().hash(&mut hasher);
         hasher.finish()
+    }
+}
+
+fn set_trial_param(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    trial: &trial::FrozenTrial,
+    name: &str,
+    value: &ParamValue,
+) -> PyResult<()> {
+    match value {
+        ParamValue::F64(value) => dict.set_item(name, *value),
+        ParamValue::I64(value) => dict.set_item(name, *value),
+        ParamValue::Bool(value) => dict.set_item(name, *value),
+        ParamValue::Cat(index) => set_categorical_param(py, dict, trial, name, *index),
+    }
+}
+
+fn set_categorical_param(
+    py: Python<'_>,
+    dict: &Bound<'_, PyDict>,
+    trial: &trial::FrozenTrial,
+    name: &str,
+    index: u32,
+) -> PyResult<()> {
+    let choices = trial.distributions.get(name).and_then(|dist| match dist {
+        Distribution::Cat { choices } => Some(choices),
+        _ => None,
+    });
+    // The resolution lives in one helper shared with
+    // `Study.trials_dataframe`, so the two reads of the same
+    // categorical can never disagree about its type.
+    let resolved = match choices {
+        Some(choices) => convert::categorical_value(py, choices, index)?,
+        None => None,
+    };
+    match resolved {
+        Some(value) => dict.set_item(name, value),
+        // No recorded choice set to resolve against: fall back to
+        // the raw index rather than dropping the parameter.
+        None => dict.set_item(name, index),
     }
 }

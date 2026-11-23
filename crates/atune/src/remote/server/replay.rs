@@ -14,7 +14,7 @@ use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, WaitTimeoutResult};
 use std::time::{Duration, Instant};
 
 /// Completed V1 lifecycle mutations, shared by every connection a server
@@ -189,19 +189,8 @@ impl InFlight {
                     "remote server shutdown interrupted an in-flight lifecycle operation",
                 ));
             }
-            let interval = Duration::from_millis(100);
-            let wait_for = match deadline {
-                Some(deadline) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Ok(WireResult::Err(WireError::ReplayUnavailable(
-                            "lifecycle owner is still in flight; outcome is unknown after the waiter deadline"
-                                .to_owned(),
-                        )));
-                    }
-                    remaining.min(interval)
-                }
-                None => interval,
+            let Some(wait_for) = waiter_interval(deadline) else {
+                return Ok(waiter_deadline_response());
             };
             #[cfg(test)]
             if let Some(wait_started) = wait_started {
@@ -213,14 +202,8 @@ impl InFlight {
                 ));
             };
             result = next;
-            if timeout.timed_out()
-                && result.is_none()
-                && deadline.is_some_and(|end| Instant::now() >= end)
-            {
-                return Ok(WireResult::Err(WireError::ReplayUnavailable(
-                    "lifecycle owner is still in flight; outcome is unknown after the waiter deadline"
-                        .to_owned(),
-                )));
+            if waiter_deadline_expired(timeout, result.is_some(), deadline) {
+                return Ok(waiter_deadline_response());
             }
         }
         Ok(result.as_ref().cloned().unwrap_or_else(|| {
@@ -236,6 +219,36 @@ impl InFlight {
         }
         self.ready.notify_all();
     }
+}
+
+fn waiter_interval(deadline: Option<Instant>) -> Option<Duration> {
+    let interval = Duration::from_millis(100);
+    match deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                None
+            } else {
+                Some(remaining.min(interval))
+            }
+        }
+        None => Some(interval),
+    }
+}
+
+fn waiter_deadline_expired(
+    timeout: WaitTimeoutResult,
+    has_result: bool,
+    deadline: Option<Instant>,
+) -> bool {
+    timeout.timed_out() && !has_result && deadline.is_some_and(|end| Instant::now() >= end)
+}
+
+fn waiter_deadline_response() -> WireResult {
+    WireResult::Err(WireError::ReplayUnavailable(
+        "lifecycle owner is still in flight; outcome is unknown after the waiter deadline"
+            .to_owned(),
+    ))
 }
 
 #[derive(Debug)]
@@ -449,44 +462,13 @@ impl ReplayCoordinator {
                 "remote server is shutting down; lifecycle outcome is unknown",
             ))));
         }
-        if let Some(entry) = state.completed.lookup(&operation) {
-            if entry.request == request {
-                return Ok(ReplayDecision::Return(Box::new(entry.response.clone())));
-            }
-            return Ok(ReplayDecision::Return(Box::new(WireResult::Err(
-                WireError::Conflict(
-                    "lifecycle operation id was reused with a different request".to_owned(),
-                ),
-            ))));
+        if let Some(decision) = completed_decision(&state, operation, &request) {
+            return Ok(decision);
         }
-        if let Some(inflight) = state.inflight.get(&operation).cloned() {
-            if inflight.request == request {
-                if state.waiters >= state.max_waiters
-                    || state.owners.saturating_add(state.waiters) >= state.max_activity
-                {
-                    return Ok(ReplayDecision::Return(Box::new(WireResult::Err(
-                        WireError::Storage(
-                            "remote backpressure: lifecycle duplicate waiter capacity is full; request did not execute"
-                                .to_owned(),
-                        ),
-                    ))));
-                }
-                state.waiters = state.waiters.saturating_add(1);
-                return Ok(ReplayDecision::Wait {
-                    inflight,
-                    shutdown: Arc::clone(&self.shutdown),
-                    permit: WaiterPermit {
-                        state: Arc::clone(&self.state),
-                        deadline: Instant::now().checked_add(state.waiter_timeout),
-                        active: true,
-                    },
-                });
-            }
-            return Ok(ReplayDecision::Return(Box::new(WireResult::Err(
-                WireError::Conflict(
-                    "lifecycle operation id was reused with a different request".to_owned(),
-                ),
-            ))));
+        if let Some(decision) =
+            inflight_decision(&mut state, operation, &request, &self.state, &self.shutdown)
+        {
+            return Ok(decision);
         }
         if matches!(attempt, LifecycleAttempt::Replay) {
             return Ok(ReplayDecision::Return(Box::new(WireResult::Err(WireError::ReplayUnavailable(
@@ -497,10 +479,12 @@ impl ReplayCoordinator {
         if state.owners >= state.max_owners
             || state.owners.saturating_add(state.waiters) >= state.max_activity
         {
-            return Ok(ReplayDecision::Return(Box::new(WireResult::Err(WireError::Storage(
-                "remote backpressure: lifecycle owner capacity is full; request did not execute"
-                    .to_owned(),
-            )))));
+            return Ok(ReplayDecision::Return(Box::new(WireResult::Err(
+                WireError::Storage(
+                    "remote backpressure: lifecycle owner capacity is full; request did not execute"
+                        .to_owned(),
+                ),
+            ))));
         }
         let inflight = Arc::new(InFlight::new(request));
         state.owners = state.owners.saturating_add(1);
@@ -549,10 +533,96 @@ impl ReplayCoordinator {
     }
 }
 
+fn completed_decision(
+    state: &ReplayState,
+    operation: LifecycleOperationId,
+    request: &[u8],
+) -> Option<ReplayDecision> {
+    state.completed.lookup(&operation).map(|entry| {
+        if entry.request == request {
+            ReplayDecision::Return(Box::new(entry.response.clone()))
+        } else {
+            operation_conflict()
+        }
+    })
+}
+
+fn inflight_decision(
+    state: &mut ReplayState,
+    operation: LifecycleOperationId,
+    request: &[u8],
+    shared_state: &Arc<Mutex<ReplayState>>,
+    shutdown: &Arc<AtomicBool>,
+) -> Option<ReplayDecision> {
+    let inflight = state.inflight.get(&operation).cloned()?;
+    if inflight.request != request {
+        return Some(operation_conflict());
+    }
+    if state.waiters >= state.max_waiters
+        || state.owners.saturating_add(state.waiters) >= state.max_activity
+    {
+        return Some(ReplayDecision::Return(Box::new(WireResult::Err(
+            WireError::Storage(
+                "remote backpressure: lifecycle duplicate waiter capacity is full; request did not execute"
+                    .to_owned(),
+            ),
+        ))));
+    }
+    state.waiters = state.waiters.saturating_add(1);
+    Some(ReplayDecision::Wait {
+        inflight,
+        shutdown: Arc::clone(shutdown),
+        permit: WaiterPermit {
+            state: Arc::clone(shared_state),
+            deadline: Instant::now().checked_add(state.waiter_timeout),
+            active: true,
+        },
+    })
+}
+
+fn operation_conflict() -> ReplayDecision {
+    ReplayDecision::Return(Box::new(WireResult::Err(WireError::Conflict(
+        "lifecycle operation id was reused with a different request".to_owned(),
+    ))))
+}
+
 fn uncertain_error(message: &str) -> WireError {
     WireError::from_error(&atune_core::Error::OutcomeUncertain(message.to_owned()))
 }
 
 fn outcome_uncertain(message: &str) -> WireResult {
     WireResult::Err(uncertain_error(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InFlight;
+    use crate::remote::wire::{Payload, WireResult};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn waiter_returns_published_result_after_deadline_when_reacquiring_lock() {
+        let inflight = Arc::new(InFlight::new(b"request".to_vec()));
+        let shutdown = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let waiter_inflight = Arc::clone(&inflight);
+        let waiter = thread::spawn(move || {
+            waiter_inflight.wait_until_with_signal(Some(deadline), &shutdown, &started_tx)
+        });
+        started_rx.recv().expect("waiter entered its wait loop");
+        thread::sleep(Duration::from_millis(10));
+        let mut result = inflight.result.lock().expect("result mutex is healthy");
+        thread::sleep(Duration::from_millis(50));
+        *result = Some(WireResult::Ok(Payload::Unit));
+        inflight.ready.notify_all();
+        drop(result);
+        assert!(matches!(
+            waiter.join().expect("waiter joins"),
+            Ok(WireResult::Ok(Payload::Unit))
+        ));
+    }
 }

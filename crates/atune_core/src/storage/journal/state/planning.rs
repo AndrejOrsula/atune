@@ -7,15 +7,15 @@ use super::SYNC_VISITS;
 use super::{
     BTreeMap, BorrowedOutboxRecord, Cursor, Distribution, Error, Excluded,
     FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, FinalizationWriteKind,
-    FrozenTrial, JournalState, JsonF64, LeaseObservation, Op, OutboxKey, OutboxPageRequest,
-    OutboxRecord, ParamEntry, ParamValueRepr, ParamWrite, Result, Scope, SnapshotConsistency,
+    FrozenTrial, JournalState, LeaseObservation, Op, OutboxKey, OutboxPageRequest, OutboxRecord,
+    ParamEntry, ParamValueRepr, ParamWrite, Result, SafeF64, Scope, SnapshotConsistency,
     SnapshotRequest, StateBlob, StorageSnapshot, StudyConfig, StudyCreateOutcome, StudyId,
     StudyLoadOutcome, StudySummary, SyncPage, TrialDelta, TrialId, TrialNumber, TrialRecord,
     TrialState, TrialTemplate, TrialTemplateRepr, Unbounded, UserAttrs,
 };
 use crate::attrs;
 use crate::id::WorkerId;
-use crate::storage::{finalization, lifecycle};
+use crate::storage::{OutboxCursor, finalization, lifecycle};
 
 impl JournalState {
     // ---------------------------------------------------------------- reads
@@ -179,17 +179,17 @@ impl JournalState {
         let Some(cursor) = request.after() else {
             return Ok(study_seq);
         };
+        self.validate_outbox_page_cursor(cursor, study_id, study_seq)
+    }
 
-        if cursor.study() != study_id {
-            return Err(Error::Conflict(
-                "outbox page cursor belongs to another study".into(),
-            ));
-        }
-        if cursor.horizon() > study_seq {
-            return Err(Error::Conflict(
-                "outbox page cursor is beyond the current study history".into(),
-            ));
-        }
+    /// Checks that a continuation cursor anchors a terminal outbox in its study.
+    fn validate_outbox_page_cursor(
+        &self,
+        cursor: OutboxCursor,
+        study_id: StudyId,
+        study_seq: u64,
+    ) -> Result<u64> {
+        validate_cursor_history(cursor, study_id, study_seq)?;
         let record = self.outboxes.get(&cursor.key()).ok_or_else(|| {
             Error::Conflict("outbox page cursor anchor is no longer present".into())
         })?;
@@ -579,7 +579,7 @@ impl JournalState {
         Ok(Op::Report {
             trial,
             step,
-            values: JsonF64::wrap_all(values),
+            values: SafeF64::wrap_all(values),
         })
     }
 
@@ -601,7 +601,7 @@ impl JournalState {
         }
         Ok(Op::SetValues {
             trial,
-            values: JsonF64::wrap_all(values),
+            values: SafeF64::wrap_all(values),
         })
     }
 
@@ -672,7 +672,7 @@ impl JournalState {
                         "finalization ownership state is reserved".into(),
                     ));
                 }
-                if super::canonical_state_scope(&scope).is_some() {
+                if lifecycle::canonical_state_scope(&scope).is_some() {
                     super::validate_finalization_access(
                         self,
                         *study,
@@ -688,5 +688,148 @@ impl JournalState {
             }
         }
         Ok(Op::PutState { scope, blob })
+    }
+}
+
+fn validate_cursor_history(cursor: OutboxCursor, study_id: StudyId, study_seq: u64) -> Result<()> {
+    if cursor.study() != study_id {
+        return Err(Error::Conflict(
+            "outbox page cursor belongs to another study".into(),
+        ));
+    }
+    if cursor.horizon() > study_seq {
+        return Err(Error::Conflict(
+            "outbox page cursor is beyond the current study history".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{FinalizationIntent, OutboxPhase, TerminalOutcome};
+
+    fn study_state(name: &str) -> (JournalState, StudyId) {
+        let mut state = JournalState::default();
+        let (op, study) = state
+            .plan_create_study(StudyConfig::new(name))
+            .expect("study plan");
+        state.apply(&op, 0, WorkerId::new(1)).expect("create study");
+        (state, study)
+    }
+
+    fn trial(state: &mut JournalState, study: StudyId) -> TrialId {
+        let (op, record) = state.plan_create_trial(study, None, 0).expect("trial plan");
+        let id = record.id;
+        state.apply(&op, 0, WorkerId::new(1)).expect("create trial");
+        id
+    }
+
+    fn terminal_trial(state: &mut JournalState, study: StudyId) -> (TrialId, OutboxKey) {
+        let trial = trial(state, study);
+        let running = state
+            .plan_transition(trial, TrialState::Waiting, TrialState::Running)
+            .expect("running plan")
+            .expect("waiting trial transitions");
+        state
+            .apply(&running, 0, WorkerId::new(1))
+            .expect("start trial");
+        let complete = state
+            .plan_transition(trial, TrialState::Running, TrialState::Complete)
+            .expect("complete plan")
+            .expect("running trial transitions");
+        state
+            .apply(&complete, 0, WorkerId::new(1))
+            .expect("complete trial");
+        let key = OutboxKey::new(trial, WorkerId::new(1), 1);
+        state.outboxes.insert(
+            key,
+            OutboxRecord {
+                key,
+                terminal: TerminalOutcome::Complete(vec![]),
+                phase: OutboxPhase::Initial,
+                intent: FinalizationIntent::default(),
+                completed_effects: vec![],
+            },
+        );
+        (trial, key)
+    }
+
+    fn request(study: StudyId, horizon: u64, position: u64, key: OutboxKey) -> OutboxPageRequest {
+        OutboxPageRequest::new(study, 1, 1024)
+            .with_after(OutboxCursor::new(study, horizon, position, key))
+    }
+
+    #[test]
+    fn outbox_page_cursor_rejects_missing_record_and_trial() {
+        let (mut state, study) = study_state("missing-outbox-cursor");
+        let key = OutboxKey::new(TrialId::new(99), WorkerId::new(1), 1);
+        let missing_record = state.outbox_page_horizon(&request(study, 0, 0, key));
+        assert!(
+            matches!(missing_record, Err(Error::Conflict(message)) if message == "outbox page cursor anchor is no longer present")
+        );
+
+        let (_, key) = terminal_trial(&mut state, study);
+        state.trials.remove(&key.trial_id());
+        let missing_trial = state.outbox_page_horizon(&request(study, 0, 0, key));
+        assert!(
+            matches!(missing_trial, Err(Error::Conflict(message)) if message == "outbox page cursor anchor trial is no longer present")
+        );
+    }
+
+    #[test]
+    fn outbox_page_cursor_rejects_foreign_trial() {
+        let (mut state, study) = study_state("foreign-outbox-cursor");
+        let (other_op, other_study) = state
+            .plan_create_study(StudyConfig::new("other-outbox-cursor"))
+            .expect("other study plan");
+        state
+            .apply(&other_op, 0, WorkerId::new(1))
+            .expect("create other study");
+        let (_, key) = terminal_trial(&mut state, other_study);
+        let error = state
+            .outbox_page_horizon(&request(study, 0, 0, key))
+            .expect_err("foreign anchor must fail");
+        assert!(
+            matches!(error, Error::Conflict(message) if message == "outbox page cursor anchor belongs to another study")
+        );
+    }
+
+    #[test]
+    fn outbox_page_cursor_rejects_incompatible_terminal_sequence() {
+        let (mut state, study) = study_state("sequence-outbox-cursor");
+        let (_, key) = terminal_trial(&mut state, study);
+        state.studies.get_mut(&study).expect("study").seq = 1;
+        let error = state
+            .outbox_page_horizon(&request(study, 1, 1, key))
+            .expect_err("position differing from terminal sequence must fail");
+        assert!(
+            matches!(error, Error::Conflict(message) if message == "outbox page cursor anchor has an incompatible terminal sequence")
+        );
+    }
+
+    #[test]
+    fn outbox_page_cursor_rejects_nonterminal_trial() {
+        let (mut state, study) = study_state("nonterminal-outbox-cursor");
+        let trial = trial(&mut state, study);
+        let key = OutboxKey::new(trial, WorkerId::new(1), 1);
+        state.outboxes.insert(
+            key,
+            OutboxRecord {
+                key,
+                terminal: TerminalOutcome::Complete(vec![]),
+                phase: OutboxPhase::Initial,
+                intent: FinalizationIntent::default(),
+                completed_effects: vec![],
+            },
+        );
+        let error = state
+            .outbox_page_horizon(&request(study, 1, 1, key))
+            .expect_err("nonterminal anchor must fail");
+        assert!(
+            matches!(&error, Error::Conflict(message) if message == "outbox page cursor anchor trial is not terminal"),
+            "unexpected error: {error:?}"
+        );
     }
 }

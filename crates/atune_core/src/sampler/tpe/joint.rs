@@ -266,25 +266,7 @@ impl Dim {
                     ..
                 },
                 Query::Unit(_) | Query::Cell { .. },
-            ) => {
-                let (Some(&mu), Some(&sigma), Some(&mass), Some(&ln_sigma)) =
-                    (mus.get(k), sigmas.get(k), log_mass.get(k), ln_sigmas.get(k))
-                else {
-                    return f64::NEG_INFINITY;
-                };
-                match query {
-                    Query::Unit(x) => math::ln_norm_pdf((x - mu) / sigma) - ln_sigma - mass,
-                    // The cell mass over the cell width: the mean density
-                    // across the cell. The width is shared by `l` and `g` at
-                    // a point, so `log l − log g` is Optuna's mass ratio
-                    // exactly, while the value stays on the scale of a
-                    // continuous density for the linear floor.
-                    Query::Cell { a, b, ln_width } => {
-                        math::log_gauss_mass((a - mu) / sigma, (b - mu) / sigma) - mass - ln_width
-                    }
-                    _ => f64::NEG_INFINITY,
-                }
-            }
+            ) => Self::numeric_log_kernel(mus, sigmas, log_mass, ln_sigmas, k, query),
             (Self::Numeric { .. }, Query::Certain) => 0.0,
             (
                 Self::Categorical {
@@ -292,22 +274,59 @@ impl Dim {
                     smoothing,
                     choices,
                 },
-                Query::Choice(c),
-            ) => match (choices.get(k).copied().flatten(), smoothing) {
-                (None, _) => -f64::from(*count).ln(),
-                (Some(observed), None) => {
-                    if observed == c {
-                        0.0
-                    } else {
-                        f64::NEG_INFINITY
-                    }
-                }
-                (Some(observed), Some(eps)) => {
-                    let hit = if observed == c { 1.0 } else { 0.0 };
-                    (eps + hit).ln() - f64::from(*count).mul_add(*eps, 1.0).ln()
-                }
-            },
+                Query::Choice(choice),
+            ) => Self::categorical_log_kernel(*count, smoothing.as_ref(), choices, k, choice),
             _ => f64::NEG_INFINITY,
+        }
+    }
+
+    fn numeric_log_kernel(
+        mus: &[f64],
+        sigmas: &[f64],
+        log_mass: &[f64],
+        ln_sigmas: &[f64],
+        k: usize,
+        query: Query,
+    ) -> f64 {
+        let (Some(&mu), Some(&sigma), Some(&mass), Some(&ln_sigma)) =
+            (mus.get(k), sigmas.get(k), log_mass.get(k), ln_sigmas.get(k))
+        else {
+            return f64::NEG_INFINITY;
+        };
+        match query {
+            Query::Unit(x) => math::ln_norm_pdf((x - mu) / sigma) - ln_sigma - mass,
+            // The cell mass over the cell width: the mean density
+            // across the cell. The width is shared by `l` and `g` at
+            // a point, so `log l − log g` is Optuna's mass ratio
+            // exactly, while the value stays on the scale of a
+            // continuous density for the linear floor.
+            Query::Cell { a, b, ln_width } => {
+                math::log_gauss_mass((a - mu) / sigma, (b - mu) / sigma) - mass - ln_width
+            }
+            _ => f64::NEG_INFINITY,
+        }
+    }
+
+    fn categorical_log_kernel(
+        count: u32,
+        smoothing: Option<&f64>,
+        choices: &[Option<u32>],
+        k: usize,
+        c: u32,
+    ) -> f64 {
+        match (choices.get(k).copied().flatten(), smoothing) {
+            (None, _) => -f64::from(count).ln(),
+            (Some(observed), None) => {
+                if observed == c {
+                    0.0
+                } else {
+                    f64::NEG_INFINITY
+                }
+            }
+            (Some(observed), Some(eps)) => {
+                let hit = if observed == c { 1.0 } else { 0.0 };
+                (eps + hit).ln() - f64::from(count).mul_add(*eps, 1.0).ln()
+            }
         }
     }
 
@@ -318,54 +337,70 @@ impl Dim {
         match self {
             Self::Numeric {
                 grid, mus, sigmas, ..
-            } => {
-                let mu = mus.get(k).copied().unwrap_or(0.5);
-                let sigma = sigmas.get(k).copied().unwrap_or(1.0);
-                let (lo, hi) = grid.as_ref().map_or((0.0, 1.0), |g| (g.lo, g.hi));
-                // Inverse-transform sampling of the truncated normal; the
-                // support contains `mu`, so the CDF window contains `1/2`.
-                let a = math::norm_cdf((lo - mu) / sigma);
-                let b = math::norm_cdf((hi - mu) / sigma);
-                let x = math::norm_ppf(draw.mul_add(b - a, a))
-                    .mul_add(sigma, mu)
-                    .clamp(lo, hi);
-                match grid {
-                    // Rounding a continuous draw to the nearest grid point
-                    // samples each point with its cell's mass.
-                    Some(grid) => Draw::Unit(grid.cell(x).map_or(0.0, |(point, _, _)| point)),
-                    None => Draw::Unit(x),
-                }
-            }
+            } => Self::sample_numeric(grid.as_ref(), mus, sigmas, k, draw),
             Self::Categorical {
                 count,
                 smoothing,
                 choices,
-            } => {
-                let count = (*count).max(1);
-                let observed = choices.get(k).copied().flatten();
-                let uniform = || cell_of(draw, count);
-                let choice = match (observed, smoothing) {
-                    (None, _) => uniform(),
-                    (Some(observed), None) => observed,
-                    (Some(observed), Some(eps)) => {
-                        // Inverse CDF over `(ε + [c = cᵢ]) / (1 + kε)`.
-                        let total = f64::from(count).mul_add(*eps, 1.0);
-                        let target = draw * total;
-                        let mut cumulative = 0.0;
-                        let mut chosen = count - 1;
-                        for c in 0..count {
-                            cumulative += eps + if c == observed { 1.0 } else { 0.0 };
-                            if target < cumulative {
-                                chosen = c;
-                                break;
-                            }
-                        }
-                        chosen
-                    }
-                };
-                Draw::Cat(choice)
-            }
+            } => Self::sample_categorical(*count, smoothing.as_ref(), choices, k, draw),
         }
+    }
+
+    fn sample_numeric(
+        grid: Option<&Grid>,
+        mus: &[f64],
+        sigmas: &[f64],
+        k: usize,
+        draw: f64,
+    ) -> Draw {
+        let mu = mus.get(k).copied().unwrap_or(0.5);
+        let sigma = sigmas.get(k).copied().unwrap_or(1.0);
+        let (lo, hi) = grid.map_or((0.0, 1.0), |g| (g.lo, g.hi));
+        // Inverse-transform sampling of the truncated normal; the
+        // support contains `mu`, so the CDF window contains `1/2`.
+        let a = math::norm_cdf((lo - mu) / sigma);
+        let b = math::norm_cdf((hi - mu) / sigma);
+        let x = math::norm_ppf(draw.mul_add(b - a, a))
+            .mul_add(sigma, mu)
+            .clamp(lo, hi);
+        match grid {
+            // Rounding a continuous draw to the nearest grid point
+            // samples each point with its cell's mass.
+            Some(grid) => Draw::Unit(grid.cell(x).map_or(0.0, |(point, _, _)| point)),
+            None => Draw::Unit(x),
+        }
+    }
+
+    fn sample_categorical(
+        count: u32,
+        smoothing: Option<&f64>,
+        choices: &[Option<u32>],
+        k: usize,
+        draw: f64,
+    ) -> Draw {
+        let count = count.max(1);
+        let observed = choices.get(k).copied().flatten();
+        let uniform = || cell_of(draw, count);
+        let choice = match (observed, smoothing) {
+            (None, _) => uniform(),
+            (Some(observed), None) => observed,
+            (Some(observed), Some(eps)) => {
+                // Inverse CDF over `(ε + [c = cᵢ]) / (1 + kε)`.
+                let total = f64::from(count).mul_add(*eps, 1.0);
+                let target = draw * total;
+                let mut cumulative = 0.0;
+                let mut chosen = count - 1;
+                for c in 0..count {
+                    cumulative += eps + if c == observed { 1.0 } else { 0.0 };
+                    if target < cumulative {
+                        chosen = c;
+                        break;
+                    }
+                }
+                chosen
+            }
+        };
+        Draw::Cat(choice)
     }
 }
 

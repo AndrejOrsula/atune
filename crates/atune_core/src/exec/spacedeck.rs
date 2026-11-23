@@ -154,8 +154,8 @@ impl SpacedeckPrefer {
     }
 }
 
-/// Placement for [`SpacedeckExecutor::pick`]: spacedeck's `run --pick`
-/// flag, which runs each trial on one host it chooses from the
+/// Placement for [`SpacedeckExecutor::pick`]: spacedeck's `run --pick`,
+/// which runs each trial on one host it chooses from the
 /// executor's target set instead of on every host the target names.
 ///
 /// Every option is optional and maps to the `run` flag of the same name;
@@ -379,31 +379,14 @@ impl SpacedeckExecutor {
 
     /// The spacedeck invocation that runs this trial's payload.
     fn command(&self, ctx: &mut TrialCtx<'_>) -> Result<Command> {
-        let mut values = BTreeMap::new();
-        for name in &self.names {
-            let value = ctx.suggest_declared(name)?;
-            let distribution = ctx
-                .distribution(name)
-                .ok_or_else(|| Error::UnknownParam(name.clone()))?;
-            values.insert(
-                name.clone(),
-                super::template::render_value(name, distribution, value)?,
-            );
-        }
+        let values = self.render_trial_values(ctx)?;
         let mut command = Command::new(&self.cli);
         command
             .arg("--json")
             .arg("run")
             .arg("--on")
             .arg(&self.target);
-        if let Some(pick) = &self.pick {
-            command.args(pick.args());
-        }
-        if let Some(timeout) = self.timeout {
-            command
-                .arg("--timeout")
-                .arg(format!("{}ms", remote_timeout_millis(timeout)));
-        }
+        self.append_remote_options(&mut command);
         // spacedeck forwards only the variables its `--env` names, so each one
         // the shared builder sets (the handshake, then every parameter) is
         // named.
@@ -421,6 +404,32 @@ impl SpacedeckExecutor {
         let args = self.template.substitute(&values)?;
         command.arg("--").arg(self.template.program()).args(args);
         Ok(command)
+    }
+
+    fn render_trial_values(&self, ctx: &mut TrialCtx<'_>) -> Result<BTreeMap<String, String>> {
+        let mut values = BTreeMap::new();
+        for name in &self.names {
+            let value = ctx.suggest_declared(name)?;
+            let distribution = ctx
+                .distribution(name)
+                .ok_or_else(|| Error::UnknownParam(name.clone()))?;
+            values.insert(
+                name.clone(),
+                super::template::render_value(name, distribution, value)?,
+            );
+        }
+        Ok(values)
+    }
+
+    fn append_remote_options(&self, command: &mut Command) {
+        if let Some(pick) = &self.pick {
+            command.args(pick.args());
+        }
+        if let Some(timeout) = self.timeout {
+            command
+                .arg("--timeout")
+                .arg(format!("{}ms", remote_timeout_millis(timeout)));
+        }
     }
 
     /// Runs `command` and classifies how the trial ended.
@@ -764,7 +773,7 @@ mod tests {
         assert_eq!(trial.values.as_deref(), Some(&[1.25][..]));
     }
 
-    /// a pick passes spacedeck's `run --pick` flags after the unchanged
+    /// a pick passes spacedeck's selection flags after the unchanged
     /// `--on` set, each value joined to its flag, before the timeout and the
     /// forwarded environment.
     #[test]
@@ -963,7 +972,7 @@ mod tests {
         }
     }
 
-    /// An answer longer than the envelope bound has been cut to its tail,
+    /// an answer longer than the envelope bound has been cut to its tail,
     /// so it fails the trial with that reason; one that fills the bound
     /// exactly is read.
     #[test]
@@ -986,7 +995,7 @@ mod tests {
         assert!(error.contains("envelope bound"), "{error}");
     }
 
-    /// A spacedeck that never answers is killed at the local deadline,
+    /// a spacedeck that never answers is killed at the local deadline,
     /// its timeout plus the grace (zero here, so the test does not wait out
     /// the real one), instead of hanging the trial. Had it not been killed,
     /// it would have printed a valid answer after 30 s and completed.
@@ -1198,9 +1207,8 @@ mod tests {
         );
     }
 
-    /// The run envelope against spacedeck itself, not a hand-written answer: each
-    /// case in the fixture is real `spacedeck --json run` stdout, recorded with
-    /// the spacedeck commit and host the fixture names, and maps to the trial
+    /// Each case in the fixture is real `spacedeck --json run` stdout and maps
+    /// to the trial
     /// state recorded beside it. A spacedeck release that changes the
     /// envelope is re-recorded there (one fixture per schema version).
     #[test]
@@ -1233,18 +1241,10 @@ mod tests {
         }
     }
 
-    /// The run envelope against spacedeck's own fixtures: `spacedeck-run-envelope-v1.json`
-    /// and `spacedeck-run-envelope-v1-truncated.json` are byte copies of
-    /// `crates/spacedeck_core/tests/fixtures/run_envelope_v1.json` and
-    /// `run_envelope_v1_truncated.json` at spacedeck commit
-    /// `b427516a978d0db8733e74cabd4753b7994b3c51`, pinned here by SHA-256.
-    /// Under this adapter's single-result contract the producer's multi-host
-    /// answer and its truncated answer are refused, and each of the
-    /// multi-host answer's results, alone in an otherwise unchanged envelope,
-    /// is accepted with its fields intact. This does not establish handling of
-    /// envelopes the producer does not emit.
+    /// Public examples use generic host names and the `spacedeck/v1` schema.
+    /// Each complete result works alone. Multi-host or truncated responses fail.
     #[test]
-    fn spacedeck_producer_envelopes_meet_the_single_result_contract() {
+    fn public_spacedeck_samples_meet_the_single_result_contract() {
         use sha2::{Digest, Sha256};
 
         const LOSSLESS: &[u8] =
@@ -1262,11 +1262,11 @@ mod tests {
         };
         assert_eq!(
             sha256(LOSSLESS),
-            "6c7004fcc6c3bce96f31b1ad2f191520d74764596002a897102e61b4312bd26c"
+            "1bc95269c594dfe9d4f165a7a35f7516af2da5492434acff9e287f2f2bb0e210"
         );
         assert_eq!(
             sha256(TRUNCATED),
-            "00ce3314611daefa767e338c06fcccd7f072e04ca6d0976cc652ad04ca0222f1"
+            "049bb138b9170c394ca291be6885cbe0ae336c6209bcee1e12b774779ad6d228"
         );
 
         let lossless: super::RunEnvelope = serde_json::from_slice(LOSSLESS).unwrap();

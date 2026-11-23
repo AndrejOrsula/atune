@@ -89,22 +89,32 @@ fn collect(
     let entries = fs::read_dir(absolute).map_err(|io| Error::io(Path::new(relative), io))?;
     for entry in entries {
         let entry = entry.map_err(|io| Error::io(Path::new(relative), io))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let child = format!("{relative}/{name}");
-        let kind = entry
-            .file_type()
-            .map_err(|io| Error::io(Path::new(&child), io))?;
-        if kind.is_dir() {
-            // `target/` under a crate is build output, not source, and parsing a
-            // few thousand generated files would be slow and meaningless.
-            if name != "target" {
-                collect(entry.path().as_path(), &child, skip_tests, into)?;
-            }
-        } else if let Some(stem) = name.strip_suffix(".rs")
-            && (!skip_tests || (stem != "tests" && !stem.ends_with("_tests")))
-        {
-            into.push(child);
+        collect_entry(&entry, relative, skip_tests, into)?;
+    }
+    Ok(())
+}
+
+fn collect_entry(
+    entry: &fs::DirEntry,
+    relative: &str,
+    skip_tests: bool,
+    into: &mut Vec<String>,
+) -> Result<()> {
+    let name = entry.file_name().to_string_lossy().into_owned();
+    let child = format!("{relative}/{name}");
+    let kind = entry
+        .file_type()
+        .map_err(|io| Error::io(Path::new(&child), io))?;
+    if kind.is_dir() {
+        // `target/` under a crate is build output, not source, and parsing a
+        // few thousand generated files would be slow and meaningless.
+        if name != "target" {
+            collect(entry.path().as_path(), &child, skip_tests, into)?;
         }
+    } else if let Some(stem) = name.strip_suffix(".rs")
+        && (!skip_tests || (stem != "tests" && !stem.ends_with("_tests")))
+    {
+        into.push(child);
     }
     Ok(())
 }
@@ -240,12 +250,11 @@ pub fn doc_summary(generator: &'static str, attrs: &[Attribute]) -> Result<Optio
 
 #[cfg(test)]
 mod tests {
-    use super::{cfg_feature, doc_summary, items, walk};
     use syn::ImplItem;
 
     #[test]
     fn the_walk_is_sorted_and_skips_test_modules() {
-        let files = walk("test", "crates/atune_core/src/scheduler").unwrap();
+        let files = super::walk("test", "crates/atune_core/src/scheduler").unwrap();
         let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
         let mut sorted = paths.clone();
         sorted.sort_unstable();
@@ -265,10 +274,10 @@ mod tests {
         // `scheduler/wrappers.rs` declares `AlwaysPrune` inside `#[cfg(test)]
         // mod tests`, and it implements `Scheduler`. A generator that saw it
         // would publish a test double as a public scheduler.
-        let files = walk("test", "crates/atune_core/src/scheduler").unwrap();
+        let files = super::walk("test", "crates/atune_core/src/scheduler").unwrap();
         let named: Vec<String> = files
             .iter()
-            .flat_map(|file| items(&file.file))
+            .flat_map(|file| super::items(&file.file))
             .filter_map(|item| match item {
                 syn::Item::Struct(declaration) => Some(declaration.ident.to_string()),
                 _ => None,
@@ -280,15 +289,15 @@ mod tests {
 
     #[test]
     fn a_feature_gate_is_read_off_the_re_export() {
-        let files = walk("test", "crates/atune/src").unwrap();
+        let files = super::walk("test", "crates/atune/src").unwrap();
         let facade = files
             .iter()
             .find(|file| file.path == "crates/atune/src/lib.rs")
             .unwrap();
-        let gated: Vec<String> = items(&facade.file)
+        let gated: Vec<String> = super::items(&facade.file)
             .into_iter()
             .filter_map(|item| match item {
-                syn::Item::Use(use_item) => cfg_feature(&use_item.attrs),
+                syn::Item::Use(use_item) => super::cfg_feature(&use_item.attrs),
                 _ => None,
             })
             .collect();
@@ -297,16 +306,16 @@ mod tests {
 
     #[test]
     fn a_summary_is_the_first_paragraph_only() {
-        let files = walk("test", "crates/atune_core/src/storage").unwrap();
+        let files = super::walk("test", "crates/atune_core/src/storage").unwrap();
         let mem = files
             .iter()
             .find(|file| file.path == "crates/atune_core/src/storage/mem/mem_storage.rs")
             .unwrap();
-        let summary = items(&mem.file)
+        let summary = super::items(&mem.file)
             .into_iter()
             .find_map(|item| match item {
                 syn::Item::Struct(declaration) if declaration.ident == "MemStorage" => {
-                    Some(doc_summary("test", &declaration.attrs).unwrap())
+                    Some(super::doc_summary("test", &declaration.attrs).unwrap())
                 }
                 _ => None,
             })
@@ -318,25 +327,27 @@ mod tests {
 
     #[test]
     fn the_walk_reads_moved_out_of_line_source_files() {
-        let files = walk("test", "crates/atune_py/src/ownership").unwrap();
+        let files = super::walk("test", "crates/atune_py/src/ownership").unwrap();
         let parked = files
             .iter()
             .find(|file| file.path == "crates/atune_py/src/ownership/parked.rs")
             .expect("the out-of-line ownership module is part of the source tree");
-        let constructor = items(&parked.file).into_iter().find_map(|item| match item {
-            syn::Item::Impl(implementation)
-                if matches!(implementation.self_ty.as_ref(), syn::Type::Path(path)
+        let constructor = super::items(&parked.file)
+            .into_iter()
+            .find_map(|item| match item {
+                syn::Item::Impl(implementation)
+                    if matches!(implementation.self_ty.as_ref(), syn::Type::Path(path)
                         if path.path.is_ident("ParkedTrial")) =>
-            {
-                implementation.items.iter().find_map(|item| match item {
-                    ImplItem::Fn(method) if method.sig.ident == "try_new" => {
-                        Some(method.sig.ident.to_string())
-                    }
-                    _ => None,
-                })
-            }
-            _ => None,
-        });
+                {
+                    implementation.items.iter().find_map(|item| match item {
+                        ImplItem::Fn(method) if method.sig.ident == "try_new" => {
+                            Some(method.sig.ident.to_string())
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            });
         assert_eq!(constructor.as_deref(), Some("try_new"));
     }
 }

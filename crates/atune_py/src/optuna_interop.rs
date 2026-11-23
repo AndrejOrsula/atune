@@ -10,6 +10,7 @@
 //! adapter, which copies a study into an in-memory Optuna study and
 //! needs Optuna installed; these converters write and read Optuna's on-disk
 //! formats and need no Python dependency.
+
 use std::fs::File;
 use std::io::BufReader;
 use std::num::NonZeroUsize;
@@ -17,7 +18,8 @@ use std::path::{Path, PathBuf};
 
 use atune_facade::optuna_compat::{self, ImportOptions, ImportReport};
 use atune_facade::output::OutputPlan;
-use pyo3::prelude::{PyResult, Python, pyclass, pyfunction, pymethods};
+use pyo3::prelude;
+use pyo3::prelude::{PyResult, Python, pyfunction, pymethods};
 
 use crate::errors::{self, AtuneError};
 use crate::study_factory;
@@ -138,7 +140,7 @@ pub(crate) fn import_optuna_journal(
 
 /// What [`import_optuna_journal`] imported and skipped (`atune import`'s
 /// summary).
-#[pyclass(name = "OptunaImportReport", frozen, module = "atune")]
+#[prelude::pyclass(name = "OptunaImportReport", frozen, module = "atune")]
 pub(crate) struct OptunaImportReport {
     /// Complete source trial records decoded from the journal.
     #[pyo3(get)]

@@ -135,6 +135,9 @@ pub(super) struct OutboxPageCandidate {
 }
 
 pub(super) type OutboxPageRow = (i64, i64, i64, i64, String, String, i64, i64, i64);
+type OutboxPageIdentity = (i64, i64, i64);
+type OutboxPageState = (i64, String, String);
+type OutboxPageLengths = (i64, i64, i64);
 
 /// Converts a `SQLite` BLOB length while retaining a useful backend error.
 pub(super) fn outbox_payload_len(raw: i64, column: &str) -> Result<usize> {
@@ -156,11 +159,23 @@ pub(super) fn next_outbox_page_candidate<C: Deref<Target = Connection>>(
     horizon: u64,
     after: Option<(u64, OutboxKey)>,
 ) -> Result<Option<OutboxPageCandidate>> {
+    let Some(row) = query_outbox_page_row(tx, study, horizon, after)? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_outbox_page_row(row)?))
+}
+
+fn query_outbox_page_row<C: Deref<Target = Connection>>(
+    tx: &C,
+    study: StudyId,
+    horizon: u64,
+    after: Option<(u64, OutboxKey)>,
+) -> Result<Option<OutboxPageRow>> {
     let after_position = after.map(|(position, _)| encode::seq_bound(position));
     let after_key = after.map(|(_, key)| key);
-    let row: Option<OutboxPageRow> = tx
-        .query_row(
-            "SELECT o.trial, o.worker, o.epoch, t.seq, t.state, o.phase,
+    let (after_trial, after_worker, after_epoch) = outbox_cursor_key(after_key);
+    tx.query_row(
+        "SELECT o.trial, o.worker, o.epoch, t.seq, t.state, o.phase,
                     length(CAST(o.terminal AS BLOB)),
                     length(CAST(o.intent AS BLOB)),
                     length(CAST(o.completed_effects AS BLOB))
@@ -181,31 +196,51 @@ pub(super) fn next_outbox_page_candidate<C: Deref<Target = Connection>>(
                )
              ORDER BY t.seq ASC, o.trial ASC, o.worker ASC, o.epoch ASC
              LIMIT 1",
-            rusqlite::params![
-                encode::to_i64(study.get()),
-                encode::seq_bound(horizon),
-                after_position,
-                after_key.map_or(0, |key| encode::to_i64(key.trial_id().get())),
-                after_key.map_or(0, |key| encode::to_i64(key.worker().get())),
-                after_key.map_or(0, |key| encode::to_i64(key.epoch())),
-            ],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(|err| encode::sql("reading a bounded finalization outbox candidate", &err))?;
-    let Some((
+        rusqlite::params![
+            encode::to_i64(study.get()),
+            encode::seq_bound(horizon),
+            after_position,
+            after_trial,
+            after_worker,
+            after_epoch,
+        ],
+        outbox_page_columns,
+    )
+    .optional()
+    .map_err(|err| encode::sql("reading a bounded finalization outbox candidate", &err))
+}
+
+fn outbox_page_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxPageRow> {
+    let (trial, worker, epoch) = outbox_page_identity(row)?;
+    let (seq, state, phase) = outbox_page_state(row)?;
+    let (terminal, intent, effects) = outbox_page_lengths(row)?;
+    Ok((
+        trial, worker, epoch, seq, state, phase, terminal, intent, effects,
+    ))
+}
+
+fn outbox_page_identity(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxPageIdentity> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+fn outbox_page_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxPageState> {
+    Ok((row.get(3)?, row.get(4)?, row.get(5)?))
+}
+
+fn outbox_page_lengths(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxPageLengths> {
+    Ok((row.get(6)?, row.get(7)?, row.get(8)?))
+}
+
+fn outbox_cursor_key(key: Option<OutboxKey>) -> (i64, i64, i64) {
+    (
+        key.map_or(0, |key| encode::to_i64(key.trial_id().get())),
+        key.map_or(0, |key| encode::to_i64(key.worker().get())),
+        key.map_or(0, |key| encode::to_i64(key.epoch())),
+    )
+}
+
+fn decode_outbox_page_row(row: OutboxPageRow) -> Result<OutboxPageCandidate> {
+    let (
         trial,
         worker,
         epoch,
@@ -215,12 +250,8 @@ pub(super) fn next_outbox_page_candidate<C: Deref<Target = Connection>>(
         terminal_bytes,
         intent_bytes,
         completed_effects_bytes,
-    )) = row
-    else {
-        return Ok(None);
-    };
-
-    Ok(Some(OutboxPageCandidate {
+    ) = row;
+    Ok(OutboxPageCandidate {
         key: OutboxKey::new(
             TrialId::new(encode::to_u64(trial)),
             WorkerId::new(encode::to_u64(worker)),
@@ -232,7 +263,7 @@ pub(super) fn next_outbox_page_candidate<C: Deref<Target = Connection>>(
         terminal_bytes: outbox_payload_len(terminal_bytes, "terminal")?,
         intent_bytes: outbox_payload_len(intent_bytes, "intent")?,
         completed_effects_bytes: outbox_payload_len(completed_effects_bytes, "completed effects")?,
-    }))
+    })
 }
 
 /// Computes a conservative serialized `OutboxRecord` length from stored JSON.
@@ -276,19 +307,49 @@ pub(super) fn outbox_page_horizon<C: Deref<Target = Connection>>(
     let Some(cursor) = request.after() else {
         return Ok(study.seq);
     };
+    validate_outbox_page_cursor(tx, request, cursor, study.seq)
+}
+
+fn validate_outbox_page_cursor<C: Deref<Target = Connection>>(
+    tx: &C,
+    request: &OutboxPageRequest,
+    cursor: OutboxCursor,
+    study_seq: u64,
+) -> Result<u64> {
+    validate_outbox_cursor_bounds(request, cursor, study_seq)?;
+    let record = outbox_record(tx, cursor.key())?.ok_or_else(|| {
+        Error::Conflict("sqlite outbox page cursor anchor is no longer present".into())
+    })?;
+    let (raw_study, raw_seq, raw_state) = read_outbox_cursor_anchor(tx, cursor)?;
+    validate_outbox_anchor_study(request, raw_study)?;
+    let anchor_state = encode::state_from_text(&raw_state)?;
+    validate_outbox_anchor_sequence(cursor, raw_seq)?;
+    validate_outbox_anchor_terminal(cursor, &record, anchor_state)?;
+    Ok(cursor.horizon())
+}
+
+fn validate_outbox_cursor_bounds(
+    request: &OutboxPageRequest,
+    cursor: OutboxCursor,
+    study_seq: u64,
+) -> Result<()> {
     if cursor.study() != request.study() {
         return Err(Error::Conflict(
             "sqlite outbox page cursor belongs to another study".into(),
         ));
     }
-    if cursor.horizon() > study.seq {
+    if cursor.horizon() > study_seq {
         return Err(Error::Conflict(
             "sqlite outbox page cursor is beyond the current study history".into(),
         ));
     }
-    let record = outbox_record(tx, cursor.key())?.ok_or_else(|| {
-        Error::Conflict("sqlite outbox page cursor anchor is no longer present".into())
-    })?;
+    Ok(())
+}
+
+fn read_outbox_cursor_anchor<C: Deref<Target = Connection>>(
+    tx: &C,
+    cursor: OutboxCursor,
+) -> Result<(i64, i64, String)> {
     let anchor: Option<(i64, i64, String)> = tx
         .query_row(
             "SELECT study, seq, state FROM trial WHERE id = ?1",
@@ -302,26 +363,41 @@ pub(super) fn outbox_page_horizon<C: Deref<Target = Connection>>(
             "sqlite outbox page cursor anchor trial is no longer present".into(),
         ));
     };
-    let anchor_study = StudyId::new(encode::to_u64(anchor_study));
+    Ok((anchor_study, anchor_seq, anchor_state))
+}
+
+fn validate_outbox_anchor_study(request: &OutboxPageRequest, raw_study: i64) -> Result<()> {
+    let anchor_study = StudyId::new(encode::to_u64(raw_study));
     if anchor_study != request.study() {
         return Err(Error::Conflict(
             "sqlite outbox page cursor anchor belongs to another study".into(),
         ));
     }
-    let anchor_seq = encode::to_u64(anchor_seq);
-    let anchor_state = encode::state_from_text(&anchor_state)?;
+    Ok(())
+}
+
+fn validate_outbox_anchor_sequence(cursor: OutboxCursor, raw_seq: i64) -> Result<()> {
+    let anchor_seq = encode::to_u64(raw_seq);
     if anchor_seq != cursor.position() || anchor_seq > cursor.horizon() {
         return Err(Error::Conflict(
             "sqlite outbox page cursor anchor has an incompatible terminal sequence".into(),
         ));
     }
+    Ok(())
+}
+
+fn validate_outbox_anchor_terminal(
+    cursor: OutboxCursor,
+    record: &OutboxRecord,
+    anchor_state: TrialState,
+) -> Result<()> {
     if !anchor_state.is_finished() {
         return Err(Error::Conflict(
             "sqlite outbox page cursor anchor trial is not terminal".into(),
         ));
     }
-    core_lifecycle::validate_outbox_terminal("sqlite outbox", cursor.key(), &record, anchor_state)?;
-    Ok(cursor.horizon())
+    core_lifecycle::validate_outbox_terminal("sqlite outbox", cursor.key(), record, anchor_state)?;
+    Ok(())
 }
 
 /// Ends a bounded page that has more records after its last item.
@@ -601,7 +677,7 @@ pub(super) fn find_effect(
 
 #[cfg(test)]
 mod tests {
-    use super::{OutboxPageCandidate, check_page_candidate};
+    use super::OutboxPageCandidate;
     use atune_core::error::Error;
     use atune_core::id::{TrialId, WorkerId};
     use atune_core::storage::OutboxKey;
@@ -622,13 +698,13 @@ mod tests {
     #[test]
     fn a_candidate_repeating_the_cursor_is_a_non_progressing_conflict() {
         let key = OutboxKey::new(TrialId::new(3), WorkerId::new(1), 0);
-        let repeated = check_page_candidate(&candidate(5, key), 9, Some((5, key)));
+        let repeated = super::check_page_candidate(&candidate(5, key), 9, Some((5, key)));
         assert!(
             matches!(&repeated, Err(Error::Conflict(message)) if message.contains("non-progressing")),
             "a candidate equal to the cursor must not progress: {repeated:?}"
         );
         let next = OutboxKey::new(TrialId::new(4), WorkerId::new(1), 0);
-        let progressing = check_page_candidate(&candidate(5, next), 9, Some((5, key)));
+        let progressing = super::check_page_candidate(&candidate(5, next), 9, Some((5, key)));
         assert!(
             progressing.is_ok(),
             "a later key at the same sequence progresses: {progressing:?}"

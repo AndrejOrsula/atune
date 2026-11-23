@@ -214,8 +214,6 @@ mod tests {
     use atune::diagnose::{Diagnosis, Finding, Fix, Rule, Unchecked};
     use atune::space::Side;
 
-    use super::text_report;
-
     fn boundary_finding() -> Finding {
         Finding::new(
             Some("x".to_owned()),
@@ -271,19 +269,19 @@ mod tests {
 ! 8 completed trial(s) is below the 50 the configured sampler wants before its model is trustworthy
   Fix:  give the study a larger budget, or pick a cheaper sampler
 ";
-        assert_eq!(text_report(&diagnosis), expected);
+        assert_eq!(super::text_report(&diagnosis), expected);
     }
 
     #[test]
     fn the_clean_and_insufficient_text_snapshots_are_exact() {
         let clean = Diagnosis::new(20, false, vec![], vec![]);
         assert_eq!(
-            text_report(&clean),
+            super::text_report(&clean),
             "20 completed trial(s) checked: nothing looks like it is costing you budget\n"
         );
         let too_few = Diagnosis::new(3, true, vec![], vec![]);
         assert_eq!(
-            text_report(&too_few),
+            super::text_report(&too_few),
             "too few trials to say anything yet (3 completed; atune doctor needs at least 8)\n"
         );
     }
@@ -340,7 +338,7 @@ mod tests {
         unchecked.extend(sampler_unchecked());
         let clean = Diagnosis::new(20, false, vec![], unchecked.clone());
         assert_eq!(
-            text_report(&clean),
+            super::text_report(&clean),
             "\
 20 completed trial(s) checked: nothing the checks that ran found is costing you budget
 Not checked:
@@ -351,7 +349,7 @@ Not checked:
         );
 
         let found = Diagnosis::new(24, false, vec![boundary_finding()], sampler_unchecked());
-        let text = text_report(&found);
+        let text = super::text_report(&found);
         assert!(
             text.ends_with(
                 "  Try:  x=uniform(0, 200)\n\nNot checked:\n  - SamplerMismatch: needs the \

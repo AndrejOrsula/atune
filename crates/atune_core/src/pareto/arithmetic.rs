@@ -95,6 +95,27 @@ impl Scaled {
         }
     }
 
+    fn compare_zero_mantissas(self, other: Self) -> Option<Ordering> {
+        if self.mantissa == 0.0 {
+            if other.mantissa == 0.0 {
+                return Some(Ordering::Equal);
+            }
+            return Some(if other.mantissa.is_sign_negative() {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            });
+        }
+        if other.mantissa == 0.0 {
+            return Some(if self.mantissa.is_sign_negative() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            });
+        }
+        None
+    }
+
     fn magnitude_cmp(self, other: Self) -> Ordering {
         match self.exponent.cmp(&other.exponent) {
             Ordering::Equal => self.mantissa.abs().total_cmp(&other.mantissa.abs()),
@@ -192,22 +213,8 @@ impl Volume for Scaled {
     }
 
     fn compare(self, other: Self) -> Ordering {
-        if self.mantissa == 0.0 {
-            if other.mantissa == 0.0 {
-                return Ordering::Equal;
-            }
-            return if other.mantissa.is_sign_negative() {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
-        }
-        if other.mantissa == 0.0 {
-            return if self.mantissa.is_sign_negative() {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            };
+        if let Some(ordering) = self.compare_zero_mantissas(other) {
+            return ordering;
         }
         match (
             self.mantissa.is_sign_negative(),
@@ -247,52 +254,75 @@ pub(super) fn needs_scaling<'a>(
     let mut max_partial_upper_exponent = i64::MIN;
     for row in (*rows).clone() {
         row_count += 1;
-        let mut exponent = 0_i64;
-        let mut factors = 0_i64;
-        for (&value, &bound) in row.iter().zip(reference) {
-            for coordinate in [value, bound] {
-                if coordinate != 0.0 {
-                    minimum_coordinate_ulp_exponent = minimum_coordinate_ulp_exponent
-                        .min(i64::from(binary_exponent(coordinate.abs())) - 52);
-                }
-            }
-            let span = bound - value;
-            if !span.is_finite() || span == 0.0 || span.is_subnormal() {
-                return true;
-            }
-            exponent += i64::from(binary_exponent(span));
-            factors += 1;
-            if factors > 1 && (exponent < -1022 || exponent + factors >= 1024) {
-                return true;
-            }
-            let partial_upper = if factors > 1 {
-                exponent + factors
-            } else {
-                exponent
-            };
-            max_partial_upper_exponent = max_partial_upper_exponent.max(partial_upper);
-        }
-    }
-    if reference.len() > 1 && row_count > 0 {
-        // Positive union, intersection, and exclusive-volume sums have at most
-        // N source-box terms. This also covers the low-dimensional sweeps'
-        // nested slabs and HSSP's candidate sums.
-        let ceil_log2_rows = i64::from(64 - (row_count - 1).leading_zeros());
-        let sum_terms_exponent = ceil_log2_rows;
-        let sum_upper = max_partial_upper_exponent + sum_terms_exponent;
-        if sum_upper >= 1024 {
+        if inspect_scaling_row(
+            row,
+            reference,
+            &mut minimum_coordinate_ulp_exponent,
+            &mut max_partial_upper_exponent,
+        ) {
             return true;
         }
     }
-    if minimum_coordinate_ulp_exponent != i64::MAX
+    if partial_sum_needs_scaling(reference, row_count, max_partial_upper_exponent) {
+        return true;
+    }
+    minimum_coordinate_ulp_exponent != i64::MAX
         && minimum_coordinate_ulp_exponent
             .saturating_mul(i64::try_from(reference.len()).unwrap_or(i64::MAX))
             < -1022
         && possible_underflowing_gap_product(rows, reference)
-    {
-        return true;
+}
+
+fn inspect_scaling_row(
+    row: &[f64],
+    reference: &[f64],
+    minimum_coordinate_ulp_exponent: &mut i64,
+    max_partial_upper_exponent: &mut i64,
+) -> bool {
+    let mut exponent = 0_i64;
+    let mut factors = 0_i64;
+    for (&value, &bound) in row.iter().zip(reference) {
+        update_minimum_ulp(value, minimum_coordinate_ulp_exponent);
+        update_minimum_ulp(bound, minimum_coordinate_ulp_exponent);
+        let span = bound - value;
+        if !span.is_finite() || span == 0.0 || span.is_subnormal() {
+            return true;
+        }
+        exponent += i64::from(binary_exponent(span));
+        factors += 1;
+        if factors > 1 && (exponent < -1022 || exponent + factors >= 1024) {
+            return true;
+        }
+        let partial_upper = if factors > 1 {
+            exponent + factors
+        } else {
+            exponent
+        };
+        *max_partial_upper_exponent = (*max_partial_upper_exponent).max(partial_upper);
     }
     false
+}
+
+fn update_minimum_ulp(coordinate: f64, minimum_exponent: &mut i64) {
+    if coordinate != 0.0 {
+        *minimum_exponent =
+            (*minimum_exponent).min(i64::from(binary_exponent(coordinate.abs())) - 52);
+    }
+}
+
+fn partial_sum_needs_scaling(
+    reference: &[f64],
+    row_count: i64,
+    max_partial_upper_exponent: i64,
+) -> bool {
+    if reference.len() <= 1 || row_count <= 0 {
+        return false;
+    }
+    // Positive union, intersection, and exclusive-volume sums have at most
+    // N source-box terms. This also covers the low-dimensional sweeps'
+    // nested slabs and HSSP's candidate sums.
+    let ceil_log2_rows = i64::from(64 - (row_count - 1).leading_zeros());
+    max_partial_upper_exponent + ceil_log2_rows >= 1024
 }
 
 fn possible_underflowing_gap_product<'a>(
@@ -362,7 +392,7 @@ fn scale_pow2(mut value: f64, mut exponent: i32) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Scaled, Volume, needs_scaling};
+    use super::{Scaled, Volume};
     use crate::study::Direction;
     use core::cmp;
 
@@ -487,6 +517,6 @@ mod tests {
 
     fn needs_scaling_for(points: &[Vec<f64>], reference: &[f64]) -> bool {
         let rows = points.iter().map(Vec::as_slice);
-        needs_scaling(&rows, reference)
+        super::needs_scaling(&rows, reference)
     }
 }

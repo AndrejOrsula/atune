@@ -5,7 +5,7 @@ use super::{
     OptionalExtension, PathBuf, Result, Scope, SnapshotRequest, SqliteStorage, StateBlob, Storage,
     StorageSnapshot, StudyCatalog, StudyConfig, StudyCreateOutcome, StudyId, StudyLoadOutcome,
     StudySummary, SyncPage, TrialId, TrialLifecycleStorage, TrialNumber, TrialRecord, TrialState,
-    TrialTemplate, UserAttrs, capability, encode, lifecycle, read, snapshot,
+    TrialTemplate, UserAttrs, WorkerId, capability, encode, lifecycle, read, snapshot,
 };
 use atune_core::attrs;
 use atune_core::storage::{ParamWrite, finalization};
@@ -40,6 +40,58 @@ fn read_study_json<T: DeserializeOwned>(
         .map_err(|err| encode::sql(sql_context, &err))?
         .ok_or_else(|| encode::no_study(study))?;
     encode::from_json(json_context, &raw)
+}
+
+fn transition_trial(
+    tx: &Transaction<'_>,
+    trial: TrialId,
+    study: StudyId,
+    from: TrialState,
+    to: TrialState,
+    worker: WorkerId,
+    now: u64,
+) -> Result<bool> {
+    let row = capability::study_row(tx, study)?;
+    let seq = row
+        .seq
+        .checked_add(1)
+        .ok_or_else(|| encode::overflow("sequence"))?;
+    // The conditional UPDATE is what decides the boolean: its affected
+    // row count is 1 for the winner and 0 for everyone who arrived after
+    // the state had already moved. The study's own sequence is advanced
+    // only *after* that count is known, so a lost race leaves the study
+    // exactly as it was — no phantom delta, no cursor movement.
+    //
+    // The worker stamp is claimed on `-> Running` and nowhere else: a
+    // worker failing somebody else's stale trial over must not end up
+    // recorded as its owner.
+    let changed = tx
+        .execute(
+            "UPDATE trial
+                       SET state = ?1, seq = ?2,
+                           worker = CASE WHEN ?3 THEN ?4 ELSE worker END,
+                           finished_at_millis = CASE WHEN ?5 THEN ?6 ELSE finished_at_millis END
+                     WHERE id = ?7 AND state = ?8",
+            rusqlite::params![
+                to.as_str(),
+                encode::to_i64(seq),
+                to == TrialState::Running,
+                encode::to_i64(worker.get()),
+                to.is_finished(),
+                encode::to_i64(now),
+                encode::to_i64(trial.get()),
+                from.as_str(),
+            ],
+        )
+        .map_err(|err| encode::sql("transitioning a trial", &err))?;
+    if changed == 0 {
+        // Unreachable while this transaction holds the write lock, and
+        // still the honest answer if it ever were not: somebody else
+        // moved the trial first.
+        return Ok(false);
+    }
+    capability::bump_seq(tx, study, row.seq)?;
+    Ok(true)
 }
 
 impl Storage for SqliteStorage {
@@ -158,15 +210,7 @@ impl Storage for SqliteStorage {
         let now = self.options.clock.now_millis();
         let worker = self.options.worker;
         self.write(|tx| {
-            let (study, current): (i64, String) = tx
-                .query_row(
-                    "SELECT study, state FROM trial WHERE id = ?1",
-                    [encode::to_i64(trial.get())],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|err| encode::sql("reading a trial state", &err))?
-                .ok_or_else(|| encode::no_trial(trial))?;
+            let (study, current) = transition_trial_row(tx, trial)?;
 
             if lifecycle::lifecycle_row(tx, trial)?.is_some() {
                 return Err(capability::unsupported("try_transition"));
@@ -185,47 +229,7 @@ impl Storage for SqliteStorage {
             }
 
             let study = StudyId::new(encode::to_u64(study));
-            let row = capability::study_row(tx, study)?;
-            let seq = row
-                .seq
-                .checked_add(1)
-                .ok_or_else(|| encode::overflow("sequence"))?;
-            // The conditional UPDATE is what decides the boolean: its affected
-            // row count is 1 for the winner and 0 for everyone who arrived after
-            // the state had already moved. The study's own sequence is advanced
-            // only *after* that count is known, so a lost race leaves the study
-            // exactly as it was — no phantom delta, no cursor movement.
-            //
-            // The worker stamp is claimed on `-> Running` and nowhere else: a
-            // worker failing somebody else's stale trial over must not end up
-            // recorded as its owner.
-            let changed = tx
-                .execute(
-                    "UPDATE trial
-                       SET state = ?1, seq = ?2,
-                           worker = CASE WHEN ?3 THEN ?4 ELSE worker END,
-                           finished_at_millis = CASE WHEN ?5 THEN ?6 ELSE finished_at_millis END
-                     WHERE id = ?7 AND state = ?8",
-                    rusqlite::params![
-                        to.as_str(),
-                        encode::to_i64(seq),
-                        to == TrialState::Running,
-                        encode::to_i64(worker.get()),
-                        to.is_finished(),
-                        encode::to_i64(now),
-                        encode::to_i64(trial.get()),
-                        from.as_str(),
-                    ],
-                )
-                .map_err(|err| encode::sql("transitioning a trial", &err))?;
-            if changed == 0 {
-                // Unreachable while this transaction holds the write lock, and
-                // still the honest answer if it ever were not: somebody else
-                // moved the trial first.
-                return Ok(false);
-            }
-            capability::bump_seq(tx, study, row.seq)?;
-            Ok(true)
+            transition_trial(tx, trial, study, from, to, worker, now)
         })
     }
 
@@ -331,37 +335,7 @@ impl Storage for SqliteStorage {
                     "the finalization claim state is reserved for lifecycle ownership".into(),
                 ));
             }
-            if let Some(trial) = lifecycle::managed_trial_for_scope(tx, &scope)? {
-                return Err(capability::unsupported(&format!("put_state for {trial}")));
-            }
-            match &scope {
-                Scope::Study(study) | Scope::Named(study, _) => {
-                    capability::study_row(tx, *study)?;
-                }
-                Scope::Sampler(study) | Scope::Scheduler(study) => {
-                    capability::study_row(tx, *study)?;
-                    let claim = lifecycle::finalization_blob(tx, *study)?;
-                    finalization::validate_guarded_access(
-                        claim.as_ref(),
-                        *study,
-                        None,
-                        FinalizationWriteKind::CanonicalState,
-                    )?;
-                }
-                Scope::Trial(trial) => {
-                    let known: Option<i64> = tx
-                        .query_row(
-                            "SELECT id FROM trial WHERE id = ?1",
-                            [encode::to_i64(trial.get())],
-                            |row| row.get(0),
-                        )
-                        .optional()
-                        .map_err(|err| encode::sql("reading a trial", &err))?;
-                    if known.is_none() {
-                        return Err(encode::no_trial(*trial));
-                    }
-                }
-            }
+            validate_state_scope(tx, &scope)?;
             // A state write replaces; it never appends or merges, and `kind`
             // and `version` are part of what it replaces.
             lifecycle::put_state_row(tx, &scope, &blob, &data)?;
@@ -456,6 +430,66 @@ impl Storage for SqliteStorage {
     fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
         self.read(|tx| read::load_trial(tx, trial))
     }
+}
+
+fn transition_trial_row(tx: &Transaction<'_>, trial: TrialId) -> Result<(i64, String)> {
+    tx.query_row(
+        "SELECT study, state FROM trial WHERE id = ?1",
+        [encode::to_i64(trial.get())],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(|err| encode::sql("reading a trial state", &err))?
+    .ok_or_else(|| encode::no_trial(trial))
+}
+
+fn validate_state_scope(tx: &Transaction<'_>, scope: &Scope) -> Result<()> {
+    ensure_unmanaged_state_scope(tx, scope)?;
+    match scope {
+        Scope::Study(study) | Scope::Named(study, _) => {
+            capability::study_row(tx, *study)?;
+        }
+        Scope::Sampler(study) | Scope::Scheduler(study) => {
+            validate_guarded_state_scope(tx, *study)?;
+        }
+        Scope::Trial(trial) => {
+            validate_trial_state_scope(tx, *trial)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_guarded_state_scope(tx: &Transaction<'_>, study: StudyId) -> Result<()> {
+    capability::study_row(tx, study)?;
+    let claim = lifecycle::finalization_blob(tx, study)?;
+    finalization::validate_guarded_access(
+        claim.as_ref(),
+        study,
+        None,
+        FinalizationWriteKind::CanonicalState,
+    )
+}
+
+fn ensure_unmanaged_state_scope(tx: &Transaction<'_>, scope: &Scope) -> Result<()> {
+    if let Some(trial) = lifecycle::managed_trial_for_scope(tx, scope)? {
+        return Err(capability::unsupported(&format!("put_state for {trial}")));
+    }
+    Ok(())
+}
+
+fn validate_trial_state_scope(tx: &Transaction<'_>, trial: TrialId) -> Result<()> {
+    let known: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM trial WHERE id = ?1",
+            [encode::to_i64(trial.get())],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| encode::sql("reading a trial", &err))?;
+    if known.is_none() {
+        return Err(encode::no_trial(trial));
+    }
+    Ok(())
 }
 
 impl StudyCatalog for SqliteStorage {

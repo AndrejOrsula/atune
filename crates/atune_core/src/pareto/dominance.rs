@@ -59,27 +59,20 @@ pub fn dominates(a: &[f64], b: &[f64], directions: &[Direction]) -> bool {
     if !is_comparable(b, directions) {
         return true;
     }
+    objective_pairs_dominate(a, b, directions)
+}
+
+fn objective_pairs_dominate(a: &[f64], b: &[f64], directions: &[Direction]) -> bool {
     let mut strictly_better = false;
-    let objective_pairs = a.iter().zip(b).zip(directions);
-    for ((x, y), direction) in objective_pairs {
-        match direction {
-            Direction::Minimize => {
-                if x > y {
-                    return false;
-                }
-                if x < y {
-                    strictly_better = true;
-                }
-            }
-            Direction::Maximize => {
-                if x < y {
-                    return false;
-                }
-                if x > y {
-                    strictly_better = true;
-                }
-            }
+    for ((x, y), direction) in a.iter().zip(b).zip(directions) {
+        let (worse, better) = match direction {
+            Direction::Minimize => (x > y, x < y),
+            Direction::Maximize => (x < y, x > y),
+        };
+        if worse {
+            return false;
         }
+        strictly_better |= better;
     }
     strictly_better
 }
@@ -313,6 +306,14 @@ fn objective_cmp(a: &[f64], b: &[f64], directions: &[Direction]) -> Ordering {
 /// ```
 #[must_use]
 pub fn fast_non_dominated_sort(points: &[Point<'_>], directions: &[Direction]) -> Vec<Vec<usize>> {
+    let (dominated, dominated_by) = domination_graph(points, directions);
+    build_fronts(&dominated, dominated_by)
+}
+
+fn domination_graph(
+    points: &[Point<'_>],
+    directions: &[Direction],
+) -> (Vec<Vec<usize>>, Vec<usize>) {
     let n = points.len();
     // Who each point dominates, and how many dominate it. Both are `O(N²)` in
     // the worst case, but `N` is a population size the caller chose.
@@ -341,7 +342,11 @@ pub fn fast_non_dominated_sort(points: &[Point<'_>], directions: &[Direction]) -
             }
         }
     }
+    (dominated, dominated_by)
+}
 
+fn build_fronts(dominated: &[Vec<usize>], mut dominated_by: Vec<usize>) -> Vec<Vec<usize>> {
+    let n = dominated.len();
     let mut fronts: Vec<Vec<usize>> = Vec::new();
     let mut current: Vec<usize> = (0..n)
         .filter(|i| dominated_by.get(*i).is_some_and(|count| *count == 0))

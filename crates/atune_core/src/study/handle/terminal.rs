@@ -6,9 +6,10 @@ use super::{
     TerminalRequest, TrialCtx, TrialId, TrialLifecycleStorage, TrialNumber, TrialOwnerToken,
     TrialState, TrialStateSpec, TrialTemplate, outbox_group,
 };
-use crate::storage::{FinalizedStateRequest, OutboxRecord, StateBlob};
+use crate::storage::{FinalizedStateRequest, OutboxEffectKey, OutboxRecord, StateBlob};
 use crate::study::finalization::FinalizationLease;
 use crate::telemetry::{self, Metric, OperationId};
+use core::result::Result as StdResult;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -203,54 +204,11 @@ impl Study {
         let key = OutboxKey::from_token(token);
         let terminal_state = terminal_state(&outcome);
         let lifecycle = self.lifecycle()?;
-        let committed_now = if Self::terminal_already_recorded(lifecycle, key, trial.id, &outcome)?
-        {
-            false
-        } else {
-            let mut intent = FinalizationIntent::new();
-            let intent = match (|| -> Result<FinalizationIntent> {
-                if let Some(state) = self.capture_sampler_state(admission)? {
-                    intent = intent.with_sampler_state(state);
-                }
-                if let Some(state) = self.capture_scheduler_state(admission)? {
-                    intent = intent.with_scheduler_state(state);
-                }
-                Ok(intent)
-            })() {
-                Ok(intent) => intent,
-                Err(error) => {
-                    return self.terminalize_failed_after_error_owned(
-                        lifecycle,
-                        token,
-                        trial.id,
-                        trial.number,
-                        error,
-                        FinalizationIntent::new(),
-                        "external terminal preparation failed",
-                        admission,
-                    );
-                }
-            };
-            if let Err(error) = lifecycle.terminal_with_intent_owned(
-                admission.token(),
-                TerminalRequest::new(token, outcome).with_operation(operation),
-                intent,
-            ) {
-                if matches!(error, Error::LeaseLost) {
-                    return Err(error);
-                }
-                return self.terminalize_failed_after_error_owned(
-                    lifecycle,
-                    token,
-                    trial.id,
-                    trial.number,
-                    error,
-                    FinalizationIntent::new(),
-                    "external terminalization failed",
-                    admission,
-                );
-            }
-            true
+        let Some(committed_now) = self.commit_terminal_outcome_owned(
+            lifecycle, token, &trial, outcome, operation, admission,
+        )?
+        else {
+            return Ok(());
         };
         if committed_now {
             self.emit(StudyEvent::TrialStateChanged {
@@ -267,6 +225,72 @@ impl Study {
             });
         }
         self.process_outbox_owned(key, operation, admission)
+    }
+
+    fn commit_terminal_outcome_owned(
+        &self,
+        lifecycle: &dyn TrialLifecycleStorage,
+        token: TrialOwnerToken,
+        trial: &FrozenTrial,
+        outcome: TerminalOutcome,
+        operation: OperationId,
+        admission: &FinalizationLease<'_>,
+    ) -> Result<Option<bool>> {
+        let key = OutboxKey::from_token(token);
+        if Self::terminal_already_recorded(lifecycle, key, trial.id, &outcome)? {
+            return Ok(Some(false));
+        }
+        let intent = match self.capture_terminal_intent(admission) {
+            Ok(intent) => intent,
+            Err(error) => {
+                self.terminalize_failed_after_error_owned(
+                    lifecycle,
+                    token,
+                    trial.id,
+                    trial.number,
+                    error,
+                    FinalizationIntent::new(),
+                    "external terminal preparation failed",
+                    admission,
+                )?;
+                return Ok(None);
+            }
+        };
+        if let Err(error) = lifecycle.terminal_with_intent_owned(
+            admission.token(),
+            TerminalRequest::new(token, outcome).with_operation(operation),
+            intent,
+        ) {
+            if matches!(error, Error::LeaseLost) {
+                return Err(error);
+            }
+            self.terminalize_failed_after_error_owned(
+                lifecycle,
+                token,
+                trial.id,
+                trial.number,
+                error,
+                FinalizationIntent::new(),
+                "external terminalization failed",
+                admission,
+            )?;
+            return Ok(None);
+        }
+        Ok(Some(true))
+    }
+
+    fn capture_terminal_intent(
+        &self,
+        admission: &FinalizationLease<'_>,
+    ) -> Result<FinalizationIntent> {
+        let mut intent = FinalizationIntent::new();
+        if let Some(state) = self.capture_sampler_state(admission)? {
+            intent = intent.with_sampler_state(state);
+        }
+        if let Some(state) = self.capture_scheduler_state(admission)? {
+            intent = intent.with_scheduler_state(state);
+        }
+        Ok(intent)
     }
 
     /// Suspends a trial, keeping its checkpoint — the execution of
@@ -360,26 +384,9 @@ impl Study {
         let lifecycle = self.lifecycle()?;
         let token = ctx.commit_owner_token()?;
         let retry = self.retry_for_attempt(ctx);
-        let sampler_state = match self.capture_sampler_state(admission) {
-            Ok(state) => state,
-            Err(error) => {
-                let intent = self.fallback_finalization_intent(ctx, retry);
-                ctx.stop_lease();
-                return self.terminalize_failed_after_error_owned(
-                    lifecycle,
-                    token,
-                    trial,
-                    meta.number,
-                    error,
-                    intent,
-                    "pause state preparation failed",
-                    admission,
-                );
-            }
-        };
-        let scheduler_state = match self.capture_scheduler_state(admission) {
-            Ok(state) => state,
-            Err(error) => {
+        let (sampler_state, scheduler_state) = match self.capture_pause_seam_states(admission) {
+            Ok(states) => states,
+            Err((error, sampler_state)) => {
                 let mut intent = self.fallback_finalization_intent(ctx, retry);
                 intent.sampler_state = sampler_state;
                 ctx.stop_lease();
@@ -434,6 +441,20 @@ impl Study {
             operation: self.end_trial_operation(trial)?,
         });
         Ok(())
+    }
+
+    fn capture_pause_seam_states(
+        &self,
+        admission: &FinalizationLease<'_>,
+    ) -> PauseSeamCaptureResult {
+        let sampler_state = self
+            .capture_sampler_state(admission)
+            .map_err(|error| (error, None))?;
+        let scheduler_state = match self.capture_scheduler_state(admission) {
+            Ok(state) => state,
+            Err(error) => return Err((error, sampler_state)),
+        };
+        Ok((sampler_state, scheduler_state))
     }
 
     /// Returns the next retry intent for a context that is being failed by
@@ -976,27 +997,47 @@ impl Study {
                         return Ok(());
                     }
                 }
-                Err(primary) => match admission.finish_or_rescan() {
-                    Ok(true) => {
-                        result = match self.recover_finalizations_inner(&admission) {
-                            Ok(()) => Err(primary),
-                            Err(cleanup) => Err(super::coordination::combine_errors(
-                                "finalization rescan cleanup",
-                                &primary,
-                                &cleanup,
-                            )),
-                        };
+                Err(primary) => {
+                    let (rescan, error) =
+                        self.finish_failed_finalization_owned(&mut admission, primary);
+                    if rescan {
+                        result = Err(error);
+                    } else {
+                        return Err(error);
                     }
-                    Ok(false) => return Err(primary),
-                    Err(cleanup) => {
-                        return Err(super::coordination::combine_errors(
-                            "finalization completion cleanup",
-                            &primary,
-                            &cleanup,
-                        ));
-                    }
-                },
+                }
             }
+        }
+    }
+
+    fn finish_failed_finalization_owned(
+        &self,
+        admission: &mut FinalizationLease<'_>,
+        primary: Error,
+    ) -> (bool, Error) {
+        match admission.finish_or_rescan() {
+            Ok(true) => {
+                // The caller loops once more so the lease observes any work
+                // the recovery itself handed off before it releases ownership.
+                let error = match self.recover_finalizations_inner(admission) {
+                    Ok(()) => primary,
+                    Err(cleanup) => super::coordination::combine_errors(
+                        "finalization rescan cleanup",
+                        &primary,
+                        &cleanup,
+                    ),
+                };
+                (true, error)
+            }
+            Ok(false) => (false, primary),
+            Err(cleanup) => (
+                false,
+                super::coordination::combine_errors(
+                    "finalization completion cleanup",
+                    &primary,
+                    &cleanup,
+                ),
+            ),
         }
     }
 
@@ -1201,49 +1242,74 @@ impl Study {
             if record.completed_effects.contains(&effect_key) {
                 continue;
             }
-            match &intent.effect {
-                OutboxEffect::Resume { trial } => {
-                    if let Err(primary) = self.resume_command(*trial) {
-                        // The effect was validated while the target was
-                        // Paused. A concurrent worker may have completed it
-                        // (or otherwise terminalized it) before this replay
-                        // reached the application boundary. That is an
-                        // idempotent success for durable replay; a direct
-                        // scheduler command still goes through
-                        // `resume_command` and remains invalid for terminals.
-                        match self.storage.get_trial(*trial) {
-                            Ok(target) if target.state.is_finished() => {}
-                            Ok(_) => return Err(primary),
-                            Err(check) => {
-                                return Err(super::coordination::combine_errors(
-                                    "resume replay race check failed",
-                                    &primary,
-                                    &check,
-                                ));
-                            }
-                        }
-                    }
-                    self.lifecycle()?.complete_outbox_effect_with_operation(
-                        OutboxEffectCompletion::new(effect_key),
-                        operation,
-                    )?;
-                }
-                OutboxEffect::CreateReplacement(spec) => {
-                    match self
-                        .lifecycle()?
-                        .create_replacement_with_operation(effect_key, operation)?
-                    {
-                        ReplacementOutcome::Created(reservation) => {
-                            self.reserved.fetch_add(1, Ordering::SeqCst);
-                            self.queue_replacement(reservation, spec)?;
-                        }
-                        ReplacementOutcome::AlreadyCreated(reservation) => {
-                            self.queue_replacement(reservation, spec)?;
-                        }
-                        ReplacementOutcome::Exhausted => {}
-                    }
+            self.replay_outbox_effect(&intent.effect, effect_key, operation)?;
+        }
+        Ok(())
+    }
+
+    fn replay_outbox_effect(
+        &self,
+        effect: &OutboxEffect,
+        effect_key: OutboxEffectKey,
+        operation: OperationId,
+    ) -> Result<()> {
+        match effect {
+            OutboxEffect::Resume { trial } => {
+                self.replay_resume_effect(*trial)?;
+                self.lifecycle()?.complete_outbox_effect_with_operation(
+                    OutboxEffectCompletion::new(effect_key),
+                    operation,
+                )?;
+            }
+            OutboxEffect::CreateReplacement(spec) => {
+                self.replay_replacement_effect(effect_key, operation, spec)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn replay_resume_effect(&self, trial: TrialId) -> Result<()> {
+        if let Err(primary) = self.resume_command(trial) {
+            // The effect was validated while the target was
+            // Paused. A concurrent worker may have completed it
+            // (or otherwise terminalized it) before this replay
+            // reached the application boundary. That is an
+            // idempotent success for durable replay; a direct
+            // scheduler command still goes through
+            // `resume_command` and remains invalid for terminals.
+            match self.storage.get_trial(trial) {
+                Ok(target) if target.state.is_finished() => {}
+                Ok(_) => return Err(primary),
+                Err(check) => {
+                    return Err(super::coordination::combine_errors(
+                        "resume replay race check failed",
+                        &primary,
+                        &check,
+                    ));
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn replay_replacement_effect(
+        &self,
+        effect_key: OutboxEffectKey,
+        operation: OperationId,
+        spec: &ReplacementSpec,
+    ) -> Result<()> {
+        match self
+            .lifecycle()?
+            .create_replacement_with_operation(effect_key, operation)?
+        {
+            ReplacementOutcome::Created(reservation) => {
+                self.reserved.fetch_add(1, Ordering::SeqCst);
+                self.queue_replacement(reservation, spec)?;
+            }
+            ReplacementOutcome::AlreadyCreated(reservation) => {
+                self.queue_replacement(reservation, spec)?;
+            }
+            ReplacementOutcome::Exhausted => {}
         }
         Ok(())
     }
@@ -1256,20 +1322,44 @@ impl Study {
         operation: OperationId,
     ) -> Result<()> {
         for intent in &record.intent.effects {
-            match &intent.effect {
-                OutboxEffect::Resume { trial } => self.enqueue_resume_if_paused(*trial)?,
-                OutboxEffect::CreateReplacement(spec) => {
-                    let outcome = self
-                        .lifecycle()?
-                        .create_replacement_with_operation(intent.key(record.key), operation)?;
-                    if let ReplacementOutcome::Created(reservation) = outcome {
-                        self.reserved.fetch_add(1, Ordering::SeqCst);
-                        self.queue_replacement(reservation, spec)?;
-                    } else if let ReplacementOutcome::AlreadyCreated(reservation) = outcome {
-                        self.queue_replacement(reservation, spec)?;
-                    }
-                }
+            self.rehydrate_outbox_effect(record.key, intent, operation)?;
+        }
+        Ok(())
+    }
+
+    fn rehydrate_outbox_effect(
+        &self,
+        outbox: OutboxKey,
+        intent: &OutboxEffectIntent,
+        operation: OperationId,
+    ) -> Result<()> {
+        match &intent.effect {
+            OutboxEffect::Resume { trial } => self.enqueue_resume_if_paused(*trial),
+            OutboxEffect::CreateReplacement(spec) => {
+                self.rehydrate_replacement_effect(outbox, intent, operation, spec)
             }
+        }
+    }
+
+    fn rehydrate_replacement_effect(
+        &self,
+        outbox: OutboxKey,
+        intent: &OutboxEffectIntent,
+        operation: OperationId,
+        spec: &ReplacementSpec,
+    ) -> Result<()> {
+        let outcome = self
+            .lifecycle()?
+            .create_replacement_with_operation(intent.key(outbox), operation)?;
+        match outcome {
+            ReplacementOutcome::Created(reservation) => {
+                self.reserved.fetch_add(1, Ordering::SeqCst);
+                self.queue_replacement(reservation, spec)?;
+            }
+            ReplacementOutcome::AlreadyCreated(reservation) => {
+                self.queue_replacement(reservation, spec)?;
+            }
+            ReplacementOutcome::Exhausted => {}
         }
         Ok(())
     }
@@ -1320,6 +1410,9 @@ impl Study {
     }
 }
 
+type PauseSeamCaptureResult =
+    StdResult<(Option<StateBlob>, Option<StateBlob>), (Error, Option<StateBlob>)>;
+
 /// Records the outbox lag of a record a drain found `Done` after advancing
 /// `lag` of its phases: zero, the healthy steady state, is not recorded.
 fn record_outbox_lag(lag: u64, operation: OperationId) {
@@ -1346,5 +1439,94 @@ impl Study {
             FinalizedStateRequest::new(trial, scope, blob),
             operation,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Error;
+    use crate::sampler::{Random, Sampler, SamplerState};
+    use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
+    use crate::storage::{MemStorage, Storage};
+    use crate::study::{Budget, StudyConfig, StudyView};
+    use crate::trial::{FrozenTrial, TrialMeta};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct StateFailingSampler;
+
+    impl Sampler for StateFailingSampler {
+        fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
+            Random.infer_relative_space(study)
+        }
+
+        fn sample_relative(
+            &self,
+            study: &StudyView,
+            trial: &TrialMeta,
+            space: &SpaceSchema,
+        ) -> Result<Assignment> {
+            Random.sample_relative(study, trial, space)
+        }
+
+        fn sample_independent(
+            &self,
+            study: &StudyView,
+            trial: &TrialMeta,
+            name: &str,
+            dist: &Distribution,
+        ) -> Result<ParamValue> {
+            Random.sample_independent(study, trial, name, dist)
+        }
+
+        fn state(&self) -> Result<Option<SamplerState>> {
+            Err(Error::Sampler("injected state capture failure".into()))
+        }
+
+        fn reseed(&self, seed: u64) {
+            Random.reseed(seed);
+        }
+
+        fn after_trial(&self, _study: &StudyView, _trial: &FrozenTrial) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn owned_terminal_preparation_failure_records_failed_trial() {
+        let storage = Arc::new(MemStorage::new());
+        let study = Study::builder()
+            .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+            .sampler(Arc::new(StateFailingSampler))
+            .budget(Budget::new_with_trials(1))
+            .create(StudyConfig::new("owned-terminal-preparation-failure"))
+            .expect("study creation succeeds");
+        let context = study.ask().expect("ask succeeds").expect("trial exists");
+        let token = context.handoff_token().expect("handoff token exists");
+        drop(context);
+
+        let result = study.finalize_owned(token, TerminalOutcome::Complete(vec![0.25]));
+        assert!(matches!(result, Err(Error::Storage(ref message))
+            if message.contains("injected state capture failure")));
+
+        let view = study.view().expect("view loads");
+        let failed_trials = view.failed().collect::<Vec<_>>();
+        let [failed] = failed_trials.as_slice() else {
+            panic!("owned trial is durably failed after terminal preparation fails");
+        };
+        assert_eq!(failed.state, TrialState::Failed);
+        assert!(failed.error.as_deref().is_some_and(|message| {
+            message.contains("external terminal preparation failed")
+                && message.contains("injected state capture failure")
+        }));
+        assert_eq!(failed.values, None);
+        assert_eq!(
+            storage
+                .get_trial(failed.id)
+                .expect("trial is readable")
+                .state,
+            TrialState::Failed
+        );
     }
 }

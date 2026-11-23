@@ -446,6 +446,31 @@ fn get_trial_refuses_a_declared_total_past_the_admission_bound() {
 }
 
 #[test]
+fn initial_get_trial_page_restart_is_returned_without_retrying() {
+    let (addr, peer) = scripted_peer(|request| {
+        assert!(matches!(
+            request,
+            Request::GetTrial {
+                from: 0,
+                session: None,
+                ..
+            }
+        ));
+        WireResult::Err(WireError::Storage(
+            "page session restart required: expired".to_owned(),
+        ))
+    });
+    let remote = scripted_remote(addr);
+    let result = remote.get_trial(TrialId::new(1));
+    assert!(
+        matches!(&result, Err(Error::Storage(message)) if message.contains("page session restart required")),
+        "{result:?}"
+    );
+    drop(remote);
+    assert_eq!(peer.join().unwrap(), 1, "the initial RPC is not retried");
+}
+
+#[test]
 fn walk_progress_refuses_a_page_that_cannot_advance() {
     let mut progress = WalkProgress::new("snapshot", Cursor::new(3));
     progress.admit(Cursor::new(5), 2, 0).unwrap();
@@ -702,7 +727,7 @@ fn lifecycle_remote(control: SocketAddr, data: SocketAddr) -> RemoteStorage {
     }
 }
 
-/// a lifecycle mutation whose response is lost may have
+/// A lifecycle mutation whose response is lost may have
 /// committed before the server restarted. The reconnect reaches a new
 /// incarnation, whose replay ledger is gone, so the call is
 /// `OutcomeUncertain` rather than `Unsupported`, and nothing is replayed
@@ -755,7 +780,10 @@ fn packing_batch() -> ImportBatch {
     let trial = |index: u8| ImportTrial {
         study: usize::from(index % 3),
         params: Vec::new(),
-        intermediates: vec![(0, vec![f64::from(index)])],
+        intermediates: vec![Intermediate {
+            step: 0,
+            values: vec![f64::from(index)],
+        }],
         user_attrs: BTreeMap::from([(
             "payload".to_owned(),
             serde_json::Value::String("x".repeat(64 * (1 + usize::from(index)))),
@@ -1237,4 +1265,49 @@ fn a_server_hello_with_an_unselectable_atomic_import_version_is_refused() {
         );
         peer.join().unwrap();
     }
+}
+
+/// Capability versions are checked before the negotiated role and page-token
+/// support: a hello that fails all three is refused for its capability, as
+/// the incompatibility the operator must fix first.
+#[test]
+fn an_unsupported_capability_wins_over_a_role_and_page_token_mismatch() {
+    use crate::remote::wire::{FinalizationOwnershipCapability, OutboxPagesCapability};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let bytes = wire::read_frame(&mut reader, MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap();
+        let hello: ClientHello = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(hello.role, ClientRole::Writer);
+        wire::write_frame(
+            &mut stream,
+            &ServerHello {
+                atune_wire: WIRE_VERSION,
+                accepted: true,
+                lifecycle: Some(LifecycleCapability {
+                    version: wire::LIFECYCLE_VERSION + 1,
+                }),
+                outbox_pages: Some(OutboxPagesCapability::CURRENT),
+                atomic_import: Some(AtomicImportCapability::SUPPORTED),
+                finalization_ownership: Some(FinalizationOwnershipCapability::CURRENT),
+                storage_error_escaping: None,
+                error: None,
+                server_incarnation: 1,
+                role: ClientRole::Observer,
+                page_tokens: false,
+            },
+        )
+        .unwrap();
+    });
+    let refused = RemoteStorage::try_new(addr).unwrap_err();
+    assert!(
+        matches!(&refused, Error::Incompatible { param, .. } if param == "remote.lifecycle"),
+        "{refused:?}"
+    );
+    peer.join().unwrap();
 }

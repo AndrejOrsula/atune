@@ -48,9 +48,10 @@ use atune_core::space::{Assignment, Distribution, ParamValue};
 use atune_core::storage::{Cursor, MemStorage, ParamWrite, Storage};
 use atune_core::study::{Direction, StudyConfig};
 use atune_core::trial::{FrozenTrial, Intermediate, TrialState};
+use proptest::arbitrary;
 use proptest::prelude::{
-    Just, ProptestConfig, Strategy, TestCaseError, any, prop, prop_assert, prop_assert_eq,
-    prop_oneof, proptest,
+    Just, ProptestConfig, Strategy, TestCaseError, prop, prop_assert, prop_assert_eq, prop_oneof,
+    proptest,
 };
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -228,7 +229,7 @@ const PAYLOAD_INTEGRITY_IS_THE_TRANSPORTS: &str =
     "a byte flip inside a numeric literal is undetectable without a frame checksum";
 
 fn garbage() -> impl Strategy<Value = Vec<u8>> {
-    prop::collection::vec(any::<u8>(), 0..64)
+    prop::collection::vec(arbitrary::any::<u8>(), 0..64)
 }
 
 fn mutation_strategy() -> impl Strategy<Value = Mutation> {
@@ -237,8 +238,8 @@ fn mutation_strategy() -> impl Strategy<Value = Mutation> {
         // proving that the *unmutated* path still works end to end; if that
         // ever broke, every other case would pass vacuously.
         1 => Just(Mutation::None),
-        3 => any::<u16>().prop_map(Mutation::Truncate),
-        3 => (any::<u16>(), any::<u8>()).prop_map(|(at, to)| Mutation::FlipByte { at, to }),
+        3 => arbitrary::any::<u16>().prop_map(Mutation::Truncate),
+        3 => (arbitrary::any::<u16>(), arbitrary::any::<u8>()).prop_map(|(at, to)| Mutation::FlipByte { at, to }),
         2 => Just(Mutation::DropNewline),
         2 => Just(Mutation::Duplicate),
         2 => garbage().prop_map(Mutation::AppendGarbage),
@@ -264,27 +265,8 @@ fn damage(frame: &[u8], mutation: &Mutation) -> Vec<u8> {
             let keep = usize::from(*fraction) * (frame.len() + 1) / (usize::from(u16::MAX) + 1);
             frame[..keep.min(frame.len())].to_vec()
         }
-        Mutation::FlipByte { at, to } => {
-            let mut bytes = frame.to_vec();
-            if bytes.is_empty() {
-                return bytes;
-            }
-            let index = usize::from(*at) * bytes.len() / (usize::from(u16::MAX) + 1);
-            // A byte replaced by itself is not a fault.
-            bytes[index] = if bytes[index] == *to {
-                to.wrapping_add(1)
-            } else {
-                *to
-            };
-            bytes
-        }
-        Mutation::DropNewline => {
-            let mut bytes = frame.to_vec();
-            if bytes.last() == Some(&b'\n') {
-                bytes.pop();
-            }
-            bytes
-        }
+        Mutation::FlipByte { at, to } => flip_byte(frame, *at, *to),
+        Mutation::DropNewline => drop_newline(frame),
         Mutation::Duplicate => {
             let mut bytes = frame.to_vec();
             bytes.extend_from_slice(frame);
@@ -298,6 +280,29 @@ fn damage(frame: &[u8], mutation: &Mutation) -> Vec<u8> {
         Mutation::Replace(bytes) => bytes.clone(),
         Mutation::Silence => Vec::new(),
     }
+}
+
+fn drop_newline(frame: &[u8]) -> Vec<u8> {
+    let mut bytes = frame.to_vec();
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    bytes
+}
+
+fn flip_byte(frame: &[u8], at: u16, to: u8) -> Vec<u8> {
+    let mut bytes = frame.to_vec();
+    if bytes.is_empty() {
+        return bytes;
+    }
+    let index = usize::from(at) * bytes.len() / (usize::from(u16::MAX) + 1);
+    // A byte replaced by itself is not a fault.
+    bytes[index] = if bytes[index] == to {
+        to.wrapping_add(1)
+    } else {
+        to
+    };
+    bytes
 }
 
 /// A loopback proxy that forwards complete frames and damages exactly one
@@ -370,31 +375,57 @@ fn pump(client: TcpStream, backend: TcpStream, recipe: &Recipe) -> io::Result<()
         // Every exchange is client-first, the handshake included: the client
         // opens with a `ClientHello` line and the server answers it. Frame 0 is
         // therefore the *handshake response*, not an unsolicited greeting.
-        let mut request = Vec::new();
-        if client_reader.read_until(b'\n', &mut request)? == 0 {
-            return Ok(());
-        }
-        backend_writer.write_all(&request)?;
-        backend_writer.flush()?;
-
-        let mut response = Vec::new();
-        if backend_reader.read_until(b'\n', &mut response)? == 0 {
-            return Ok(());
-        }
-
-        let bytes = if nth == recipe.nth {
-            damage(&response, &recipe.mutation)
-        } else {
-            response
-        };
-        let terminated = bytes.last() == Some(&b'\n');
-        client_writer.write_all(&bytes)?;
-        client_writer.flush()?;
-        if !terminated {
+        if !pump_frame(
+            &mut client_reader,
+            &mut client_writer,
+            &mut backend_reader,
+            &mut backend_writer,
+            recipe,
+            nth,
+        )? {
             return Ok(());
         }
         nth = nth.saturating_add(1);
     }
+}
+
+fn pump_frame(
+    client_reader: &mut impl BufRead,
+    client_writer: &mut impl Write,
+    backend_reader: &mut impl BufRead,
+    backend_writer: &mut impl Write,
+    recipe: &Recipe,
+    nth: u8,
+) -> io::Result<bool> {
+    let Some(request) = read_frame(client_reader)? else {
+        return Ok(false);
+    };
+    backend_writer.write_all(&request)?;
+    backend_writer.flush()?;
+    let Some(response) = read_frame(backend_reader)? else {
+        return Ok(false);
+    };
+    let bytes = if nth == recipe.nth {
+        damage(&response, &recipe.mutation)
+    } else {
+        response
+    };
+    write_response(client_writer, &bytes)
+}
+
+fn read_frame(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    let mut frame = Vec::new();
+    if reader.read_until(b'\n', &mut frame)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(frame))
+}
+
+fn write_response(writer: &mut impl Write, bytes: &[u8]) -> io::Result<bool> {
+    let terminated = bytes.last() == Some(&b'\n');
+    writer.write_all(bytes)?;
+    writer.flush()?;
+    Ok(terminated)
 }
 
 /// A fresh backend behind a fresh server behind a fresh proxy.
@@ -434,7 +465,7 @@ fn canon(trial: &FrozenTrial) -> String {
 /// where a shortest-round-trip renderer and an approximate parser disagree.
 fn wire_floats() -> impl Strategy<Value = f64> {
     prop_oneof![
-        6 => any::<f64>(),
+        6 => arbitrary::any::<f64>(),
         1 => Just(f64::NAN),
         1 => Just(f64::INFINITY),
         1 => Just(f64::NEG_INFINITY),
@@ -488,7 +519,7 @@ proptest! {
     #[test]
     fn damaging_any_server_response_never_panics_the_client_and_never_yields_a_wrong_ok(
         recipe in recipe_strategy(),
-        raw in any::<u8>(),
+        raw in arbitrary::any::<u8>(),
         objective in wire_floats(),
         intermediate in wire_floats(),
     ) {
@@ -643,7 +674,7 @@ proptest! {
     /// survives the check and `-0.0` does not quietly pass as `0.0`.
     #[test]
     fn a_well_formed_exchange_round_trips_every_value_bit_for_bit(
-        raw in any::<u8>(),
+        raw in arbitrary::any::<u8>(),
         objectives in prop::collection::vec(wire_floats(), 1..4),
         reports in prop::collection::vec((0u64..8, prop::collection::vec(wire_floats(), 0..3)), 0..5),
     ) {

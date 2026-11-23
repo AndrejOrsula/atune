@@ -15,7 +15,7 @@ use atune::space::{ParamValue, Scale};
 use atune::sqlite::SqliteStorage;
 use atune::storage::{Cursor, JournalOptions, JournalStorage, MemStorage, Storage};
 use atune::study::{Budget, Study, StudyConfig};
-use atune::trial::TrialState;
+use atune::trial::{TrialDelta, TrialState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::env::consts;
@@ -116,58 +116,90 @@ impl Options {
             repeats: 1,
             out: PathBuf::new(),
         };
-        let mut seen = BTreeSet::new();
-        while let Some(flag) = args.next() {
-            if !seen.insert(flag.clone()) {
-                return Err(format!("duplicate flag: {flag}").into());
-            }
-            let value = args
-                .next()
-                .ok_or_else(|| format!("missing value: {flag}"))?;
-            match flag.as_str() {
-                "--trials" => {
-                    options.trials = value
-                        .split(',')
-                        .map(str::parse)
-                        .collect::<result::Result<_, _>>()?;
-                }
-                "--backends" => options.backends = value.split(',').map(str::to_owned).collect(),
-                "--sampler" => options.arm = value.parse()?,
-                "--seed" => options.seed = value.parse()?,
-                "--repeats" => options.repeats = value.parse()?,
-                "--out" => options.out = value.into(),
-                _ => return Err(format!("unknown flag: {flag}").into()),
-            }
-        }
-        if options.trials.is_empty()
-            || options.trials.contains(&0)
-            || options.out.as_os_str().is_empty()
-            || options.repeats == 0
-        {
-            return Err(format!(
-                "positive --trials, positive --repeats, and --out required\n{HELP}"
-            )
-            .into());
-        }
-        if options.backends.is_empty()
-            || options
-                .backends
-                .iter()
-                .any(|b| !matches!(b.as_str(), "mem" | "journal" | "sqlite"))
-        {
-            return Err("backends must be mem,journal,sqlite".into());
-        }
-        if options.trials.iter().collect::<BTreeSet<_>>().len() != options.trials.len()
-            || options.backends.iter().collect::<BTreeSet<_>>().len() != options.backends.len()
-        {
-            return Err("duplicate trial count or backend".into());
-        }
-        options
-            .seed
-            .checked_add(options.repeats - 1)
-            .ok_or("repeat seeds overflow U32")?;
+        parse_option_flags(&mut args, &mut options)?;
+        validate_options(&options)?;
         Ok(Some(options))
     }
+}
+
+fn parse_option_flags(
+    args: &mut impl Iterator<Item = String>,
+    options: &mut Options,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    while let Some(flag) = args.next() {
+        if !seen.insert(flag.clone()) {
+            return Err(format!("duplicate flag: {flag}").into());
+        }
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value: {flag}"))?;
+        apply_option_flag(&flag, value, options)?;
+    }
+    Ok(())
+}
+
+fn apply_option_flag(flag: &str, value: String, options: &mut Options) -> Result<()> {
+    match flag {
+        "--trials" => {
+            options.trials = value
+                .split(',')
+                .map(str::parse)
+                .collect::<result::Result<_, _>>()?;
+        }
+        "--backends" => options.backends = value.split(',').map(str::to_owned).collect(),
+        "--sampler" => options.arm = value.parse()?,
+        "--seed" => options.seed = value.parse()?,
+        "--repeats" => options.repeats = value.parse()?,
+        "--out" => options.out = value.into(),
+        _ => return Err(format!("unknown flag: {flag}").into()),
+    }
+    Ok(())
+}
+
+fn validate_options(options: &Options) -> Result<()> {
+    validate_required_options(options)?;
+    validate_backends(options)?;
+    validate_unique_options(options)?;
+    options
+        .seed
+        .checked_add(options.repeats - 1)
+        .ok_or("repeat seeds overflow U32")?;
+    Ok(())
+}
+
+fn validate_required_options(options: &Options) -> Result<()> {
+    if options.trials.is_empty()
+        || options.trials.contains(&0)
+        || options.out.as_os_str().is_empty()
+        || options.repeats == 0
+    {
+        return Err(
+            format!("positive --trials, positive --repeats, and --out required\n{HELP}").into(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_backends(options: &Options) -> Result<()> {
+    if options.backends.is_empty()
+        || options
+            .backends
+            .iter()
+            .any(|backend| !matches!(backend.as_str(), "mem" | "journal" | "sqlite"))
+    {
+        return Err("backends must be mem,journal,sqlite".into());
+    }
+    Ok(())
+}
+
+fn validate_unique_options(options: &Options) -> Result<()> {
+    if options.trials.iter().collect::<BTreeSet<_>>().len() != options.trials.len()
+        || options.backends.iter().collect::<BTreeSet<_>>().len() != options.backends.len()
+    {
+        return Err("duplicate trial count or backend".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -241,60 +273,22 @@ fn run_row(
     seed: u32,
 ) -> Result<Row> {
     let path = root.join(format!("{backend}-{trials}-{repeat}"));
-    let storage: Arc<dyn Storage> = match backend {
-        "mem" => Arc::new(MemStorage::new()),
-        // The 100,000-trial lifecycle trace exceeds the default 128 MiB
-        // admission cap and the default snapshot collection-entry cap. Opt in
-        // explicitly for this authorized scale workload;
-        // keep production defaults and the timed ask/suggest/tell path intact.
-        "journal" => Arc::new(JournalStorage::try_new_with_options(
-            path.with_extension("atj"),
-            JournalOptions::new()
-                .max_journal_bytes(512 * 1024 * 1024)
-                .max_records(8 * 1024 * 1024),
-        )?),
-        "sqlite" => Arc::new(SqliteStorage::try_new(path.with_extension("db"))?),
-        _ => return Err(format!("unsupported backend: {backend}").into()),
-    };
+    let storage = run_storage(backend, &path)?;
     let study = Study::builder()
         .storage(Arc::clone(&storage))
         .sampler(arm.sampler())
         .budget(Budget::new_with_trials(u64::try_from(trials)?))
         .create(StudyConfig::new("overhead").with_seed(u64::from(seed)))?;
     let window = trials.min(100.max(trials / 100));
-    let mut samples = Vec::with_capacity(window);
-    let wall = Instant::now();
-    for number in 0..trials {
-        let start = Instant::now();
-        let mut trial = study.ask()?.ok_or("ask stopped before requested count")?;
-        let x = hint::black_box(trial.suggest_f64("x", -1.0..=1.0, Scale::Linear)?);
-        study.tell(trial, Outcome::from(arm.objective(x)))?;
-        let elapsed = start.elapsed().as_nanos();
-        if number >= trials - window {
-            samples.push(elapsed);
-        }
-    }
-    let total_wall_ns = wall.elapsed().as_nanos();
+    let (mut samples, total_wall_ns) = measure_ask_tell(&study, arm, trials, window)?;
     // Read storage itself, outside timing; an exit-0 no-op cannot pass.
     let stored = storage.sync(study.id(), Cursor::BEGIN)?.deltas;
     let stored_trials = stored.len();
     let completed_trials = stored
         .iter()
-        .filter(|d| d.trial.state == TrialState::Complete)
+        .filter(|delta| delta.trial.state == TrialState::Complete)
         .count();
-    // Each stored value must be the arm's objective of the stored `x`.
-    if stored_trials != trials
-        || completed_trials != trials
-        || !stored.iter().all(|d| {
-            d.trial
-                .params
-                .get("x")
-                .and_then(ParamValue::as_f64)
-                .is_some_and(|x| d.trial.values.as_deref() == Some(&[arm.objective(x)]))
-        })
-    {
-        return Err("storage did not contain the requested completed trials and objectives".into());
-    }
+    validate_stored_trials(&stored, arm, trials, stored_trials, completed_trials)?;
     samples.sort_unstable();
     let q1_ns = quartile(&samples, 1);
     let q3_ns = quartile(&samples, 3);
@@ -314,6 +308,70 @@ fn run_row(
         iqr_ns: q3_ns - q1_ns,
         total_wall_ns,
     })
+}
+
+fn run_storage(backend: &str, path: &Path) -> Result<Arc<dyn Storage>> {
+    Ok(match backend {
+        "mem" => Arc::new(MemStorage::new()),
+        // The 100,000-trial lifecycle trace exceeds the default 128 MiB
+        // admission cap and the default snapshot collection-entry cap. Opt in
+        // explicitly for this authorized scale workload;
+        // keep production defaults and the timed ask/suggest/tell path intact.
+        "journal" => Arc::new(JournalStorage::try_new_with_options(
+            path.with_extension("atj"),
+            JournalOptions::new()
+                .max_journal_bytes(512 * 1024 * 1024)
+                .max_records(8 * 1024 * 1024),
+        )?),
+        "sqlite" => Arc::new(SqliteStorage::try_new(path.with_extension("db"))?),
+        _ => return Err(format!("unsupported backend: {backend}").into()),
+    })
+}
+
+fn measure_ask_tell(
+    study: &Study,
+    arm: Arm,
+    trials: usize,
+    window: usize,
+) -> Result<(Vec<u128>, u128)> {
+    let mut samples = Vec::with_capacity(window);
+    let wall = Instant::now();
+    for number in 0..trials {
+        let start = Instant::now();
+        let mut trial = study.ask()?.ok_or("ask stopped before requested count")?;
+        let x = hint::black_box(trial.suggest_f64("x", -1.0..=1.0, Scale::Linear)?);
+        study.tell(trial, Outcome::from(arm.objective(x)))?;
+        let elapsed = start.elapsed().as_nanos();
+        if number >= trials - window {
+            samples.push(elapsed);
+        }
+    }
+    let total_wall_ns = wall.elapsed().as_nanos();
+    Ok((samples, total_wall_ns))
+}
+
+fn validate_stored_trials(
+    stored: &[TrialDelta],
+    arm: Arm,
+    trials: usize,
+    stored_trials: usize,
+    completed_trials: usize,
+) -> Result<()> {
+    // Each stored value must be the arm's objective of the stored `x`.
+    if stored_trials != trials
+        || completed_trials != trials
+        || !stored.iter().all(|delta| {
+            delta
+                .trial
+                .params
+                .get("x")
+                .and_then(ParamValue::as_f64)
+                .is_some_and(|x| delta.trial.values.as_deref() == Some(&[arm.objective(x)]))
+        })
+    {
+        return Err("storage did not contain the requested completed trials and objectives".into());
+    }
+    Ok(())
 }
 
 fn run(options: &Options) -> Result<Report> {
@@ -382,6 +440,8 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atune_core::id::{StudyId, TrialId, TrialNumber};
+    use atune_core::trial::{FrozenTrial, TrialDelta};
 
     #[test]
     #[allow(
@@ -393,6 +453,7 @@ mod tests {
         assert_eq!(quartile(&[0, 10, 20, 30], 1), 7.5);
         assert_eq!(quartile(&[0, 10, 20, 30], 2), 15.0);
         assert_eq!(quartile(&[0, 10, 20, 30], 3), 22.5);
+        // Q1 is 7.5 by interpolation between 0 and 10, distinct from min 0.
     }
 
     #[test]
@@ -428,5 +489,122 @@ mod tests {
             .parse::<Arm>()
             .expect_err("CMA-ES has no overhead arm");
         Ok(())
+    }
+
+    #[test]
+    fn options_reject_each_missing_or_zero_required_value() {
+        for args in [
+            vec!["--out", "unused.json"],
+            vec!["--trials", "0", "--out", "unused.json"],
+            vec!["--trials", "1", "--out", ""],
+            vec!["--trials", "1", "--repeats", "0", "--out", "unused.json"],
+        ] {
+            let parsed = Options::parse(args.iter().map(|arg| (*arg).to_owned()));
+            assert!(parsed.is_err(), "accepted invalid options: {args:?}");
+        }
+    }
+
+    #[test]
+    fn options_reject_empty_or_unsupported_backend_lists() {
+        for backends in ["", "missing"] {
+            let parsed = Options::parse(
+                [
+                    "--trials",
+                    "1",
+                    "--backends",
+                    backends,
+                    "--out",
+                    "unused.json",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+            assert!(parsed.is_err(), "accepted backends {backends:?}");
+        }
+    }
+
+    #[test]
+    fn repeat_seed_range_accepts_exact_u32_boundary() {
+        for (seed, repeats) in [(u32::MAX, 1), (u32::MAX - 1, 1)] {
+            let parsed = Options::parse(
+                [
+                    "--trials".to_owned(),
+                    "1".to_owned(),
+                    "--seed".to_owned(),
+                    seed.to_string(),
+                    "--repeats".to_owned(),
+                    repeats.to_string(),
+                    "--out".to_owned(),
+                    "unused.json".to_owned(),
+                ]
+                .into_iter(),
+            );
+            let options = match parsed {
+                Ok(Some(options)) => options,
+                other => panic!("rejected valid seed range {seed}/{repeats}: {other:?}"),
+            };
+            assert_eq!(options.seed, seed);
+            assert_eq!(options.repeats, repeats);
+        }
+    }
+
+    #[test]
+    fn option_parser_accepts_supported_flags_and_rejects_unknown_flags() {
+        let valid = Options::parse(
+            [
+                "--trials".to_owned(),
+                "3,9".to_owned(),
+                "--backends".to_owned(),
+                "mem".to_owned(),
+                "--sampler".to_owned(),
+                "tpe".to_owned(),
+                "--seed".to_owned(),
+                "23".to_owned(),
+                "--repeats".to_owned(),
+                "2".to_owned(),
+                "--out".to_owned(),
+                "report.json".to_owned(),
+            ]
+            .into_iter(),
+        );
+        let options = match valid {
+            Ok(Some(options)) => options,
+            other => panic!("rejected supported flags: {other:?}"),
+        };
+        assert_eq!(options.trials, [3, 9]);
+        assert_eq!(options.backends, ["mem"]);
+        assert_eq!(options.arm, Arm::Tpe);
+        assert_eq!(options.seed, 23);
+        assert_eq!(options.repeats, 2);
+        assert_eq!(options.out, PathBuf::from("report.json"));
+
+        let invalid = Options::parse(
+            [
+                "--trials".to_owned(),
+                "1".to_owned(),
+                "--unknown".to_owned(),
+                "value".to_owned(),
+                "--out".to_owned(),
+                "report.json".to_owned(),
+            ]
+            .into_iter(),
+        );
+        let error = invalid.err().map(|error| error.to_string());
+        assert_eq!(error.as_deref(), Some("unknown flag: --unknown"));
+    }
+
+    #[test]
+    fn stored_trial_validation_rejects_a_mismatched_objective() {
+        let mut trial = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
+        trial.state = TrialState::Complete;
+        trial.params.insert("x", ParamValue::F64(0.5));
+        trial.values = Some(vec![0.0]);
+        let deltas = [TrialDelta::new(1, trial)];
+
+        let validation = validate_stored_trials(&deltas, Arm::Tpe, 1, 1, 1);
+        assert!(
+            validation.is_err(),
+            "accepted an objective inconsistent with x"
+        );
     }
 }

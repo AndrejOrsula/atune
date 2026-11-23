@@ -1,8 +1,5 @@
 use super::training::{DRAWS_PER_EPOCH, MAX_EPOCH};
-use super::{
-    Hyper, INITIAL_WEIGHTS, Learner, MAX_STEPS, THETA_LIMIT, advance, cos, episode, eval_start,
-    evaluate, objective, pow10, replay, sin, terminated, train,
-};
+use super::{Hyper, INITIAL_WEIGHTS, Learner, MAX_STEPS, THETA_LIMIT};
 use crate::training::STEPS;
 
 #[test]
@@ -11,19 +8,19 @@ fn the_polynomials_match_the_library() {
     const { assert!(THETA_LIMIT < 0.25) };
     for i in -N..=N {
         let x = 0.25 * f64::from(i) / f64::from(N);
-        assert!((sin(x) - x.sin()).abs() < 1e-12, "sin {x}");
-        assert!((cos(x) - x.cos()).abs() < 1e-12, "cos {x}");
+        assert!((super::sin(x) - x.sin()).abs() < 1e-12, "sin {x}");
+        assert!((super::cos(x) - x.cos()).abs() < 1e-12, "cos {x}");
     }
-    assert_eq!(sin(0.0).to_bits(), 0.0_f64.to_bits());
-    assert_eq!(cos(0.0).to_bits(), 1.0_f64.to_bits());
+    assert_eq!(super::sin(0.0).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(super::cos(0.0).to_bits(), 1.0_f64.to_bits());
     for i in -440..=220 {
         let x = f64::from(i) / 20.0;
         let want = 10_f64.powf(x);
-        assert!(((pow10(x) - want) / want).abs() < 1e-14, "10^{x}");
+        assert!(((super::pow10(x) - want) / want).abs() < 1e-14, "10^{x}");
     }
-    assert_eq!(pow10(0.0).to_bits(), 1.0_f64.to_bits());
-    assert_eq!(pow10(-3.0).to_bits(), 0.001_f64.to_bits());
-    assert!(pow10(f64::NAN).is_nan());
+    assert_eq!(super::pow10(0.0).to_bits(), 1.0_f64.to_bits());
+    assert_eq!(super::pow10(-3.0).to_bits(), 0.001_f64.to_bits());
+    assert!(super::pow10(f64::NAN).is_nan());
 }
 
 #[test]
@@ -37,7 +34,7 @@ fn the_dynamics_match_gymnasium() {
         -0.048_347_236_447_147_09,
     ];
     for action in [1, 0, 0, 1, 1, 1, 0, 1, 0, 0] {
-        state = advance(state, action == 1);
+        state = super::advance(state, action == 1);
     }
     let want = [
         0.037_084_847_589_416_78,
@@ -49,28 +46,28 @@ fn the_dynamics_match_gymnasium() {
         assert!((got - want).abs() < 1e-12, "{state:?}");
     }
     // Pushing left from rest tips the pole right.
-    let left = advance([0.0; 4], false);
+    let left = super::advance([0.0; 4], false);
     assert!(left[1] < 0.0 && left[3] > 0.0, "{left:?}");
-    assert!(!terminated(&[2.4, 0.0, THETA_LIMIT, 0.0]));
-    assert!(terminated(&[2.41, 0.0, 0.0, 0.0]));
-    assert!(terminated(&[0.0, 0.0, -0.21, 0.0]));
+    assert!(!super::terminated(&[2.4, 0.0, THETA_LIMIT, 0.0]));
+    assert!(super::terminated(&[2.41, 0.0, 0.0, 0.0]));
+    assert!(super::terminated(&[0.0, 0.0, -0.21, 0.0]));
 }
 
 #[test]
 fn episodes_end_at_termination_or_truncation() {
-    let start = eval_start(0);
+    let start = super::eval_start(0);
     assert!(start.iter().all(|v| v.abs() <= 0.05), "{start:?}");
     // Always pushing one way falls within a few steps (Gymnasium: 8 from
     // its seed-0 start).
-    let right = episode(&[0.0, 0.0, 0.0, 0.0, 1.0], start);
+    let right = super::episode(&[0.0, 0.0, 0.0, 0.0, 1.0], start);
     assert!((5..20).contains(&right), "{right}");
     // A hand-tuned linear controller balances to the limit.
     let balanced = [0.0, 0.5, 10.0, 2.0, 0.0];
-    assert_eq!(episode(&balanced, start), MAX_STEPS);
-    assert_eq!(replay(&balanced).len(), MAX_STEPS as usize + 1);
-    let fallen = replay(&[0.0, 0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(super::episode(&balanced, start), MAX_STEPS);
+    assert_eq!(super::replay(&balanced).len(), MAX_STEPS as usize + 1);
+    let fallen = super::replay(&[0.0, 0.0, 0.0, 0.0, 1.0]);
     assert_eq!(fallen.len(), right as usize + 1);
-    assert!(terminated(fallen.last().unwrap()));
+    assert!(super::terminated(fallen.last().unwrap()));
 }
 
 #[test]
@@ -137,11 +134,11 @@ fn a_checkpoint_round_trips_and_resumes_bit_for_bit() {
 
 #[test]
 fn training_is_deterministic_and_learns_somewhere() {
-    let (learner, value) = train(-0.5, -1.0);
-    let (again, repeat) = train(-0.5, -1.0);
+    let (learner, value) = super::train(-0.5, -1.0);
+    let (again, repeat) = super::train(-0.5, -1.0);
     assert_eq!(learner, again);
     assert_eq!(value.to_bits(), repeat.to_bits());
-    assert_eq!(objective(-0.5, -1.0).to_bits(), value.to_bits());
+    assert_eq!(super::objective(-0.5, -1.0).to_bits(), value.to_bits());
     assert!((0.0..=f64::from(MAX_STEPS)).contains(&value));
 }
 
@@ -153,18 +150,21 @@ fn a_run_reports_the_running_mean_shortfall() {
     let mut learner = Learner::new();
     assert_eq!(
         learner.value().to_bits(),
-        evaluate(&INITIAL_WEIGHTS).to_bits()
+        super::evaluate(&INITIAL_WEIGHTS).to_bits()
     );
     let (mut sum, mut count) = (0.0, 0.0);
     for epoch in 1..=STEPS {
         let report = learner.train_epoch(hyper);
-        sum += evaluate(&learner.weights);
+        sum += super::evaluate(&learner.weights);
         count += 1.0;
         assert_eq!(learner.epoch, epoch);
         assert_eq!(report.to_bits(), (sum / count).to_bits(), "epoch {epoch}");
         assert_eq!(report.to_bits(), learner.value().to_bits());
     }
-    assert_eq!(learner.value().to_bits(), objective(-1.5, -1.0).to_bits());
+    assert_eq!(
+        learner.value().to_bits(),
+        super::objective(-1.5, -1.0).to_bits()
+    );
 }
 
 /// The fixed-seed landscape the page shows is graded, not a plateau: the
@@ -173,12 +173,15 @@ fn a_run_reports_the_running_mean_shortfall() {
 /// learns at all.
 #[test]
 fn the_landscape_is_graded_from_fast_learners_to_failing_edges() {
-    assert!(evaluate(&INITIAL_WEIGHTS) > 400.0, "training starts poor");
-    let fast = objective(-1.0, -0.9);
+    assert!(
+        super::evaluate(&INITIAL_WEIGHTS) > 400.0,
+        "training starts poor"
+    );
+    let fast = super::objective(-1.0, -0.9);
     assert!(fast > 0.0 && fast < 30.0, "{fast}");
-    let slower = objective(-1.8, -1.0);
+    let slower = super::objective(-1.8, -1.0);
     assert!(slower > 100.0 && slower < 300.0, "{slower}");
     for (x, y) in [(-2.4, -0.2), (-1.5, -2.45)] {
-        assert!(objective(x, y) > 400.0, "({x}, {y})");
+        assert!(super::objective(x, y) > 400.0, "({x}, {y})");
     }
 }

@@ -113,7 +113,6 @@ pub(super) fn sync_containing_dir(_path: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::sync_containing_dir;
     use std::fs;
     use std::path::Path;
 
@@ -124,7 +123,7 @@ mod tests {
         let published = dir.path().join("published");
         fs::write(&staged, b"bytes").unwrap();
         fs::rename(&staged, &published).unwrap();
-        sync_containing_dir(&published).expect("a real directory syncs");
+        super::sync_containing_dir(&published).expect("a real directory syncs");
     }
 
     #[test]
@@ -132,7 +131,7 @@ mod tests {
         // The `parent()` of a bare name is `Some("")`, which is not openable.
         // Falling through to `.` is what keeps that a success rather than an
         // `ENOENT` on a path the caller never named.
-        sync_containing_dir(Path::new("bare-name")).expect("`.` syncs");
+        super::sync_containing_dir(Path::new("bare-name")).expect("`.` syncs");
     }
 
     // `sync_containing_dir` is a documented no-op on non-Unix platforms.
@@ -143,7 +142,7 @@ mod tests {
         let absent = dir.path().join("absent").join("file");
         // Fail-closed: a caller that propagates this learns its publication is
         // not durable, rather than being told it is.
-        sync_containing_dir(&absent)
+        super::sync_containing_dir(&absent)
             .expect_err("a missing directory cannot be synced, and says so");
     }
 }

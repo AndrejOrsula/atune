@@ -22,9 +22,14 @@ use std::time::Instant;
 ///
 /// An [`io::Error`] if serialization fails or the write does.
 pub(crate) fn write_frame<W: Write, T: Serialize>(writer: W, value: &T) -> io::Result<()> {
+    let bytes = encode_line(value)?;
+    write_bytes(writer, &bytes)
+}
+
+fn encode_line<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     bytes.push(b'\n');
-    write_bytes(writer, &bytes)
+    Ok(bytes)
 }
 
 /// Writes an already-encoded frame (newline included) and flushes.
@@ -229,37 +234,32 @@ pub(crate) fn trim_outbox_page_response(
 pub(crate) fn read_frame<R: BufRead>(reader: &mut R, cap: usize) -> io::Result<Option<Vec<u8>>> {
     let mut frame = Vec::new();
     loop {
-        let chunk = match reader.fill_buf() {
-            Ok(chunk) => chunk,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
+        let chunk = loop {
+            match reader.fill_buf() {
+                Ok(chunk) => break chunk,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
         };
         if chunk.is_empty() {
-            if frame.is_empty() {
-                return Ok(None);
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "connection closed mid-frame",
-            ));
+            return frame_eof(&frame);
         }
-        if let Some(pos) = chunk.iter().position(|&byte| byte == b'\n') {
-            if frame.len().saturating_add(pos) > cap {
-                return Err(frame_too_large(cap));
-            }
-            frame.extend_from_slice(&chunk[..pos]);
-            reader.consume(pos + 1);
+        let (complete, consumed) = append_frame_chunk(&mut frame, chunk, cap)?;
+        reader.consume(consumed);
+        if complete {
             return Ok(Some(frame));
         }
-        // No terminator in this chunk: reject before buffering if it would blow
-        // the cap, otherwise append the whole chunk and read more.
-        if frame.len().saturating_add(chunk.len()) > cap {
-            return Err(frame_too_large(cap));
-        }
-        let consumed = chunk.len();
-        frame.extend_from_slice(chunk);
-        reader.consume(consumed);
     }
+}
+
+fn frame_eof(frame: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    if frame.is_empty() {
+        return Ok(None);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "connection closed mid-frame",
+    ))
 }
 
 /// Reads one frame while enforcing an absolute socket deadline.
@@ -278,18 +278,8 @@ pub(crate) fn read_frame_with_deadline(
 ) -> io::Result<Option<Vec<u8>>> {
     let mut frame = Vec::new();
     loop {
-        if Instant::now() >= deadline {
-            return Err(frame_deadline_exceeded());
-        }
-        super::handshake::set_io_deadline(reader.get_ref(), deadline);
-        let chunk = match reader.fill_buf() {
-            Ok(chunk) => chunk,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-        if Instant::now() >= deadline {
-            return Err(frame_deadline_exceeded());
-        }
+        fill_before_deadline(reader, deadline)?;
+        let chunk = reader.buffer();
         if chunk.is_empty() {
             if frame.is_empty() {
                 return Ok(None);
@@ -299,21 +289,48 @@ pub(crate) fn read_frame_with_deadline(
                 "connection closed mid-frame",
             ));
         }
-        if let Some(pos) = chunk.iter().position(|&byte| byte == b'\n') {
-            if frame.len().saturating_add(pos) > cap {
-                return Err(frame_too_large(cap));
-            }
-            frame.extend_from_slice(&chunk[..pos]);
-            reader.consume(pos + 1);
+        let (complete, consumed) = append_frame_chunk(&mut frame, chunk, cap)?;
+        reader.consume(consumed);
+        if complete {
             return Ok(Some(frame));
         }
-        if frame.len().saturating_add(chunk.len()) > cap {
+    }
+}
+
+/// Fills `reader`'s buffer before `deadline`, refreshing the socket timeout
+/// before each read and retrying interrupted reads; the filled bytes are then
+/// [`BufReader::buffer`].
+fn fill_before_deadline(reader: &mut BufReader<TcpStream>, deadline: Instant) -> io::Result<()> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err(frame_deadline_exceeded());
+        }
+        super::handshake::set_io_deadline(reader.get_ref(), deadline);
+        match reader.fill_buf() {
+            Ok(_) if Instant::now() >= deadline => return Err(frame_deadline_exceeded()),
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn append_frame_chunk(frame: &mut Vec<u8>, chunk: &[u8], cap: usize) -> io::Result<(bool, usize)> {
+    if let Some(pos) = chunk.iter().position(|&byte| byte == b'\n') {
+        if frame.len().saturating_add(pos) > cap {
             return Err(frame_too_large(cap));
         }
-        let consumed = chunk.len();
-        frame.extend_from_slice(chunk);
-        reader.consume(consumed);
+        frame.extend_from_slice(&chunk[..pos]);
+        return Ok((true, pos + 1));
     }
+    // No terminator in this chunk: reject before buffering if it would blow
+    // the cap, otherwise append the whole chunk and read more.
+    if frame.len().saturating_add(chunk.len()) > cap {
+        return Err(frame_too_large(cap));
+    }
+    let consumed = chunk.len();
+    frame.extend_from_slice(chunk);
+    Ok((false, consumed))
 }
 
 /// Writes one small handshake frame under an absolute deadline.
@@ -326,8 +343,15 @@ pub(crate) fn write_frame_with_deadline<T: Serialize>(
     value: &T,
     deadline: Instant,
 ) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
-    bytes.push(b'\n');
+    let bytes = encode_line(value)?;
+    write_bytes_with_deadline(stream, &bytes, deadline)
+}
+
+fn write_bytes_with_deadline(
+    stream: &TcpStream,
+    bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
     let mut written = 0;
     while written < bytes.len() {
         if Instant::now() >= deadline {
@@ -347,6 +371,10 @@ pub(crate) fn write_frame_with_deadline<T: Serialize>(
             Err(err) => return Err(err),
         }
     }
+    flush_with_deadline(stream, deadline)
+}
+
+fn flush_with_deadline(stream: &TcpStream, deadline: Instant) -> io::Result<()> {
     if Instant::now() >= deadline {
         return Err(frame_deadline_exceeded());
     }

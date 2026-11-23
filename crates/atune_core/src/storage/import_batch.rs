@@ -9,7 +9,6 @@
 //! atomic by itself.
 
 mod apply_import_batch;
-mod serialization;
 #[cfg(test)]
 mod tests;
 mod types;

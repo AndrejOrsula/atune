@@ -291,7 +291,7 @@ fn import_two_settings(
         text.push_str(&state_line(trial, 1, "[1.0]"));
     }
     let storage = MemStorage::new();
-    let report = import_journal(Cursor::new(text.as_bytes()), &storage)?;
+    let report = super::import_journal(Cursor::new(text.as_bytes()), &storage)?;
     Ok((storage, report))
 }
 
@@ -302,7 +302,7 @@ fn n103_an_update_naming_the_next_trial_id_is_malformed() {
     text.push_str(r#"{"op_code":4,"study_id":0,"datetime_start":null}"#);
     text.push('\n');
     text.push_str(&state_line(1, 1, "[1.0]"));
-    let error = import_journal(Cursor::new(text.as_bytes()), &MemStorage::new()).unwrap_err();
+    let error = super::import_journal(Cursor::new(text.as_bytes()), &MemStorage::new()).unwrap_err();
     assert!(
         matches!(&error, Error::Storage(message) if message.contains("references an unknown trial_id")),
         "{error}"

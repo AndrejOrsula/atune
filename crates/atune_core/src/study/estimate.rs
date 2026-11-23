@@ -29,8 +29,11 @@ pub const ESTIMATE_BLOB_KIND: &str = "atune.estimate";
 pub const ESTIMATE_BLOB_VERSION: u32 = 1;
 
 /// Where a trial's [`TrialEstimates`] live: one named scope per trial.
-pub(crate) const ESTIMATE_STATE: TrialStateSpec =
-    TrialStateSpec::new(ESTIMATE_BLOB_KIND, ESTIMATE_BLOB_VERSION, false);
+pub(crate) const ESTIMATE_STATE: TrialStateSpec = TrialStateSpec::new(
+    ESTIMATE_BLOB_KIND,
+    ESTIMATE_BLOB_VERSION,
+    /* legacy_shared_scope */ false,
+);
 
 /// Which final-stage estimand an evaluation computes.
 ///

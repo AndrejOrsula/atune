@@ -79,6 +79,20 @@ pub(super) fn validate_param_exports(names: &[String], prefix: Option<&str>) -> 
     let Some(prefix) = prefix else {
         return Ok(());
     };
+    validate_param_prefix(prefix)?;
+
+    #[cfg(windows)]
+    let mut seen = BTreeMap::<String, String>::new();
+    for name in names {
+        #[cfg(windows)]
+        validate_windows_key_collision(&mut seen, &exported_param_key(name, prefix)?)?;
+        #[cfg(not(windows))]
+        exported_param_key(name, prefix)?;
+    }
+    Ok(())
+}
+
+fn validate_param_prefix(prefix: &str) -> Result<()> {
     if prefix.is_empty() {
         return Err(Error::InvalidSpace(
             "the exported parameter prefix cannot be empty".to_owned(),
@@ -89,35 +103,36 @@ pub(super) fn validate_param_exports(names: &[String], prefix: Option<&str>) -> 
             "the exported parameter prefix `{prefix}` contains `=` or NUL"
         )));
     }
+    Ok(())
+}
 
-    #[cfg(windows)]
-    let mut seen = BTreeMap::<String, String>::new();
-    for name in names {
-        if name.is_empty() {
-            return Err(Error::InvalidSpace(
-                "an exported parameter name cannot be empty".to_owned(),
-            ));
-        }
-        let key = format!("{prefix}{name}");
-        if key.is_empty() || key.contains('=') || key.contains('\0') {
-            return Err(Error::InvalidSpace(format!(
-                "the exported parameter key `{key}` contains `=` or NUL"
-            )));
-        }
-        if let Some(reserved) = framework_env_key(&key) {
-            return Err(Error::InvalidSpace(format!(
-                "exported parameter key `{key}` conflicts with reserved framework environment key `{reserved}`"
-            )));
-        }
-        #[cfg(windows)]
-        {
-            let folded = key.to_lowercase();
-            if let Some(previous) = seen.insert(folded, key.clone()) {
-                return Err(Error::InvalidSpace(format!(
-                    "exported parameter keys `{previous}` and `{key}` collide on Windows"
-                )));
-            }
-        }
+fn exported_param_key(name: &str, prefix: &str) -> Result<String> {
+    if name.is_empty() {
+        return Err(Error::InvalidSpace(
+            "an exported parameter name cannot be empty".to_owned(),
+        ));
+    }
+    let key = format!("{prefix}{name}");
+    if key.is_empty() || key.contains('=') || key.contains('\0') {
+        return Err(Error::InvalidSpace(format!(
+            "the exported parameter key `{key}` contains `=` or NUL"
+        )));
+    }
+    if let Some(reserved) = framework_env_key(&key) {
+        return Err(Error::InvalidSpace(format!(
+            "exported parameter key `{key}` conflicts with reserved framework environment key `{reserved}`"
+        )));
+    }
+    Ok(key)
+}
+
+#[cfg(windows)]
+fn validate_windows_key_collision(seen: &mut BTreeMap<String, String>, key: &str) -> Result<()> {
+    let folded = key.to_lowercase();
+    if let Some(previous) = seen.insert(folded, key.to_owned()) {
+        return Err(Error::InvalidSpace(format!(
+            "exported parameter keys `{previous}` and `{key}` collide on Windows"
+        )));
     }
     Ok(())
 }

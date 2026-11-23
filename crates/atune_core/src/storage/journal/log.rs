@@ -23,10 +23,90 @@ use std::io::{BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+type CatchUpChain = Vec<(Extent, Vec<u8>)>;
+
 /// Widens a byte count. Infallible on every target `atune` builds for; the
 /// saturating fallback exists so that no arithmetic on this path can panic.
 fn as_u64(count: usize) -> u64 {
     u64::try_from(count).unwrap_or(u64::MAX)
+}
+
+fn open_writable_journal(path: &Path) -> Result<(File, u64)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path)
+        .map_err(|err| path_io_error(path, &err))?;
+    let len = file
+        .metadata()
+        .map_err(|err| path_io_error(path, &err))?
+        .len();
+    Ok((file, len))
+}
+
+fn validate_chain_extent(extent: &Extent, ops: u64, bytes: u64, header: u64) -> Result<()> {
+    if extent.last != ops
+        || extent.start.checked_add(extent.payload_len) != Some(bytes)
+        || extent.start < header
+        || extent.payload_len == 0
+    {
+        return Err(extent::corrupt("extent chain totals disagree"));
+    }
+    Ok(())
+}
+
+fn append_extent_record(
+    records: &mut Vec<(u64, OpRecord)>,
+    bytes: &[u8],
+    offset: u64,
+    next: u64,
+    seq: &mut u64,
+    limits: JournalLimits,
+) -> Result<()> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
+    }
+    let Line::Op(record) = record::decode_limited(bytes, offset, limits)? else {
+        return Err(extent::corrupt("header in committed extent"));
+    };
+    if record.seq != *seq {
+        return Err(extent::corrupt("record sequence gap or repeat"));
+    }
+    records.push((next, record));
+    *seq = seq
+        .checked_add(1)
+        .ok_or_else(|| extent::corrupt("record sequence overflow"))?;
+    Ok(())
+}
+
+fn hash_extent_position(
+    extent: &Extent,
+    payload: &[u8],
+    offset: u64,
+    ops: u64,
+    hash: &mut u64,
+    found: &mut Option<u64>,
+) {
+    if extent.start >= offset {
+        return;
+    }
+    if extent.start + extent.payload_len < offset {
+        *hash = extent::fnv1a(*hash, payload);
+        return;
+    }
+    let mut position = extent.start;
+    let mut sequence = extent.first - 1;
+    for line in payload.split_inclusive(|byte| *byte == b'\n') {
+        position += as_u64(line.len());
+        *hash = extent::fnv1a(*hash, line);
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            sequence += 1;
+        }
+        if position == offset && sequence == ops {
+            *found = Some(*hash);
+        }
+    }
 }
 
 /// The bytes of an extent's payload past the virtual-stream position `from`;
@@ -42,6 +122,20 @@ fn payload_after<'payload>(
         .ok_or_else(|| extent::corrupt("hashed position past its extent"))
 }
 
+fn extend_catch_up_hash(
+    extent: &Extent,
+    payload: &[u8],
+    start: u64,
+    hash: &mut Option<u64>,
+) -> Result<()> {
+    if extent.start + extent.payload_len > start
+        && let Some(hash) = hash
+    {
+        *hash = extent::fnv1a(*hash, payload_after(extent, payload, start)?);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 std::thread_local! {
     /// Runs once between a catch-up's refresh and its walk, so a test can
@@ -54,6 +148,20 @@ std::thread_local! {
 #[cfg(test)]
 pub(super) fn after_next_refresh(hook: impl FnOnce() + 'static) {
     AFTER_REFRESH.set(Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Runs after snapshot validation fails, so a test can compact before the
+    /// retry refresh observes the new generation.
+    static AFTER_RESUME_ERROR: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
+}
+
+/// Runs `hook` after the next failed extent snapshot validation.
+#[cfg(test)]
+pub(super) fn after_next_resume_error(hook: impl FnOnce() + 'static) {
+    AFTER_RESUME_ERROR.set(Some(Box::new(hook)));
 }
 
 #[cfg(test)]
@@ -180,6 +288,7 @@ pub(super) struct Log {
 type ValidatedChain = (Option<Pointer>, Vec<(Extent, Vec<u8>)>);
 
 /// How the header a refresh read relates to the one this handle had.
+#[derive(Clone, Copy)]
 enum Change {
     /// It is the same header.
     None,
@@ -204,6 +313,49 @@ impl CompactionImage {
 }
 
 impl Log {
+    fn empty(path: &Path, file: File, writable: bool, limits: JournalLimits) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            file,
+            applied: 0,
+            ops: 0,
+            partial: 0,
+            header_line: String::new(),
+            writable,
+            limits,
+            format: 0,
+            generation: 0,
+            head: None,
+            tip: None,
+            tip_totals: (0, 0),
+            validated_chain: None,
+            stream_hash: None,
+            data: None,
+        }
+    }
+
+    fn publish_empty_header(
+        &mut self,
+        worker: WorkerId,
+        now_millis: u64,
+        lock: &FileLock,
+        durability: Durability,
+    ) -> Result<()> {
+        let line =
+            record::encode_limited(&Line::Header(Header::new(now_millis, worker)), self.limits)?;
+        self.limits.check_u64_journal_bytes(as_u64(line.len()))?;
+        let head = Head {
+            tip: None,
+            ops: 0,
+            bytes: as_u64(line.len()),
+        };
+        let mut bytes = line;
+        bytes.extend(extent::json_line(&head)?);
+        self.stage_head(&bytes, 0, lock)?;
+        lock.assert_current()?;
+        self.publish_staged(lock, durability, Some(&head))
+    }
+
     /// Opens (creating if necessary) the journal at `path`.
     ///
     /// The caller must already hold the append lock: creating the file and
@@ -246,59 +398,32 @@ impl Log {
         limits: JournalLimits,
     ) -> Result<Self> {
         limits.validate()?;
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .open(path)
-            .map_err(|err| path_io_error(path, &err))?;
+        let (file, len) = open_writable_journal(path)?;
+        let mut log = Self::empty(path, file, true, limits);
+        log.finish_open(len, worker, now_millis, lock, durability)?;
+        Ok(log)
+    }
 
-        let len = file
-            .metadata()
-            .map_err(|err| path_io_error(path, &err))?
-            .len();
-        let mut log = Self {
-            path: path.to_path_buf(),
-            file,
-            applied: 0,
-            ops: 0,
-            partial: 0,
-            header_line: String::new(),
-            writable: true,
-            limits,
-            format: 0,
-            generation: 0,
-            head: None,
-            tip: None,
-            tip_totals: (0, 0),
-            validated_chain: None,
-            stream_hash: None,
-            data: None,
-        };
+    fn finish_open(
+        &mut self,
+        len: u64,
+        worker: WorkerId,
+        now_millis: u64,
+        lock: &FileLock,
+        durability: Durability,
+    ) -> Result<()> {
         if len == 0 {
             // Brand new, or created-but-never-written by a worker that died
             // between `create` and the first `write`. Publish the header
             // through the same generation-bound ticket as ordinary records.
-            let line =
-                record::encode_limited(&Line::Header(Header::new(now_millis, worker)), limits)?;
-            limits.check_u64_journal_bytes(as_u64(line.len()))?;
-            let head = Head {
-                tip: None,
-                ops: 0,
-                bytes: as_u64(line.len()),
-            };
-            let mut bytes = line;
-            bytes.extend(extent::json_line(&head)?);
-            log.stage_head(&bytes, 0, lock)?;
-            lock.assert_current()?;
-            log.publish_staged(lock, durability, Some(&head))?;
+            self.publish_empty_header(worker, now_millis, lock, durability)?;
         }
-        log.read_header()?;
-        limits.check_u64_journal_bytes(log.len()?)?;
-        if log.format < FIRST_EXTENT_FORMAT {
-            log.migrate(lock, durability)?;
+        self.read_header()?;
+        self.limits.check_u64_journal_bytes(self.len()?)?;
+        if self.format < FIRST_EXTENT_FORMAT {
+            self.migrate(lock, durability)?;
         }
-        Ok(log)
+        Ok(())
     }
 
     /// Opens the journal at `path` **read-only**, for a pure query.
@@ -326,24 +451,7 @@ impl Log {
             .open(path)
             .map_err(|err| path_io_error(path, &err))?;
 
-        let mut log = Self {
-            path: path.to_path_buf(),
-            file,
-            applied: 0,
-            ops: 0,
-            partial: 0,
-            header_line: String::new(),
-            writable: false,
-            limits,
-            format: 0,
-            generation: 0,
-            head: None,
-            tip: None,
-            tip_totals: (0, 0),
-            validated_chain: None,
-            stream_hash: None,
-            data: None,
-        };
+        let mut log = Self::empty(path, file, false, limits);
         log.read_header()?;
         limits.check_u64_journal_bytes(log.len()?)?;
         Ok(log)
@@ -363,42 +471,64 @@ impl Log {
                 self.path.display()
             )));
         }
-        match record::decode_limited(&bytes, 0, self.limits)? {
-            Line::Header(header) => {
-                record::check_format_version(
-                    header.format,
-                    FORMAT_VERSION,
-                    "<journal>",
-                    &format!("journal {} (atune {})", self.path.display(), header.atune),
-                )?;
-                if header.format == 0 {
-                    return Err(Error::Incompatible {
-                        param: "<journal>".into(),
-                        reason: "unsupported format 0".into(),
-                    });
-                }
-                self.format = header.format;
-                self.generation = header.generation();
-                if self.format >= FIRST_EXTENT_FORMAT {
-                    let (head, _): (Head, _) = extent::read_metadata(&mut reader)?;
-                    self.validate_head(&head, as_u64(bytes.len()))?;
-                    self.head = Some(head);
-                    let mut trailing = [0_u8; 1];
-                    if reader.read(&mut trailing).map_err(extent::corrupt)? != 0 {
-                        return Err(extent::corrupt("bytes after the bounded head"));
-                    }
-                } else {
-                    self.head = None;
-                }
-                self.applied = as_u64(bytes.len());
-                self.header_line = String::from_utf8_lossy(&bytes).into_owned();
-                Ok(())
-            }
+        let line = record::decode_limited(&bytes, 0, self.limits)?;
+        self.adopt_header(line, &bytes, &mut reader)
+    }
+
+    fn adopt_header(
+        &mut self,
+        line: Line,
+        bytes: &[u8],
+        reader: &mut BufReader<File>,
+    ) -> Result<()> {
+        match line {
+            Line::Header(header) => self.adopt_header_value(&header, bytes, reader),
             Line::Op(_) => Err(Error::Storage(format!(
                 "journal {}: the first line is an op, not a header",
                 self.path.display()
             ))),
         }
+    }
+
+    fn adopt_header_value(
+        &mut self,
+        header: &Header,
+        bytes: &[u8],
+        reader: &mut BufReader<File>,
+    ) -> Result<()> {
+        record::check_format_version(
+            header.format,
+            FORMAT_VERSION,
+            "<journal>",
+            &format!("journal {} (atune {})", self.path.display(), header.atune),
+        )?;
+        if header.format == 0 {
+            return Err(Error::Incompatible {
+                param: "<journal>".into(),
+                reason: "unsupported format 0".into(),
+            });
+        }
+        self.format = header.format;
+        self.generation = header.generation();
+        self.adopt_header_layout(bytes, reader)?;
+        self.applied = as_u64(bytes.len());
+        self.header_line = String::from_utf8_lossy(bytes).into_owned();
+        Ok(())
+    }
+
+    fn adopt_header_layout(&mut self, bytes: &[u8], reader: &mut BufReader<File>) -> Result<()> {
+        if self.format < FIRST_EXTENT_FORMAT {
+            self.head = None;
+            return Ok(());
+        }
+        let (head, _): (Head, _) = extent::read_metadata(reader)?;
+        self.validate_head(&head, as_u64(bytes.len()))?;
+        self.head = Some(head);
+        let mut trailing = [0_u8; 1];
+        if reader.read(&mut trailing).map_err(extent::corrupt)? != 0 {
+            return Err(extent::corrupt("bytes after the bounded head"));
+        }
+        Ok(())
     }
 
     fn validate_head(&self, head: &Head, header_bytes: u64) -> Result<()> {
@@ -424,23 +554,35 @@ impl Log {
         let mut ops = head.ops;
         let mut bytes = head.bytes;
         let mut chain = Vec::new();
+        self.read_chain_until(stop, &mut pointer, &mut ops, &mut bytes, &mut chain)?;
+        self.validate_chain_end(stop, ops, bytes)?;
+        chain.reverse();
+        Ok(chain)
+    }
+
+    fn read_chain_until(
+        &self,
+        stop: Option<&Pointer>,
+        pointer: &mut Option<Pointer>,
+        ops: &mut u64,
+        bytes: &mut u64,
+        chain: &mut Vec<(Extent, Vec<u8>)>,
+    ) -> Result<()> {
         while pointer.as_ref() != stop {
             let tip = pointer
                 .as_ref()
                 .ok_or_else(|| extent::corrupt("applied tip is not reachable"))?;
             let (extent, payload) = extent::read(&self.path, tip, self.limits)?;
-            if extent.last != ops
-                || extent.start.checked_add(extent.payload_len) != Some(bytes)
-                || extent.start < as_u64(self.header_line.len())
-                || extent.payload_len == 0
-            {
-                return Err(extent::corrupt("extent chain totals disagree"));
-            }
-            ops = extent.first - 1;
-            bytes = extent.start;
+            validate_chain_extent(&extent, *ops, *bytes, as_u64(self.header_line.len()))?;
+            *ops = extent.first - 1;
+            *bytes = extent.start;
             pointer.clone_from(&extent.previous);
             chain.push((extent, payload));
         }
+        Ok(())
+    }
+
+    fn validate_chain_end(&self, stop: Option<&Pointer>, ops: u64, bytes: u64) -> Result<()> {
         if stop.is_some() {
             if (ops, bytes) != self.tip_totals {
                 return Err(extent::corrupt("applied tip totals disagree"));
@@ -448,8 +590,7 @@ impl Log {
         } else if ops != 0 || bytes != as_u64(self.header_line.len()) {
             return Err(extent::corrupt("incomplete extent chain"));
         }
-        chain.reverse();
-        Ok(chain)
+        Ok(())
     }
 
     fn extent_records(&self, extent: &Extent, payload: &[u8]) -> Result<Vec<(u64, OpRecord)>> {
@@ -472,18 +613,7 @@ impl Log {
             let next = offset
                 .checked_add(as_u64(bytes.len()))
                 .ok_or_else(|| extent::corrupt("record offset overflow"))?;
-            if !bytes.iter().all(u8::is_ascii_whitespace) {
-                let Line::Op(record) = record::decode_limited(&bytes, offset, self.limits)? else {
-                    return Err(extent::corrupt("header in committed extent"));
-                };
-                if record.seq != seq {
-                    return Err(extent::corrupt("record sequence gap or repeat"));
-                }
-                records.push((next, record));
-                seq = seq
-                    .checked_add(1)
-                    .ok_or_else(|| extent::corrupt("record sequence overflow"))?;
-            }
+            append_extent_record(&mut records, &bytes, offset, next, &mut seq, self.limits)?;
             offset = next;
         }
         if seq.checked_sub(1) != Some(extent.last) || offset != extent.start + extent.payload_len {
@@ -528,51 +658,43 @@ impl Log {
     }
 
     fn catch_up_v6(&mut self, state: &mut JournalState) -> Result<u64> {
-        let (chain, validated) = match self.validated_chain.take() {
-            Some((head_tip, chain))
-                if self.head.as_ref().and_then(|head| head.tip.clone()) == head_tip =>
-            {
-                (chain, true)
-            }
-            _ => (self.chain(self.tip.as_ref())?, false),
-        };
+        let (chain, validated) = self.catch_up_chain()?;
         // The walk has the new payloads in hand, so it extends a stream hash
         // that ends at the cursor for free.
         let start = self.applied;
-        let mut hash = match self.stream_hash {
+        let mut hash = self.catch_up_hash(start);
+        let mut count = 0;
+        for (extent, payload) in chain {
+            count +=
+                self.catch_up_v6_extent(state, &extent, &payload, validated, start, &mut hash)?;
+        }
+        self.finish_catch_up_v6(hash)?;
+        Ok(count)
+    }
+
+    fn catch_up_chain(&mut self) -> Result<(CatchUpChain, bool)> {
+        match self.validated_chain.take() {
+            Some((head_tip, chain))
+                if self.head.as_ref().and_then(|head| head.tip.clone()) == head_tip =>
+            {
+                Ok((chain, true))
+            }
+            _ => Ok((self.chain(self.tip.as_ref())?, false)),
+        }
+    }
+
+    fn catch_up_hash(&self, start: u64) -> Option<u64> {
+        match self.stream_hash {
             Some((position, hash)) if position == start => Some(hash),
             None if start == as_u64(self.header_line.len()) => Some(extent::fnv1a(
                 extent::FNV_BASIS,
                 self.header_line.as_bytes(),
             )),
             _ => None,
-        };
-        let mut count = 0;
-        for (extent, payload) in chain {
-            // `resume_v6` already decoded every record of a cached chain, so
-            // an extent wholly behind the cursor needs no second decode.
-            if validated && extent.start + extent.payload_len <= self.applied {
-                continue;
-            }
-            if extent.start + extent.payload_len > start
-                && let Some(hash) = &mut hash
-            {
-                *hash = extent::fnv1a(*hash, payload_after(&extent, &payload, start)?);
-            }
-            for (end, record) in self.extent_records(&extent, &payload)? {
-                if end <= self.applied {
-                    continue;
-                }
-                if record.seq != self.ops + 1 {
-                    return Err(extent::corrupt("reader sequence mismatch"));
-                }
-                self.apply_and_advance(state, record, end)?;
-                count += 1;
-            }
-            // A snapshot may already cover several earlier extents. Skipping
-            // them must never move its virtual byte position backward.
-            self.applied = self.applied.max(extent.start + extent.payload_len);
         }
+    }
+
+    fn finish_catch_up_v6(&mut self, hash: Option<u64>) -> Result<()> {
         let head = self
             .head
             .as_ref()
@@ -585,6 +707,48 @@ impl Log {
         self.partial = 0;
         if let Some(hash) = hash {
             self.stream_hash = Some((self.applied, hash));
+        }
+        Ok(())
+    }
+
+    fn catch_up_v6_extent(
+        &mut self,
+        state: &mut JournalState,
+        extent: &Extent,
+        payload: &[u8],
+        validated: bool,
+        start: u64,
+        hash: &mut Option<u64>,
+    ) -> Result<u64> {
+        // `resume_v6` already decoded every record of a cached chain, so
+        // an extent wholly behind the cursor needs no second decode.
+        if validated && extent.start + extent.payload_len <= self.applied {
+            return Ok(0);
+        }
+        extend_catch_up_hash(extent, payload, start, hash)?;
+        let count = self.apply_extent_records(state, extent, payload)?;
+        // A snapshot may already cover several earlier extents. Skipping
+        // them must never move its virtual byte position backward.
+        self.applied = self.applied.max(extent.start + extent.payload_len);
+        Ok(count)
+    }
+
+    fn apply_extent_records(
+        &mut self,
+        state: &mut JournalState,
+        extent: &Extent,
+        payload: &[u8],
+    ) -> Result<u64> {
+        let mut count = 0;
+        for (end, record) in self.extent_records(extent, payload)? {
+            if end <= self.applied {
+                continue;
+            }
+            if record.seq != self.ops + 1 {
+                return Err(extent::corrupt("reader sequence mismatch"));
+            }
+            self.apply_and_advance(state, record, end)?;
+            count += 1;
         }
         Ok(count)
     }
@@ -599,30 +763,7 @@ impl Log {
             return Ok(false);
         }
         let chain = self.chain(None)?;
-        let mut hash = extent::fnv1a(extent::FNV_BASIS, self.header_line.as_bytes());
-        let mut found = (ops == 0 && offset == as_u64(self.header_line.len())).then_some(hash);
-        for (extent, payload) in &chain {
-            self.extent_records(extent, payload)?;
-            if extent.start >= offset {
-                continue;
-            }
-            if extent.start + extent.payload_len < offset {
-                hash = extent::fnv1a(hash, payload);
-                continue;
-            }
-            let mut position = extent.start;
-            let mut sequence = extent.first - 1;
-            for line in payload.split_inclusive(|byte| *byte == b'\n') {
-                position += as_u64(line.len());
-                hash = extent::fnv1a(hash, line);
-                if !line.iter().all(u8::is_ascii_whitespace) {
-                    sequence += 1;
-                }
-                if position == offset && sequence == ops {
-                    found = Some(hash);
-                }
-            }
-        }
+        let found = self.hash_position_in_chain(&chain, ops, offset)?;
         let valid = found.is_some_and(|hash| chain_hash.is_none_or(|expected| expected == hash));
         if valid {
             self.applied = offset;
@@ -635,6 +776,21 @@ impl Log {
                 Some((self.head.as_ref().and_then(|head| head.tip.clone()), chain));
         }
         Ok(valid)
+    }
+
+    fn hash_position_in_chain(
+        &self,
+        chain: &[(Extent, Vec<u8>)],
+        ops: u64,
+        offset: u64,
+    ) -> Result<Option<u64>> {
+        let mut hash = extent::fnv1a(extent::FNV_BASIS, self.header_line.as_bytes());
+        let mut found = (ops == 0 && offset == as_u64(self.header_line.len())).then_some(hash);
+        for (extent, payload) in chain {
+            self.extent_records(extent, payload)?;
+            hash_extent_position(extent, payload, offset, ops, &mut hash, &mut found);
+        }
+        Ok(found)
     }
 
     pub(super) fn virtual_stream(&self) -> Result<Vec<u8>> {
@@ -662,19 +818,30 @@ impl Log {
         let stream = self.virtual_stream()?;
         let old_header_len = self.header_line.len();
         let last = self.ops;
-        let Line::Header(mut header) =
-            record::decode_limited(self.header_line.as_bytes(), 0, self.limits)?
-        else {
-            return Err(extent::corrupt("missing migration header"));
-        };
-        header.format = DEFAULT_FORMAT_VERSION;
-        self.header_line =
-            String::from_utf8(record::encode_limited(&Line::Header(header), self.limits)?)
-                .map_err(extent::corrupt)?;
+        let migrated_header = self.migration_header()?;
+        self.header_line = migrated_header;
         self.format = DEFAULT_FORMAT_VERSION;
         self.applied = as_u64(self.header_line.len());
         self.ops = 0;
-        let committed = if last == 0 {
+        let committed = self.stage_migration(&stream, old_header_len, last, lock)?;
+        lock.assert_current()?;
+        self.publish_staged(lock, durability, Some(&committed))?;
+        self.partial = 0;
+        Ok(())
+    }
+
+    fn migration_header(&self) -> Result<String> {
+        self.header_at_format(DEFAULT_FORMAT_VERSION, "missing migration header")
+    }
+
+    fn stage_migration(
+        &mut self,
+        stream: &[u8],
+        old_header_len: usize,
+        last: u64,
+        lock: &FileLock,
+    ) -> Result<Head> {
+        if last == 0 {
             self.limits.check_u64_journal_bytes(self.applied)?;
             let head = Head {
                 tip: None,
@@ -684,14 +851,10 @@ impl Log {
             let mut publication = self.header_line.as_bytes().to_vec();
             publication.extend(extent::json_line(&head)?);
             self.stage_head(&publication, 0, lock)?;
-            head
+            Ok(head)
         } else {
-            self.stage_extent(&stream[old_header_len..], last, lock)?
-        };
-        lock.assert_current()?;
-        self.publish_staged(lock, durability, Some(&committed))?;
-        self.partial = 0;
-        Ok(())
+            self.stage_extent(&stream[old_header_len..], last, lock)
+        }
     }
 
     /// The journal's identity: its header line, verbatim.
@@ -738,12 +901,28 @@ impl Log {
             self.stream_hash = Some((from, hash));
             return Ok(hash);
         }
+        hash = self.extend_stream_hash(from, hash)?;
+        self.stream_hash = Some((self.applied, hash));
+        Ok(hash)
+    }
+
+    fn extend_stream_hash(&self, from: u64, mut hash: u64) -> Result<u64> {
         if self.head.is_none() {
             return Err(extent::corrupt("a legacy stream has no snapshot hash"));
         }
         if (self.ops, self.applied) != self.tip_totals {
             return Err(extent::corrupt("the cursor is not at its applied tip"));
         }
+        let extents = self.read_stream_hash_extents(from)?;
+        for (extent, payload) in extents.iter().rev() {
+            // The walk has the new payloads in hand, so it extends a stream
+            // hash that ends at the cursor for free.
+            hash = extent::fnv1a(hash, payload_after(extent, payload, from)?);
+        }
+        Ok(hash)
+    }
+
+    fn read_stream_hash_extents(&self, from: u64) -> Result<Vec<(Extent, Vec<u8>)>> {
         let mut pointer = self.tip.clone();
         let mut end = self.applied;
         let mut extents = Vec::new();
@@ -760,11 +939,7 @@ impl Log {
             pointer.clone_from(&extent.previous);
             extents.push((extent, payload));
         }
-        for (extent, payload) in extents.iter().rev() {
-            hash = extent::fnv1a(hash, payload_after(extent, payload, from)?);
-        }
-        self.stream_hash = Some((self.applied, hash));
-        Ok(hash)
+        Ok(extents)
     }
 
     /// Adopts a snapshot's position, so replay can start from its tail.
@@ -791,18 +966,42 @@ impl Log {
             return Ok(false);
         }
         if self.head.is_some() {
-            return match self.resume_v6(ops, byte_offset, Some(chain_hash)) {
-                // A compaction may have collected the extents being validated.
-                Err(error) => {
-                    if self.refresh().is_err() || self.generation == generation {
-                        Err(error)
-                    } else {
-                        Ok(false)
-                    }
-                }
-                resumed => resumed,
-            };
+            self.resume_extent_snapshot(ops, byte_offset, chain_hash, generation)
+        } else {
+            self.resume_legacy_snapshot(ops, byte_offset, chain_hash)
         }
+    }
+
+    fn resume_extent_snapshot(
+        &mut self,
+        ops: u64,
+        byte_offset: u64,
+        chain_hash: u64,
+        generation: u64,
+    ) -> Result<bool> {
+        match self.resume_v6(ops, byte_offset, Some(chain_hash)) {
+            // A compaction may have collected the extents being validated.
+            Err(error) => {
+                #[cfg(test)]
+                if let Some(hook) = AFTER_RESUME_ERROR.take() {
+                    hook();
+                }
+                if self.refresh().is_err() || self.generation == generation {
+                    Err(error)
+                } else {
+                    Ok(false)
+                }
+            }
+            resumed => resumed,
+        }
+    }
+
+    fn resume_legacy_snapshot(
+        &mut self,
+        ops: u64,
+        byte_offset: u64,
+        chain_hash: u64,
+    ) -> Result<bool> {
         let len = self.len()?;
         self.limits.check_u64_journal_bytes(len)?;
         if byte_offset > len || byte_offset < self.applied {
@@ -835,52 +1034,75 @@ impl Log {
         let mut hash = extent::fnv1a(extent::FNV_BASIS, self.header_line.as_bytes());
 
         while applied < offset {
-            let (bytes, complete) = admission::read_line_limited(
-                &mut reader,
-                self.limits.record_bytes,
-                admission::RECORD_BYTES_RESOURCE,
-            )?;
-            if bytes.is_empty() {
-                return Ok(None);
-            }
-            if !complete {
-                return Ok(None);
-            }
-            let read = as_u64(bytes.len());
-            let Some(next) = applied.checked_add(read) else {
-                return Err(Error::Storage(
-                    "journal: snapshot prefix offset overflowed".to_owned(),
-                ));
-            };
-            if next > offset || !bytes.ends_with(b"\n") {
-                return Ok(None);
-            }
-            hash = extent::fnv1a(hash, &bytes);
-            if bytes.iter().all(u8::is_ascii_whitespace) {
-                applied = next;
-                continue;
-            }
-
-            let Ok(line) = record::decode_limited(&bytes, applied, self.limits) else {
+            let Some(next) = self.authoritative_line(&mut reader, applied, offset, ops, hash)?
+            else {
                 return Ok(None);
             };
-            match line {
-                Line::Op(record) => {
-                    let expected = ops.checked_add(1).ok_or_else(|| {
-                        Error::Storage("journal: record sequence overflowed".to_owned())
-                    })?;
-                    if record.seq != expected {
-                        return Ok(None);
-                    }
-                    self.limits.check_u64_records(expected)?;
-                    ops = expected;
-                }
-                Line::Header(_) => return Ok(None),
-            }
-            applied = next;
+            (applied, ops, hash) = next;
         }
 
         Ok((applied == offset).then_some((ops, hash)))
+    }
+
+    fn authoritative_line(
+        &self,
+        reader: &mut BufReader<File>,
+        applied: u64,
+        offset: u64,
+        ops: u64,
+        hash: u64,
+    ) -> Result<Option<(u64, u64, u64)>> {
+        let Some((bytes, next)) = self.authoritative_bytes(reader, applied, offset)? else {
+            return Ok(None);
+        };
+        let hash = extent::fnv1a(hash, &bytes);
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Some((next, ops, hash)));
+        }
+        let Some(ops) = self.authoritative_op_count(&bytes, applied, ops)? else {
+            return Ok(None);
+        };
+        Ok(Some((next, ops, hash)))
+    }
+
+    fn authoritative_bytes(
+        &self,
+        reader: &mut BufReader<File>,
+        applied: u64,
+        offset: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>> {
+        let (bytes, complete) = admission::read_line_limited(
+            reader,
+            self.limits.record_bytes,
+            admission::RECORD_BYTES_RESOURCE,
+        )?;
+        if bytes.is_empty() || !complete {
+            return Ok(None);
+        }
+        let next = applied.checked_add(as_u64(bytes.len())).ok_or_else(|| {
+            Error::Storage("journal: snapshot prefix offset overflowed".to_owned())
+        })?;
+        if next > offset || !bytes.ends_with(b"\n") {
+            return Ok(None);
+        }
+        Ok(Some((bytes, next)))
+    }
+
+    fn authoritative_op_count(&self, bytes: &[u8], applied: u64, ops: u64) -> Result<Option<u64>> {
+        let Ok(line) = record::decode_limited(bytes, applied, self.limits) else {
+            return Ok(None);
+        };
+        let Line::Op(record) = line else {
+            return Ok(None);
+        };
+        let expected = ops
+            .checked_add(1)
+            .ok_or_else(|| Error::Storage("journal: record sequence overflowed".to_owned()))?;
+        if record.seq != expected {
+            return Ok(None);
+        }
+        self.limits.check_u64_records(expected)?;
+        Ok(Some(expected))
     }
 
     pub(super) fn seal_data(&mut self) {
@@ -929,21 +1151,29 @@ impl Log {
             hook();
         }
         if self.head.is_some() {
-            let generation = self.generation;
-            return match self.catch_up_v6(state) {
-                // A compaction published after the refresh above may have
-                // collected the extents this walk was reading. Its head names
-                // the ones to read instead.
-                Err(error) => {
-                    if self.refresh().is_err() || self.generation == generation {
-                        Err(error)
-                    } else {
-                        self.catch_up_v6(state)
-                    }
-                }
-                applied => applied,
-            };
+            return self.catch_up_v6_with_retry(state);
         }
+        self.catch_up_legacy(state)
+    }
+
+    fn catch_up_v6_with_retry(&mut self, state: &mut JournalState) -> Result<u64> {
+        let generation = self.generation;
+        match self.catch_up_v6(state) {
+            // A compaction published after the refresh above may have
+            // collected the extents this walk was reading. Its head names
+            // the ones to read instead.
+            Err(error) => {
+                if self.refresh().is_err() || self.generation == generation {
+                    Err(error)
+                } else {
+                    self.catch_up_v6(state)
+                }
+            }
+            applied => applied,
+        }
+    }
+
+    fn catch_up_legacy(&mut self, state: &mut JournalState) -> Result<u64> {
         let len = self.len()?;
         self.limits.check_u64_journal_bytes(len)?;
         if len == self.applied {
@@ -960,11 +1190,19 @@ impl Log {
         }
 
         let mut reader = self.reader_from(self.applied)?;
+        self.catch_up_legacy_records(&mut reader, state)
+    }
+
+    fn catch_up_legacy_records(
+        &mut self,
+        reader: &mut BufReader<File>,
+        state: &mut JournalState,
+    ) -> Result<u64> {
         let mut partial = 0;
         let mut count = 0_u64;
         loop {
             let (bytes, complete) = admission::read_line_limited(
-                &mut reader,
+                reader,
                 self.limits.record_bytes,
                 admission::RECORD_BYTES_RESOURCE,
             )?;
@@ -982,45 +1220,63 @@ impl Log {
             let end = applied.checked_add(as_u64(bytes.len())).ok_or_else(|| {
                 Error::Storage("journal: applied byte offset overflowed".to_owned())
             })?;
-            if bytes.iter().all(u8::is_ascii_whitespace) {
-                // A blank line costs nothing to skip and makes a hand-edited
-                // file forgiving.
-                self.applied = end;
-                continue;
-            }
-            match record::decode_limited(&bytes, applied, self.limits)? {
-                Line::Op(record) => {
-                    let expected = self.ops.checked_add(1).ok_or_else(|| {
-                        Error::Storage("journal: record sequence overflowed".to_owned())
-                    })?;
-                    if record.seq != expected {
-                        return Err(Error::Storage(format!(
-                            "journal {}: record at byte {applied} carries sequence {} where {} was \
-                             expected — the log has a gap or a repeat",
-                            self.path.display(),
-                            record.seq,
-                            expected
-                        )));
-                    }
-                    self.limits.check_u64_records(expected)?;
-                    // Advance per record, as v6 does: a later error in this
-                    // batch must not leave `state` ahead of the cursor.
-                    self.apply_and_advance(state, record, end)?;
-                    count = count.checked_add(1).ok_or_else(|| {
-                        Error::Storage("journal: record count overflowed".to_owned())
-                    })?;
-                }
-                Line::Header(_) => {
-                    return Err(Error::Storage(format!(
-                        "journal {}: a second header record at byte {applied}",
-                        self.path.display()
-                    )));
-                }
-            }
+            count = count
+                .checked_add(self.apply_legacy_bytes(state, &bytes, applied, end)?)
+                .ok_or_else(|| Error::Storage("journal: record count overflowed".to_owned()))?;
         }
 
         self.partial = partial;
         Ok(count)
+    }
+
+    fn apply_legacy_bytes(
+        &mut self,
+        state: &mut JournalState,
+        bytes: &[u8],
+        applied: u64,
+        end: u64,
+    ) -> Result<u64> {
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            // A blank line costs nothing to skip and makes a hand-edited
+            // file forgiving.
+            self.applied = end;
+            return Ok(0);
+        }
+        self.apply_legacy_line(state, bytes, applied, end)
+    }
+
+    fn apply_legacy_line(
+        &mut self,
+        state: &mut JournalState,
+        bytes: &[u8],
+        applied: u64,
+        end: u64,
+    ) -> Result<u64> {
+        match record::decode_limited(bytes, applied, self.limits)? {
+            Line::Op(record) => {
+                let expected = self.ops.checked_add(1).ok_or_else(|| {
+                    Error::Storage("journal: record sequence overflowed".to_owned())
+                })?;
+                if record.seq != expected {
+                    return Err(Error::Storage(format!(
+                        "journal {}: record at byte {applied} carries sequence {} where {} was \
+                         expected — the log has a gap or a repeat",
+                        self.path.display(),
+                        record.seq,
+                        expected
+                    )));
+                }
+                self.limits.check_u64_records(expected)?;
+                // Advance per record, as v6 does: a later error in this
+                // batch must not leave `state` ahead of the cursor.
+                self.apply_and_advance(state, record, end)?;
+                Ok(1)
+            }
+            Line::Header(_) => Err(Error::Storage(format!(
+                "journal {}: a second header record at byte {applied}",
+                self.path.display()
+            ))),
+        }
     }
 
     /// Appends one record.
@@ -1199,7 +1455,7 @@ impl Log {
         if format <= self.format {
             return self.stage_extent(suffix, last, lock);
         }
-        let header = self.header_at_format(format)?;
+        let header = self.header_at_format(format, "missing versioned header")?;
         let stream = self.virtual_stream()?;
         let mut payload = stream[self.header_line.len()..].to_vec();
         payload.extend_from_slice(suffix);
@@ -1207,11 +1463,11 @@ impl Log {
         self.stage_extent_after(Some(&header), &payload, last, lock)
     }
 
-    fn header_at_format(&self, format: u32) -> Result<String> {
+    fn header_at_format(&self, format: u32, missing_header: &str) -> Result<String> {
         let Line::Header(mut header) =
             record::decode_limited(self.header_line.as_bytes(), 0, self.limits)?
         else {
-            return Err(extent::corrupt("missing versioned header"));
+            return Err(extent::corrupt(missing_header));
         };
         header.format = format;
         String::from_utf8(record::encode_limited(&Line::Header(header), self.limits)?)
@@ -1231,16 +1487,41 @@ impl Log {
         last: u64,
         lock: &FileLock,
     ) -> Result<Head> {
-        let (previous, first, start) = match restart {
-            Some(header) => (None, 1, as_u64(header.len())),
-            None => (self.tip.clone(), self.ops + 1, self.applied),
-        };
+        let (previous, first, start) = self.extent_start(restart);
         let bytes = start
             .checked_add(as_u64(payload.len()))
             .ok_or_else(|| extent::corrupt("logical byte overflow"))?;
         self.limits.check_u64_records(last)?;
         self.limits.check_u64_journal_bytes(bytes)?;
         lock.assert_current()?;
+        let tip = self.append_extent(previous, first, last, start, payload, lock)?;
+        let head = Head {
+            tip: Some(tip.clone()),
+            ops: last,
+            bytes,
+        };
+        let mut publication = restart.unwrap_or(&self.header_line).as_bytes().to_vec();
+        publication.extend(extent::json_line(&head)?);
+        self.stage_head(&publication, tip.len, lock)?;
+        Ok(head)
+    }
+
+    fn extent_start(&self, restart: Option<&str>) -> (Option<Pointer>, u64, u64) {
+        match restart {
+            Some(header) => (None, 1, as_u64(header.len())),
+            None => (self.tip.clone(), self.ops + 1, self.applied),
+        }
+    }
+
+    fn append_extent(
+        &mut self,
+        previous: Option<Pointer>,
+        first: u64,
+        last: u64,
+        start: u64,
+        payload: &[u8],
+        lock: &FileLock,
+    ) -> Result<Pointer> {
         if let Some(writer) = &self.data
             && !writer.has_expected_length()?
         {
@@ -1253,16 +1534,7 @@ impl Log {
             .data
             .as_mut()
             .ok_or_else(|| extent::corrupt("missing data writer"))?;
-        let tip = writer.append(&self.path, previous, first, last, start, payload)?;
-        let head = Head {
-            tip: Some(tip.clone()),
-            ops: last,
-            bytes,
-        };
-        let mut publication = restart.unwrap_or(&self.header_line).as_bytes().to_vec();
-        publication.extend(extent::json_line(&head)?);
-        self.stage_head(&publication, tip.len, lock)?;
-        Ok(head)
+        writer.append(&self.path, previous, first, last, start, payload)
     }
 
     /// The compacted image of `state`, for [`compact`](Self::compact).
@@ -1485,7 +1757,16 @@ impl Log {
         lock: &FileLock,
         durability: Durability,
     ) -> Result<()> {
-        let (Line::Header(source_header), Line::Header(mut image_header)) = (
+        let (image_format, image_prefix) = self.validate_image_source(image)?;
+        let result = self.publish_image_suffix(image, image_format, image_prefix, lock, durability);
+        if result.is_err() {
+            self.data = None;
+        }
+        result
+    }
+
+    fn validate_image_source(&self, image: &Self) -> Result<(u32, u64)> {
+        let (Line::Header(source), Line::Header(mut shadow)) = (
             record::decode_limited(self.header_line.as_bytes(), 0, self.limits)?,
             record::decode_limited(image.header_line.as_bytes(), 0, image.limits)?,
         ) else {
@@ -1493,13 +1774,13 @@ impl Log {
         };
         // The shadow migrated to this build's format, which a v6 source keeps
         // until it compacts; the rest of the header is the identity.
-        let image_format = if image_header.format > DEFAULT_FORMAT_VERSION {
-            image_header.format
+        let format = if shadow.format > DEFAULT_FORMAT_VERSION {
+            shadow.format
         } else {
-            source_header.format
+            source.format
         };
-        image_header.format = source_header.format;
-        if source_header != image_header {
+        shadow.format = source.format;
+        if source != shadow {
             return Err(Error::Conflict(
                 "shadow journal header does not match the source journal".into(),
             ));
@@ -1512,35 +1793,40 @@ impl Log {
         // The private shadow serializes its header canonically. Its operation
         // prefix is identical, but valid source JSON whitespace can change the
         // header width. Translate only that header width before slicing.
-        let image_prefix = self
+        let prefix = self
             .applied
             .checked_sub(as_u64(self.header_line.len()))
             .and_then(|bytes| bytes.checked_add(as_u64(image.header_line.len())))
             .ok_or_else(|| extent::corrupt("shadow prefix offset overflow"))?;
-        if image.applied < image_prefix || image.ops < self.ops {
+        if image.applied < prefix || image.ops < self.ops {
             return Err(Error::Conflict(
                 "shadow journal does not extend the source journal".into(),
             ));
         }
-        let result = (|| {
-            let stream = image.virtual_stream()?;
-            let offset = usize::try_from(image_prefix).map_err(extent::corrupt)?;
-            let suffix = stream
-                .get(offset..)
-                .ok_or_else(|| extent::corrupt("short shadow stream"))?;
-            if suffix.is_empty() {
-                return Ok(());
-            }
-            let committed = self.stage_format_extent(suffix, image.ops, image_format, lock)?;
-            lock.assert_current()?;
-            self.publish_staged(lock, durability, Some(&committed))?;
-            self.adopt_committed(committed);
-            Ok(())
-        })();
-        if result.is_err() {
-            self.data = None;
+        Ok((format, prefix))
+    }
+
+    fn publish_image_suffix(
+        &mut self,
+        image: &Self,
+        format: u32,
+        prefix: u64,
+        lock: &FileLock,
+        durability: Durability,
+    ) -> Result<()> {
+        let stream = image.virtual_stream()?;
+        let offset = usize::try_from(prefix).map_err(extent::corrupt)?;
+        let suffix = stream
+            .get(offset..)
+            .ok_or_else(|| extent::corrupt("short shadow stream"))?;
+        if suffix.is_empty() {
+            return Ok(());
         }
-        result
+        let committed = self.stage_format_extent(suffix, image.ops, format, lock)?;
+        lock.assert_current()?;
+        self.publish_staged(lock, durability, Some(&committed))?;
+        self.adopt_committed(committed);
+        Ok(())
     }
 
     /// Atomically replaces the canonical journal and measures its new size.
@@ -1740,38 +2026,59 @@ impl Log {
         let format = self.format;
         let generation = self.generation;
         let head = self.head.clone();
-        let validation = self.read_header().and_then(|()| {
-            if identity.is_empty() || self.header_line == identity {
-                Ok(Change::None)
-            } else if self.is_migration_of(&identity)? {
-                Ok(Change::Migration)
-            } else if self.is_compaction_of(&identity)? {
-                Ok(Change::Compaction)
-            } else {
-                Err(Error::Storage(
-                    "journal header changed under a reader".into(),
-                ))
-            }
-        });
+        let validation = self
+            .read_header()
+            .and_then(|()| self.header_change(&identity));
         self.applied = applied;
         self.ops = ops;
-        let validation = validation.and_then(|change| match change {
+        let validation =
+            validation.and_then(|change| self.follow_header_change(change, identity.len()));
+        if validation.is_err() {
+            self.restore_refresh_state(identity, format, generation, head, applied, ops);
+        }
+        validation
+    }
+
+    fn header_change(&self, identity: &str) -> Result<Change> {
+        if identity.is_empty() || self.header_line == identity {
+            Ok(Change::None)
+        } else if self.is_migration_of(identity)? {
+            Ok(Change::Migration)
+        } else if self.is_compaction_of(identity)? {
+            Ok(Change::Compaction)
+        } else {
+            Err(Error::Storage(
+                "journal header changed under a reader".into(),
+            ))
+        }
+    }
+
+    fn follow_header_change(&mut self, change: Change, old_header_len: usize) -> Result<()> {
+        match change {
             Change::None => Ok(()),
-            Change::Migration => self.follow_migration(identity.len()),
+            Change::Migration => self.follow_migration(old_header_len),
             Change::Compaction => {
                 self.follow_compaction();
                 Ok(())
             }
-        });
-        if validation.is_err() {
-            self.header_line = identity;
-            self.format = format;
-            self.generation = generation;
-            self.head = head;
-            self.applied = applied;
-            self.ops = ops;
         }
-        validation
+    }
+
+    fn restore_refresh_state(
+        &mut self,
+        identity: String,
+        format: u32,
+        generation: u64,
+        head: Option<Head>,
+        applied: u64,
+        ops: u64,
+    ) {
+        self.header_line = identity;
+        self.format = format;
+        self.generation = generation;
+        self.head = head;
+        self.applied = applied;
+        self.ops = ops;
     }
 
     /// Whether the header just read is `identity` migrated to v6: the same
@@ -1874,5 +2181,835 @@ impl Log {
     /// Wraps an I/O failure, naming the file and what was being done.
     fn io(&self, what: &str, err: &io::Error) -> Error {
         Error::Storage(format!("journal {}: {what}: {err}", self.path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Log;
+    use crate::error::Error;
+    use crate::id::StudyId;
+    use crate::storage::journal::admission::JournalLimits;
+    use crate::storage::journal::test_support;
+    use crate::storage::{JournalStorage, Storage};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{env, fs, iter, process};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = env::temp_dir().join(format!(
+                "atune-journal-log-{}-{}",
+                process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).expect("create journal log test directory");
+            Self(path)
+        }
+
+        fn copy_legacy(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(
+                &path,
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/goldens/journal_full_study_v5.jsonl"
+                )),
+            )
+            .expect("write legacy journal fixture");
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).expect("remove journal log test directory");
+        }
+    }
+
+    fn legacy_log(path: &Path) -> Log {
+        Log::try_new_read_only_with_limits(path, JournalLimits::default())
+            .expect("open legacy journal fixture")
+    }
+
+    fn legacy_log_with_limits(path: &Path, limits: JournalLimits) -> Log {
+        Log::try_new_read_only_with_limits(path, limits).expect("open limited legacy fixture")
+    }
+
+    fn stream_hash(bytes: &[u8]) -> u64 {
+        super::extent::fnv1a(super::extent::FNV_BASIS, bytes)
+    }
+
+    fn generation(path: &Path) -> u64 {
+        let canonical = fs::read(path).expect("read journal header");
+        let header_end = canonical
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .expect("journal header boundary")
+            + 1;
+        let header: serde_json::Value =
+            serde_json::from_slice(&canonical[..header_end]).expect("decode journal header");
+        header["compaction"]["generation"].as_u64().unwrap_or(0)
+    }
+
+    fn v6_fixture(scratch: &Scratch, name: &str) -> PathBuf {
+        let path = scratch.0.join(name);
+        let fixture = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/goldens/journal_full_study_v5.jsonl"
+        ));
+        let newline = fixture.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&fixture[..newline]).expect("decode legacy fixture header");
+        header["format"] = serde_json::json!(7);
+        let mut stream = serde_json::to_vec(&header).expect("encode v6 fixture header");
+        stream.push(b'\n');
+        stream.extend_from_slice(&fixture[newline..]);
+        test_support::write_v6(&path, &stream);
+        path
+    }
+
+    fn rewrite_extent(path: &Path, change: impl FnOnce(&mut serde_json::Value, &mut Vec<u8>)) {
+        let mut head = test_support::head(path);
+        let data_path = test_support::tip_path(path);
+        let data = fs::read(&data_path).expect("read fixture extent");
+        let newline = data.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&data[..newline]).expect("decode fixture extent");
+        let mut payload = data[newline..].to_vec();
+        change(&mut metadata, &mut payload);
+        metadata["payload_len"] = serde_json::json!(payload.len());
+        metadata["checksum"] = serde_json::json!(test_support::checksum(&payload));
+        let mut encoded = serde_json::to_vec(&metadata).expect("encode fixture extent");
+        encoded.push(b'\n');
+        encoded.extend_from_slice(&payload);
+        head["tip"]["len"] = serde_json::json!(encoded.len());
+        fs::write(data_path, encoded).expect("write altered fixture extent");
+
+        let canonical = fs::read(path).expect("read fixture head");
+        let header_end = canonical.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let mut updated = canonical[..header_end].to_vec();
+        updated.extend(serde_json::to_vec(&head).expect("encode fixture head"));
+        updated.push(b'\n');
+        fs::write(path, updated).expect("write altered fixture head");
+    }
+
+    fn rewrite_header(path: &Path, change: impl FnOnce(&mut serde_json::Value)) {
+        let canonical = fs::read(path).expect("read fixture journal");
+        let header_end = canonical
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .expect("journal header boundary")
+            + 1;
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&canonical[..header_end]).expect("decode journal header");
+        change(&mut header);
+        let mut updated = serde_json::to_vec(&header).expect("encode journal header");
+        updated.push(b'\n');
+        updated.extend_from_slice(&canonical[header_end..]);
+        fs::write(path, updated).expect("write altered journal header");
+    }
+
+    fn chain_error(path: &Path) -> String {
+        match JournalStorage::try_new_read_only(path) {
+            Err(Error::Storage(detail)) => detail,
+            other => panic!("corrupt committed extent must be refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_snapshot_resume_accepts_only_an_authoritative_prefix() {
+        let scratch = Scratch::new();
+        let source = scratch.copy_legacy("source.jsonl");
+        let stream = fs::read(&source).expect("read legacy fixture");
+        let first_op_end = stream
+            .iter()
+            .enumerate()
+            .skip(stream.iter().position(|byte| *byte == b'\n').unwrap() + 1)
+            .find_map(|(index, byte)| (*byte == b'\n').then_some(index + 1))
+            .expect("first operation boundary");
+        let hash = stream_hash(&stream[..first_op_end]);
+
+        let mut accepted = legacy_log(&source);
+        assert!(accepted.resume_at(1, first_op_end as u64, hash).unwrap());
+        assert_eq!(accepted.applied(), first_op_end as u64);
+        assert_eq!(accepted.ops(), 1);
+
+        let mut wrong_count = legacy_log(&source);
+        assert!(!wrong_count.resume_at(0, first_op_end as u64, hash).unwrap());
+        let mut wrong_hash = legacy_log(&source);
+        assert!(
+            !wrong_hash
+                .resume_at(1, first_op_end as u64, hash ^ 1)
+                .unwrap()
+        );
+        let mut inside_record = legacy_log(&source);
+        assert!(
+            !inside_record
+                .resume_at(1, (first_op_end - 1) as u64, hash)
+                .unwrap()
+        );
+        let mut past_end = legacy_log(&source);
+        assert!(
+            !past_end
+                .resume_at(1, stream.len() as u64 + 1, hash)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_snapshot_resume_rejects_incomplete_or_malformed_lines() {
+        let scratch = Scratch::new();
+        let source = scratch.copy_legacy("source.jsonl");
+        let complete = fs::read(&source).expect("read legacy fixture");
+        let first_op_start = complete.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let first_op_end = complete[first_op_start..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| first_op_start + offset + 1)
+            .expect("first operation boundary");
+
+        let partial_path = scratch.0.join("partial.jsonl");
+        let mut partial = complete[..first_op_end - 1].to_vec();
+        partial.extend_from_slice(b"{\"record\":\"op\"");
+        let partial_hash = stream_hash(&partial);
+        fs::write(&partial_path, partial).expect("write partial journal");
+        let partial_len = fs::metadata(&partial_path)
+            .expect("inspect partial journal")
+            .len();
+        assert!(
+            !legacy_log(&partial_path)
+                .resume_at(1, partial_len, partial_hash)
+                .unwrap()
+        );
+
+        let blank_partial_path = scratch.0.join("blank-partial.jsonl");
+        let mut blank_partial = complete[..first_op_end].to_vec();
+        blank_partial.extend_from_slice(b"  \t");
+        fs::write(&blank_partial_path, &blank_partial).expect("write partial blank line");
+        let blank_partial_hash = stream_hash(&blank_partial);
+        assert!(
+            !legacy_log(&blank_partial_path)
+                .resume_at(1, blank_partial.len() as u64, blank_partial_hash)
+                .unwrap()
+        );
+
+        let malformed_path = scratch.0.join("malformed.jsonl");
+        let mut malformed = complete[..first_op_start].to_vec();
+        malformed.extend_from_slice(b"not-json\n");
+        let malformed_hash = stream_hash(&malformed);
+        fs::write(&malformed_path, malformed).expect("write malformed journal");
+        let malformed_len = fs::metadata(&malformed_path)
+            .expect("inspect malformed journal")
+            .len();
+        assert!(
+            !legacy_log(&malformed_path)
+                .resume_at(1, malformed_len, malformed_hash)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_snapshot_resume_counts_blank_lines_without_advancing_ops() {
+        let scratch = Scratch::new();
+        let path = scratch.copy_legacy("blank-lines.jsonl");
+        let mut stream = fs::read(&path).expect("read legacy fixture");
+        let first_op_end = stream
+            .iter()
+            .enumerate()
+            .skip(stream.iter().position(|byte| *byte == b'\n').unwrap() + 1)
+            .find_map(|(index, byte)| (*byte == b'\n').then_some(index + 1))
+            .expect("first operation boundary");
+        stream.splice(first_op_end..first_op_end, b" \t\n".iter().copied());
+        fs::write(&path, &stream).expect("write blank-line fixture");
+        let offset = first_op_end + 3;
+        let hash = stream_hash(&stream[..offset]);
+
+        let mut log = legacy_log(&path);
+        assert!(log.resume_at(1, offset as u64, hash).unwrap());
+        assert_eq!(log.applied(), offset as u64);
+        assert_eq!(log.ops(), 1);
+    }
+
+    #[test]
+    fn legacy_snapshot_inside_over_limit_record_is_rejected_without_decoding_it() {
+        let scratch = Scratch::new();
+        let path = scratch.copy_legacy("over-limit-prefix.jsonl");
+        let stream = fs::read(&path).expect("read legacy fixture");
+        let header_end = stream.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let first_op_end = stream[header_end..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| header_end + offset + 1)
+            .expect("first operation boundary");
+        let second_op_end = stream[first_op_end..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| first_op_end + offset + 1)
+            .expect("second operation boundary");
+        let offset_inside_second = first_op_end + 1;
+        assert!(offset_inside_second < second_op_end);
+
+        let limits = JournalLimits {
+            records: 1,
+            ..JournalLimits::default()
+        };
+        let accepted_prefix_hash = stream_hash(&stream[..first_op_end]);
+        let mut positive_control = legacy_log_with_limits(&path, limits);
+        assert!(
+            positive_control
+                .resume_at(1, first_op_end as u64, accepted_prefix_hash)
+                .expect("accept valid bounded prefix")
+        );
+
+        let interior_hash = stream_hash(&stream[..offset_inside_second]);
+        let mut interior = legacy_log_with_limits(&path, limits);
+        assert!(
+            !interior
+                .resume_at(1, offset_inside_second as u64, interior_hash)
+                .expect("reject a snapshot inside the next over-limit record")
+        );
+    }
+
+    #[test]
+    fn legacy_catch_up_reports_each_applied_operation() {
+        let scratch = Scratch::new();
+        let path = scratch.copy_legacy("catch-up-count.jsonl");
+        let mut stream = fs::read(&path).expect("read legacy journal");
+        let header_end = stream.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        stream.splice(header_end..header_end, b" \t\n".iter().copied());
+        fs::write(&path, stream).expect("insert blank record line");
+        let mut log = legacy_log(&path);
+
+        let applied = log
+            .catch_up(&mut super::JournalState::default())
+            .expect("replay legacy journal");
+
+        assert_eq!(applied, 27, "the fixture contains 27 operations");
+        assert_eq!(applied, log.ops());
+        let replayed = JournalStorage::try_new_read_only(&path).unwrap();
+        assert_eq!(
+            replayed.study_config(StudyId::new(0)).unwrap().name(),
+            "golden"
+        );
+    }
+
+    #[test]
+    fn malformed_header_errors_report_the_header_start_offset() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("malformed-header.jsonl");
+        fs::write(&path, b"not-json\n").expect("write malformed header");
+
+        assert!(matches!(
+            Log::try_new_read_only_with_limits(&path, JournalLimits::default()),
+            Err(Error::Storage(detail)) if detail.contains("byte 0")
+        ));
+    }
+
+    #[test]
+    fn extent_head_rejects_bytes_after_bounded_metadata() {
+        let scratch = Scratch::new();
+        let path = v6_fixture(&scratch, "trailing-head.atj");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("open fixture head for append")
+            .write_all(b"x")
+            .expect("append trailing byte");
+
+        assert!(matches!(
+            JournalStorage::try_new_read_only(&path),
+            Err(Error::Storage(detail)) if detail.contains("bytes after the bounded head")
+        ));
+    }
+
+    #[test]
+    fn extent_chain_rejects_each_inconsistent_boundary_before_replay() {
+        let scratch = Scratch::new();
+
+        let wrong_end = v6_fixture(&scratch, "wrong-end.atj");
+        rewrite_extent(&wrong_end, |metadata, _payload| {
+            let start = metadata["start"].as_u64().unwrap();
+            metadata["start"] = serde_json::json!(start + 1);
+        });
+        assert!(chain_error(&wrong_end).contains("extent chain totals disagree"));
+
+        let before_header = v6_fixture(&scratch, "before-header.atj");
+        let header_len = fs::read(&before_header)
+            .expect("read v6 fixture")
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap() as u64
+            + 1;
+        rewrite_extent(&before_header, |metadata, payload| {
+            metadata["start"] = serde_json::json!(0);
+            payload.extend(iter::repeat_n(b'\n', usize::try_from(header_len).unwrap()));
+        });
+        assert!(chain_error(&before_header).contains("extent chain totals disagree"));
+
+        let empty_payload = v6_fixture(&scratch, "empty-payload.atj");
+        let header_len = fs::read(&empty_payload)
+            .expect("read v6 fixture")
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap() as u64
+            + 1;
+        rewrite_extent(&empty_payload, |metadata, payload| {
+            metadata["first"] = serde_json::json!(1);
+            metadata["last"] = serde_json::json!(1);
+            metadata["start"] = serde_json::json!(header_len);
+            payload.clear();
+        });
+        let mut head = test_support::head(&empty_payload);
+        head["ops"] = serde_json::json!(1);
+        head["bytes"] = serde_json::json!(header_len);
+        let canonical = fs::read(&empty_payload).expect("read empty extent head");
+        let header_end = canonical.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let mut updated = canonical[..header_end].to_vec();
+        updated.extend(serde_json::to_vec(&head).expect("encode empty extent head"));
+        updated.push(b'\n');
+        fs::write(&empty_payload, updated).expect("write empty extent head");
+        assert!(chain_error(&empty_payload).contains("extent chain totals disagree"));
+    }
+
+    #[test]
+    fn extent_snapshot_requires_the_op_count_at_a_valid_byte_boundary() {
+        let scratch = Scratch::new();
+        let path = v6_fixture(&scratch, "snapshot.atj");
+        let stream = test_support::virtual_bytes(&path);
+        let header_end = stream.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let first_op_end = stream[header_end..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| header_end + offset + 1)
+            .expect("first operation boundary");
+        let hash = stream_hash(&stream[..first_op_end]);
+        let past_end_ops = test_support::head(&path)["ops"].as_u64().unwrap() + 1;
+        let header_hash = stream_hash(&stream[..header_end]);
+        let mut header_snapshot = legacy_log(&path);
+        assert!(
+            !header_snapshot
+                .resume_at(0, (header_end + 1) as u64, header_hash)
+                .expect("reject zero ops away from the header boundary")
+        );
+        assert!(
+            header_snapshot
+                .resume_at(0, header_end as u64, header_hash)
+                .expect("accept the empty prefix at the header boundary")
+        );
+
+        let mut log = legacy_log(&path);
+
+        assert!(
+            !log.resume_at(past_end_ops, first_op_end as u64, hash)
+                .expect("reject false op count at an exact boundary")
+        );
+        assert!(
+            log.resume_at(1, first_op_end as u64, hash)
+                .expect("accept authoritative op count and hash")
+        );
+    }
+
+    #[test]
+    fn extent_snapshot_resume_propagates_same_generation_corruption() {
+        // `resume_at` decodes and validates every record before caching this
+        // chain. Catch-up's validated-chain fast path therefore skips only
+        // records already decoded from the same in-memory payload; decoding
+        // them again can add work but cannot expose a different parse error.
+        let scratch = Scratch::new();
+        let path = v6_fixture(&scratch, "corrupt-snapshot.atj");
+        let stream = test_support::virtual_bytes(&path);
+        let header_end = stream.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let first_op_end = stream[header_end..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| header_end + offset + 1)
+            .expect("first operation boundary");
+        let hash = stream_hash(&stream[..first_op_end]);
+        let data_path = test_support::tip_path(&path);
+        let mut data = fs::read(&data_path).expect("read committed extent");
+        let last = data.len() - 1;
+        data[last] ^= 1;
+        fs::write(data_path, data).expect("corrupt committed payload");
+
+        let mut log = legacy_log(&path);
+        assert!(matches!(
+            log.resume_at(1, first_op_end as u64, hash),
+            Err(Error::Storage(detail))
+                if detail.contains("short or corrupt committed extent payload")
+        ));
+    }
+
+    #[test]
+    fn extent_snapshot_after_compaction_is_reported_as_stale() {
+        use crate::clock::{Clock, ManualClock};
+        use crate::id::WorkerId;
+        use std::sync::Arc;
+
+        let scratch = Scratch::new();
+        let path = v6_fixture(&scratch, "stale-snapshot.atj");
+        let lock_path = scratch.0.join("stale-snapshot.lock");
+        let worker = WorkerId::new(10);
+        let clock = Arc::new(ManualClock::new(10));
+        let clock_ref = Arc::clone(&clock) as Arc<dyn Clock>;
+        let lock = super::super::lock::FileLock::acquire(&lock_path, worker, &clock_ref, 0, 1000)
+            .expect("acquire journal lease");
+        let mut writer = Log::try_new(&path, worker, 10, &lock, super::Durability::Os)
+            .expect("open writable fixture");
+        let mut state = super::JournalState::default();
+        writer
+            .catch_up(&mut state)
+            .expect("read complete fixture before compaction");
+        let image = writer
+            .compaction_image(&state, worker, 11, super::record::DEFAULT_FORMAT_VERSION)
+            .expect("build compaction image");
+        let original_generation = generation(&path);
+
+        let stream = test_support::virtual_bytes(&path);
+        let header_end = stream.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let first_op_end = stream[header_end..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| header_end + offset + 1)
+            .expect("first operation boundary");
+        let hash = stream_hash(&stream[..first_op_end]);
+        let data_path = test_support::tip_path(&path);
+        let mut data = fs::read(&data_path).expect("read committed extent");
+        let last = data.len() - 1;
+        data[last] ^= 1;
+        fs::write(data_path, data).expect("corrupt committed payload");
+
+        let mut reader = legacy_log(&path);
+        super::after_next_resume_error(move || {
+            writer
+                .compact(image, None, &lock, super::Durability::Os)
+                .expect("compact after stale snapshot validation");
+        });
+        assert!(
+            !reader
+                .resume_at(1, first_op_end as u64, hash)
+                .expect("stale snapshot is rejected after compaction")
+        );
+        assert_eq!(
+            generation(&path),
+            original_generation + 1,
+            "the stale snapshot case must publish a replacement generation"
+        );
+        assert_eq!(
+            reader
+                .catch_up(&mut super::JournalState::default())
+                .expect("replay replacement generation"),
+            1,
+            "replacement base is replayed after the stale snapshot is refused"
+        );
+    }
+
+    #[test]
+    fn extent_catch_up_propagates_same_generation_corruption() {
+        // A failed refresh restores the saved generation, so the retry guard's
+        // `refresh failed || generation unchanged` is equivalent to `&&` for
+        // that branch. Keep the observable same-generation corruption check.
+        let scratch = Scratch::new();
+        let path = v6_fixture(&scratch, "corrupt-catch-up.atj");
+        let data_path = test_support::tip_path(&path);
+        let mut data = fs::read(&data_path).expect("read committed extent");
+        let last = data.len() - 1;
+        data[last] ^= 1;
+        fs::write(data_path, data).expect("corrupt committed payload");
+
+        let mut log = legacy_log(&path);
+        assert!(matches!(
+            log.catch_up(&mut super::JournalState::default()),
+            Err(Error::Storage(detail))
+                if detail.contains("short or corrupt committed extent payload")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_catch_up_reopens_a_read_only_head() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = Scratch::new();
+        let path = v6_fixture(&scratch, "read-only-head.atj");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
+            .expect("make fixture head read-only");
+
+        let append_denied = fs::OpenOptions::new().append(true).open(&path).is_err();
+
+        let mut log = legacy_log(&path);
+        let applied = log
+            .catch_up(&mut super::JournalState::default())
+            .expect("reopen and replay the read-only journal");
+
+        assert!(applied > 0);
+        if append_denied {
+            assert_eq!(applied, 27, "the fixture contains 27 operations");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_catch_up_does_not_downgrade_its_head_handle() {
+        use crate::clock::{Clock, ManualClock};
+        use crate::id::WorkerId;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        let scratch = Scratch::new();
+        let path = scratch.0.join("writable-head.atj");
+        let lock_path = scratch.0.join("writable-head.lock");
+        let worker = WorkerId::new(9);
+        let clock = Arc::new(ManualClock::new(10));
+        let clock_ref = Arc::clone(&clock) as Arc<dyn Clock>;
+        let lock = super::super::lock::FileLock::acquire(&lock_path, worker, &clock_ref, 0, 1000)
+            .expect("acquire journal lease");
+        let mut log = Log::try_new(&path, worker, 10, &lock, super::Durability::Os)
+            .expect("create writable log");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
+            .expect("make current head read-only");
+
+        let append_denied = fs::OpenOptions::new().append(true).open(&path).is_err();
+        let caught_up = log.catch_up(&mut super::JournalState::default());
+        if append_denied {
+            assert!(matches!(
+                caught_up,
+                Err(Error::Storage(detail)) if detail.contains("re-opening the journal")
+            ));
+        } else {
+            assert_eq!(caught_up.expect("read-only mode is not enforced"), 0);
+        }
+    }
+
+    #[test]
+    fn migrated_log_can_be_used_as_a_complete_image() {
+        use crate::clock::{Clock, ManualClock};
+        use crate::id::WorkerId;
+        use std::sync::Arc;
+
+        let scratch = Scratch::new();
+        let source_path = scratch.copy_legacy("migration-source.jsonl");
+        let image_path = scratch.copy_legacy("migration-image.jsonl");
+        let clock = Arc::new(ManualClock::new(10));
+        let clock_ref = Arc::clone(&clock) as Arc<dyn Clock>;
+        let worker = WorkerId::new(20);
+        let source_lock_path = scratch.0.join("migration-source.lock");
+        let source_lock =
+            super::super::lock::FileLock::acquire(&source_lock_path, worker, &clock_ref, 0, 1000)
+                .expect("acquire source lease");
+        let image_lock = super::super::lock::FileLock::acquire(
+            &scratch.0.join("migration-image.lock"),
+            worker,
+            &clock_ref,
+            0,
+            1000,
+        )
+        .expect("acquire image lease");
+        let source = Log::try_new(
+            &source_path,
+            worker,
+            10,
+            &source_lock,
+            super::Durability::Os,
+        )
+        .expect("migrate source");
+        let image = Log::try_new(&image_path, worker, 10, &image_lock, super::Durability::Os)
+            .expect("migrate image");
+
+        drop(source);
+        drop(source_lock);
+        let source_lock =
+            super::super::lock::FileLock::acquire(&source_lock_path, worker, &clock_ref, 0, 1000)
+                .expect("reacquire source lease for image publication");
+        let mut source = Log::try_new(
+            &source_path,
+            worker,
+            10,
+            &source_lock,
+            super::Durability::Os,
+        )
+        .expect("reopen migrated source");
+
+        source
+            .publish_image_from(&image, &source_lock, super::Durability::Os)
+            .expect("a completed migration is a publishable journal image");
+    }
+
+    #[test]
+    fn image_publication_refuses_mismatched_or_incomplete_sources() {
+        use crate::clock::{Clock, ManualClock};
+        use crate::id::WorkerId;
+        use std::sync::Arc;
+
+        let scratch = Scratch::new();
+        let clock = Arc::new(ManualClock::new(10));
+        let clock_ref = Arc::clone(&clock) as Arc<dyn Clock>;
+        let source_path = v6_fixture(&scratch, "source.atj");
+        let mismatch_path = v6_fixture(&scratch, "mismatch.atj");
+        let incomplete_path = scratch.copy_legacy("incomplete.jsonl");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&incomplete_path)
+            .expect("open shadow fixture")
+            .write_all(b"{\"record\":\"op\"")
+            .expect("append incomplete shadow record");
+        rewrite_header(&mismatch_path, |header| {
+            header["created_at_millis"] = serde_json::json!(1_000_001);
+        });
+        let source_lock_path = scratch.0.join("source.lock");
+        let worker = WorkerId::new(7);
+        let source_lock =
+            super::super::lock::FileLock::acquire(&source_lock_path, worker, &clock_ref, 0, 1000)
+                .expect("acquire source lease");
+        let mut source = Log::try_new(
+            &source_path,
+            worker,
+            10,
+            &source_lock,
+            super::Durability::Os,
+        )
+        .expect("create source log");
+        source
+            .catch_up(&mut super::JournalState::default())
+            .expect("replay source journal");
+        let mut mismatched = legacy_log(&mismatch_path);
+        mismatched
+            .catch_up(&mut super::JournalState::default())
+            .expect("replay mismatched shadow");
+        assert!(matches!(
+            source.publish_image_from(&mismatched, &source_lock, super::Durability::Os),
+            Err(Error::Conflict(detail)) if detail.contains("header does not match")
+        ));
+
+        let mut incomplete = legacy_log(&incomplete_path);
+        incomplete
+            .catch_up(&mut super::JournalState::default())
+            .expect("replay complete prefix of incomplete shadow");
+        assert!(matches!(
+            source.publish_image_from(&incomplete, &source_lock, super::Durability::Os),
+            Err(Error::Storage(detail))
+                if detail.contains("incomplete trailing record")
+        ));
+    }
+
+    #[test]
+    fn image_publication_refuses_a_shadow_that_does_not_extend_the_source() {
+        use crate::clock::{Clock, ManualClock};
+        use crate::id::WorkerId;
+        use std::sync::Arc;
+
+        let scratch = Scratch::new();
+        let clock = Arc::new(ManualClock::new(10));
+        let clock_ref = Arc::clone(&clock) as Arc<dyn Clock>;
+        let source_path = v6_fixture(&scratch, "source.atj");
+        let image_path = scratch.copy_legacy("short-shadow.jsonl");
+        let mut shorter = fs::read(&image_path).expect("read shadow fixture");
+        let header_end = shorter.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let first_op_end = shorter[header_end..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| header_end + offset + 1)
+            .expect("first operation boundary");
+        shorter.truncate(first_op_end);
+        fs::write(&image_path, shorter).expect("truncate shadow to one operation");
+        let source_lock_path = scratch.0.join("source.lock");
+        let worker = WorkerId::new(8);
+        let source_lock =
+            super::super::lock::FileLock::acquire(&source_lock_path, worker, &clock_ref, 0, 1000)
+                .expect("acquire source lease");
+        let mut source = Log::try_new(
+            &source_path,
+            worker,
+            10,
+            &source_lock,
+            super::Durability::Os,
+        )
+        .expect("create source log");
+        source
+            .catch_up(&mut super::JournalState::default())
+            .expect("replay source journal");
+        let mut image = legacy_log(&image_path);
+        image
+            .catch_up(&mut super::JournalState::default())
+            .expect("replay shorter shadow");
+        assert!(matches!(
+            source.publish_image_from(&image, &source_lock, super::Durability::Os),
+            Err(Error::Conflict(detail))
+                if detail.contains("does not extend the source")
+        ));
+        let unchanged = JournalStorage::try_new_read_only(&source_path).unwrap();
+        assert_eq!(unchanged.ops().unwrap(), 27);
+        assert_eq!(
+            unchanged.study_config(StudyId::new(0)).unwrap().name(),
+            "golden"
+        );
+    }
+
+    #[test]
+    fn image_publication_appends_a_real_shadow_suffix() {
+        use crate::clock::{Clock, ManualClock};
+        use crate::id::WorkerId;
+        use std::sync::Arc;
+
+        let scratch = Scratch::new();
+        let source_path = scratch.copy_legacy("source-prefix.jsonl");
+        let full_path = scratch.copy_legacy("full-shadow.jsonl");
+        let mut prefix = fs::read(&source_path).expect("read source fixture");
+        let header_end = prefix.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let first_op_end = prefix[header_end..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| header_end + offset + 1)
+            .expect("first operation boundary");
+        prefix.truncate(first_op_end);
+        fs::write(&source_path, prefix).expect("write source prefix");
+
+        let clock = Arc::new(ManualClock::new(10));
+        let clock_ref = Arc::clone(&clock) as Arc<dyn Clock>;
+        let worker = WorkerId::new(21);
+        let lock_path = scratch.0.join("source-prefix.lock");
+        let source_lock =
+            super::super::lock::FileLock::acquire(&lock_path, worker, &clock_ref, 0, 1000)
+                .expect("acquire source lease");
+        let source = Log::try_new(
+            &source_path,
+            worker,
+            10,
+            &source_lock,
+            super::Durability::Os,
+        )
+        .expect("migrate source prefix");
+        let mut image = legacy_log(&full_path);
+        image
+            .catch_up(&mut super::JournalState::default())
+            .expect("replay full shadow");
+
+        drop(source);
+        drop(source_lock);
+        let source_lock =
+            super::super::lock::FileLock::acquire(&lock_path, worker, &clock_ref, 0, 1000)
+                .expect("reacquire source lease for publication");
+        let mut source = Log::try_new(
+            &source_path,
+            worker,
+            10,
+            &source_lock,
+            super::Durability::Os,
+        )
+        .expect("reopen migrated source");
+        source
+            .publish_image_from(&image, &source_lock, super::Durability::Os)
+            .expect("append the shadow suffix");
+
+        let published = JournalStorage::try_new_read_only(&source_path).unwrap();
+        assert_eq!(published.ops().unwrap(), 27);
+        assert_eq!(
+            published.study_config(StudyId::new(0)).unwrap().name(),
+            "golden"
+        );
     }
 }

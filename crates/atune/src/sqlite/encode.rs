@@ -147,34 +147,50 @@ pub(super) fn param_from_columns(
     num_tag: Option<&str>,
     int_value: Option<i64>,
 ) -> Result<ParamValue> {
-    let integer = || {
-        int_value.ok_or_else(|| {
-            Error::Storage(format!(
-                "sqlite: parameter `{name}` is a {kind} but its integer column is NULL"
-            ))
-        })
-    };
-    match kind {
-        "f64" => Ok(ParamValue::F64(join_f64(
+    if kind == "f64" {
+        return Ok(ParamValue::F64(join_f64(
             &format!("parameter `{name}`"),
             num,
             num_tag,
-        )?)),
-        "i64" => Ok(ParamValue::I64(integer()?)),
-        "cat" => {
-            let raw = integer()?;
-            let index = u32::try_from(raw).map_err(|_| {
-                Error::Storage(format!(
-                    "sqlite: parameter `{name}` holds {raw} as a categorical index"
-                ))
-            })?;
-            Ok(ParamValue::Cat(index))
-        }
-        "bool" => Ok(ParamValue::Bool(integer()? != 0)),
-        other => Err(Error::Storage(format!(
-            "sqlite: parameter `{name}` has unknown kind `{other}`"
-        ))),
+        )?));
     }
+    if kind == "cat" {
+        return Ok(ParamValue::Cat(categorical_index(
+            name,
+            integer_column(name, kind, int_value)?,
+        )?));
+    }
+    if kind == "bool" || kind == "i64" {
+        return integer_param_from_column(name, kind, int_value);
+    }
+    Err(Error::Storage(format!(
+        "sqlite: parameter `{name}` has unknown kind `{kind}`"
+    )))
+}
+
+fn integer_param_from_column(name: &str, kind: &str, value: Option<i64>) -> Result<ParamValue> {
+    let value = integer_column(name, kind, value)?;
+    if kind == "bool" {
+        Ok(ParamValue::Bool(value != 0))
+    } else {
+        Ok(ParamValue::I64(value))
+    }
+}
+
+fn integer_column(name: &str, kind: &str, value: Option<i64>) -> Result<i64> {
+    value.ok_or_else(|| {
+        Error::Storage(format!(
+            "sqlite: parameter `{name}` is a {kind} but its integer column is NULL"
+        ))
+    })
+}
+
+fn categorical_index(name: &str, raw: i64) -> Result<u32> {
+    u32::try_from(raw).map_err(|_| {
+        Error::Storage(format!(
+            "sqlite: parameter `{name}` holds {raw} as a categorical index"
+        ))
+    })
 }
 
 /// Serializes a value into the JSON a text column stores.
@@ -234,7 +250,7 @@ pub(super) fn overflow(what: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER, from_json};
+    use super::CATEGORICAL_SCHEMA_INCOMPATIBLE_MARKER;
     use atune_core::error::Error;
     use atune_core::space::{CatChoiceValue, CatChoices, Distribution};
 
@@ -253,7 +269,8 @@ mod tests {
                 .unwrap()
                 .replace(old, newer);
             let error =
-                from_json::<Distribution>("the distribution of \x60choice\x60", &json).unwrap_err();
+                super::from_json::<Distribution>("the distribution of \x60choice\x60", &json)
+                    .unwrap_err();
             assert!(
                 matches!(
                     &error,

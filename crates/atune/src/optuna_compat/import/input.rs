@@ -48,36 +48,55 @@ where
         let Some(raw_line) = read_bounded_line(&mut reader, options, &mut source_bytes)? else {
             break;
         };
-        let line = String::from_utf8(raw_line).map_err(|error| {
-            importer::malformed(format!(
-                "journal line {line_number} is not valid UTF-8: {error}"
-            ))
-        })?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        operations = operations.checked_add(1).ok_or_else(|| {
-            importer::resource_limit(IMPORT_OPERATIONS_RESOURCE, options.operations)
-        })?;
-        if operations > options.operations {
-            return Err(importer::resource_limit(
-                IMPORT_OPERATIONS_RESOURCE,
-                options.operations,
-            ));
-        }
-        let sanitized = sanitize_non_finite_limited(trimmed, options.line_bytes)?;
-        preflight_json_entries(sanitized.as_ref(), options.model_entries)?;
-        let value = serde_json::from_str::<Value>(&sanitized)
-            .map_err(|err| importer::malformed(format!("journal line {line_number}: {err}")))?;
-        if !value.is_object() {
-            return Err(importer::malformed(format!(
-                "journal line {line_number} is not an object"
-            )));
-        }
-        consume(value)?;
+        process_op_line(
+            raw_line,
+            line_number,
+            options,
+            &mut operations,
+            &mut consume,
+        )?;
     }
     Ok(())
+}
+
+fn process_op_line<F>(
+    raw_line: Vec<u8>,
+    line_number: usize,
+    options: &ImportOptions,
+    operations: &mut usize,
+    consume: &mut F,
+) -> Result<()>
+where
+    F: FnMut(Value) -> Result<()>,
+{
+    let line = String::from_utf8(raw_line).map_err(|error| {
+        importer::malformed(format!(
+            "journal line {line_number} is not valid UTF-8: {error}"
+        ))
+    })?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    *operations = operations
+        .checked_add(1)
+        .ok_or_else(|| importer::resource_limit(IMPORT_OPERATIONS_RESOURCE, options.operations))?;
+    if *operations > options.operations {
+        return Err(importer::resource_limit(
+            IMPORT_OPERATIONS_RESOURCE,
+            options.operations,
+        ));
+    }
+    let sanitized = sanitize_non_finite_limited(trimmed, options.line_bytes)?;
+    preflight_json_entries(sanitized.as_ref(), options.model_entries)?;
+    let value = serde_json::from_str::<Value>(&sanitized)
+        .map_err(|err| importer::malformed(format!("journal line {line_number}: {err}")))?;
+    if !value.is_object() {
+        return Err(importer::malformed(format!(
+            "journal line {line_number} is not an object"
+        )));
+    }
+    consume(value)
 }
 
 /// Reads one JSONL line without letting `BufRead` allocate an unbounded line.
@@ -96,78 +115,184 @@ fn read_bounded_line<R: BufRead>(
         let buffer = reader
             .fill_buf()
             .map_err(|error| Error::Storage(format!("reading journal: {error}")))?;
-        if buffer.is_empty() {
-            return if line.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(line))
-            };
-        }
-
-        let source_remaining = options.source_bytes.saturating_sub(*source_bytes);
-        if source_remaining == 0 {
-            reader.consume(1);
-            *source_bytes = options.source_bytes.checked_add(1).ok_or_else(|| {
-                importer::resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
-            })?;
-            return Err(importer::resource_limit(
-                IMPORT_SOURCE_BYTES_RESOURCE,
-                options.source_bytes,
-            ));
-        }
-
-        let line_remaining = options.line_bytes - line_len;
-        let scan_limit = line_remaining
-            .checked_add(1)
-            .ok_or_else(|| {
-                importer::resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes)
-            })?
-            .min(source_remaining)
-            .min(buffer.len());
-        let prefix = &buffer[..scan_limit];
-        let newline = prefix.iter().position(|&byte| byte == b'\n');
-        let payload_len = newline.unwrap_or(scan_limit);
-        if payload_len > line_remaining {
-            let extra = line_remaining.checked_add(1).ok_or_else(|| {
-                importer::resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes)
-            })?;
-            if extra > source_remaining {
-                reader.consume(source_remaining);
-                *source_bytes = source_bytes.checked_add(source_remaining).ok_or_else(|| {
-                    importer::resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
-                })?;
-                return Err(importer::resource_limit(
-                    IMPORT_SOURCE_BYTES_RESOURCE,
-                    options.source_bytes,
-                ));
+        match inspect_line_chunk(buffer, line_len, *source_bytes, options)? {
+            LineChunk::End => return Ok(finish_bounded_line(line)),
+            LineChunk::Limit(limit) => {
+                return reject_line_chunk(reader, source_bytes, limit, options);
             }
-            reader.consume(extra);
-            *source_bytes = source_bytes.checked_add(extra).ok_or_else(|| {
-                importer::resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
-            })?;
-            return Err(importer::resource_limit(
-                IMPORT_LINE_BYTES_RESOURCE,
-                options.line_bytes,
-            ));
-        }
-
-        let take = newline.map_or(scan_limit, |index| index + 1);
-        if payload_len != 0 {
-            line.try_reserve_exact(payload_len)
-                .map_err(|_| Error::Storage("allocating bounded Optuna journal line".to_owned()))?;
-        }
-        line.extend_from_slice(&buffer[..payload_len]);
-        reader.consume(take);
-        *source_bytes = source_bytes.checked_add(take).ok_or_else(|| {
-            importer::resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
-        })?;
-        line_len = line_len.checked_add(payload_len).ok_or_else(|| {
-            importer::resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes)
-        })?;
-        if newline.is_some() {
-            return Ok(Some(line));
+            LineChunk::Data {
+                payload_len,
+                consumed,
+                complete,
+            } => {
+                append_line_payload(
+                    &buffer[..payload_len],
+                    consumed,
+                    &mut line,
+                    &mut line_len,
+                    source_bytes,
+                    options,
+                )?;
+                reader.consume(consumed);
+                if complete {
+                    return Ok(Some(line));
+                }
+            }
         }
     }
+}
+
+fn reject_line_chunk<R: BufRead>(
+    reader: &mut R,
+    source_bytes: &mut usize,
+    limit: LineLimitChunk,
+    options: &ImportOptions,
+) -> Result<Option<Vec<u8>>> {
+    match limit {
+        LineLimitChunk::Source => reject_source_limit(reader, source_bytes, options),
+        LineLimitChunk::Line {
+            source_remaining,
+            line_remaining,
+        } => reject_line_limit(
+            reader,
+            source_bytes,
+            source_remaining,
+            line_remaining,
+            options,
+        ),
+    }
+}
+
+enum LineChunk {
+    End,
+    Limit(LineLimitChunk),
+    Data {
+        payload_len: usize,
+        consumed: usize,
+        complete: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum LineLimitChunk {
+    Source,
+    Line {
+        source_remaining: usize,
+        line_remaining: usize,
+    },
+}
+
+fn inspect_line_chunk(
+    buffer: &[u8],
+    line_len: usize,
+    source_bytes: usize,
+    options: &ImportOptions,
+) -> Result<LineChunk> {
+    if buffer.is_empty() {
+        return Ok(LineChunk::End);
+    }
+    let source_remaining = options.source_bytes.saturating_sub(source_bytes);
+    if source_remaining == 0 {
+        return Ok(LineChunk::Limit(LineLimitChunk::Source));
+    }
+    let line_remaining = options.line_bytes - line_len;
+    let scan_limit = bounded_scan_limit(line_remaining, source_remaining, buffer.len(), options)?;
+    let newline = buffer[..scan_limit].iter().position(|&byte| byte == b'\n');
+    let payload_len = newline.unwrap_or(scan_limit);
+    if payload_len > line_remaining {
+        return Ok(LineChunk::Limit(LineLimitChunk::Line {
+            source_remaining,
+            line_remaining,
+        }));
+    }
+    Ok(LineChunk::Data {
+        payload_len,
+        consumed: newline.map_or(scan_limit, |index| index + 1),
+        complete: newline.is_some(),
+    })
+}
+
+fn finish_bounded_line(line: Vec<u8>) -> Option<Vec<u8>> {
+    if line.is_empty() { None } else { Some(line) }
+}
+
+fn append_line_payload(
+    payload: &[u8],
+    consumed: usize,
+    line: &mut Vec<u8>,
+    line_len: &mut usize,
+    source_bytes: &mut usize,
+    options: &ImportOptions,
+) -> Result<()> {
+    if !payload.is_empty() {
+        line.try_reserve_exact(payload.len())
+            .map_err(|_| Error::Storage("allocating bounded Optuna journal line".to_owned()))?;
+    }
+    line.extend_from_slice(payload);
+    *source_bytes = source_bytes.checked_add(consumed).ok_or_else(|| {
+        importer::resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
+    })?;
+    *line_len = line_len
+        .checked_add(payload.len())
+        .ok_or_else(|| importer::resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?;
+    Ok(())
+}
+
+fn bounded_scan_limit(
+    line_remaining: usize,
+    source_remaining: usize,
+    buffer_len: usize,
+    options: &ImportOptions,
+) -> Result<usize> {
+    line_remaining
+        .checked_add(1)
+        .map(|limit| limit.min(source_remaining).min(buffer_len))
+        .ok_or_else(|| importer::resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))
+}
+
+fn reject_source_limit<R: BufRead>(
+    reader: &mut R,
+    source_bytes: &mut usize,
+    options: &ImportOptions,
+) -> Result<Option<Vec<u8>>> {
+    reader.consume(1);
+    *source_bytes = options.source_bytes.checked_add(1).ok_or_else(|| {
+        importer::resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
+    })?;
+    Err(importer::resource_limit(
+        IMPORT_SOURCE_BYTES_RESOURCE,
+        options.source_bytes,
+    ))
+}
+
+fn reject_line_limit<R: BufRead>(
+    reader: &mut R,
+    source_bytes: &mut usize,
+    source_remaining: usize,
+    line_remaining: usize,
+    options: &ImportOptions,
+) -> Result<Option<Vec<u8>>> {
+    let extra = line_remaining
+        .checked_add(1)
+        .ok_or_else(|| importer::resource_limit(IMPORT_LINE_BYTES_RESOURCE, options.line_bytes))?;
+    if extra > source_remaining {
+        reader.consume(source_remaining);
+        *source_bytes = source_bytes.checked_add(source_remaining).ok_or_else(|| {
+            importer::resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
+        })?;
+        return Err(importer::resource_limit(
+            IMPORT_SOURCE_BYTES_RESOURCE,
+            options.source_bytes,
+        ));
+    }
+    reader.consume(extra);
+    *source_bytes = source_bytes.checked_add(extra).ok_or_else(|| {
+        importer::resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
+    })?;
+    Err(importer::resource_limit(
+        IMPORT_LINE_BYTES_RESOURCE,
+        options.line_bytes,
+    ))
 }
 
 /// Counts JSON container entries without materializing a [`Value`]. This
@@ -239,71 +364,13 @@ impl<'json_bytes> JsonEntryScanner<'json_bytes> {
     }
 
     pub(super) fn scan(mut self) -> result::Result<(), JsonScanError> {
+        self.skip_whitespace();
+        self.start_value(false)?;
         loop {
             self.skip_whitespace();
             match self.frames.last().copied() {
-                Some(JsonFrame::Array(ArrayState::ValueOrEnd)) => {
-                    if self.take(b']') {
-                        self.frames.pop();
-                        self.complete_value()?;
-                    } else {
-                        self.start_value(true)?;
-                    }
-                }
-                Some(JsonFrame::Array(ArrayState::ValueRequired)) => {
-                    if self.peek() == Some(b']') {
-                        return Err(JsonScanError::Malformed);
-                    }
-                    self.start_value(true)?;
-                }
-                Some(JsonFrame::Array(ArrayState::CommaOrEnd)) => match self.peek() {
-                    Some(b',') => {
-                        self.index += 1;
-                        self.set_array_state(ArrayState::ValueRequired)?;
-                    }
-                    Some(b']') => {
-                        self.index += 1;
-                        self.frames.pop();
-                        self.complete_value()?;
-                    }
-                    _ => return Err(JsonScanError::Malformed),
-                },
-                Some(JsonFrame::Object(ObjectState::KeyOrEnd)) => {
-                    if self.take(b'}') {
-                        self.frames.pop();
-                        self.complete_value()?;
-                    } else {
-                        self.start_object_key()?;
-                    }
-                }
-                Some(JsonFrame::Object(ObjectState::KeyRequired)) => {
-                    if self.peek() != Some(b'"') {
-                        return Err(JsonScanError::Malformed);
-                    }
-                    self.start_object_key()?;
-                }
-                Some(JsonFrame::Object(ObjectState::Colon)) => {
-                    if !self.take(b':') {
-                        return Err(JsonScanError::Malformed);
-                    }
-                    self.set_object_state(ObjectState::Value)?;
-                }
-                Some(JsonFrame::Object(ObjectState::Value)) => {
-                    self.start_value(false)?;
-                }
-                Some(JsonFrame::Object(ObjectState::CommaOrEnd)) => match self.peek() {
-                    Some(b',') => {
-                        self.index += 1;
-                        self.set_object_state(ObjectState::KeyRequired)?;
-                    }
-                    Some(b'}') => {
-                        self.index += 1;
-                        self.frames.pop();
-                        self.complete_value()?;
-                    }
-                    _ => return Err(JsonScanError::Malformed),
-                },
-                None if !self.root_done => self.start_value(false)?,
+                Some(JsonFrame::Array(state)) => self.scan_array_state(state)?,
+                Some(JsonFrame::Object(state)) => self.scan_object_state(state)?,
                 None => {
                     return if self.index == self.bytes.len() {
                         Ok(())
@@ -315,44 +382,134 @@ impl<'json_bytes> JsonEntryScanner<'json_bytes> {
         }
     }
 
+    fn scan_array_state(&mut self, state: ArrayState) -> result::Result<(), JsonScanError> {
+        match state {
+            ArrayState::ValueOrEnd => self.scan_array_value_or_end(),
+            ArrayState::ValueRequired => self.scan_array_value_required(),
+            ArrayState::CommaOrEnd => self.scan_array_comma_or_end(),
+        }
+    }
+
+    fn scan_array_value_or_end(&mut self) -> result::Result<(), JsonScanError> {
+        if self.take(b']') {
+            self.close_container()
+        } else {
+            self.start_value(true)
+        }
+    }
+
+    fn scan_array_value_required(&mut self) -> result::Result<(), JsonScanError> {
+        if self.peek() == Some(b']') {
+            return Err(JsonScanError::Malformed);
+        }
+        self.start_value(true)
+    }
+
+    fn scan_array_comma_or_end(&mut self) -> result::Result<(), JsonScanError> {
+        match self.peek() {
+            Some(b',') => {
+                self.index += 1;
+                self.set_array_state(ArrayState::ValueRequired)
+            }
+            Some(b']') => {
+                self.index += 1;
+                self.close_container()
+            }
+            _ => Err(JsonScanError::Malformed),
+        }
+    }
+
+    fn scan_object_state(&mut self, state: ObjectState) -> result::Result<(), JsonScanError> {
+        match state {
+            ObjectState::KeyOrEnd => self.scan_object_key_or_end(),
+            ObjectState::KeyRequired => self.scan_object_key_required(),
+            ObjectState::Colon => self.scan_object_colon(),
+            ObjectState::Value => self.start_value(false),
+            ObjectState::CommaOrEnd => self.scan_object_comma_or_end(),
+        }
+    }
+
+    fn scan_object_key_or_end(&mut self) -> result::Result<(), JsonScanError> {
+        if self.take(b'}') {
+            self.close_container()
+        } else {
+            self.start_object_key()
+        }
+    }
+
+    fn scan_object_key_required(&mut self) -> result::Result<(), JsonScanError> {
+        if self.peek() != Some(b'"') {
+            return Err(JsonScanError::Malformed);
+        }
+        self.start_object_key()
+    }
+
+    fn scan_object_colon(&mut self) -> result::Result<(), JsonScanError> {
+        if !self.take(b':') {
+            return Err(JsonScanError::Malformed);
+        }
+        self.set_object_state(ObjectState::Value)
+    }
+
+    fn scan_object_comma_or_end(&mut self) -> result::Result<(), JsonScanError> {
+        match self.peek() {
+            Some(b',') => {
+                self.index += 1;
+                self.set_object_state(ObjectState::KeyRequired)
+            }
+            Some(b'}') => {
+                self.index += 1;
+                self.close_container()
+            }
+            _ => Err(JsonScanError::Malformed),
+        }
+    }
+
+    fn close_container(&mut self) -> result::Result<(), JsonScanError> {
+        self.frames.pop();
+        self.complete_value()
+    }
+
     fn start_value(&mut self, count_entry: bool) -> result::Result<(), JsonScanError> {
         self.skip_whitespace();
         let byte = self.peek().ok_or(JsonScanError::Malformed)?;
         if count_entry {
             self.bump_entry()?;
         }
+        self.scan_value_token(byte)
+    }
+
+    fn scan_value_token(&mut self, byte: u8) -> result::Result<(), JsonScanError> {
         match byte {
-            b'{' => {
-                self.index += 1;
-                self.push_frame(JsonFrame::Object(ObjectState::KeyOrEnd))?;
-            }
-            b'[' => {
-                self.index += 1;
-                self.push_frame(JsonFrame::Array(ArrayState::ValueOrEnd))?;
-            }
-            b'"' => {
-                self.scan_string()?;
-                self.complete_value()?;
-            }
-            b't' => {
-                self.scan_literal(b"true")?;
-                self.complete_value()?;
-            }
-            b'f' => {
-                self.scan_literal(b"false")?;
-                self.complete_value()?;
-            }
-            b'n' => {
-                self.scan_literal(b"null")?;
-                self.complete_value()?;
-            }
-            b'-' | b'0'..=b'9' => {
-                self.scan_number();
-                self.complete_value()?;
-            }
-            _ => return Err(JsonScanError::Malformed),
+            b'{' => self.push_container(JsonFrame::Object(ObjectState::KeyOrEnd)),
+            b'[' => self.push_container(JsonFrame::Array(ArrayState::ValueOrEnd)),
+            b'"' => self.scan_scalar_string(),
+            b't' => self.scan_scalar_literal(b"true"),
+            b'f' => self.scan_scalar_literal(b"false"),
+            b'n' => self.scan_scalar_literal(b"null"),
+            b'-' | b'0'..=b'9' => self.scan_scalar_number(),
+            _ => Err(JsonScanError::Malformed),
         }
-        Ok(())
+    }
+
+    fn push_container(&mut self, frame: JsonFrame) -> result::Result<(), JsonScanError> {
+        self.index += 1;
+        self.push_frame(frame)
+    }
+
+    fn scan_scalar_string(&mut self) -> result::Result<(), JsonScanError> {
+        self.scan_string()?;
+        self.complete_value()
+    }
+
+    fn scan_scalar_literal(&mut self, literal: &[u8]) -> result::Result<(), JsonScanError> {
+        self.scan_literal(literal)?;
+        self.complete_value()
+    }
+
+    fn scan_scalar_number(&mut self) -> result::Result<(), JsonScanError> {
+        self.scan_number();
+        self.complete_value()
     }
 
     fn start_object_key(&mut self) -> result::Result<(), JsonScanError> {
@@ -498,6 +655,10 @@ pub(super) fn sanitize_non_finite(line: &str) -> Cow<'_, str> {
     if !line.contains("Infinity") && !line.contains("NaN") {
         return Cow::Borrowed(line);
     }
+    sanitize_non_finite_bytes(line)
+}
+
+fn sanitize_non_finite_bytes(line: &str) -> Cow<'_, str> {
     let bytes = line.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;

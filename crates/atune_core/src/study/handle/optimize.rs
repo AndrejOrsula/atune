@@ -423,7 +423,7 @@ impl Drop for StopOnWorkerUnwind<'_> {
 
 #[cfg(all(test, feature = "system"))]
 mod tests {
-    use super::{BACKPRESSURE_MAX_SLEEP, BACKPRESSURE_YIELDS, backpressure_backoff};
+    use super::{BACKPRESSURE_MAX_SLEEP, BACKPRESSURE_YIELDS};
     use std::time::Duration;
 
     /// Backpressure retries yield first, then sleep for a doubling, capped
@@ -431,15 +431,22 @@ mod tests {
     #[test]
     fn backpressure_retries_yield_then_back_off_up_to_a_cap() {
         for retry in 0..BACKPRESSURE_YIELDS {
-            assert_eq!(backpressure_backoff(retry), None, "retry {retry} yields");
+            assert_eq!(
+                super::backpressure_backoff(retry),
+                None,
+                "retry {retry} yields"
+            );
         }
         let sleeps: Vec<Duration> = (BACKPRESSURE_YIELDS..BACKPRESSURE_YIELDS + 12)
-            .map(|retry| backpressure_backoff(retry).expect("later retries sleep"))
+            .map(|retry| super::backpressure_backoff(retry).expect("later retries sleep"))
             .collect();
         assert_eq!(sleeps[0], Duration::from_micros(50));
         assert_eq!(sleeps[1], Duration::from_micros(100));
         assert!(sleeps.windows(2).all(|pair| pair[0] <= pair[1]));
         assert_eq!(sleeps.last().copied(), Some(BACKPRESSURE_MAX_SLEEP));
-        assert_eq!(backpressure_backoff(u32::MAX), Some(BACKPRESSURE_MAX_SLEEP));
+        assert_eq!(
+            super::backpressure_backoff(u32::MAX),
+            Some(BACKPRESSURE_MAX_SLEEP)
+        );
     }
 }

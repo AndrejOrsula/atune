@@ -190,24 +190,36 @@ impl FrozenTrialRepr {
     /// carried by a page. This is the client-side guard against combining
     /// chunks from two revisions when a peer violates the session contract.
     pub(crate) fn same_head(&self, other: &Self) -> bool {
-        self.id == other.id
-            && self.number == other.number
-            && self.study == other.study
-            && self.state == other.state
-            && assignment_bits_eq(&self.params, &other.params)
-            && distributions_bits_eq(&self.distributions, &other.distributions)
-            && option_wire_f64s_eq(self.values.as_deref(), other.values.as_deref())
-            && self.created_at_millis == other.created_at_millis
-            && self.finished_at_millis == other.finished_at_millis
-            && self.heartbeat_millis == other.heartbeat_millis
-            && self.retries == other.retries
-            && self.error == other.error
-            && self.worker == other.worker
-            && self.parent == other.parent
-            && replicate_results_bits_eq(&self.replicates, &other.replicates)
-            && wire_f64s_eq(&self.constraints, &other.constraints)
-            && self.user_attrs == other.user_attrs
+        same_trial_identity(self, other)
+            && same_trial_metadata(self, other)
+            && same_trial_content(self, other)
     }
+}
+
+fn same_trial_content(left: &FrozenTrialRepr, right: &FrozenTrialRepr) -> bool {
+    assignment_bits_eq(&left.params, &right.params)
+        && distributions_bits_eq(&left.distributions, &right.distributions)
+        && option_wire_f64s_eq(left.values.as_deref(), right.values.as_deref())
+        && replicate_results_bits_eq(&left.replicates, &right.replicates)
+        && wire_f64s_eq(&left.constraints, &right.constraints)
+        && left.user_attrs == right.user_attrs
+}
+
+fn same_trial_identity(left: &FrozenTrialRepr, right: &FrozenTrialRepr) -> bool {
+    left.id == right.id
+        && left.number == right.number
+        && left.study == right.study
+        && left.state == right.state
+}
+
+fn same_trial_metadata(left: &FrozenTrialRepr, right: &FrozenTrialRepr) -> bool {
+    left.created_at_millis == right.created_at_millis
+        && left.finished_at_millis == right.finished_at_millis
+        && left.heartbeat_millis == right.heartbeat_millis
+        && left.retries == right.retries
+        && left.error == right.error
+        && left.worker == right.worker
+        && left.parent == right.parent
 }
 
 /// `WireF64` deliberately keeps ordinary `f64` equality for the public wire
@@ -283,16 +295,10 @@ fn distribution_bits_eq(left: &Distribution, right: &Distribution) -> bool {
                 log: right_log_scale,
                 step: right_step,
             },
-        ) => {
-            left_lower.to_bits() == right_lower.to_bits()
-                && left_high.to_bits() == right_high.to_bits()
-                && left_log_scale == right_log_scale
-                && match (left_step, right_step) {
-                    (None, None) => true,
-                    (Some(left), Some(right)) => left.to_bits() == right.to_bits(),
-                    _ => false,
-                }
-        }
+        ) => float_distribution_bits_eq(
+            (*left_lower, *left_high, *left_log_scale, *left_step),
+            (*right_lower, *right_high, *right_log_scale, *right_step),
+        ),
         (
             Distribution::Int {
                 low: left_lower,
@@ -320,6 +326,24 @@ fn distribution_bits_eq(left: &Distribution, right: &Distribution) -> bool {
     }
 }
 
+fn float_distribution_bits_eq(
+    left: (f64, f64, bool, Option<f64>),
+    right: (f64, f64, bool, Option<f64>),
+) -> bool {
+    left.0.to_bits() == right.0.to_bits()
+        && left.1.to_bits() == right.1.to_bits()
+        && left.2 == right.2
+        && option_float_bits_eq(left.3, right.3)
+}
+
+fn option_float_bits_eq(left: Option<f64>, right: Option<f64>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => left.to_bits() == right.to_bits(),
+        _ => false,
+    }
+}
+
 fn replicate_results_bits_eq(left: &[ReplicateResult], right: &[ReplicateResult]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(left, right)| {
@@ -339,14 +363,11 @@ fn wire_values_bits_eq(left: &[f64], right: &[f64]) -> bool {
             .all(|(left, right)| left.to_bits() == right.to_bits())
 }
 
-fn wire_steps_bits_eq(left: &[(u64, Vec<f64>)], right: &[(u64, Vec<f64>)]) -> bool {
+fn wire_steps_bits_eq(left: &[Intermediate], right: &[Intermediate]) -> bool {
     left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|((left_step, left_values), (right_step, right_values))| {
-                left_step == right_step && wire_values_bits_eq(left_values, right_values)
-            })
+        && left.iter().zip(right).all(|(left, right)| {
+            left.step == right.step && wire_values_bits_eq(&left.values, &right.values)
+        })
 }
 
 impl From<FrozenTrial> for FrozenTrialRepr {

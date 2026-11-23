@@ -19,13 +19,14 @@
 
 use std::sync::Arc;
 
-use pyo3::prelude::{PyResult, pyclass, pyfunction, pymethods};
+use pyo3::prelude;
+use pyo3::prelude::{PyResult, pyfunction, pymethods};
 
 use crate::errors::{self, AtuneError};
 use atune_facade::pb2::MAX_CANDIDATES;
 use atune_facade::scheduler;
 use atune_facade::scheduler::{
-    AshaPruner, FreezeThaw, HyperbandPruner, Patient, RestartMode, TieBreak, WilcoxonPruner,
+    AshaPruner, FreezeThaw, HyperbandPruner, Patient, Pb2, RestartMode, TieBreak, WilcoxonPruner,
 };
 
 /// An opaque, immutable handle to a configured core scheduler.
@@ -34,7 +35,7 @@ use atune_facade::scheduler::{
 /// [`create_study`](crate::create_study). It carries an
 /// `Arc<dyn Scheduler>`, which is `Send + Sync`, so the handle is freely shared —
 /// and, crucially, so [`Patient`](patient) can wrap another handle.
-#[pyclass(name = "Scheduler", frozen, module = "atune.schedulers")]
+#[prelude::pyclass(name = "Scheduler", frozen, module = "atune.schedulers")]
 pub(crate) struct Scheduler {
     inner: Arc<dyn scheduler::Scheduler>,
 }
@@ -244,8 +245,8 @@ pub(crate) fn patient(patience: u32, scheduler: &Scheduler) -> Scheduler {
 /// threshold* and a *step count*; `min_pairs` is a count of paired
 /// observations, which is not the same quantity as a number of startup steps —
 /// two trials can exchange many steps and few pairs. Spelling them alike would
-/// be a silent semantic mismatch under a compatibility banner, so they keep
-/// atune's names (the Optuna migration guide marks them as not aliased).
+/// silently change a caller's intent, so these options keep atune's names (the
+/// Optuna migration guide marks them as not aliased).
 #[pyfunction]
 #[pyo3(name = "Wilcoxon", signature = (*, alpha=0.05, min_pairs=5))]
 pub(crate) fn wilcoxon(
@@ -417,9 +418,59 @@ pub(crate) fn pb2(
     sibling_diversity: bool,
     trust_region: Option<f64>,
 ) -> PyResult<Scheduler> {
-    use atune_facade::scheduler::Pb2;
-
     let ties = tie_break_from(tie_break)?;
+    validate_pb2_inputs(
+        bottom_fraction,
+        top_fraction,
+        candidates,
+        start_fitness,
+        segments,
+    )?;
+    let mut scheduler = Pb2::try_new(interval)
+        .map_err(errors::err_to_py)?
+        .with_bottom_fraction(bottom_fraction)
+        .with_top_fraction(top_fraction)
+        .with_tie_break(ties)
+        .with_candidates(candidates)
+        .with_gp_exploit(gp_exploit)
+        .with_variance_aware(variance_aware)
+        .with_estimated_noise(estimated_noise)
+        .with_round_time(round_time)
+        .with_segments(segments)
+        .with_start_fitness(start_fitness)
+        .with_sibling_diversity(sibling_diversity);
+    apply_pb2_beta(&mut scheduler, beta)?;
+    apply_pb2_trust_region(&mut scheduler, trust_region)?;
+    apply_pb2_horizon(&mut scheduler, horizon)?;
+    apply_pb2_tail(&mut scheduler, frozen, restart, shrink, noise)?;
+    Ok(Scheduler {
+        inner: Arc::new(scheduler),
+    })
+}
+
+fn apply_pb2_tail(
+    scheduler: &mut Pb2,
+    frozen: Option<Vec<String>>,
+    restart: Option<&str>,
+    shrink: Option<f64>,
+    noise: Option<f64>,
+) -> PyResult<()> {
+    if let Some(names) = frozen {
+        *scheduler = scheduler.clone().with_frozen(names);
+    }
+    if let Some(mode) = restart_mode(restart, shrink, noise)? {
+        *scheduler = scheduler.clone().with_restart(mode);
+    }
+    Ok(())
+}
+
+fn validate_pb2_inputs(
+    bottom_fraction: f64,
+    top_fraction: f64,
+    candidates: usize,
+    start_fitness: bool,
+    segments: bool,
+) -> PyResult<()> {
     if !(bottom_fraction.is_finite() && top_fraction.is_finite()) {
         return Err(AtuneError::new_err(
             "bottom_fraction= and top_fraction= must be finite",
@@ -435,52 +486,43 @@ pub(crate) fn pb2(
             "start_fitness=True needs segments=True",
         ));
     }
-    let mut scheduler = Pb2::try_new(interval)
-        .map_err(errors::err_to_py)?
-        .with_bottom_fraction(bottom_fraction)
-        .with_top_fraction(top_fraction)
-        .with_tie_break(ties)
-        .with_candidates(candidates)
-        .with_gp_exploit(gp_exploit)
-        .with_variance_aware(variance_aware)
-        .with_estimated_noise(estimated_noise)
-        .with_round_time(round_time)
-        .with_segments(segments)
-        .with_start_fitness(start_fitness)
-        .with_sibling_diversity(sibling_diversity);
+    Ok(())
+}
+
+fn apply_pb2_beta(scheduler: &mut Pb2, beta: Option<f64>) -> PyResult<()> {
     if let Some(beta) = beta {
         if !(beta.is_finite() && beta >= 0.0) {
             return Err(AtuneError::new_err(format!(
                 "beta= must be finite and non-negative, got {beta}"
             )));
         }
-        scheduler = scheduler.with_beta(beta);
+        *scheduler = scheduler.clone().with_beta(beta);
     }
-    if let Some(radius) = trust_region {
+    Ok(())
+}
+
+fn apply_pb2_trust_region(scheduler: &mut Pb2, radius: Option<f64>) -> PyResult<()> {
+    if let Some(radius) = radius {
         if !(radius.is_finite() && radius > 0.0 && radius <= 1.0) {
             return Err(AtuneError::new_err(format!(
                 "trust_region= must be in (0, 1], got {radius}"
             )));
         }
-        scheduler = scheduler.with_trust_region(radius);
+        *scheduler = scheduler.clone().with_trust_region(radius);
     }
+    Ok(())
+}
+
+fn apply_pb2_horizon(scheduler: &mut Pb2, horizon: Option<u64>) -> PyResult<()> {
     if let Some(final_step) = horizon {
         if final_step == 0 {
             return Err(AtuneError::new_err(
                 "a PB2 horizon must be at least 1: step 0 is the start line, not a final report",
             ));
         }
-        scheduler = scheduler.with_horizon(final_step);
+        *scheduler = scheduler.clone().with_horizon(final_step);
     }
-    if let Some(names) = frozen {
-        scheduler = scheduler.with_frozen(names);
-    }
-    if let Some(mode) = restart_mode(restart, shrink, noise)? {
-        scheduler = scheduler.with_restart(mode);
-    }
-    Ok(Scheduler {
-        inner: Arc::new(scheduler),
-    })
+    Ok(())
 }
 
 /// Freeze-thaw (`atune.schedulers.FreezeThaw`).
@@ -550,44 +592,58 @@ fn restart_mode(
     shrink: Option<f64>,
     noise: Option<f64>,
 ) -> PyResult<Option<RestartMode>> {
-    use atune_facade::scheduler::RestartMode;
-
     match restart {
-        Some("shrink_perturb") => {
-            let (Some(shrink), Some(noise)) = (shrink, noise) else {
-                return Err(AtuneError::new_err(
-                    "restart=\"shrink_perturb\" needs both shrink= and noise=",
-                ));
-            };
-            if !(shrink > 0.0 && shrink <= 1.0) {
-                return Err(AtuneError::new_err(format!(
-                    "shrink= must be in (0, 1], got {shrink}"
-                )));
-            }
-            if !(noise.is_finite() && noise >= 0.0) {
-                return Err(AtuneError::new_err(format!(
-                    "noise= must be finite and non-negative, got {noise}"
-                )));
-            }
-            RestartMode::try_new_with_shrink_perturb(shrink, noise)
-                .map(Some)
-                .map_err(errors::err_to_py)
-        }
+        Some("shrink_perturb") => shrink_perturb_restart_mode(shrink, noise),
         Some(other) if other != "fresh" => Err(AtuneError::new_err(format!(
             "restart= must be None, \"fresh\" or \"shrink_perturb\", got {other:?}"
         ))),
-        fresh_or_fork => {
-            if shrink.is_some() || noise.is_some() {
-                let keyword = if shrink.is_some() {
-                    "shrink="
-                } else {
-                    "noise="
-                };
-                return Err(AtuneError::new_err(format!(
-                    "{keyword} applies only to restart=\"shrink_perturb\""
-                )));
-            }
-            Ok(fresh_or_fork.map(|_| RestartMode::Fresh))
-        }
+        fresh_or_fork => fresh_restart_mode(fresh_or_fork, shrink, noise),
     }
+}
+
+fn shrink_perturb_restart_mode(
+    shrink: Option<f64>,
+    noise: Option<f64>,
+) -> PyResult<Option<RestartMode>> {
+    let (Some(shrink), Some(noise)) = (shrink, noise) else {
+        return Err(AtuneError::new_err(
+            "restart=\"shrink_perturb\" needs both shrink= and noise=",
+        ));
+    };
+    validate_shrink_noise(shrink, noise)?;
+    RestartMode::try_new_with_shrink_perturb(shrink, noise)
+        .map(Some)
+        .map_err(errors::err_to_py)
+}
+
+fn validate_shrink_noise(shrink: f64, noise: f64) -> PyResult<()> {
+    if !(shrink > 0.0 && shrink <= 1.0) {
+        return Err(AtuneError::new_err(format!(
+            "shrink= must be in (0, 1], got {shrink}"
+        )));
+    }
+    if !(noise.is_finite() && noise >= 0.0) {
+        return Err(AtuneError::new_err(format!(
+            "noise= must be finite and non-negative, got {noise}"
+        )));
+    }
+    Ok(())
+}
+
+fn fresh_restart_mode(
+    fresh_or_fork: Option<&str>,
+    shrink: Option<f64>,
+    noise: Option<f64>,
+) -> PyResult<Option<RestartMode>> {
+    if shrink.is_some() || noise.is_some() {
+        let keyword = if shrink.is_some() {
+            "shrink="
+        } else {
+            "noise="
+        };
+        return Err(AtuneError::new_err(format!(
+            "{keyword} applies only to restart=\"shrink_perturb\""
+        )));
+    }
+    Ok(fresh_or_fork.map(|_| RestartMode::Fresh))
 }

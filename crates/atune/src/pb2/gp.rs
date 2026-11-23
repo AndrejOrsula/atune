@@ -36,7 +36,7 @@
 
 use super::kernel::{MAX_EPSILON, TvKernel};
 use crate::gp::linalg::Cholesky;
-use crate::gp::{self, HALF_LN_2PI, Posterior, linalg};
+use crate::gp::{self, HALF_LN_2PI, Posterior, Standardized, linalg};
 use atune_core::error::{Error, Result};
 
 /// The signal variance `σ_f²` after standardization (unit-variance targets).
@@ -45,14 +45,6 @@ const SIGNAL_VARIANCE: f64 = 1.0;
 /// The observation noise `σ_n²` as a fraction of `σ_f²` — a small fixed jitter,
 /// matching [`Gp`](crate::gp::Gp)'s `NOISE_FRACTION`.
 const NOISE_VARIANCE: f64 = 1e-6;
-
-/// The lengthscale used when the median heuristic is degenerate (a single point,
-/// or all `θ` coincident).
-const DEFAULT_LENGTHSCALE: f64 = 1.0;
-
-/// The smallest lengthscale the median heuristic may return before falling back
-/// to [`DEFAULT_LENGTHSCALE`].
-const LENGTHSCALE_FLOOR: f64 = 1e-6;
 
 /// The `ε` grid the heuristic fit maximizes the log marginal likelihood over.
 ///
@@ -66,48 +58,12 @@ const EPSILON_GRID: [f64; 6] = [0.0, 0.1, 0.2, 0.3, 0.4, MAX_EPSILON];
 /// a signal-to-noise ratio of one.
 const NOISE_GRID: [f64; 6] = [NOISE_VARIANCE, 1e-3, 1e-2, 0.1, 0.3, 1.0];
 
-/// Standardizes `targets` to zero mean and unit variance, returning
-/// `(mean, std, standardized)`; a flat spread falls back to `std = 1`, while
+/// Standardizes `targets` to zero mean and unit variance; a flat spread falls back to `std = 1`, while
 /// overflowing finite inputs use a scaled frame or fail if the result is not
 /// representable. The same transform [`Gp`](crate::gp::Gp) uses, with
 /// `pb2 tv-gp` naming this caller in its errors.
-fn standardize(targets: &[f64]) -> Result<(f64, f64, Vec<f64>)> {
+fn standardize(targets: &[f64]) -> Result<Standardized> {
     gp::standardize_labeled(targets, "pb2 tv-gp")
-}
-
-/// The median-heuristic lengthscale over the `θ` (spatial) inputs, with the
-/// degenerate case falling back to [`DEFAULT_LENGTHSCALE`].
-fn heuristic_lengthscale(thetas: &[Vec<f64>]) -> f64 {
-    let n = thetas.len();
-    if n < 2 {
-        return DEFAULT_LENGTHSCALE;
-    }
-    let mut distances = Vec::with_capacity(n.saturating_mul(n.saturating_sub(1)) / 2);
-    for (i, xi) in thetas.iter().enumerate() {
-        for xj in thetas.iter().skip(i + 1) {
-            distances.push(gp::euclidean_distance(xi, xj));
-        }
-    }
-    if distances.is_empty() {
-        return DEFAULT_LENGTHSCALE;
-    }
-    distances.sort_by(f64::total_cmp);
-    let mid = distances.len() / 2;
-    let median = if distances.len() % 2 == 1 {
-        distances.get(mid).copied().unwrap_or(DEFAULT_LENGTHSCALE)
-    } else {
-        let lower = distances.get(mid.saturating_sub(1)).copied();
-        let upper = distances.get(mid).copied();
-        match (lower, upper) {
-            (Some(a), Some(b)) => f64::midpoint(a, b),
-            _ => DEFAULT_LENGTHSCALE,
-        }
-    };
-    if median.is_finite() && median > LENGTHSCALE_FLOOR {
-        median
-    } else {
-        DEFAULT_LENGTHSCALE
-    }
 }
 
 /// Refuses training rows of unequal width.
@@ -204,8 +160,12 @@ impl TvGp {
             return Err(Error::Sampler("pb2 tv-gp fit needs an observation".into()));
         }
         ensure_rectangular(thetas)?;
-        let (mean, std, standardized) = standardize(targets)?;
-        let lengthscale = heuristic_lengthscale(thetas);
+        let Standardized {
+            mean,
+            std,
+            values: standardized,
+        } = standardize(targets)?;
+        let lengthscale = gp::heuristic_lengthscale(thetas);
         let epsilon = Self::select_epsilon(times, thetas, &standardized, lengthscale);
         Self::try_new_with_kernel(
             times.to_vec(),
@@ -237,8 +197,12 @@ impl TvGp {
             return Err(Error::Sampler("pb2 tv-gp fit needs an observation".into()));
         }
         ensure_rectangular(thetas)?;
-        let (mean, std, standardized) = standardize(targets)?;
-        let lengthscale = heuristic_lengthscale(thetas);
+        let Standardized {
+            mean,
+            std,
+            values: standardized,
+        } = standardize(targets)?;
+        let lengthscale = gp::heuristic_lengthscale(thetas);
         let mut best = (0.0, NOISE_VARIANCE, f64::NEG_INFINITY);
         for &noise in &NOISE_GRID {
             for &epsilon in &EPSILON_GRID {
@@ -314,25 +278,13 @@ impl TvGp {
             ));
         }
         ensure_rectangular(&thetas)?;
-        if std_targets.iter().any(|target| !target.is_finite())
-            || !target_mean.is_finite()
-            || !target_std.is_finite()
-            || !(target_std * target_std).is_finite()
-        {
+        if !gp::finite_targets_frame(&std_targets, target_mean, target_std) {
             return Err(Error::Sampler(
                 "pb2 tv-gp targets or inverse scaling are not finite".into(),
             ));
         }
         let covariance = covariance_matrix(&times, &thetas, &kernel, noise_variance);
-        let chol = Cholesky::factor(&covariance, n, 0.0).ok_or_else(|| {
-            Error::Sampler("pb2 tv-gp covariance is not positive definite even after jitter".into())
-        })?;
-        let alpha = chol.solve(&std_targets);
-        if alpha.iter().any(|weight| !weight.is_finite()) {
-            return Err(Error::Sampler(
-                "pb2 tv-gp posterior weights are not finite".into(),
-            ));
-        }
+        let (chol, alpha) = gp::posterior_weights(&covariance, &std_targets, "pb2 tv-gp")?;
         Ok(Self {
             times,
             thetas,
@@ -387,11 +339,8 @@ impl TvGp {
     /// units (the standardization is undone).
     #[must_use]
     pub fn posterior(&self, t: f64, theta: &[f64]) -> Posterior {
-        let Posterior { mean, variance } = self.posterior_standardized(t, theta);
-        Posterior {
-            mean: mean.mul_add(self.target_std, self.target_mean),
-            variance: variance * self.target_std * self.target_std,
-        }
+        self.posterior_standardized(t, theta)
+            .unstandardized(self.target_mean, self.target_std)
     }
 
     /// The posterior mean and variance in **standardized** space — the space the
@@ -551,6 +500,16 @@ mod tests {
     use super::{Posterior, TvGp};
     use crate::gp;
     use std::f64::consts;
+
+    #[test]
+    fn one_observation_is_enough_to_fit() {
+        let gp =
+            TvGp::try_new_with_hyperparameters(&[0.0], &[vec![0.5]], &[1.0], 0.1, 1.0, 1.0, 1e-3)
+                .unwrap();
+        let Posterior { mean, variance } = gp.posterior(0.0, &[0.5]);
+        assert!((mean - 1.0).abs() < 1e-2, "mean = {mean}");
+        assert!(variance < 1e-2, "variance = {variance}");
+    }
 
     fn close(got: f64, want: f64, tol: f64, what: &str) {
         assert!(

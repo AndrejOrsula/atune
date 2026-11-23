@@ -321,23 +321,8 @@ fn generic_argument_identity(argument: &syn::GenericArgument) -> String {
 fn type_identity(ty: &syn::Type) -> String {
     match ty {
         syn::Type::Path(path) => path_identity(&path.path),
-        syn::Type::Reference(reference) => {
-            let lifetime = reference
-                .lifetime
-                .as_ref()
-                .map_or_else(String::new, |lifetime| format!("'{} ", lifetime.ident));
-            let mutability = reference.mutability.as_ref().map_or("", |_| "mut ");
-            format!("&{lifetime}{mutability}{}", type_identity(&reference.elem))
-        }
-        syn::Type::Tuple(tuple) => format!(
-            "({})",
-            tuple
-                .elems
-                .iter()
-                .map(type_identity)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        syn::Type::Reference(reference) => reference_identity(reference),
+        syn::Type::Tuple(tuple) => tuple_identity(tuple),
         syn::Type::Paren(paren) => type_identity(&paren.elem),
         syn::Type::Infer(_) => "_".to_owned(),
         syn::Type::Never(_) => "!".to_owned(),
@@ -353,6 +338,27 @@ fn type_identity(ty: &syn::Type) -> String {
         syn::Type::Verbatim(_) => "<verbatim-type>".to_owned(),
         _ => "<other-type>".to_owned(),
     }
+}
+
+fn reference_identity(reference: &syn::TypeReference) -> String {
+    let lifetime = reference
+        .lifetime
+        .as_ref()
+        .map_or_else(String::new, |lifetime| format!("'{} ", lifetime.ident));
+    let mutability = reference.mutability.as_ref().map_or("", |_| "mut ");
+    format!("&{lifetime}{mutability}{}", type_identity(&reference.elem))
+}
+
+fn tuple_identity(tuple: &syn::TypeTuple) -> String {
+    format!(
+        "({})",
+        tuple
+            .elems
+            .iter()
+            .map(type_identity)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 /// Stable identity for the body of an unsafe block. The expression tree keeps
@@ -378,60 +384,11 @@ fn statement_identity(statement: &syn::Stmt) -> String {
 fn expression_identity(expression: &syn::Expr) -> String {
     match expression {
         syn::Expr::Path(path) => path_identity(&path.path),
-        syn::Expr::Reference(reference) => {
-            let mut identity = "&".to_owned();
-            if reference.mutability.is_some() {
-                identity.push_str("mut ");
-            }
-            identity.push_str(&expression_identity(&reference.expr));
-            identity
-        }
-        syn::Expr::Unary(unary) => match &unary.op {
-            syn::UnOp::Deref(_) => format!("*{}", expression_identity(&unary.expr)),
-            syn::UnOp::Not(_) => format!("!{}", expression_identity(&unary.expr)),
-            syn::UnOp::Neg(_) => format!("-{}", expression_identity(&unary.expr)),
-            _ => "<unary>".to_owned(),
-        },
-        syn::Expr::Field(field) => format!(
-            "{}.{}",
-            expression_identity(&field.base),
-            match &field.member {
-                syn::Member::Named(name) => name.to_string(),
-                syn::Member::Unnamed(index) => index.index.to_string(),
-            }
-        ),
-        syn::Expr::MethodCall(call) => format!(
-            "{}.{}{}({})",
-            expression_identity(&call.receiver),
-            call.method,
-            call.turbofish
-                .as_ref()
-                .map_or_else(String::new, |arguments| {
-                    format!(
-                        "::<{}>",
-                        arguments
-                            .args
-                            .iter()
-                            .map(generic_argument_identity)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                }),
-            call.args
-                .iter()
-                .map(expression_identity)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        syn::Expr::Call(call) => format!(
-            "{}({})",
-            expression_identity(&call.func),
-            call.args
-                .iter()
-                .map(expression_identity)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        syn::Expr::Reference(reference) => reference_expr_identity(reference),
+        syn::Expr::Unary(unary) => unary_identity(unary),
+        syn::Expr::Field(field) => field_identity(field),
+        syn::Expr::MethodCall(call) => method_call_identity(call),
+        syn::Expr::Call(call) => call_identity(call),
         syn::Expr::Paren(paren) => expression_identity(&paren.expr),
         syn::Expr::Group(group) => expression_identity(&group.expr),
         syn::Expr::Lit(_) => "<literal>".to_owned(),
@@ -439,6 +396,69 @@ fn expression_identity(expression: &syn::Expr) -> String {
         syn::Expr::Verbatim(_) => "<verbatim-expression>".to_owned(),
         _ => "<other-expression>".to_owned(),
     }
+}
+
+fn reference_expr_identity(reference: &syn::ExprReference) -> String {
+    let mut identity = "&".to_owned();
+    if reference.mutability.is_some() {
+        identity.push_str("mut ");
+    }
+    identity.push_str(&expression_identity(&reference.expr));
+    identity
+}
+
+fn unary_identity(unary: &syn::ExprUnary) -> String {
+    match &unary.op {
+        syn::UnOp::Deref(_) => format!("*{}", expression_identity(&unary.expr)),
+        syn::UnOp::Not(_) => format!("!{}", expression_identity(&unary.expr)),
+        syn::UnOp::Neg(_) => format!("-{}", expression_identity(&unary.expr)),
+        _ => "<unary>".to_owned(),
+    }
+}
+
+fn field_identity(field: &syn::ExprField) -> String {
+    let base = expression_identity(&field.base);
+    let member = match &field.member {
+        syn::Member::Named(name) => name.to_string(),
+        syn::Member::Unnamed(index) => index.index.to_string(),
+    };
+    format!("{base}.{member}")
+}
+
+fn method_call_identity(call: &syn::ExprMethodCall) -> String {
+    let receiver = expression_identity(&call.receiver);
+    let turbofish = call
+        .turbofish
+        .as_ref()
+        .map_or_else(String::new, |arguments| {
+            format!(
+                "::<{}>",
+                arguments
+                    .args
+                    .iter()
+                    .map(generic_argument_identity)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+    let arguments = call
+        .args
+        .iter()
+        .map(expression_identity)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{}.{}{}({arguments})", receiver, call.method, turbofish)
+}
+
+fn call_identity(call: &syn::ExprCall) -> String {
+    let function = expression_identity(&call.func);
+    let arguments = call
+        .args
+        .iter()
+        .map(expression_identity)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{function}({arguments})")
 }
 
 /// Whether an attribute *loosens* `unsafe_code`.
@@ -582,37 +602,59 @@ fn compare_operation_identities(
     for key in kind_keys {
         let expected_entries = recorded.get(&key).map_or(&[][..], Vec::as_slice);
         let actual_entries = found_by_kind.get(&key).map_or(&[][..], Vec::as_slice);
-        let mut used = vec![false; actual_entries.len()];
-        for (index, expected) in expected_entries.iter().enumerate() {
-            if let Some((actual_index, actual)) =
-                actual_entries
-                    .iter()
-                    .enumerate()
-                    .find(|(actual_index, actual)| {
-                        !used[*actual_index] && actual.identity == expected.identity
-                    })
-            {
-                used[actual_index] = true;
-                if normalize_text(expected.safety) != actual.safety.as_deref().unwrap_or("") {
-                    failures.push(operation_drift(index, expected, Some(actual)));
-                }
-            } else if let Some((actual_index, actual)) = actual_entries
-                .iter()
-                .enumerate()
-                .find(|(actual_index, _)| !used[*actual_index])
-            {
-                used[actual_index] = true;
-                failures.push(operation_drift(index, expected, Some(actual)));
-            } else {
-                failures.push(operation_drift(index, expected, None));
+        compare_operation_group(&key, expected_entries, actual_entries, failures);
+    }
+}
+
+fn compare_operation_group(
+    key: &(String, Kind),
+    expected: &[&Operation],
+    actual: &[&ObservedOperation],
+    failures: &mut Vec<Error>,
+) {
+    let mut used = vec![false; actual.len()];
+    for (index, expected) in expected.iter().enumerate() {
+        let matched = matching_operation(expected, actual, &used);
+        if let Some((actual_index, operation)) = matched {
+            used[actual_index] = true;
+            if normalize_text(expected.safety) != operation.safety.as_deref().unwrap_or("") {
+                failures.push(operation_drift(index, expected, Some(operation)));
             }
-        }
-        for (index, actual) in actual_entries.iter().enumerate() {
-            if !used[index] {
-                failures.push(unexpected_operation(&key, index, actual));
-            }
+        } else if let Some((actual_index, operation)) = first_unused_operation(actual, &used) {
+            used[actual_index] = true;
+            failures.push(operation_drift(index, expected, Some(operation)));
+        } else {
+            failures.push(operation_drift(index, expected, None));
         }
     }
+    for (index, operation) in actual.iter().enumerate() {
+        if !used[index] {
+            failures.push(unexpected_operation(key, index, operation));
+        }
+    }
+}
+
+fn matching_operation<'a>(
+    expected: &Operation,
+    actual: &[&'a ObservedOperation],
+    used: &[bool],
+) -> Option<(usize, &'a ObservedOperation)> {
+    actual
+        .iter()
+        .enumerate()
+        .find(|(index, operation)| !used[*index] && operation.identity == expected.identity)
+        .map(|(index, operation)| (index, *operation))
+}
+
+fn first_unused_operation<'a>(
+    actual: &[&'a ObservedOperation],
+    used: &[bool],
+) -> Option<(usize, &'a ObservedOperation)> {
+    actual
+        .iter()
+        .enumerate()
+        .find(|(index, _)| !used[*index])
+        .map(|(index, operation)| (index, *operation))
 }
 
 fn compare_safety_comments(found: &Counts, failures: &mut Vec<Error>) {
@@ -744,7 +786,7 @@ fn unsafe_drift(
 mod tests {
     // ------------------------------------------------- the `unsafe` inventory
 
-    use super::{Counts, Kind, OPERATIONS, Scan, compare_operations, safety_comments};
+    use super::{Counts, Kind, OPERATIONS, Scan};
     use crate::generated_doc;
     use std::{env, fs, mem, process};
     use syn::visit::Visit as _;
@@ -760,6 +802,81 @@ mod tests {
         };
         counts.safety_by_file.insert(name.to_owned(), safety);
         counts
+    }
+
+    #[test]
+    fn type_identity_preserves_supported_shapes_and_marks_unrecorded_types() {
+        let type_identity = |source: &str| {
+            let ty = syn::parse_str::<syn::Type>(source).expect("the type fixture parses");
+            super::type_identity(&ty)
+        };
+
+        assert_eq!(
+            type_identity("&'a mut crate::Thing"),
+            "&'a mut crate::Thing"
+        );
+        assert_eq!(type_identity("(u8, &str)"), "(u8, &str)");
+        assert_eq!(type_identity("((u8))"), "u8");
+        assert_eq!(type_identity("_"), "_");
+        assert_eq!(type_identity("!"), "!");
+        assert_eq!(type_identity("[u16]"), "[u16]");
+        assert_eq!(type_identity("[u8; 4]"), "<array>");
+        assert_eq!(type_identity("fn(u8) -> bool"), "<fn>");
+        assert_eq!(type_identity("impl Send"), "<impl-trait>");
+        assert_eq!(type_identity("module::Type!()"), "<macro-type>");
+        assert_eq!(type_identity("dyn Send + Sync"), "<trait-object>");
+
+        let inner = "u32".parse().expect("the inner type tokens parse");
+        let group = proc_macro2::Group::new(proc_macro2::Delimiter::None, inner);
+        let group_tokens = proc_macro2::TokenStream::from(proc_macro2::TokenTree::Group(group));
+        let grouped = syn::parse2::<syn::Type>(group_tokens).expect("the grouped type parses");
+        assert_eq!(super::type_identity(&grouped), "u32");
+
+        assert_eq!(
+            super::type_identity(&syn::Type::Verbatim(proc_macro2::TokenStream::new())),
+            "<verbatim-type>"
+        );
+        assert_eq!(
+            super::type_identity(&syn::Type::Verbatim("u8".parse().expect("tokens parse"))),
+            "<verbatim-type>"
+        );
+    }
+
+    #[test]
+    fn expression_identity_preserves_wrappers_and_marks_unrecorded_expressions() {
+        let expression_identity = |source: &str| {
+            let expression =
+                syn::parse_str::<syn::Expr>(source).expect("the expression fixture parses");
+            super::expression_identity(&expression)
+        };
+
+        assert_eq!(expression_identity("((crate::value))"), "crate::value");
+        assert_eq!(expression_identity("42"), "<literal>");
+        assert_eq!(expression_identity("unsafe { *ptr }"), "*ptr");
+        assert_eq!(
+            expression_identity("if ready { run() } else { wait() }"),
+            "<other-expression>"
+        );
+
+        let inner = "crate::value"
+            .parse()
+            .expect("the inner expression tokens parse");
+        let group = proc_macro2::Group::new(proc_macro2::Delimiter::None, inner);
+        let group_tokens = proc_macro2::TokenStream::from(proc_macro2::TokenTree::Group(group));
+        let grouped =
+            syn::parse2::<syn::Expr>(group_tokens).expect("the grouped expression parses");
+        assert_eq!(super::expression_identity(&grouped), "crate::value");
+
+        assert_eq!(
+            super::expression_identity(&syn::Expr::Verbatim(proc_macro2::TokenStream::new())),
+            "<verbatim-expression>"
+        );
+        assert_eq!(
+            super::expression_identity(&syn::Expr::Verbatim(
+                "value".parse().expect("tokens parse")
+            )),
+            "<verbatim-expression>"
+        );
     }
 
     /// The live inventory, as the gate sees it.
@@ -800,7 +917,7 @@ mod tests {
             .entry(("ownership/borrowed_ctx.rs".to_owned(), Kind::Block))
             .or_default() += 1;
 
-        let failures = compare_operations(&counts);
+        let failures = super::compare_operations(&counts);
         let [failure] = failures.as_slice() else {
             panic!("one surprise, one failure: {failures:?}");
         };
@@ -831,7 +948,7 @@ mod tests {
             .per_file
             .remove(&("ownership/borrowed_ctx.rs".to_owned(), Kind::Impl));
 
-        let failures = compare_operations(&counts);
+        let failures = super::compare_operations(&counts);
         let [failure] = failures.as_slice() else {
             panic!("the shortfall is a failure, not a pass: {failures:?}");
         };
@@ -859,7 +976,7 @@ mod tests {
         );
         let counts = scan("ownership/borrowed_ctx.rs", &replaced);
 
-        let failures = compare_operations(&counts);
+        let failures = super::compare_operations(&counts);
         assert!(
             failures.iter().any(|failure| failure
                 .to_string()
@@ -883,7 +1000,7 @@ mod tests {
         );
         let counts = scan("ownership/borrowed_ctx.rs", &replaced);
 
-        let failures = compare_operations(&counts);
+        let failures = super::compare_operations(&counts);
         assert!(
             failures
                 .iter()
@@ -897,14 +1014,14 @@ mod tests {
         let mut counts = repository_counts();
         counts.operations.swap(2, 3);
         assert!(
-            compare_operations(&counts).is_empty(),
+            super::compare_operations(&counts).is_empty(),
             "identity is not a source line or visitor-order contract"
         );
     }
 
     #[test]
     fn safety_comments_are_collected_without_line_identity() {
-        let comments = safety_comments(
+        let comments = super::safety_comments(
             "// SAFETY: first rationale\n// continued.\nunsafe { value }\n\n\
              // SAFETY: second rationale\nunsafe { value }\n",
         );
@@ -929,7 +1046,7 @@ mod tests {
                 vec!["fixture.rs".to_owned()],
                 "not detected in: {source}"
             );
-            let failures = compare_operations(&counts);
+            let failures = super::compare_operations(&counts);
             assert!(
                 failures.iter().any(|failure| failure
                     .to_string()
@@ -976,7 +1093,7 @@ mod tests {
             OPERATIONS.len()
         );
         assert!(
-            compare_operations(&counts).is_empty(),
+            super::compare_operations(&counts).is_empty(),
             "and they agree file by file and kind by kind"
         );
     }
@@ -1006,7 +1123,7 @@ mod tests {
         assert_eq!(counts.per_file.get(&expected), Some(&1));
         assert_eq!(counts.per_file.get(&misplaced), Some(&1));
 
-        let failures = compare_operations(&counts);
+        let failures = super::compare_operations(&counts);
         assert!(
             failures.iter().any(|failure| {
                 let message = failure.to_string();

@@ -7,14 +7,11 @@
 //!
 //! The tests that drain through a [`Study`] count the publications that
 //! carried the drain's records ([`take_carried`]): the finalization renewer
-//! writes from its own thread meanwhile, and under either thread may
+//! writes from its own thread meanwhile, and either thread may
 //! lead the publication that carries the other's records.
 
-use super::group_commit::take_carried;
-use super::journal_storage::fail_apply_after;
-use super::log::take_publications;
 use super::tests::temp_dir;
-use super::{JournalOptions, JournalStorage};
+use super::{JournalOptions, JournalStorage, group_commit, journal_storage, log};
 use crate::error::{Error, Result};
 use crate::id::{StudyId, WorkerId};
 use crate::sampler::Sampler;
@@ -339,9 +336,9 @@ fn draining_a_backlog_publishes_once_per_group_not_per_phase() {
     let (study, storage, keys, _dir) = backlog("group-backlog", BACKLOG, None, None);
     assert_eq!(phases(&storage, &keys), vec![OutboxPhase::Initial; BACKLOG]);
 
-    take_carried();
+    group_commit::take_carried();
     let lagged = lags(|| study.recover_finalizations().expect("drain the backlog"));
-    let published = take_carried();
+    let published = group_commit::take_carried();
 
     assert_eq!(phases(&storage, &keys), vec![OutboxPhase::Done; BACKLOG]);
     // Each record's five phases count as its lag, as one drain per phase
@@ -361,9 +358,13 @@ fn draining_a_backlog_publishes_once_per_group_not_per_phase() {
 #[test]
 fn a_backlog_past_one_group_publishes_one_more_group() {
     let (study, storage, keys, _dir) = backlog("group-full", 65, None, None);
-    take_carried();
+    group_commit::take_carried();
     study.recover_finalizations().expect("drain the backlog");
-    assert_eq!(take_carried(), 4, "acquisition, two groups, release");
+    assert_eq!(
+        group_commit::take_carried(),
+        4,
+        "acquisition, two groups, release"
+    );
     assert_eq!(phases(&storage, &keys), vec![OutboxPhase::Done; 65]);
     let seen = witnessed(&storage, &Scope::Sampler(study.id()));
     assert_eq!(
@@ -378,12 +379,12 @@ fn a_backlog_past_one_group_publishes_one_more_group() {
 #[test]
 fn a_record_with_effects_ends_its_group_before_the_next_callbacks() {
     let (study, storage, keys, _dir) = backlog("group-effects", 3, Some((1, None)), None);
-    take_carried();
+    group_commit::take_carried();
     let lagged = lags(|| study.recover_finalizations().expect("drain the backlog"));
     assert_eq!(lagged, lag_rows("ok", 5, 3));
     // Acquisition; records 0 and 1; the replacement; record 1's Effects
     // advance; record 2; release.
-    assert_eq!(take_carried(), 6);
+    assert_eq!(group_commit::take_carried(), 6);
     assert_eq!(phases(&storage, &keys), vec![OutboxPhase::Done; 3]);
     let seen = [seen_with(0..2, 3), seen_with([2], 4)].concat();
     assert_eq!(witnessed(&storage, &Scope::Sampler(study.id())), seen);
@@ -459,7 +460,7 @@ fn a_record_past_its_callbacks_finishes_without_running_them() {
     let expected = vec![OutboxPhase::Scheduler, OutboxPhase::Resume];
     assert_eq!(phases(&storage, &keys), expected);
 
-    take_carried();
+    group_commit::take_carried();
     let lagged = lags(|| study.recover_finalizations().expect("drain"));
     assert_eq!(phases(&storage, &keys), vec![OutboxPhase::Done; 2]);
     assert_eq!(
@@ -467,7 +468,7 @@ fn a_record_past_its_callbacks_finishes_without_running_them() {
         [lag_rows("ok", 3, 1), lag_rows("ok", 2, 1)].concat()
     );
     // Acquisition; three and two phase advances; release.
-    assert_eq!(take_carried(), 7);
+    assert_eq!(group_commit::take_carried(), 7);
     assert_eq!(
         storage
             .get_state(&Scope::Scheduler(study.id()))
@@ -520,11 +521,11 @@ fn a_group_publishes_once_what_single_calls_publish_one_by_one() {
     let requests = || [every_phase(keys[0], 1), every_phase(keys[1], 2)].concat();
     let ops = grouped.ops().expect("ops");
 
-    take_publications();
+    log::take_publications();
     let advanced = grouped
         .advance_outboxes_owned(owner, requests(), OperationId::NONE)
         .expect("advance the group");
-    assert_eq!(take_publications(), 1);
+    assert_eq!(log::take_publications(), 1);
     assert_eq!(advanced, every_result(2));
     assert_eq!(
         grouped.ops().expect("ops"),
@@ -562,12 +563,12 @@ fn replayed_phases_publish_nothing() {
         .expect("advance");
     let ops = storage.ops().expect("ops");
 
-    take_publications();
+    log::take_publications();
     let replay = storage
         .advance_outboxes_owned(owner, every_phase(keys[0], 1), OperationId::NONE)
         .expect("replay");
     assert_eq!(replay, vec![OutboxPhase::Done; 5]);
-    assert_eq!(take_publications(), 0);
+    assert_eq!(log::take_publications(), 0);
     assert_eq!(storage.ops().expect("ops"), ops);
 }
 
@@ -585,10 +586,10 @@ fn a_failing_request_publishes_the_advances_before_it() {
         OutboxAdvanceRequest::new(keys[0], OutboxPhase::Scheduler),
     ];
 
-    take_publications();
+    log::take_publications();
     let failed = storage.advance_outboxes_owned(owner, requests, OperationId::NONE);
     assert!(matches!(failed, Err(Error::Conflict(_))), "{failed:?}");
-    assert_eq!(take_publications(), 1);
+    assert_eq!(log::take_publications(), 1);
     let expected = vec![OutboxPhase::Scheduler, OutboxPhase::Initial];
     assert_eq!(phases(&storage, &keys), expected);
     assert_eq!(phases(&replayed(&dir), &keys), expected);
@@ -644,9 +645,9 @@ fn grouped_under(
         .zip(1..)
         .flat_map(|(key, state)| every_phase(*key, state))
         .collect();
-    take_publications();
+    log::take_publications();
     let outcome = storage.advance_outboxes_owned(owner, requests, OperationId::NONE);
-    (outcome, take_publications(), keys, dir)
+    (outcome, log::take_publications(), keys, dir)
 }
 
 /// The bytes of the first record [`grouped_under`] advances, measured on a
@@ -723,7 +724,7 @@ fn the_record_cap_ends_the_group() {
 }
 
 /// With compaction on, the record cap compacts instead: the base restarts the
-/// record count, so the sequence completes. Before the base also had to
+/// record count, so the sequence completes. The base also had to
 /// fit the record cap in entries, so a small cap refused it.
 #[test]
 fn the_record_cap_compacts_and_the_group_completes() {
@@ -753,11 +754,11 @@ fn a_failed_group_publication_leaves_journal_and_handle_unchanged() {
 fn a_record_memory_cannot_apply_publishes_nothing_of_its_group() {
     let dir = temp_dir("group-apply");
     let (storage, keys, owner) = claimed(&dir, JournalOptions::new(), 1);
-    fail_apply_after(1);
-    take_publications();
+    journal_storage::fail_apply_after(1);
+    log::take_publications();
     let failed = storage.advance_outboxes_owned(owner, every_phase(keys[0], 1), OperationId::NONE);
     assert!(matches!(failed, Err(Error::Storage(_))), "{failed:?}");
-    assert_eq!(take_publications(), 0);
+    assert_eq!(log::take_publications(), 0);
     assert_eq!(phases(&storage, &keys), vec![OutboxPhase::Initial]);
     assert_eq!(phases(&replayed(&dir), &keys), vec![OutboxPhase::Initial]);
 }

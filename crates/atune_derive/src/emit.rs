@@ -1,6 +1,6 @@
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{DeriveInput, Expr};
+use syn::{DeriveInput, Expr, Type};
 
 use crate::parse::{
     self, AroundPlan, FieldPlan, FixedSource, IntConv, PlanKind, SidesSpec, SpreadPlan,
@@ -212,70 +212,14 @@ impl FieldPlan {
     /// The `decode` field initializer (`ident: <expr>,`).
     fn decode(&self) -> TokenStream2 {
         let ident = &self.ident;
-        let name = &self.name;
         let value = match &self.kind {
-            PlanKind::Float { is_f32: false, .. } | PlanKind::Around { is_f32: false } => {
-                let body = quote! {
-                    __atune::space::ParamValue::F64(__x) => __x,
-                };
-                decode_match(name, "float", &body)
-            }
             PlanKind::Float {
-                is_f32: true,
-                low,
-                high,
-                ..
-            } => {
-                let body = f32_decode_arm(name, Some((low, high)));
-                decode_match(name, "float", &body)
-            }
-            PlanKind::Around { is_f32: true } => {
-                let body = f32_decode_arm(name, None);
-                decode_match(name, "float", &body)
-            }
-            PlanKind::Int {
-                conv: IntConv::Identity,
-                ..
-            } => {
-                let body = quote! {
-                    __atune::space::ParamValue::I64(__x) => __x,
-                };
-                decode_match(name, "integer", &body)
-            }
-            PlanKind::Int { ty, .. } => {
-                let ty_str = quote!(#ty).to_string();
-                let body = quote! {
-                    __atune::space::ParamValue::I64(__x) => <#ty as ::core::convert::TryFrom<i64>>::try_from(__x)
-                        .map_err(|_| __atune::Error::OutOfRange {
-                            param: ::std::string::String::from(#name),
-                            detail: ::std::format!("{} is out of range for `{}`", __x, #ty_str),
-                        })?,
-                };
-                decode_match(name, "integer", &body)
-            }
-            PlanKind::Bool => {
-                let body = quote! {
-                    __atune::space::ParamValue::Bool(__x) => __x,
-                };
-                decode_match(name, "boolean", &body)
-            }
-            PlanKind::Cat { values, .. } => {
-                let count = values.len();
-                let arms = values.iter().enumerate().map(|(index, value)| {
-                    let index = u32::try_from(index).unwrap_or(u32::MAX);
-                    quote! { #index => #value, }
-                });
-                let cat = quote! {
-                    __atune::space::ParamValue::Cat(__idx) => match __idx {
-                        #( #arms )*
-                        __bad => return ::core::result::Result::Err(__atune::Error::OutOfRange {
-                            param: ::std::string::String::from(#name),
-                            detail: ::std::format!("choice index {} is out of range 0..{}", __bad, #count),
-                        }),
-                    },
-                };
-                decode_match(name, "categorical", &cat)
-            }
+                is_f32, low, high, ..
+            } => decode_float(&self.name, *is_f32, Some((low, high))),
+            PlanKind::Around { is_f32 } => decode_float(&self.name, *is_f32, None),
+            PlanKind::Int { ty, conv, .. } => decode_integer(&self.name, ty, conv),
+            PlanKind::Bool => decode_boolean(&self.name),
+            PlanKind::Cat { values, .. } => decode_categorical(&self.name, values),
             PlanKind::Fixed(FixedSource::StructDefault) => {
                 return quote! { #ident: __default.#ident, };
             }
@@ -326,6 +270,54 @@ impl FieldPlan {
         };
         Some(quote! { __params.insert(#name, #insert); })
     }
+}
+
+fn decode_float(name: &str, is_f32: bool, bounds: Option<(&Expr, &Expr)>) -> TokenStream2 {
+    let body = if is_f32 {
+        f32_decode_arm(name, bounds)
+    } else {
+        quote! { __atune::space::ParamValue::F64(__x) => __x, }
+    };
+    decode_match(name, "float", &body)
+}
+
+fn decode_integer(name: &str, ty: &Type, conv: &IntConv) -> TokenStream2 {
+    let body = if matches!(conv, IntConv::Identity) {
+        quote! { __atune::space::ParamValue::I64(__x) => __x, }
+    } else {
+        let ty_str = quote!(#ty).to_string();
+        quote! {
+            __atune::space::ParamValue::I64(__x) => <#ty as ::core::convert::TryFrom<i64>>::try_from(__x)
+                .map_err(|_| __atune::Error::OutOfRange {
+                    param: ::std::string::String::from(#name),
+                    detail: ::std::format!("{} is out of range for `{}`", __x, #ty_str),
+                })?,
+        }
+    };
+    decode_match(name, "integer", &body)
+}
+
+fn decode_boolean(name: &str) -> TokenStream2 {
+    let body = quote! { __atune::space::ParamValue::Bool(__x) => __x, };
+    decode_match(name, "boolean", &body)
+}
+
+fn decode_categorical(name: &str, values: &[Expr]) -> TokenStream2 {
+    let count = values.len();
+    let arms = values.iter().enumerate().map(|(index, value)| {
+        let index = u32::try_from(index).unwrap_or(u32::MAX);
+        quote! { #index => #value, }
+    });
+    let cat = quote! {
+        __atune::space::ParamValue::Cat(__idx) => match __idx {
+            #( #arms )*
+            __bad => return ::core::result::Result::Err(__atune::Error::OutOfRange {
+                param: ::std::string::String::from(#name),
+                detail: ::std::format!("choice index {} is out of range 0..{}", __bad, #count),
+            }),
+        },
+    };
+    decode_match(name, "categorical", &cat)
 }
 
 /// Builds the generated `f32` conversion arm, with the declared inclusive

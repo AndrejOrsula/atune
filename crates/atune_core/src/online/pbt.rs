@@ -161,17 +161,22 @@ impl PbtEngine {
             ));
         }
         for (cluster_index, cluster) in self.clusters.iter().enumerate() {
-            if !cluster.current.is_finite()
-                || !cluster.lo.is_finite()
-                || !cluster.hi.is_finite()
-                || cluster.lo > cluster.hi
-                || cluster.current < cluster.lo
-                || cluster.current > cluster.hi
-            {
-                return Err(Error::Storage(format!(
-                    "online snapshot: PbtLite cluster {cluster_index} has a current value outside its finite bounds"
-                )));
-            }
+            Self::validate_cluster_restored_state(cluster_index, cluster)?;
+        }
+        Ok(())
+    }
+
+    fn validate_cluster_restored_state(cluster_index: usize, cluster: &PbtCluster) -> Result<()> {
+        if !cluster.current.is_finite()
+            || !cluster.lo.is_finite()
+            || !cluster.hi.is_finite()
+            || cluster.lo > cluster.hi
+            || cluster.current < cluster.lo
+            || cluster.current > cluster.hi
+        {
+            return Err(Error::Storage(format!(
+                "online snapshot: PbtLite cluster {cluster_index} has a current value outside its finite bounds"
+            )));
         }
         Ok(())
     }
@@ -241,5 +246,52 @@ mod tests {
         engine.observe(Direction::Minimize, 9.0); // 9 > 3 worsens → reverse → 4→2
         engine.select(&mut out);
         assert_eq!(out[0], 2.0);
+    }
+
+    #[test]
+    fn restored_state_accepts_finite_reward_aggregates() {
+        let mut engine = PbtEngine::new(&[vec![1.0, 0.1, 10.0]], 2, 1.5, 0.5);
+        engine.period_count = 1;
+        engine.period_sum = 2.0;
+        engine.prev_mean = Some(1.0);
+
+        engine
+            .validate_restored_state()
+            .expect("finite aggregate state is valid");
+    }
+
+    #[test]
+    fn restored_state_rejects_non_finite_reward_aggregates() {
+        let expected = "storage: online snapshot: PbtLite has a non-finite reward aggregate";
+        let mut non_finite_sum = PbtEngine::new(&[vec![1.0]], 2, 1.5, 0.5);
+        non_finite_sum.period_sum = f64::INFINITY;
+        assert_eq!(
+            non_finite_sum
+                .validate_restored_state()
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+
+        let mut non_finite_previous_mean = PbtEngine::new(&[vec![1.0]], 2, 1.5, 0.5);
+        non_finite_previous_mean.prev_mean = Some(f64::NAN);
+        assert_eq!(
+            non_finite_previous_mean
+                .validate_restored_state()
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
+
+    #[test]
+    fn restored_state_rejects_reward_sum_without_observations() {
+        let mut engine = PbtEngine::new(&[vec![1.0]], 2, 1.5, 0.5);
+        engine.period_sum = 0.25;
+
+        assert_eq!(
+            engine.validate_restored_state().unwrap_err().to_string(),
+            "storage: online snapshot: PbtLite has a reward sum without period observations"
+        );
     }
 }

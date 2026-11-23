@@ -9,7 +9,7 @@ use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
 use crate::seed_protocol::ReplicateResult;
 use crate::space::Distribution;
 use crate::storage::journal::admission::{self, JournalLimits};
-use crate::storage::journal::record::{self, AssignmentRepr, JsonF64, Op, TerminalOutcomeOp};
+use crate::storage::journal::record::{self, AssignmentRepr, Op, SafeF64, TerminalOutcomeOp};
 use crate::storage::lifecycle::{TerminalOutcome, TrialReservation};
 use crate::storage::{
     OutboxEffect, OutboxEffectKey, OutboxKey, OutboxRecord, Scope, StateBlob, finalization,
@@ -123,434 +123,15 @@ impl JournalState {
     /// Validates the semantic invariants a snapshot must preserve before it
     /// can seed replay. A snapshot is an optimization, but once accepted it
     /// replaces the log prefix, so syntactic JSON/schema validation alone is
-    /// not enough.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "snapshot validation keeps the persisted identity and ownership invariants together"
-    )]
+    /// not enough. Each region is checked against the regions before it.
     fn validate_snapshot_repr(repr: &StateRepr) -> Result<()> {
-        let mut studies = BTreeMap::new();
-        for (index, study) in repr.studies.iter().enumerate() {
-            let expected = u64::try_from(index)
-                .map_err(|_| super::corrupt("snapshot study index does not fit in u64"))?;
-            if study.id.get() != expected {
-                return Err(super::corrupt(&format!(
-                    "snapshot study identity {} does not match replay-derived study#{expected}",
-                    study.id
-                )));
-            }
-            if studies.insert(study.id, study).is_some() {
-                return Err(super::corrupt(&format!(
-                    "snapshot repeats study identity {}",
-                    study.id
-                )));
-            }
-            for key in study.user_attrs.keys() {
-                attrs::validate_user_attr_key(key).map_err(|error| {
-                    super::corrupt(&format!("snapshot study user attribute key: {error}"))
-                })?;
-            }
-            let expected_next = u64::try_from(study.trials.len())
-                .map_err(|_| super::corrupt("snapshot trial count does not fit in u64"))?;
-            if study.next_number != expected_next {
-                return Err(super::corrupt(&format!(
-                    "snapshot {study_id} derives next trial number {}, recorded {}",
-                    expected_next,
-                    study.next_number,
-                    study_id = study.id
-                )));
-            }
-        }
-        let expected_next_study = u64::try_from(repr.studies.len())
-            .map_err(|_| super::corrupt("snapshot study count does not fit in u64"))?;
-        if repr.next_study != expected_next_study {
-            return Err(super::corrupt(&format!(
-                "snapshot next study identity {} does not match {expected_next_study}",
-                repr.next_study
-            )));
-        }
-
-        let mut trials = BTreeMap::new();
-        for (index, entry) in repr.trials.iter().enumerate() {
-            let expected = u64::try_from(index)
-                .map_err(|_| super::corrupt("snapshot trial index does not fit in u64"))?;
-            if entry.id.get() != expected {
-                return Err(super::corrupt(&format!(
-                    "snapshot trial identity {} does not match replay-derived trial#{expected}",
-                    entry.id
-                )));
-            }
-            if entry.id != entry.trial.id {
-                return Err(super::corrupt(&format!(
-                    "snapshot trial entry {} contains record identity {}",
-                    entry.id, entry.trial.id
-                )));
-            }
-            if entry.study != entry.trial.study {
-                return Err(super::corrupt(&format!(
-                    "snapshot trial {trial} has entry owner {entry_study} but record owner {record_study}",
-                    trial = entry.id,
-                    entry_study = entry.study,
-                    record_study = entry.trial.study
-                )));
-            }
-            let study = studies.get(&entry.study).copied().ok_or_else(|| {
-                super::corrupt(&format!(
-                    "snapshot trial {} belongs to unknown study {}",
-                    entry.id, entry.study
-                ))
-            })?;
-            for key in entry.trial.user_attrs.keys() {
-                attrs::validate_user_attr_key(key).map_err(|error| {
-                    super::corrupt(&format!("snapshot trial user attribute key: {error}"))
-                })?;
-            }
-            if entry.seq > study.seq {
-                return Err(super::corrupt(&format!(
-                    "snapshot trial {} has sequence {} beyond study sequence {}",
-                    entry.id, entry.seq, study.seq
-                )));
-            }
-            if let Some(values) = &entry.trial.values {
-                let expected_values = study.cfg.directions().len();
-                if values.len() != expected_values {
-                    return Err(super::corrupt(&format!(
-                        "snapshot trial {} has {} final value(s), study declares {expected_values}",
-                        entry.id,
-                        values.len()
-                    )));
-                }
-            }
-            if trials.insert(entry.id, entry).is_some() {
-                return Err(super::corrupt(&format!(
-                    "snapshot repeats trial identity {}",
-                    entry.id
-                )));
-            }
-        }
-        let expected_next_trial = u64::try_from(repr.trials.len())
-            .map_err(|_| super::corrupt("snapshot trial count does not fit in u64"))?;
-        if repr.next_trial != expected_next_trial {
-            return Err(super::corrupt(&format!(
-                "snapshot next trial identity {} does not match {expected_next_trial}",
-                repr.next_trial
-            )));
-        }
-
-        // Every trial a study lists that belongs to that study. A trial is
-        // admitted here only once its owner is checked, so membership is
-        // membership in the owning study's list, without rescanning that list
-        // per trial entry below.
-        let mut listed_by_owner = BTreeSet::new();
-        for study in &repr.studies {
-            let mut listed = BTreeSet::new();
-            for (number, trial_id) in study.trials.iter().enumerate() {
-                if !listed.insert(*trial_id) {
-                    return Err(super::corrupt(&format!(
-                        "snapshot study {} repeats trial {}",
-                        study.id, trial_id
-                    )));
-                }
-                let trial = trials.get(trial_id).copied().ok_or_else(|| {
-                    super::corrupt(&format!(
-                        "snapshot study {} references missing trial {}",
-                        study.id, trial_id
-                    ))
-                })?;
-                let expected_number = u64::try_from(number)
-                    .map_err(|_| super::corrupt("snapshot trial number does not fit in u64"))?;
-                if trial.study != study.id || trial.trial.number.get() != expected_number {
-                    return Err(super::corrupt(&format!(
-                        "snapshot study {} has foreign or misnumbered trial {}",
-                        study.id, trial_id
-                    )));
-                }
-                listed_by_owner.insert(*trial_id);
-            }
-        }
-        for entry in &repr.trials {
-            if !studies.contains_key(&entry.study) {
-                return Err(super::corrupt(&format!(
-                    "snapshot trial {} belongs to unknown study {}",
-                    entry.id, entry.study
-                )));
-            }
-            if !listed_by_owner.contains(&entry.id) {
-                return Err(super::corrupt(&format!(
-                    "snapshot trial {} is not listed by owning study {}",
-                    entry.id, entry.study
-                )));
-            }
-        }
-
-        // Restore collects these into a map, where a later duplicate would
-        // silently replace an earlier one; the writer can only ever have
-        // persisted one blob per scope.
-        let mut scopes = BTreeSet::new();
-        for (scope, blob) in &repr.states {
-            if !scopes.insert(scope) {
-                return Err(super::corrupt(&format!(
-                    "snapshot repeats state scope {scope:?}"
-                )));
-            }
-            match scope {
-                Scope::Study(study)
-                | Scope::Sampler(study)
-                | Scope::Scheduler(study)
-                | Scope::Named(study, _) => {
-                    if !studies.contains_key(study) {
-                        return Err(super::corrupt(&format!(
-                            "snapshot state scope {scope:?} references unknown study {study}"
-                        )));
-                    }
-                    if finalization::is_reserved_finalization_scope(scope, *study) {
-                        finalization::read_finalization_observation(*study, Some(blob)).map_err(
-                            |error| {
-                                super::corrupt(&format!(
-                                    "snapshot finalization claim state: {error}"
-                                ))
-                            },
-                        )?;
-                    }
-                }
-                Scope::Trial(trial) => {
-                    if !trials.contains_key(trial) {
-                        return Err(super::corrupt(&format!(
-                            "snapshot state scope {scope:?} references unknown trial {trial}"
-                        )));
-                    }
-                }
-            }
-        }
-
-        let mut lifecycle = BTreeSet::new();
-        for entry in &repr.lifecycle {
-            if !entry.managed {
-                return Err(super::corrupt(&format!(
-                    "snapshot lifecycle entry {} is missing its managed marker",
-                    entry.trial
-                )));
-            }
-            let trial = trials.get(&entry.trial).copied().ok_or_else(|| {
-                super::corrupt(&format!(
-                    "snapshot lifecycle entry references unknown trial {}",
-                    entry.trial
-                ))
-            })?;
-            if trial.trial.state == TrialState::Running && entry.owner.is_none() {
-                return Err(super::corrupt(&format!(
-                    "snapshot managed Running trial {} has no lifecycle owner",
-                    entry.trial
-                )));
-            }
-            if let Some(owner) = entry.owner
-                && trial.trial.worker != Some(owner)
-            {
-                return Err(super::corrupt(&format!(
-                    "snapshot lifecycle owner {owner} for {} disagrees with trial worker provenance {:?}",
-                    entry.trial, trial.trial.worker
-                )));
-            }
-            if !lifecycle.insert(entry.trial) {
-                return Err(super::corrupt(&format!(
-                    "snapshot repeats lifecycle entry for {}",
-                    entry.trial
-                )));
-            }
-        }
-
-        // The finalization outbox, held to the rules the *log* path already
-        // enforces. [`apply_outbox_replacement`](Self::apply_outbox_replacement)
-        // refuses an unknown outbox, an unknown effect, a non-replacement
-        // effect, an effect completed twice and a lineage that does not match
-        // its source — every one of them a `corrupt`. A snapshot replaces the
-        // log prefix it folds, so a snapshot that has not been held to the same
-        // rules is a way to seed a state the writer could never have written,
-        // and the outbox is the one region that had no snapshot-side checks at
-        // all. Pre-outbox snapshots carry empty arrays, so every loop here is a
-        // no-op for them.
-        let mut outbox_slots = BTreeMap::new();
-        for record in &repr.outboxes {
-            let trial_id = record.key.trial_id();
-            let trial = trials.get(&trial_id).copied().ok_or_else(|| {
-                super::corrupt(&format!(
-                    "snapshot outbox finalizes unknown trial {trial_id}"
-                ))
-            })?;
-            if !lifecycle.contains(&trial_id) {
-                return Err(super::corrupt(&format!(
-                    "snapshot outbox finalizes {trial_id}, which carries no lifecycle entry"
-                )));
-            }
-            // Slotted by trial and epoch rather than by the whole key, because
-            // [`from_repr`](Self::from_repr) rewrites a legacy worker-`0` key to
-            // the trial's own worker: two records differing only there would
-            // collapse onto one slot on restore and the later would silently
-            // replace the earlier.
-            if outbox_slots
-                .insert((trial_id, record.key.epoch()), record)
-                .is_some()
-            {
-                return Err(super::corrupt(&format!(
-                    "snapshot repeats the outbox for {trial_id} at epoch {}",
-                    record.key.epoch()
-                )));
-            }
-            let study = studies.get(&trial.study).copied().ok_or_else(|| {
-                super::corrupt(&format!(
-                    "snapshot outbox for {trial_id} belongs to unknown study {}",
-                    trial.study
-                ))
-            })?;
-            if let TerminalOutcome::Complete(values) | TerminalOutcome::Pruned(Some(values)) =
-                &record.terminal
-            {
-                let expected = study.cfg.directions().len();
-                if values.len() != expected {
-                    return Err(super::corrupt(&format!(
-                        "snapshot outbox for {trial_id} commits {} final value(s), study declares {expected}",
-                        values.len()
-                    )));
-                }
-            }
-            let mut ids = BTreeSet::new();
-            for effect in &record.intent.effects {
-                if !ids.insert(effect.id) {
-                    return Err(super::corrupt(&format!(
-                        "snapshot outbox for {trial_id} repeats effect id {}",
-                        effect.id
-                    )));
-                }
-                match &effect.effect {
-                    // The target's *state* is deliberately not checked: a resume
-                    // intent is recorded once and the trial it names goes on
-                    // living, so `Paused` is a precondition of discovering the
-                    // effect, not an invariant of holding it.
-                    OutboxEffect::Resume { trial: target } => {
-                        let target_entry = trials.get(target).copied().ok_or_else(|| {
-                            super::corrupt(&format!(
-                                "snapshot outbox effect {} resumes unknown trial {target}",
-                                effect.id
-                            ))
-                        })?;
-                        if target_entry.study != trial.study {
-                            return Err(super::corrupt(&format!(
-                                "snapshot outbox effect {} resumes {target}, which is in another study",
-                                effect.id
-                            )));
-                        }
-                    }
-                    OutboxEffect::CreateReplacement(replacement) => {
-                        if replacement
-                            .retry_of
-                            .is_some_and(|source| source != trial_id)
-                        {
-                            return Err(super::corrupt(&format!(
-                                "snapshot outbox effect {} retries a trial other than its source {trial_id}",
-                                effect.id
-                            )));
-                        }
-                    }
-                }
-            }
-            let mut completed = BTreeSet::new();
-            for done in &record.completed_effects {
-                if done.outbox().trial_id() != trial_id
-                    || done.outbox().epoch() != record.key.epoch()
-                {
-                    return Err(super::corrupt(&format!(
-                        "snapshot outbox for {trial_id} completes an effect belonging to another outbox"
-                    )));
-                }
-                if !ids.contains(&done.effect_id()) {
-                    return Err(super::corrupt(&format!(
-                        "snapshot outbox for {trial_id} completes unknown effect {}",
-                        done.effect_id()
-                    )));
-                }
-                if !completed.insert(done.effect_id()) {
-                    return Err(super::corrupt(&format!(
-                        "snapshot outbox for {trial_id} completes effect {} twice",
-                        done.effect_id()
-                    )));
-                }
-            }
-            // `Effects` is the phase that waits: replay advances past it only
-            // once every discovered effect is complete, and a done record can
-            // take no further effects, so a finished record with an outstanding
-            // one is a state no writer passed through.
-            if record.phase.is_done() && completed.len() != ids.len() {
-                return Err(super::corrupt(&format!(
-                    "snapshot outbox for {trial_id} is done with {} of {} effect(s) complete",
-                    completed.len(),
-                    ids.len()
-                )));
-            }
-        }
-
-        let mut replacements = BTreeSet::new();
-        for entry in &repr.replacement_effects {
-            if !trials.contains_key(&entry.trial) {
-                return Err(super::corrupt(&format!(
-                    "snapshot replacement effect reserves unknown trial {}",
-                    entry.trial
-                )));
-            }
-            let parent = entry.effect.outbox();
-            let slot = (parent.trial_id(), parent.epoch());
-            if !replacements.insert((slot, entry.effect.effect_id())) {
-                return Err(super::corrupt(&format!(
-                    "snapshot repeats replacement effect {} of outbox {}:{}",
-                    entry.effect.effect_id(),
-                    parent.trial_id(),
-                    parent.epoch()
-                )));
-            }
-            let record = outbox_slots.get(&slot).copied().ok_or_else(|| {
-                super::corrupt(&format!(
-                    "snapshot replacement effect references unknown outbox {}:{}",
-                    parent.trial_id(),
-                    parent.epoch()
-                ))
-            })?;
-            let effect = record
-                .intent
-                .effects
-                .iter()
-                .find(|effect| effect.id == entry.effect.effect_id())
-                .ok_or_else(|| {
-                    super::corrupt(&format!(
-                        "snapshot replacement effect references unknown effect {} of outbox {}:{}",
-                        entry.effect.effect_id(),
-                        parent.trial_id(),
-                        parent.epoch()
-                    ))
-                })?;
-            if !matches!(effect.effect, OutboxEffect::CreateReplacement(_)) {
-                return Err(super::corrupt(&format!(
-                    "snapshot replacement effect {} of outbox {}:{} is not a replacement",
-                    entry.effect.effect_id(),
-                    parent.trial_id(),
-                    parent.epoch()
-                )));
-            }
-            // Reserving the replacement and marking its effect complete are one
-            // step in `apply_outbox_replacement`; a recorded replacement whose
-            // effect is still outstanding is a torn half of it.
-            if !record.completed_effects.iter().any(|done| {
-                done.outbox().trial_id() == parent.trial_id()
-                    && done.outbox().epoch() == parent.epoch()
-                    && done.effect_id() == entry.effect.effect_id()
-            }) {
-                return Err(super::corrupt(&format!(
-                    "snapshot replacement effect {} of outbox {}:{} is not marked complete",
-                    entry.effect.effect_id(),
-                    parent.trial_id(),
-                    parent.epoch()
-                )));
-            }
-        }
-        Ok(())
+        let studies = validate_studies(repr)?;
+        let trials = validate_trials(repr, &studies)?;
+        validate_study_listings(repr, &trials)?;
+        validate_states(repr, &studies, &trials)?;
+        let lifecycle = validate_lifecycle(repr, &trials)?;
+        let outboxes = validate_outboxes(repr, &studies, &trials, &lifecycle)?;
+        validate_replacements(repr, &trials, &outboxes)
     }
 
     /// Rebuilds a state from a snapshot after admitting its decoded
@@ -635,6 +216,529 @@ impl JournalState {
         }
         Ok(state)
     }
+}
+
+/// The studies of a snapshot by identity.
+type SnapshotStudies<'repr> = BTreeMap<StudyId, &'repr StudyRepr>;
+
+/// The trial entries of a snapshot by identity.
+type SnapshotTrials<'repr> = BTreeMap<TrialId, &'repr TrialEntryRepr>;
+
+/// The outbox records of a snapshot by trial and epoch.
+type SnapshotOutboxes<'repr> = BTreeMap<(TrialId, u64), &'repr OutboxRecord>;
+
+/// Checks that the studies carry the identities replay would hand out, in
+/// order, with unreserved attribute keys and the next trial number their
+/// trial lists derive. Identities equal to their positions are distinct, so
+/// the map cannot lose a study.
+fn validate_studies(repr: &StateRepr) -> Result<SnapshotStudies<'_>> {
+    let mut studies = BTreeMap::new();
+    for (index, study) in repr.studies.iter().enumerate() {
+        validate_study(index, study)?;
+        studies.insert(study.id, study);
+    }
+    let expected_next_study = u64::try_from(repr.studies.len())
+        .map_err(|_| super::corrupt("snapshot study count does not fit in u64"))?;
+    if repr.next_study != expected_next_study {
+        return Err(super::corrupt(&format!(
+            "snapshot next study identity {} does not match {expected_next_study}",
+            repr.next_study
+        )));
+    }
+    Ok(studies)
+}
+
+/// Checks the study at position `index`.
+fn validate_study(index: usize, study: &StudyRepr) -> Result<()> {
+    let expected = u64::try_from(index)
+        .map_err(|_| super::corrupt("snapshot study index does not fit in u64"))?;
+    if study.id.get() != expected {
+        return Err(super::corrupt(&format!(
+            "snapshot study identity {} does not match replay-derived study#{expected}",
+            study.id
+        )));
+    }
+    for key in study.user_attrs.keys() {
+        attrs::validate_user_attr_key(key).map_err(|error| {
+            super::corrupt(&format!("snapshot study user attribute key: {error}"))
+        })?;
+    }
+    let expected_next = u64::try_from(study.trials.len())
+        .map_err(|_| super::corrupt("snapshot trial count does not fit in u64"))?;
+    if study.next_number != expected_next {
+        return Err(super::corrupt(&format!(
+            "snapshot {study_id} derives next trial number {}, recorded {}",
+            expected_next,
+            study.next_number,
+            study_id = study.id
+        )));
+    }
+    Ok(())
+}
+
+/// Checks that the trial entries carry the identities replay would hand
+/// out, in order, each agreeing with its record and belonging to a known
+/// study it does not run ahead of. Identities equal to their positions are
+/// distinct, so the map cannot lose a trial.
+fn validate_trials<'repr>(
+    repr: &'repr StateRepr,
+    studies: &SnapshotStudies<'_>,
+) -> Result<SnapshotTrials<'repr>> {
+    let mut trials = BTreeMap::new();
+    for (index, entry) in repr.trials.iter().enumerate() {
+        let expected = u64::try_from(index)
+            .map_err(|_| super::corrupt("snapshot trial index does not fit in u64"))?;
+        if entry.id.get() != expected {
+            return Err(super::corrupt(&format!(
+                "snapshot trial identity {} does not match replay-derived trial#{expected}",
+                entry.id
+            )));
+        }
+        validate_trial_entry(entry, studies)?;
+        trials.insert(entry.id, entry);
+    }
+    let expected_next_trial = u64::try_from(repr.trials.len())
+        .map_err(|_| super::corrupt("snapshot trial count does not fit in u64"))?;
+    if repr.next_trial != expected_next_trial {
+        return Err(super::corrupt(&format!(
+            "snapshot next trial identity {} does not match {expected_next_trial}",
+            repr.next_trial
+        )));
+    }
+    Ok(trials)
+}
+
+/// Checks one trial entry against its record and its owning study.
+fn validate_trial_entry(entry: &TrialEntryRepr, studies: &SnapshotStudies<'_>) -> Result<()> {
+    if entry.id != entry.trial.id {
+        return Err(super::corrupt(&format!(
+            "snapshot trial entry {} contains record identity {}",
+            entry.id, entry.trial.id
+        )));
+    }
+    if entry.study != entry.trial.study {
+        return Err(super::corrupt(&format!(
+            "snapshot trial {trial} has entry owner {entry_study} but record owner {record_study}",
+            trial = entry.id,
+            entry_study = entry.study,
+            record_study = entry.trial.study
+        )));
+    }
+    let study = studies.get(&entry.study).copied().ok_or_else(|| {
+        super::corrupt(&format!(
+            "snapshot trial {} belongs to unknown study {}",
+            entry.id, entry.study
+        ))
+    })?;
+    for key in entry.trial.user_attrs.keys() {
+        attrs::validate_user_attr_key(key).map_err(|error| {
+            super::corrupt(&format!("snapshot trial user attribute key: {error}"))
+        })?;
+    }
+    if entry.seq > study.seq {
+        return Err(super::corrupt(&format!(
+            "snapshot trial {} has sequence {} beyond study sequence {}",
+            entry.id, entry.seq, study.seq
+        )));
+    }
+    if let Some(values) = &entry.trial.values {
+        let expected_values = study.cfg.directions().len();
+        if values.len() != expected_values {
+            return Err(super::corrupt(&format!(
+                "snapshot trial {} has {} final value(s), study declares {expected_values}",
+                entry.id,
+                values.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that every study lists each of its own trials once, by number, and
+/// that every trial is listed by its owner. Every trial's owner is already
+/// known, so membership in the owner's list is all that remains.
+fn validate_study_listings(repr: &StateRepr, trials: &SnapshotTrials<'_>) -> Result<()> {
+    let mut listed_by_owner = BTreeSet::new();
+    for study in &repr.studies {
+        validate_study_listing(study, trials, &mut listed_by_owner)?;
+    }
+    match repr
+        .trials
+        .iter()
+        .find(|entry| !listed_by_owner.contains(&entry.id))
+    {
+        Some(entry) => Err(super::corrupt(&format!(
+            "snapshot trial {} is not listed by owning study {}",
+            entry.id, entry.study
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Checks that `study` lists each of its own trials once, by number, and adds
+/// them to `listed_by_owner`.
+fn validate_study_listing(
+    study: &StudyRepr,
+    trials: &SnapshotTrials<'_>,
+    listed_by_owner: &mut BTreeSet<TrialId>,
+) -> Result<()> {
+    let mut listed = BTreeSet::new();
+    for (number, trial_id) in study.trials.iter().enumerate() {
+        if !listed.insert(*trial_id) {
+            return Err(super::corrupt(&format!(
+                "snapshot study {} repeats trial {}",
+                study.id, trial_id
+            )));
+        }
+        let trial = trials.get(trial_id).copied().ok_or_else(|| {
+            super::corrupt(&format!(
+                "snapshot study {} references missing trial {}",
+                study.id, trial_id
+            ))
+        })?;
+        let expected_number = u64::try_from(number)
+            .map_err(|_| super::corrupt("snapshot trial number does not fit in u64"))?;
+        if trial.study != study.id || trial.trial.number.get() != expected_number {
+            return Err(super::corrupt(&format!(
+                "snapshot study {} has foreign or misnumbered trial {}",
+                study.id, trial_id
+            )));
+        }
+        listed_by_owner.insert(*trial_id);
+    }
+    Ok(())
+}
+
+/// Checks that each state scope appears once and names a known study or
+/// trial, and that a finalization claim reads back. Restore collects these
+/// into a map, where a later duplicate would silently replace an earlier one;
+/// the writer can only ever have persisted one blob per scope.
+fn validate_states(
+    repr: &StateRepr,
+    studies: &SnapshotStudies<'_>,
+    trials: &SnapshotTrials<'_>,
+) -> Result<()> {
+    let mut scopes = BTreeSet::new();
+    for (scope, blob) in &repr.states {
+        if !scopes.insert(scope) {
+            return Err(super::corrupt(&format!(
+                "snapshot repeats state scope {scope:?}"
+            )));
+        }
+        match scope {
+            Scope::Study(study)
+            | Scope::Sampler(study)
+            | Scope::Scheduler(study)
+            | Scope::Named(study, _) => {
+                if !studies.contains_key(study) {
+                    return Err(super::corrupt(&format!(
+                        "snapshot state scope {scope:?} references unknown study {study}"
+                    )));
+                }
+                if finalization::is_reserved_finalization_scope(scope, *study) {
+                    finalization::read_finalization_observation(*study, Some(blob)).map_err(
+                        |error| {
+                            super::corrupt(&format!("snapshot finalization claim state: {error}"))
+                        },
+                    )?;
+                }
+            }
+            Scope::Trial(trial) => {
+                if !trials.contains_key(trial) {
+                    return Err(super::corrupt(&format!(
+                        "snapshot state scope {scope:?} references unknown trial {trial}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks each lifecycle entry: marked managed, once per known trial, and
+/// owned only by the worker the trial records. Returns the managed trials.
+fn validate_lifecycle(repr: &StateRepr, trials: &SnapshotTrials<'_>) -> Result<BTreeSet<TrialId>> {
+    let mut lifecycle = BTreeSet::new();
+    for entry in &repr.lifecycle {
+        if !entry.managed {
+            return Err(super::corrupt(&format!(
+                "snapshot lifecycle entry {} is missing its managed marker",
+                entry.trial
+            )));
+        }
+        let trial = trials.get(&entry.trial).copied().ok_or_else(|| {
+            super::corrupt(&format!(
+                "snapshot lifecycle entry references unknown trial {}",
+                entry.trial
+            ))
+        })?;
+        if trial.trial.state == TrialState::Running && entry.owner.is_none() {
+            return Err(super::corrupt(&format!(
+                "snapshot managed Running trial {} has no lifecycle owner",
+                entry.trial
+            )));
+        }
+        if let Some(owner) = entry.owner
+            && trial.trial.worker != Some(owner)
+        {
+            return Err(super::corrupt(&format!(
+                "snapshot lifecycle owner {owner} for {} disagrees with trial worker provenance {:?}",
+                entry.trial, trial.trial.worker
+            )));
+        }
+        if !lifecycle.insert(entry.trial) {
+            return Err(super::corrupt(&format!(
+                "snapshot repeats lifecycle entry for {}",
+                entry.trial
+            )));
+        }
+    }
+    Ok(lifecycle)
+}
+
+/// Holds the finalization outbox to the rules the *log* path already
+/// enforces, and returns the records by trial and epoch.
+///
+/// [`apply_outbox_replacement`](JournalState::apply_outbox_replacement)
+/// refuses an unknown outbox, an unknown effect, a non-replacement effect,
+/// an effect completed twice and a lineage that does not match its source —
+/// every one of them a `corrupt`. A snapshot replaces the log prefix it
+/// folds, so a snapshot that has not been held to the same rules is a way to
+/// seed a state the writer could never have written. Pre-outbox snapshots
+/// carry empty arrays, so every loop here is a no-op for them.
+fn validate_outboxes<'repr>(
+    repr: &'repr StateRepr,
+    studies: &SnapshotStudies<'_>,
+    trials: &SnapshotTrials<'_>,
+    lifecycle: &BTreeSet<TrialId>,
+) -> Result<SnapshotOutboxes<'repr>> {
+    let mut outbox_slots = BTreeMap::new();
+    for record in &repr.outboxes {
+        let trial_id = record.key.trial_id();
+        let trial = trials.get(&trial_id).copied().ok_or_else(|| {
+            super::corrupt(&format!(
+                "snapshot outbox finalizes unknown trial {trial_id}"
+            ))
+        })?;
+        if !lifecycle.contains(&trial_id) {
+            return Err(super::corrupt(&format!(
+                "snapshot outbox finalizes {trial_id}, which carries no lifecycle entry"
+            )));
+        }
+        // Slotted by trial and epoch rather than by the whole key, because
+        // `from_repr_with_limits` rewrites a legacy worker-`0`
+        // key to the trial's own worker: two records differing only there
+        // would collapse onto one slot on restore and the later would
+        // silently replace the earlier.
+        if outbox_slots
+            .insert((trial_id, record.key.epoch()), record)
+            .is_some()
+        {
+            return Err(super::corrupt(&format!(
+                "snapshot repeats the outbox for {trial_id} at epoch {}",
+                record.key.epoch()
+            )));
+        }
+        let study = studies.get(&trial.study).copied().ok_or_else(|| {
+            super::corrupt(&format!(
+                "snapshot outbox for {trial_id} belongs to unknown study {}",
+                trial.study
+            ))
+        })?;
+        validate_outbox_values(record, study)?;
+        let ids = validate_outbox_effects(record, trial, trials)?;
+        validate_completed_effects(record, &ids)?;
+    }
+    Ok(outbox_slots)
+}
+
+/// Checks that the final values an outbox commits, if any, have the arity
+/// of `study`'s directions — the rule the trial record is held to.
+fn validate_outbox_values(record: &OutboxRecord, study: &StudyRepr) -> Result<()> {
+    if let TerminalOutcome::Complete(values) | TerminalOutcome::Pruned(Some(values)) =
+        &record.terminal
+    {
+        let expected = study.cfg.directions().len();
+        if values.len() != expected {
+            return Err(super::corrupt(&format!(
+                "snapshot outbox for {} commits {} final value(s), study declares {expected}",
+                record.key.trial_id(),
+                values.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the effects one outbox discovered: distinct ids, a resume of a
+/// known trial in the outbox's own study, and a replacement retrying only the
+/// outbox's own trial. Returns the effect ids.
+fn validate_outbox_effects(
+    record: &OutboxRecord,
+    trial: &TrialEntryRepr,
+    trials: &SnapshotTrials<'_>,
+) -> Result<BTreeSet<u32>> {
+    let trial_id = record.key.trial_id();
+    let mut ids = BTreeSet::new();
+    for effect in &record.intent.effects {
+        if !ids.insert(effect.id) {
+            return Err(super::corrupt(&format!(
+                "snapshot outbox for {trial_id} repeats effect id {}",
+                effect.id
+            )));
+        }
+        match &effect.effect {
+            // The target's *state* is deliberately not checked: a resume
+            // intent is recorded once and the trial it names goes on
+            // living, so `Paused` is a precondition of discovering the
+            // effect, not an invariant of holding it.
+            OutboxEffect::Resume { trial: target } => {
+                let target_entry = trials.get(target).copied().ok_or_else(|| {
+                    super::corrupt(&format!(
+                        "snapshot outbox effect {} resumes unknown trial {target}",
+                        effect.id
+                    ))
+                })?;
+                if target_entry.study != trial.study {
+                    return Err(super::corrupt(&format!(
+                        "snapshot outbox effect {} resumes {target}, which is in another study",
+                        effect.id
+                    )));
+                }
+            }
+            OutboxEffect::CreateReplacement(replacement) => {
+                if replacement
+                    .retry_of
+                    .is_some_and(|source| source != trial_id)
+                {
+                    return Err(super::corrupt(&format!(
+                        "snapshot outbox effect {} retries a trial other than its source {trial_id}",
+                        effect.id
+                    )));
+                }
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Checks the completions one outbox holds: each its own, of a discovered
+/// effect, once. `Effects` is the phase that waits: replay advances past it
+/// only once every discovered effect is complete, and a done record can take
+/// no further effects, so a finished record with an outstanding one is a
+/// state no writer passed through.
+fn validate_completed_effects(record: &OutboxRecord, ids: &BTreeSet<u32>) -> Result<()> {
+    let trial_id = record.key.trial_id();
+    let mut completed = BTreeSet::new();
+    for done in &record.completed_effects {
+        if done.outbox().trial_id() != trial_id || done.outbox().epoch() != record.key.epoch() {
+            return Err(super::corrupt(&format!(
+                "snapshot outbox for {trial_id} completes an effect belonging to another outbox"
+            )));
+        }
+        if !ids.contains(&done.effect_id()) {
+            return Err(super::corrupt(&format!(
+                "snapshot outbox for {trial_id} completes unknown effect {}",
+                done.effect_id()
+            )));
+        }
+        if !completed.insert(done.effect_id()) {
+            return Err(super::corrupt(&format!(
+                "snapshot outbox for {trial_id} completes effect {} twice",
+                done.effect_id()
+            )));
+        }
+    }
+    if record.phase.is_done() && completed.len() != ids.len() {
+        return Err(super::corrupt(&format!(
+            "snapshot outbox for {trial_id} is done with {} of {} effect(s) complete",
+            completed.len(),
+            ids.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Checks each recorded replacement: a known reserved trial, once per
+/// effect, of a completed replacement effect of a known outbox.
+fn validate_replacements(
+    repr: &StateRepr,
+    trials: &SnapshotTrials<'_>,
+    outboxes: &SnapshotOutboxes<'_>,
+) -> Result<()> {
+    let mut replacements = BTreeSet::new();
+    for entry in &repr.replacement_effects {
+        if !trials.contains_key(&entry.trial) {
+            return Err(super::corrupt(&format!(
+                "snapshot replacement effect reserves unknown trial {}",
+                entry.trial
+            )));
+        }
+        let parent = entry.effect.outbox();
+        let slot = (parent.trial_id(), parent.epoch());
+        if !replacements.insert((slot, entry.effect.effect_id())) {
+            return Err(super::corrupt(&format!(
+                "snapshot repeats replacement effect {} of outbox {}:{}",
+                entry.effect.effect_id(),
+                parent.trial_id(),
+                parent.epoch()
+            )));
+        }
+        let record = outboxes.get(&slot).copied().ok_or_else(|| {
+            super::corrupt(&format!(
+                "snapshot replacement effect references unknown outbox {}:{}",
+                parent.trial_id(),
+                parent.epoch()
+            ))
+        })?;
+        validate_replacement_effect(entry.effect, record)?;
+    }
+    Ok(())
+}
+
+/// Checks that `effect` names a completed replacement effect of `record`.
+/// Reserving the replacement and marking its effect complete are one step in
+/// [`apply_outbox_replacement`](JournalState::apply_outbox_replacement); a
+/// recorded replacement whose effect is still outstanding is a torn half of
+/// it.
+fn validate_replacement_effect(effect: OutboxEffectKey, record: &OutboxRecord) -> Result<()> {
+    let parent = effect.outbox();
+    let discovered = record
+        .intent
+        .effects
+        .iter()
+        .find(|discovered| discovered.id == effect.effect_id())
+        .ok_or_else(|| {
+            super::corrupt(&format!(
+                "snapshot replacement effect references unknown effect {} of outbox {}:{}",
+                effect.effect_id(),
+                parent.trial_id(),
+                parent.epoch()
+            ))
+        })?;
+    if !matches!(discovered.effect, OutboxEffect::CreateReplacement(_)) {
+        return Err(super::corrupt(&format!(
+            "snapshot replacement effect {} of outbox {}:{} is not a replacement",
+            effect.effect_id(),
+            parent.trial_id(),
+            parent.epoch()
+        )));
+    }
+    // Every completion `record` holds is its own (`validate_completed_effects`),
+    // so the effect id alone identifies it.
+    if !record
+        .completed_effects
+        .iter()
+        .any(|done| done.effect_id() == effect.effect_id())
+    {
+        return Err(super::corrupt(&format!(
+            "snapshot replacement effect {} of outbox {}:{} is not marked complete",
+            effect.effect_id(),
+            parent.trial_id(),
+            parent.epoch()
+        )));
+    }
+    Ok(())
 }
 
 /// Admits the collection sizes in a decoded snapshot before replay turns them
@@ -799,7 +903,7 @@ fn normalize_snapshot_key(
 ///
 /// A mirror rather than `#[derive(Serialize)]` on the state itself, for two
 /// reasons: the maps are keyed by types JSON cannot use as object keys, and
-/// every `f64` has to go through [`JsonF64`] so that a `NaN` objective value
+/// every `f64` has to go through [`SafeF64`] so that a `NaN` objective value
 /// survives a snapshot the same way it survives the log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(in crate::storage::journal) struct StateRepr {
@@ -905,9 +1009,9 @@ struct TrialRepr {
     /// The distribution each parameter came from.
     distributions: BTreeMap<String, Distribution>,
     /// Final objective values, once known.
-    values: Option<Vec<JsonF64>>,
+    values: Option<Vec<SafeF64>>,
     /// Intermediate reports, in report order.
-    intermediates: Vec<(u64, Vec<JsonF64>)>,
+    intermediates: Vec<(u64, Vec<SafeF64>)>,
     /// Creation time.
     created_at_millis: u64,
     /// Completion time, once finished.
@@ -950,11 +1054,11 @@ impl From<&FrozenTrial> for TrialRepr {
             values: trial
                 .values
                 .as_ref()
-                .map(|values| JsonF64::wrap_all(values)),
+                .map(|values| SafeF64::wrap_all(values)),
             intermediates: trial
                 .intermediates
                 .iter()
-                .map(|intermediate| (intermediate.step, JsonF64::wrap_all(&intermediate.values)))
+                .map(|intermediate| (intermediate.step, SafeF64::wrap_all(&intermediate.values)))
                 .collect(),
             created_at_millis: trial.created_at_millis,
             finished_at_millis: trial.finished_at_millis,
@@ -981,13 +1085,13 @@ impl From<&TrialRepr> for FrozenTrial {
             values: repr
                 .values
                 .as_ref()
-                .map(|values| JsonF64::unwrap_all(values)),
+                .map(|values| SafeF64::unwrap_all(values)),
             intermediates: repr
                 .intermediates
                 .iter()
                 .map(|(step, values)| Intermediate {
                     step: *step,
-                    values: JsonF64::unwrap_all(values),
+                    values: SafeF64::unwrap_all(values),
                 })
                 .collect(),
             created_at_millis: repr.created_at_millis,

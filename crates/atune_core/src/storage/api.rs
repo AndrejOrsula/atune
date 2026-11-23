@@ -3,6 +3,7 @@
 use super::finite;
 use super::import_batch::AtomicImportStorage;
 use super::lifecycle::{ParamWrite, TrialLifecycleStorage};
+use super::outbox::OutboxRecord;
 use super::snapshot::{SnapshotConsistency, SnapshotRequest, StorageSnapshot};
 use crate::attrs::UserAttrs;
 use crate::error::{Error, Result};
@@ -776,27 +777,7 @@ pub trait Storage: Send + Sync {
             }
         }
 
-        let mut outboxes = Vec::new();
-        if request.includes_outbox()
-            && let Some(lifecycle) = self.trial_lifecycle()
-        {
-            match super::snapshot::read_outbox_pages(self, lifecycle, request.study()) {
-                Ok(page_outboxes) => outboxes = page_outboxes,
-                Err(Error::Unsupported(_) | Error::ResourceLimit { .. }) => {
-                    // A full snapshot is an explicitly unbounded public
-                    // result. Preserve the old source-compatible behavior
-                    // when a backend has no page capability or one record is
-                    // larger than the finite page budget.
-                    for record in lifecycle.list_outbox()? {
-                        if self.get_trial(record.key.trial_id())?.study == request.study() {
-                            outboxes.push(record);
-                        }
-                    }
-                    outboxes.sort_unstable_by_key(|record| record.key);
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        let outboxes = read_snapshot_outboxes(self, request)?;
 
         Ok(StorageSnapshot::new(
             deltas,
@@ -975,6 +956,34 @@ pub trait Storage: Send + Sync {
     /// [`Error::NotFound`] if the trial does
     /// not exist.
     fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial>;
+}
+
+fn read_snapshot_outboxes<S: Storage + ?Sized>(
+    storage: &S,
+    request: &SnapshotRequest,
+) -> Result<Vec<OutboxRecord>> {
+    let mut outboxes = Vec::new();
+    if request.includes_outbox()
+        && let Some(lifecycle) = storage.trial_lifecycle()
+    {
+        match super::snapshot::read_outbox_pages(storage, lifecycle, request.study()) {
+            Ok(page_outboxes) => outboxes = page_outboxes,
+            Err(Error::Unsupported(_) | Error::ResourceLimit { .. }) => {
+                // A full snapshot is an explicitly unbounded public
+                // result. Preserve the old source-compatible behavior
+                // when a backend has no page capability or one record is
+                // larger than the finite page budget.
+                for record in lifecycle.list_outbox()? {
+                    if storage.get_trial(record.key.trial_id())?.study == request.study() {
+                        outboxes.push(record);
+                    }
+                }
+                outboxes.sort_unstable_by_key(|record| record.key);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(outboxes)
 }
 
 #[cfg(test)]

@@ -554,7 +554,6 @@ pub(super) fn esc(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::render_html;
     use crate::summary::{self, StudySummary};
     use atune::id::{StudyId, TrialId, TrialNumber, WorkerId};
     use atune::space::{Distribution, ParamValue};
@@ -665,7 +664,7 @@ mod tests {
 
     #[test]
     fn report_contains_the_key_facts() {
-        let html = render_html(&demo_summary());
+        let html = super::render_html(&demo_summary());
         assert!(html.contains("demo-study"), "study name");
         assert!(html.contains("<title>atune report — demo-study</title>"));
         assert!(html.contains("324.77"), "best value");
@@ -687,7 +686,7 @@ mod tests {
             Some((3, 10.0)),
             "the hydrated constrained history ends at the feasible trial"
         );
-        let html = render_html(&summary);
+        let html = super::render_html(&summary);
         assert!(
             html.contains("<strong>Trial #1</strong> · objective = <code>10</code>"),
             "the feasible trial, not an attractive infeasible/undeclared one, is best"
@@ -712,7 +711,7 @@ mod tests {
         done.phase = OutboxPhase::Done;
         summary.pending_finalizations.push(done);
 
-        let html = render_html(&summary);
+        let html = super::render_html(&summary);
         assert!(html.contains("Pending finalizations (1)"));
         assert!(html.contains(">Effects</code>"));
         assert!(html.contains(">11</code>"));
@@ -733,7 +732,7 @@ mod tests {
             completed_effects: vec![OutboxEffectKey::new(key, 11)],
         });
 
-        let html = render_html(&summary);
+        let html = super::render_html(&summary);
         assert!(
             html.contains("Snapshot consistency: BestEffort"),
             "the report must not present a best-effort read as atomic"
@@ -745,7 +744,7 @@ mod tests {
 
     #[test]
     fn report_is_valid_self_contained_html() {
-        let html = render_html(&demo_summary());
+        let html = super::render_html(&demo_summary());
         assert!(html.starts_with("<!DOCTYPE html>"), "html doctype");
         assert!(html.trim_end().ends_with("</html>"), "closes html");
         // Self-contained: no external assets of any kind.
@@ -761,8 +760,8 @@ mod tests {
 
     #[test]
     fn report_is_deterministic() {
-        let a = render_html(&demo_summary());
-        let b = render_html(&demo_summary());
+        let a = super::render_html(&demo_summary());
+        let b = super::render_html(&demo_summary());
         assert_eq!(a, b, "the same study must produce byte-identical HTML");
     }
 
@@ -775,7 +774,7 @@ mod tests {
         // descending-importance order, each value in the documented `{:.4}`
         // format. Pinning name-then-value per row means swapping the two `<td>`
         // columns, reversing the rows, or widening the format all fail here.
-        let html = render_html(&two_param_summary());
+        let html = super::render_html(&two_param_summary());
         assert!(html.contains("PED-ANOVA"), "importance caption");
         assert!(
             html.contains("<thead><tr><th>parameter</th><th>importance</th></tr></thead>"),
@@ -836,7 +835,7 @@ mod tests {
         view.upsert(trial(0, TrialState::Complete, Some(100.0), 1e-3));
         view.upsert(trial(1, TrialState::Complete, Some(f64::INFINITY), 3e-3));
         view.upsert(trial(2, TrialState::Complete, Some(250.0), 5e-3));
-        let html = render_html(&StudySummary::new(&config, &view));
+        let html = super::render_html(&StudySummary::new(&config, &view));
         assert!(
             html.contains("Not enough completed trials to assess importance"),
             "a non-finite-objective trial must not count toward the floor"
@@ -857,7 +856,7 @@ mod tests {
         let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
         view.upsert(trial(0, TrialState::Complete, Some(1.0), 1e-3));
         view.upsert(trial(1, TrialState::Complete, Some(2.0), 3e-3));
-        let html = render_html(&StudySummary::new(&config, &view));
+        let html = super::render_html(&StudySummary::new(&config, &view));
         assert!(
             html.contains("Not enough completed trials to assess importance"),
             "a study with two completed trials shows the importance floor note"
@@ -883,7 +882,7 @@ mod tests {
             5e-3,
         ));
         view.upsert(trial(3, TrialState::Complete, Some(250.0), 9e-3));
-        let html = render_html(&StudySummary::new(&config, &view));
+        let html = super::render_html(&StudySummary::new(&config, &view));
         // The two finite trials still plot; no coordinate is non-finite.
         assert!(html.contains("<svg"), "finite trials still produce a chart");
         for bad in [
@@ -926,7 +925,7 @@ mod tests {
         view.upsert(wide(1, 0.0, 0.0));
         view.upsert(wide(2, f64::MAX, f64::MAX));
 
-        let html = render_html(&StudySummary::new(&config, &view));
+        let html = super::render_html(&StudySummary::new(&config, &view));
         assert!(html.contains("<svg"), "the charts still render");
         for bad in ["\"NaN\"", "NaN,", ",NaN", "=\"NaN", "\"inf\"", "\"-inf\""] {
             assert!(
@@ -954,7 +953,7 @@ mod tests {
             .unwrap();
         let view = StudyView::new(STUDY, vec![Direction::Minimize], None);
         let summary = StudySummary::new(&config, &view);
-        let html = render_html(&summary);
+        let html = super::render_html(&summary);
         assert!(
             !html.contains("<script>alert(1)</script>"),
             "must be escaped"
@@ -975,7 +974,7 @@ mod tests {
         trial.values = Some(vec![f64::NAN]);
         view.upsert(trial);
 
-        let html = render_html(&StudySummary::new(&config, &view));
+        let html = super::render_html(&StudySummary::new(&config, &view));
 
         assert!(!html.contains("No completed trials yet"), "{html}");
         assert_eq!(
@@ -993,7 +992,7 @@ mod tests {
             .with_directions([Direction::Minimize])
             .unwrap();
         let view = StudyView::new(STUDY, vec![Direction::Minimize], None);
-        let html = render_html(&StudySummary::new(&config, &view));
+        let html = super::render_html(&StudySummary::new(&config, &view));
         assert!(html.contains("No completed trials yet"));
         assert!(html.contains("Trials (0)"));
 
@@ -1006,7 +1005,7 @@ mod tests {
         t.state = TrialState::Complete;
         t.values = Some(vec![0.1, 9.0]);
         view.upsert(t);
-        let html = render_html(&StudySummary::new(&config, &view));
+        let html = super::render_html(&StudySummary::new(&config, &view));
         assert!(html.contains("no single best trial") || html.contains("no single best"));
         assert!(
             html.contains("multi-objective")
@@ -1045,7 +1044,7 @@ mod tests {
             view.upsert(trial);
         }
 
-        let html = render_html(&StudySummary::new(&config, &view));
+        let html = super::render_html(&StudySummary::new(&config, &view));
         let section = html
             .split_once("<h2>Pareto front (2)")
             .and_then(|(_, rest)| rest.split_once("<h2>Optimization history</h2>"))
@@ -1085,7 +1084,7 @@ mod tests {
             );
             view.upsert(t);
         }
-        let html = render_html(&StudySummary::new(&config, &view));
+        let html = super::render_html(&StudySummary::new(&config, &view));
         assert!(
             html.contains("No parameters are shared across the completed trials"),
             "disjoint parameter sets show the empty-intersection note"
@@ -1114,7 +1113,7 @@ mod tests {
             )]
             view.upsert(trial(number, TrialState::Complete, Some(number as f64), lr));
         }
-        let html = render_html(&StudySummary::new(&config, &view));
+        let html = super::render_html(&StudySummary::new(&config, &view));
 
         let section = html
             .split_once("<h2>Findings</h2>")
@@ -1152,7 +1151,7 @@ mod tests {
                 .unwrap_or(1e-3);
             view.upsert(trial(number, TrialState::Complete, Some(objective), lr));
         }
-        let html = render_html(&StudySummary::new(&config, &view));
+        let html = super::render_html(&StudySummary::new(&config, &view));
         // Sixteen trials leave `Inert` (32) and the sampler rules unrun, so
         // the note is qualified and names them rather than claiming all-clear.
         assert!(
@@ -1173,7 +1172,7 @@ mod tests {
         for number in 0..3_u64 {
             view.upsert(trial(number, TrialState::Complete, Some(1.0), 1e-3));
         }
-        let html = render_html(&StudySummary::new(&config, &view));
+        let html = super::render_html(&StudySummary::new(&config, &view));
         assert!(
             html.contains("Too few trials to say anything yet"),
             "expected the too-few-trials note"
@@ -1202,7 +1201,7 @@ mod tests {
             )
             .unwrap();
 
-        let html = render_html(&summary);
+        let html = super::render_html(&summary);
         assert!(
             html.contains("lr&#39;s upper bound stopped growing: LimitReached"),
             "persisted policy must make GrowthStopped visible:\n{html}"

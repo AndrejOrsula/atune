@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use super::introspection::{Member, MemberKind, ModuleSurface};
+use super::introspection::{Member, MemberKind, ModuleSurface, Param};
 use super::python_stub::TABLE;
 use super::table::TypeTable;
 use crate::error::Result;
@@ -127,14 +127,34 @@ pub(super) fn render_module(
     surfaces: &[ModuleSurface],
     dotted: &str,
 ) -> Result<String> {
-    let surface = surfaces
+    let surface = module_surface(surfaces, dotted)?;
+    let is_package = dotted == "atune";
+    let mut out = module_header(table, surface);
+    let members = module_members(surface)?;
+    render_submodules(&mut out, &members.submodules, is_package);
+    render_constants(&mut out, table, surface, &members.constants, is_package)?;
+    for member in members.classes {
+        out.push_str(&class_block(table, surface.dotted, member)?);
+        out.push('\n');
+    }
+    for member in members.functions {
+        let dotted = format!("{}.{}", surface.dotted, member.name);
+        out.push_str(&callable_block(table, &dotted, member, 0)?);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn module_surface<'a>(surfaces: &'a [ModuleSurface], dotted: &str) -> Result<&'a ModuleSurface> {
+    surfaces
         .iter()
         .find(|surface| surface.dotted == dotted)
         .ok_or_else(|| {
             super::python_stub::unclassifiable(format!("no live module surface for `{dotted}`"))
-        })?;
-    let is_package = dotted == "atune";
+        })
+}
 
+fn module_header(table: &TypeTable, surface: &ModuleSurface) -> String {
     let mut out = String::new();
     out.push_str(&banner(surface));
     // The module docstring must be the file's first *statement* or it is only a
@@ -162,21 +182,31 @@ pub(super) fn render_module(
         out.push('\n');
     }
 
-    // Import sibling stubs before any annotation refers to them. A `.pyi` is
-    // not executed, but keeping names available in source order also makes the
-    // output valid to tools that inspect annotations as expressions.
-    let mut classes: Vec<&Member> = Vec::new();
-    let mut functions: Vec<&Member> = Vec::new();
-    let mut submodules: Vec<&Member> = Vec::new();
-    let mut constants: Vec<&Member> = Vec::new();
+    out
+}
+
+struct ModuleMembers<'a> {
+    classes: Vec<&'a Member>,
+    functions: Vec<&'a Member>,
+    submodules: Vec<&'a Member>,
+    constants: Vec<&'a Member>,
+}
+
+fn module_members(surface: &ModuleSurface) -> Result<ModuleMembers<'_>> {
+    let mut members = ModuleMembers {
+        classes: Vec::new(),
+        functions: Vec::new(),
+        submodules: Vec::new(),
+        constants: Vec::new(),
+    };
     for member in &surface.members {
         match member.kind {
             MemberKind::Class { .. } | MemberKind::Enum { .. } | MemberKind::Alias { .. } => {
-                classes.push(member);
+                members.classes.push(member);
             }
-            MemberKind::Callable { .. } => functions.push(member),
-            MemberKind::Submodule => submodules.push(member),
-            MemberKind::Constant => constants.push(member),
+            MemberKind::Callable { .. } => members.functions.push(member),
+            MemberKind::Submodule => members.submodules.push(member),
+            MemberKind::Constant => members.constants.push(member),
             MemberKind::Property => {
                 return Err(super::python_stub::unclassifiable(format!(
                     "`{}.{}` is a module-level property, which this generator has no rule for",
@@ -187,13 +217,27 @@ pub(super) fn render_module(
     }
     // Keep alphabetical order within each group so a one-symbol change remains
     // a one-line diff.
-    classes.sort_by(|left, right| left.name.cmp(&right.name));
-    functions.sort_by(|left, right| left.name.cmp(&right.name));
-    submodules.sort_by(|left, right| left.name.cmp(&right.name));
-    constants.sort_by(|left, right| left.name.cmp(&right.name));
+    members
+        .classes
+        .sort_by(|left, right| left.name.cmp(&right.name));
+    members
+        .functions
+        .sort_by(|left, right| left.name.cmp(&right.name));
+    members
+        .submodules
+        .sort_by(|left, right| left.name.cmp(&right.name));
+    members
+        .constants
+        .sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(members)
+}
 
+fn render_submodules(out: &mut String, submodules: &[&Member], is_package: bool) {
     if is_package && !submodules.is_empty() {
-        for member in &submodules {
+        // Import sibling stubs before any annotation refers to them. A `.pyi` is
+        // not executed, but keeping names available in source order also makes the
+        // output valid to tools that inspect annotations as expressions.
+        for member in submodules {
             // A package stub imports sibling stubs so annotations such as
             // `samplers.Sampler` resolve to the shipped typed module rather
             // than degrading the runtime module to `ModuleType`.
@@ -201,10 +245,18 @@ pub(super) fn render_module(
         }
         out.push('\n');
     }
+}
 
-    // Constants first: `__version__` is a name a reader looks up at the top of a
-    // stub, and it is one line.
+fn render_constants(
+    out: &mut String,
+    table: &TypeTable,
+    surface: &ModuleSurface,
+    constants: &[&Member],
+    is_package: bool,
+) -> Result<()> {
     if is_package && !constants.is_empty() {
+        // Constants first: `__version__` is a name a reader looks up at the top of a
+        // stub, and it is one line.
         for member in constants {
             let dotted = format!("{}.{}", surface.dotted, member.name);
             let annotation = table
@@ -215,16 +267,7 @@ pub(super) fn render_module(
         }
         out.push('\n');
     }
-    for member in classes {
-        out.push_str(&class_block(table, surface.dotted, member)?);
-        out.push('\n');
-    }
-    for member in functions {
-        let dotted = format!("{}.{}", surface.dotted, member.name);
-        out.push_str(&callable_block(table, &dotted, member, 0)?);
-        out.push('\n');
-    }
-    Ok(out)
+    Ok(())
 }
 
 /// The banner every generated stub opens with.
@@ -261,6 +304,16 @@ fn class_block(table: &TypeTable, module: &str, member: &Member) -> Result<Strin
             member.name
         )));
     };
+    class_body(table, module, member, bases, members)
+}
+
+fn class_body(
+    table: &TypeTable,
+    module: &str,
+    member: &Member,
+    bases: &[String],
+    members: &[Member],
+) -> Result<String> {
     let mut out = String::new();
     let heading = if bases.is_empty() {
         format!("class {}", member.name)
@@ -279,9 +332,20 @@ fn class_block(table: &TypeTable, module: &str, member: &Member) -> Result<Strin
         // A docstring alone is a legal body; nothing else is needed.
         return Ok(out);
     }
+    out.push_str(&class_members(table, module, &member.name, members)?);
+    Ok(out)
+}
+
+fn class_members(
+    table: &TypeTable,
+    module: &str,
+    class_name: &str,
+    members: &[Member],
+) -> Result<String> {
+    let mut out = String::new();
     for nested in members {
         out.push('\n');
-        let dotted = format!("{module}.{}.{}", member.name, nested.name);
+        let dotted = format!("{module}.{class_name}.{}", nested.name);
         match nested.kind {
             MemberKind::Property => out.push_str(&property_block(table, &dotted, nested)?),
             MemberKind::Callable { .. } => {
@@ -369,38 +433,7 @@ pub(super) fn callable_block(
         .get(dotted)
         .ok_or_else(|| super::table::missing(dotted, "symbols"))?;
 
-    let mut rendered: Vec<String> = Vec::with_capacity(params.len() + 1);
-    if *is_method {
-        rendered.push(if *is_class_method { "cls" } else { "self" }.to_owned());
-    }
-    let mut star_written = false;
-    for param in params {
-        if param.keyword_only && !star_written {
-            rendered.push("*".to_owned());
-            star_written = true;
-        }
-        let annotation = types.params.get(&param.name).ok_or_else(|| {
-            super::python_stub::unclassifiable(format!(
-                "`{dotted}` takes `{}`, which has no annotation.\nhint: add it to {TABLE}:\n\
-                 hint:   [symbols.\"{dotted}\"]\n\
-                 hint:   params = {{ {} = \"…\" }}",
-                param.name, param.name
-            ))
-        })?;
-        rendered.push(match &param.default {
-            Some(default) => format!("{}: {annotation} = {default}", param.name),
-            None => format!("{}: {annotation}", param.name),
-        });
-    }
-    for name in types.params.keys() {
-        if !params.iter().any(|param| &param.name == name) {
-            return Err(super::python_stub::unclassifiable(format!(
-                "{TABLE}: `symbols.\"{dotted}\".params` annotates `{name}`, which the binding does \
-                 not take"
-            )));
-        }
-    }
-
+    let rendered = callable_parameters(types, dotted, params, *is_method, *is_class_method)?;
     let pad = " ".repeat(indent);
     let mut out = String::new();
     if *is_class_method {
@@ -422,6 +455,67 @@ pub(super) fn callable_block(
         }
     }
     Ok(out)
+}
+
+fn callable_parameters(
+    types: &super::table::SymbolTypes,
+    dotted: &str,
+    params: &[Param],
+    is_method: bool,
+    is_class_method: bool,
+) -> Result<Vec<String>> {
+    let mut rendered: Vec<String> = Vec::with_capacity(params.len() + 1);
+    if is_method {
+        rendered.push(if is_class_method { "cls" } else { "self" }.to_owned());
+    }
+    let mut star_written = false;
+    for param in params {
+        callable_parameter(types, dotted, param, &mut star_written, &mut rendered)?;
+    }
+    check_parameter_names(types, dotted, params)?;
+    Ok(rendered)
+}
+
+fn callable_parameter(
+    types: &super::table::SymbolTypes,
+    dotted: &str,
+    param: &Param,
+    star_written: &mut bool,
+    rendered: &mut Vec<String>,
+) -> Result<()> {
+    if param.keyword_only && !*star_written {
+        rendered.push("*".to_owned());
+        *star_written = true;
+    }
+    let annotation = types.params.get(&param.name).ok_or_else(|| {
+        super::python_stub::unclassifiable(format!(
+            "`{dotted}` takes `{}`, which has no annotation.\nhint: add it to {TABLE}:\n\
+             hint:   [symbols.\"{dotted}\"]\n\
+             hint:   params = {{ {} = \"…\" }}",
+            param.name, param.name
+        ))
+    })?;
+    rendered.push(match &param.default {
+        Some(default) => format!("{}: {annotation} = {default}", param.name),
+        None => format!("{}: {annotation}", param.name),
+    });
+    Ok(())
+}
+
+fn check_parameter_names(
+    types: &super::table::SymbolTypes,
+    dotted: &str,
+    params: &[Param],
+) -> Result<()> {
+    for name in types.params.keys() {
+        if !params.iter().any(|param| &param.name == name) {
+            return Err(super::python_stub::unclassifiable(format!(
+                "{TABLE}: `symbols.\"{dotted}\".params` annotates `{name}`, which the binding does \
+                 not take"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Renders a docstring at `indent` columns.

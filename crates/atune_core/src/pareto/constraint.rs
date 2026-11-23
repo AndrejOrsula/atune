@@ -46,6 +46,7 @@
 //! is what ranks two infeasible solutions against each other
 //! ([`compare_violations`](crate::pareto::compare_violations)).
 
+use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
 use crate::storage::Scope;
 use crate::storage::trial_state::TrialStateSpec;
@@ -59,8 +60,11 @@ pub const CONSTRAINT_BLOB_KIND: &str = "atune.constraints";
 /// ([`TrialConstraints`]).
 pub const CONSTRAINT_BLOB_VERSION: u32 = 1;
 
-pub(crate) const CONSTRAINT_STATE: TrialStateSpec =
-    TrialStateSpec::new(CONSTRAINT_BLOB_KIND, CONSTRAINT_BLOB_VERSION, false);
+pub(crate) const CONSTRAINT_STATE: TrialStateSpec = TrialStateSpec::new(
+    CONSTRAINT_BLOB_KIND,
+    CONSTRAINT_BLOB_VERSION,
+    /* legacy_shared_scope */ false,
+);
 
 /// The [`Scope`] a trial's constraint values are stored under.
 ///
@@ -69,6 +73,18 @@ pub(crate) const CONSTRAINT_STATE: TrialStateSpec =
 #[must_use]
 pub fn constraint_scope(study: StudyId, trial: TrialId) -> Scope {
     CONSTRAINT_STATE.scope(study, trial)
+}
+
+/// The number of constraint dimensions, as the `u32` storage records.
+///
+/// # Errors
+///
+/// [`Error::OutOfRange`] if `dimensions` exceeds `u32::MAX`.
+pub(crate) fn arity(dimensions: usize) -> Result<u32> {
+    u32::try_from(dimensions).map_err(|_| Error::OutOfRange {
+        param: "constraints".into(),
+        detail: "constraint vector has more than u32::MAX dimensions".into(),
+    })
 }
 
 /// The constraint values a trial recorded.
@@ -267,7 +283,6 @@ pub fn worst_constraints<S: AsRef<[f64]>>(replicates: &[S]) -> Vec<f64> {
 
 #[cfg(test)]
 mod iterator_input_tests {
-    use super::{is_feasible, total_violation};
 
     #[test]
     fn iterator_inputs_match_slice_edge_cases() {
@@ -281,27 +296,49 @@ mod iterator_input_tests {
         ];
 
         for values in cases {
-            let feasible = is_feasible(*values);
-            let violation = total_violation(*values);
+            let feasible = super::is_feasible(*values);
+            let violation = super::total_violation(*values);
 
-            assert_eq!(is_feasible(values.iter()), feasible);
-            assert_eq!(is_feasible(values.iter().copied()), feasible);
-            assert_eq!(is_feasible(values.to_vec()), feasible);
+            assert_eq!(super::is_feasible(values.iter()), feasible);
+            assert_eq!(super::is_feasible(values.iter().copied()), feasible);
+            assert_eq!(super::is_feasible(values.to_vec()), feasible);
             assert_eq!(
-                total_violation(values.iter()).to_bits(),
+                super::total_violation(values.iter()).to_bits(),
                 violation.to_bits(),
                 "borrowed iterator for {values:?}"
             );
             assert_eq!(
-                total_violation(values.iter().copied()).to_bits(),
+                super::total_violation(values.iter().copied()).to_bits(),
                 violation.to_bits(),
                 "lazy iterator for {values:?}"
             );
             assert_eq!(
-                total_violation(values.to_vec()).to_bits(),
+                super::total_violation(values.to_vec()).to_bits(),
                 violation.to_bits(),
                 "owned vector for {values:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod arity_tests {
+    use crate::error::Error;
+
+    #[test]
+    fn a_representable_dimension_count_is_its_own_arity() {
+        assert_eq!(super::arity(0).unwrap(), 0);
+        assert_eq!(super::arity(3).unwrap(), 3);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_dimension_count_past_u32_is_out_of_range() {
+        let refused = super::arity(usize::MAX).unwrap_err();
+        assert!(
+            matches!(&refused, Error::OutOfRange { param, .. } if param == "constraints"),
+            "{refused:?}"
+        );
+        assert!(refused.to_string().contains("u32::MAX"), "{refused}");
     }
 }

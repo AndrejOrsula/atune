@@ -750,10 +750,7 @@ fn digit_permutations(dim: usize, base: u64, digits: usize, seed: u64) -> Vec<Ve
 )]
 #[allow(clippy::float_cmp, reason = "tests compare exact constants")]
 mod tests {
-    use super::{
-        HALTON_DIMENSIONS, Qmc, QmcSequence, SOBOL_DIMENSIONS, halton_coordinate,
-        scrambled_sobol_coordinate, sobol_coordinate,
-    };
+    use super::{HALTON_DIMENSIONS, Qmc, QmcSequence, SOBOL_DIMENSIONS};
     use crate::error::Error;
     use crate::id::{StudyId, TrialId, TrialNumber};
     use crate::sampler::{Random, Sampler};
@@ -834,14 +831,18 @@ mod tests {
     #[test]
     fn coordinates_are_in_the_unit_interval() {
         for dim in 0..SOBOL_DIMENSIONS {
-            assert_eq!(sobol_coordinate(0, dim), Some(0.0), "point 0 is the origin");
+            assert_eq!(
+                super::sobol_coordinate(0, dim),
+                Some(0.0),
+                "point 0 is the origin"
+            );
             for index in 0..256 {
-                let c = sobol_coordinate(index, dim).unwrap();
+                let c = super::sobol_coordinate(index, dim).unwrap();
                 assert!((0.0..1.0).contains(&c), "dim {dim} index {index}: {c}");
             }
         }
         assert_eq!(
-            sobol_coordinate(0, SOBOL_DIMENSIONS),
+            super::sobol_coordinate(0, SOBOL_DIMENSIONS),
             None,
             "beyond the table"
         );
@@ -879,8 +880,8 @@ mod tests {
 
         let mut sobol_hits = [[false; CELLS]; CELLS];
         for index in 0..N {
-            let x = sobol_coordinate(index, 0).unwrap();
-            let y = sobol_coordinate(index, 1).unwrap();
+            let x = super::sobol_coordinate(index, 0).unwrap();
+            let y = super::sobol_coordinate(index, 1).unwrap();
             sobol_hits[cell(x)][cell(y)] = true;
         }
         let sobol_cells = sobol_hits.iter().flatten().filter(|hit| **hit).count();
@@ -1079,7 +1080,7 @@ mod tests {
     fn first_dimension_is_a_balanced_van_der_corput() {
         let mut seen = BTreeSet::new();
         for index in 0..8 {
-            let c = sobol_coordinate(index, 0).unwrap();
+            let c = super::sobol_coordinate(index, 0).unwrap();
             // Eighths: 0, 1/2, 1/4, 3/4, 1/8, 5/8, 3/8, 7/8 — all distinct.
             seen.insert((c * 8.0) as u64);
         }
@@ -1126,11 +1127,12 @@ mod tests {
             let mut differs_from_plain = false;
             let mut differs_between_seeds = false;
             for index in 0..512 {
-                let a = scrambled_sobol_coordinate(index, dim, 7).unwrap();
-                assert_eq!(Some(a), scrambled_sobol_coordinate(index, dim, 7));
+                let a = super::scrambled_sobol_coordinate(index, dim, 7).unwrap();
+                assert_eq!(Some(a), super::scrambled_sobol_coordinate(index, dim, 7));
                 assert!((0.0..1.0).contains(&a), "dim {dim} index {index}: {a}");
-                differs_from_plain |= Some(a) != sobol_coordinate(index, dim);
-                differs_between_seeds |= Some(a) != scrambled_sobol_coordinate(index, dim, 8);
+                differs_from_plain |= Some(a) != super::sobol_coordinate(index, dim);
+                differs_between_seeds |=
+                    Some(a) != super::scrambled_sobol_coordinate(index, dim, 8);
             }
             assert!(
                 differs_from_plain,
@@ -1138,7 +1140,10 @@ mod tests {
             );
             assert!(differs_between_seeds, "dim {dim}: the seed must matter");
         }
-        assert_eq!(scrambled_sobol_coordinate(0, SOBOL_DIMENSIONS, 7), None);
+        assert_eq!(
+            super::scrambled_sobol_coordinate(0, SOBOL_DIMENSIONS, 7),
+            None
+        );
     }
 
     /// THE STRATIFICATION ORACLE: the first `2^k` scrambled Sobol points put
@@ -1153,7 +1158,7 @@ mod tests {
                     let bins = 1_u64 << k;
                     let mut seen = vec![false; bins as usize];
                     for index in 0..bins {
-                        let c = scrambled_sobol_coordinate(index, dim, seed).unwrap();
+                        let c = super::scrambled_sobol_coordinate(index, dim, seed).unwrap();
                         let bin = (c * bins as f64) as usize;
                         assert!(
                             !seen[bin],
@@ -1185,10 +1190,10 @@ mod tests {
                 let n = 1_u64 << m;
                 let points: Vec<(f64, f64)> = (0..n)
                     .map(|index| {
-                        let x = scrambled_sobol_coordinate(index, 0, seed).unwrap();
-                        let y = scrambled_sobol_coordinate(index, 1, seed).unwrap();
-                        moved |= Some(x) != sobol_coordinate(index, 0)
-                            || Some(y) != sobol_coordinate(index, 1);
+                        let x = super::scrambled_sobol_coordinate(index, 0, seed).unwrap();
+                        let y = super::scrambled_sobol_coordinate(index, 1, seed).unwrap();
+                        moved |= Some(x) != super::sobol_coordinate(index, 0)
+                            || Some(y) != super::sobol_coordinate(index, 1);
                         (x, y)
                     })
                     .collect();
@@ -1226,7 +1231,7 @@ mod tests {
                 TrialMeta::new_with_study_seed(TrialId::new(9), TrialNumber::new(number), 999);
             assert_eq!(a, qmc.sample_relative(&study, &other, &space).unwrap());
             let x = a.get("x").and_then(ParamValue::as_f64).unwrap();
-            assert_eq!(x, scrambled_sobol_coordinate(number, 0, 11).unwrap());
+            assert_eq!(x, super::scrambled_sobol_coordinate(number, 0, 11).unwrap());
         }
         for sampler in [
             Qmc::new().with_scramble(5),
@@ -1284,18 +1289,18 @@ mod tests {
         let base5 = [0.0, 1.0 / 5.0, 2.0 / 5.0, 3.0 / 5.0, 4.0 / 5.0];
         for index in 0..5_u64 {
             let i = index as usize;
-            assert_eq!(halton_coordinate(index, 0, None), Some(base2[i]));
-            assert_eq!(halton_coordinate(index, 1, None), Some(base3[i]));
-            assert_eq!(halton_coordinate(index, 2, None), Some(base5[i]));
+            assert_eq!(super::halton_coordinate(index, 0, None), Some(base2[i]));
+            assert_eq!(super::halton_coordinate(index, 1, None), Some(base3[i]));
+            assert_eq!(super::halton_coordinate(index, 2, None), Some(base5[i]));
         }
         // Index 5 in base 5 is `10₅`, whose inverse is `0.01₅ = 1/25`; index 7
         // in base 2 is `111₂` → `0.111₂ = 7/8`.
-        assert_eq!(halton_coordinate(5, 2, None), Some(1.0 / 25.0));
-        assert_eq!(halton_coordinate(7, 0, None), Some(7.0 / 8.0));
+        assert_eq!(super::halton_coordinate(5, 2, None), Some(1.0 / 25.0));
+        assert_eq!(super::halton_coordinate(7, 0, None), Some(7.0 / 8.0));
         // The bases really are the primes, in order.
         assert_eq!(&super::HALTON_BASES[..6], &[2, 3, 5, 7, 11, 13]);
         assert_eq!(super::HALTON_BASES[HALTON_DIMENSIONS - 1], 1619);
-        assert_eq!(halton_coordinate(0, HALTON_DIMENSIONS, None), None);
+        assert_eq!(super::halton_coordinate(0, HALTON_DIMENSIONS, None), None);
 
         // Through the sampler, with sorted-name dimension assignment.
         let space = unit_square();
@@ -1590,16 +1595,16 @@ mod tests {
     fn scrambled_halton_is_deterministic_in_range_and_stratified() {
         for dim in [0_usize, 1, 2, 7, HALTON_DIMENSIONS - 1] {
             for index in [0_u64, 1, 2, 1000, u64::from(u32::MAX)] {
-                let a = halton_coordinate(index, dim, Some(9)).unwrap();
-                assert_eq!(Some(a), halton_coordinate(index, dim, Some(9)));
+                let a = super::halton_coordinate(index, dim, Some(9)).unwrap();
+                assert_eq!(Some(a), super::halton_coordinate(index, dim, Some(9)));
                 assert!((0.0..1.0).contains(&a), "dim {dim} index {index}: {a}");
             }
-            let plain_max = halton_coordinate(u64::from(u32::MAX), dim, None).unwrap();
+            let plain_max = super::halton_coordinate(u64::from(u32::MAX), dim, None).unwrap();
             assert!((0.0..1.0).contains(&plain_max));
         }
         assert_ne!(
-            halton_coordinate(1, 0, Some(9)),
-            halton_coordinate(1, 0, Some(10)),
+            super::halton_coordinate(1, 0, Some(9)),
+            super::halton_coordinate(1, 0, Some(10)),
             "the seed must matter"
         );
         for (dim, base, levels) in [(0_usize, 2_u64, 8_u32), (1, 3, 5), (2, 5, 3)] {
@@ -1607,7 +1612,7 @@ mod tests {
                 let bins = base.pow(k);
                 let mut seen = vec![false; bins as usize];
                 for index in 0..bins {
-                    let c = halton_coordinate(index, dim, Some(4)).unwrap();
+                    let c = super::halton_coordinate(index, dim, Some(4)).unwrap();
                     let bin = ((c * bins as f64) as usize).min(bins as usize - 1);
                     assert!(!seen[bin], "base {base} k {k}: bin {bin} hit twice");
                     seen[bin] = true;
@@ -1669,8 +1674,8 @@ mod tests {
 
             for dim in [0_usize, 1, 2, 7, 31, HALTON_DIMENSIONS - 1] {
                 let base = super::HALTON_BASES[dim];
-                assert_eq!(halton_coordinate(0, dim, None), Some(0.0));
-                let first = halton_coordinate(0, dim, Some(seed)).unwrap();
+                assert_eq!(super::halton_coordinate(0, dim, None), Some(0.0));
+                let first = super::halton_coordinate(0, dim, Some(seed)).unwrap();
                 assert_ne!(
                     first, 0.0,
                     "seed {seed} dim {dim}: the first point is still the radical inverse"

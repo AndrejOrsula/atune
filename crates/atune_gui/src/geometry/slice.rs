@@ -68,7 +68,6 @@ pub(crate) fn slice_geometry(points: &[SlicePoint]) -> SliceGeometry {
 
 #[cfg(test)]
 mod tests {
-    use super::{slice_geometry, slice_points};
     use crate::demo;
     use crate::geometry::slice::SlicePoint;
     use atune_core::id::{StudyId, TrialId, TrialNumber};
@@ -94,9 +93,9 @@ mod tests {
         let mut view = StudyView::new(StudyId::new(0), vec![Direction::Minimize], None);
         view.upsert(trial(0, 0.1, 5.0));
         view.upsert(trial(1, 0.3, 1.0));
-        let points = slice_points(&view, "lr", 0);
+        let points = super::slice_points(&view, "lr", 0);
         assert_eq!(points.len(), 2);
-        let geo = slice_geometry(&points);
+        let geo = super::slice_geometry(&points);
         assert_eq!(geo.x_range, (0.1, 0.3));
         assert_eq!(geo.y_range, (1.0, 5.0));
         assert_eq!(geo.markers[0], super::P::new(0.0, 1.0));
@@ -107,13 +106,16 @@ mod tests {
     fn a_missing_param_yields_no_points() {
         let mut view = StudyView::new(StudyId::new(0), vec![Direction::Minimize], None);
         view.upsert(trial(0, 0.1, 5.0));
-        assert_eq!(slice_points(&view, "nonexistent", 0), [] as [SlicePoint; 0]);
+        assert_eq!(
+            super::slice_points(&view, "nonexistent", 0),
+            [] as [SlicePoint; 0]
+        );
     }
 
     #[test]
     fn the_demo_slices_its_learning_rate() {
         let data = &demo::demo_studies()[0];
-        let points = slice_points(&data.view, "lr", 0);
+        let points = super::slice_points(&data.view, "lr", 0);
         assert!(points.len() >= 3, "several trials set lr");
     }
 
@@ -125,7 +127,7 @@ mod tests {
         view.upsert(wrong);
 
         assert!(
-            slice_points(&view, "lr", 0).is_empty(),
+            super::slice_points(&view, "lr", 0).is_empty(),
             "a scalar slice must not accept a multi-objective trial"
         );
     }

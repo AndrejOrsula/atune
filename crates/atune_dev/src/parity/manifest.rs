@@ -51,6 +51,13 @@ pub struct Manifest {
     pub pairs: Vec<Pair>,
 }
 
+#[derive(Debug, Default)]
+struct Claims {
+    names: BTreeSet<String>,
+    rust: BTreeSet<String>,
+    python: BTreeSet<String>,
+}
+
 impl Manifest {
     /// Reads, validates and returns the manifest.
     ///
@@ -69,48 +76,25 @@ impl Manifest {
         })?;
 
         let mut manifest = Self::default();
-        let mut named = BTreeSet::new();
-        let mut claimed_rust = BTreeSet::new();
-        let mut claimed_python = BTreeSet::new();
+        let mut claims = Claims::default();
+        Self::load_entries(root, &document, &mut manifest, &mut claims)?;
 
+        // The rule that makes silent exclusion impossible.
+        unclaimed(root, RUST_DIR, "rs", &claims.rust, &[])?;
+        unclaimed(root, PYTHON_DIR, "py", &claims.python, PYTHON_NON_EXAMPLES)?;
+        Ok(manifest)
+    }
+
+    fn load_entries(
+        root: &Path,
+        document: &DocumentMut,
+        manifest: &mut Self,
+        claims: &mut Claims,
+    ) -> Result<()> {
         for (key, item) in document.iter() {
             match key {
-                "pair" => {
-                    for entry in array_of_tables(item, "pair")? {
-                        let pair = Self::pair(entry)?;
-                        if !named.insert(pair.name.clone()) {
-                            return Err(Error::manifest(
-                                Path::new(MANIFEST),
-                                format!(
-                                    "duplicate pair name `{}`; names are unique because a \
-                                         name also names the golden file",
-                                    pair.name
-                                ),
-                            ));
-                        }
-                        require_file(root, &format!("{RUST_DIR}/{}.rs", pair.rust), &pair.name)?;
-                        require_file(root, &format!("{PYTHON_DIR}/{}", pair.python), &pair.name)?;
-                        forbid_fused_multiply_add(root, &pair)?;
-                        claimed_rust.insert(format!("{}.rs", pair.rust));
-                        claimed_python.insert(pair.python.clone());
-                        manifest.pairs.push(pair);
-                    }
-                }
-                "unpaired" => {
-                    for entry in array_of_tables(item, "unpaired")? {
-                        let (arm, file) = Self::unpaired(entry)?;
-                        match arm {
-                            Arm::Rust => {
-                                require_file(root, &format!("{RUST_DIR}/{file}.rs"), "unpaired")?;
-                                claimed_rust.insert(format!("{file}.rs"));
-                            }
-                            Arm::Python => {
-                                require_file(root, &format!("{PYTHON_DIR}/{file}"), "unpaired")?;
-                                claimed_python.insert(file);
-                            }
-                        }
-                    }
-                }
+                "pair" => Self::load_pairs(root, item, manifest, claims)?,
+                "unpaired" => Self::load_unpaired(root, item, claims)?,
                 other => {
                     return Err(Error::manifest(
                         Path::new(MANIFEST),
@@ -119,11 +103,62 @@ impl Manifest {
                 }
             }
         }
+        Ok(())
+    }
 
-        // The rule that makes silent exclusion impossible.
-        unclaimed(root, RUST_DIR, "rs", &claimed_rust, &[])?;
-        unclaimed(root, PYTHON_DIR, "py", &claimed_python, PYTHON_NON_EXAMPLES)?;
-        Ok(manifest)
+    fn load_pairs(
+        root: &Path,
+        item: &toml_edit::Item,
+        manifest: &mut Self,
+        claims: &mut Claims,
+    ) -> Result<()> {
+        for entry in array_of_tables(item, "pair")? {
+            let pair = Self::pair(entry)?;
+            Self::claim_pair(root, &pair, claims)?;
+            manifest.pairs.push(pair);
+        }
+        Ok(())
+    }
+
+    fn claim_pair(root: &Path, pair: &Pair, claims: &mut Claims) -> Result<()> {
+        if !claims.names.insert(pair.name.clone()) {
+            return Err(Error::manifest(
+                Path::new(MANIFEST),
+                format!(
+                    "duplicate pair name `{}`; names are unique because a \
+                     name also names the golden file",
+                    pair.name
+                ),
+            ));
+        }
+        require_file(root, &format!("{RUST_DIR}/{}.rs", pair.rust), &pair.name)?;
+        require_file(root, &format!("{PYTHON_DIR}/{}", pair.python), &pair.name)?;
+        forbid_fused_multiply_add(root, pair)?;
+        claims.rust.insert(format!("{}.rs", pair.rust));
+        claims.python.insert(pair.python.clone());
+        Ok(())
+    }
+
+    fn load_unpaired(root: &Path, item: &toml_edit::Item, claims: &mut Claims) -> Result<()> {
+        for entry in array_of_tables(item, "unpaired")? {
+            let (arm, file) = Self::unpaired(entry)?;
+            Self::claim_unpaired(root, arm, &file, claims)?;
+        }
+        Ok(())
+    }
+
+    fn claim_unpaired(root: &Path, arm: Arm, file: &str, claims: &mut Claims) -> Result<()> {
+        match arm {
+            Arm::Rust => {
+                require_file(root, &format!("{RUST_DIR}/{file}.rs"), "unpaired")?;
+                claims.rust.insert(format!("{file}.rs"));
+            }
+            Arm::Python => {
+                require_file(root, &format!("{PYTHON_DIR}/{file}"), "unpaired")?;
+                claims.python.insert(file.to_owned());
+            }
+        }
+        Ok(())
     }
 
     /// Reads one `[[pair]]`.
@@ -131,11 +166,23 @@ impl Manifest {
         let name = required_string(entry, "name", "a pair")?;
         let rust = required_string(entry, "rust", &name)?;
         let python = required_string(entry, "python", &name)?;
+        let compare = Self::comparison(entry, &name)?;
+        let args = Self::pair_args(entry, &name)?;
+
+        Ok(Pair {
+            name,
+            rust,
+            python,
+            compare,
+            args,
+        })
+    }
+
+    fn comparison(entry: &toml_edit::Table, name: &str) -> Result<Compare> {
         let mode = entry.get("compare").map_or_else(
             || Ok("parity-block".to_owned()),
-            |item| string_value(item, "compare", &name),
+            |item| string_value(item, "compare", name),
         )?;
-
         let compare = match mode.as_str() {
             "parity-block" => Compare::ParityBlock,
             "params-only" => {
@@ -184,9 +231,12 @@ impl Manifest {
                 ));
             }
         };
+        Ok(compare)
+    }
 
-        let args = match entry.get("args") {
-            None => Vec::new(),
+    fn pair_args(entry: &toml_edit::Table, name: &str) -> Result<Vec<String>> {
+        match entry.get("args") {
+            None => Ok(Vec::new()),
             Some(item) => {
                 let array = item.as_array().ok_or_else(|| {
                     Error::manifest(
@@ -204,17 +254,9 @@ impl Manifest {
                             )
                         })
                     })
-                    .collect::<Result<Vec<_>>>()?
+                    .collect::<Result<Vec<_>>>()
             }
-        };
-
-        Ok(Pair {
-            name,
-            rust,
-            python,
-            compare,
-            args,
-        })
+        }
     }
 
     /// Reads one `[[unpaired]]`, returning which arm it names and the file.
@@ -442,7 +484,7 @@ fn unclaimed(
 
 #[cfg(test)]
 mod tests {
-    use super::{Manifest, PYTHON_DIR, RUST_DIR, rust_sources, sources, unclaimed};
+    use super::{Manifest, PYTHON_DIR, RUST_DIR};
     use crate::parity::block::Compare;
     use crate::test_support::TempDir;
     use crate::{error, generated_doc};
@@ -462,6 +504,91 @@ mod tests {
             .get(0)
             .unwrap();
         Manifest::pair(entry)
+    }
+
+    fn parse_pair(source: &str) -> error::Result<super::Pair> {
+        let document: DocumentMut = source.parse().unwrap();
+        let entry = document["pair"]
+            .as_array_of_tables()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        Manifest::pair(entry)
+    }
+
+    #[test]
+    fn comparison_defaults_to_parity_block_and_accepts_explicit_mode() {
+        let default =
+            parse_pair("[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\n")
+                .unwrap();
+        assert_eq!(default.compare, Compare::ParityBlock);
+
+        let explicit = parse_pair(
+            "[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\ncompare = \"parity-block\"\n",
+        )
+        .unwrap();
+        assert_eq!(explicit.compare, Compare::ParityBlock);
+    }
+
+    #[test]
+    fn params_only_requires_a_tolerance_and_reason() {
+        let missing_tolerance = parse_pair(
+            "[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\ncompare = \"params-only\"\nreason = \"known limitation\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            missing_tolerance
+                .to_string()
+                .contains("needs a float `tolerance`")
+        );
+
+        let missing_reason = parse_pair(
+            "[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\ncompare = \"params-only\"\ntolerance = 0.1\n",
+        )
+        .unwrap_err();
+        assert!(missing_reason.to_string().contains("needs a `reason`"));
+    }
+
+    #[test]
+    fn unknown_comparison_mode_is_rejected() {
+        let error = parse_pair(
+            "[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\ncompare = \"text\"\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown `compare` value `text`"));
+    }
+
+    #[test]
+    fn pair_args_default_empty_and_preserve_string_order() {
+        let absent =
+            parse_pair("[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\n")
+                .unwrap();
+        assert!(absent.args.is_empty());
+
+        let specified = parse_pair(
+            "[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\nargs = [\"--seed\", \"7\", \"--quiet\"]\n",
+        )
+        .unwrap();
+        assert_eq!(specified.args, ["--seed", "7", "--quiet"]);
+    }
+
+    #[test]
+    fn pair_args_reject_non_array_and_non_string_values() {
+        let non_array = parse_pair(
+            "[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\nargs = \"--seed\"\n",
+        )
+        .unwrap_err();
+        assert!(non_array.to_string().contains("`args` must be an array"));
+
+        let non_string = parse_pair(
+            "[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\nargs = [\"--seed\", 7]\n",
+        )
+        .unwrap_err();
+        assert!(
+            non_string
+                .to_string()
+                .contains("every `args` element must be a string")
+        );
     }
 
     #[test]
@@ -500,7 +627,7 @@ mod tests {
         fs::write(examples.join("__pycache__/cached.rs"), "").unwrap();
 
         let mut found = Vec::new();
-        sources(&examples, RUST_DIR, "", "rs", &mut found).unwrap();
+        super::sources(&examples, RUST_DIR, "", "rs", &mut found).unwrap();
         found.sort();
         assert_eq!(
             found,
@@ -509,7 +636,7 @@ mod tests {
 
         // Claimed by path, so a nested file that no entry names is still reported.
         let claimed = BTreeSet::from(["top.rs".to_owned()]);
-        let error = unclaimed(root, RUST_DIR, "rs", &claimed, &[]).unwrap_err();
+        let error = super::unclaimed(root, RUST_DIR, "rs", &claimed, &[]).unwrap_err();
         assert!(error.to_string().contains("nested/deep.rs"), "{error}");
     }
 
@@ -521,7 +648,7 @@ mod tests {
         // the case is not the one the repository is in.
         let root = generated_doc::repo_root();
         assert!(
-            !rust_sources(root).unwrap().is_empty(),
+            !super::rust_sources(root).unwrap().is_empty(),
             "{RUST_DIR} is empty"
         );
         let manifest = Manifest::load(root).unwrap();

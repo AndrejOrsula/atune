@@ -1,4 +1,4 @@
-use super::{GrowthReplay, widen};
+use super::GrowthReplay;
 use crate::id::{StudyId, TrialId, TrialNumber};
 use crate::space::growth::proposal::{self, Proposal};
 use crate::space::growth::{GrowthReason, Open, Side, SpacePolicy};
@@ -91,7 +91,7 @@ fn a_pressed_bound_grows_by_the_factor_and_widen_reports_it() {
     )
     .unwrap()])
     .unwrap();
-    let widened = widen(&policy, &view, schema).unwrap();
+    let widened = super::widen(&policy, &view, schema).unwrap();
     assert_eq!(
         widened.distribution("x"),
         replay.live("x"),
@@ -161,10 +161,9 @@ fn replay_equal_infeasible_violations_break_ties_by_trial_number() {
 }
 
 /// A raw view's front may hold feasible candidates of two declared widths.
-/// Each width ranks by objective, here a scramble of the trial
-/// number, so ordering across widths by trial number made cycles, and the
-/// from-scratch sort panicked ("does not correctly implement a total order")
-/// once the front passed 20 members. The total order ranks the wider
+/// Each width ranks by objective, here a scramble of the trial number, so
+/// ordering across widths by trial number made cycles and the from-scratch
+/// sort panicked once the front passed 20 members. The total order ranks the wider
 /// declaration first: the top set is the width-2 candidates' best, every one
 /// pressing `x`'s upper bound, where the width-1 candidates sit at `x = 50`.
 #[test]
@@ -188,7 +187,7 @@ fn a_ragged_width_front_ranks_the_wider_declaration_first() {
         view.upsert(trial);
     }
 
-    let widened = widen(&policy, &view, SpaceSchema::new()).unwrap();
+    let widened = super::widen(&policy, &view, SpaceSchema::new()).unwrap();
     assert_eq!(
         widened.distribution("x"),
         Some(&Distribution::Float {
@@ -385,14 +384,14 @@ fn the_no_growth_case_returns_the_input_schema_untouched() {
     )
     .unwrap()])
     .unwrap();
-    let widened = widen(&policy, &view, schema.clone()).unwrap();
+    let widened = super::widen(&policy, &view, schema.clone()).unwrap();
     assert_eq!(widened, schema, "no decision, no rebuild");
 }
 
 #[test]
 fn a_define_by_run_policy_is_injected_into_an_empty_space() {
     let (policy, view) = pressed_view();
-    let widened = widen(&policy, &view, SpaceSchema::new()).unwrap();
+    let widened = super::widen(&policy, &view, SpaceSchema::new()).unwrap();
     assert_eq!(
         widened.distribution("x"),
         Some(&Distribution::Float {
@@ -507,7 +506,7 @@ fn stepped_limit_clamp_preserves_the_seed_grid() {
     );
 }
 
-/// float arm: a stepped float side snaps to the grid as an integer one
+/// The float arm: a stepped float side snaps to the grid as an integer one
 /// does, and the stored `high` stays a grid point.
 #[test]
 fn stepped_float_limit_clamp_preserves_the_seed_grid() {
@@ -539,6 +538,56 @@ fn stepped_float_limit_clamp_preserves_the_seed_grid() {
         Distribution::try_new_with_stepped_float(0.0, 12.0, 3.0).unwrap()
     );
     assert!(clamped.is_expansion_of(&seed), "{clamped:?} vs {seed:?}");
+}
+
+#[test]
+fn float_limit_clamp_does_not_clamp_a_nan_bound() {
+    let nan_low = Distribution::Float {
+        low: f64::NAN,
+        high: 10.0,
+        log: false,
+        step: None,
+    };
+    assert_eq!(
+        proposal::clamp_to_limit(&nan_low, Side::Low, Some(0.0)),
+        None
+    );
+    let nan_high = Distribution::Float {
+        low: -10.0,
+        high: f64::NAN,
+        log: false,
+        step: None,
+    };
+    assert_eq!(
+        proposal::clamp_to_limit(&nan_high, Side::High, Some(0.0)),
+        None
+    );
+    let finite = Distribution::Float {
+        low: -10.0,
+        high: 10.0,
+        log: false,
+        step: None,
+    };
+    assert_eq!(
+        proposal::clamp_to_limit(&finite, Side::Low, Some(0.0)),
+        Some(Distribution::Float {
+            low: 0.0,
+            high: 10.0,
+            log: false,
+            step: None,
+        }),
+        "a finite bound past the limit is clamped"
+    );
+    assert_eq!(
+        proposal::clamp_to_limit(&finite, Side::High, Some(0.0)),
+        Some(Distribution::Float {
+            low: -10.0,
+            high: 0.0,
+            log: false,
+            step: None,
+        }),
+        "a finite bound past the limit is clamped"
+    );
 }
 
 /// When the last grid point inside the limit is the
@@ -649,7 +698,7 @@ fn an_integer_side_stops_at_the_sign_barrier() {
         proposal::propose(&stepped(-10, -4, 3), Side::High, 2.0),
         Proposal::AtSignBarrier(stepped(-10, -1, 3))
     );
-    // No grid point left before zero: freeze without moving.
+    // No grid point remains before zero, so freeze without moving.
     assert_eq!(
         proposal::propose(&stepped(1, 7, 3), Side::Low, 2.0),
         Proposal::Brake(GrowthReason::SignBarrier)
@@ -770,10 +819,11 @@ fn a_limit_is_attainable_and_freezes_at_the_ceiling() {
 /// the monotonicity property [`Distribution::is_expansion_of`] documents.
 /// Any seed, grown any number of times on either side, with or without a
 /// limit, stays an expansion of its seed, and every value the seed supported
-/// stays supported. The fixed seed list above missed; this samples shapes.
+/// stays supported. This samples shapes beyond the fixed seed list above.
 mod expansion_property {
     use super::{Distribution, ParamValue, Proposal, Side, proposal};
-    use proptest::prelude::{Strategy, any, prop, prop_assert, prop_oneof, proptest};
+    use proptest::arbitrary;
+    use proptest::prelude::{Strategy, prop, prop_assert, prop_oneof, proptest};
 
     /// A seed with the raw bounds a limit is placed beyond, and the values it
     /// supports that growth must keep: bounds, a midpoint, every grid point.
@@ -881,7 +931,7 @@ mod expansion_property {
         #[test]
         fn growth_keeps_every_seed_value_supported(
             case in cases(),
-            moves in prop::collection::vec((any::<bool>(), 1.1..4.0_f64), 1..8),
+            moves in prop::collection::vec((arbitrary::any::<bool>(), 1.1..4.0_f64), 1..8),
             beyond_low in prop::option::of(0.0..5.0_f64),
             beyond_high in prop::option::of(0.0..5.0_f64),
         ) {
@@ -976,6 +1026,342 @@ fn a_replay_with_every_side_frozen_builds_no_top_set() {
     assert_eq!(replay.decisions(), decided.as_slice());
 }
 
+/// Replays sixteen trials with four best values pressing one bound, then
+/// returns the ask-time distribution and its public growth decisions.
+fn widened_after_boundary_pressure(
+    seed: Distribution,
+    open: Open,
+    pressing_value: ParamValue,
+    interior_value: ParamValue,
+) -> (Distribution, Vec<super::GrowthDecision>) {
+    let policy = SpacePolicy::new().insert("x", open).unwrap();
+    let mut study = view(vec![Direction::Minimize]);
+    for number in 0..16_u32 {
+        let value = if number < 4 {
+            pressing_value
+        } else {
+            interior_value
+        };
+        study.upsert(done(u64::from(number), f64::from(number), "x", value));
+    }
+
+    let mut replay = GrowthReplay::new(&policy, study.directions());
+    replay.advance(&study);
+    let decisions = replay.decisions().to_vec();
+    let schema = SpaceSchema::try_new([ParamSpec::try_new("x", seed).unwrap()]).unwrap();
+    let widened = super::widen(&policy, &study, schema).unwrap();
+    (widened.distribution("x").unwrap().clone(), decisions)
+}
+
+/// Checks one hand-calculated expansion against its resulting distribution.
+fn assert_growth_proposal(
+    seed: Distribution,
+    side: Side,
+    factor: f64,
+    expected: &Distribution,
+    pressing_value: ParamValue,
+    interior_value: ParamValue,
+) {
+    let open = Open::new(seed.clone()).factor(factor);
+    let open = match side {
+        Side::Low => open.down(),
+        Side::High => open.up(),
+    };
+    let (actual, decisions) =
+        widened_after_boundary_pressure(seed, open, pressing_value, interior_value);
+    assert_eq!(&actual, expected);
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].side, side);
+    assert_eq!(decisions[0].reason, GrowthReason::Crowding);
+}
+
+/// Linear float growth extends either bound by half the original span.
+#[test]
+fn linear_float_growth_extends_either_bound_by_half_the_span() {
+    let low_seed = Distribution::try_new_with_float(-2.0, 6.0).unwrap();
+    let (low, low_decisions) = widened_after_boundary_pressure(
+        low_seed.clone(),
+        Open::new(low_seed).down().factor(1.5),
+        ParamValue::F64(-2.0),
+        ParamValue::F64(2.0),
+    );
+    assert_eq!(low, Distribution::try_new_with_float(-6.0, 6.0).unwrap());
+    assert_eq!(low_decisions.len(), 1);
+    assert_eq!(low_decisions[0].side, Side::Low);
+    assert_eq!(low_decisions[0].reason, GrowthReason::Crowding);
+
+    let high_seed = Distribution::try_new_with_float(-2.0, 6.0).unwrap();
+    let (high, high_decisions) = widened_after_boundary_pressure(
+        high_seed.clone(),
+        Open::new(high_seed).up().factor(1.5),
+        ParamValue::F64(6.0),
+        ParamValue::F64(2.0),
+    );
+    assert_eq!(high, Distribution::try_new_with_float(-2.0, 10.0).unwrap());
+    assert_eq!(high_decisions.len(), 1);
+    assert_eq!(high_decisions[0].side, Side::High);
+    assert_eq!(high_decisions[0].reason, GrowthReason::Crowding);
+}
+
+/// Stepped float and integer growth rounds the added span to whole steps.
+#[test]
+fn stepped_linear_growth_rounds_out_to_whole_steps() {
+    let float = Distribution::try_new_with_stepped_float(-2.0, 6.0, 2.0).unwrap();
+    let (low, _) = widened_after_boundary_pressure(
+        float.clone(),
+        Open::new(float).down().factor(1.5),
+        ParamValue::F64(-2.0),
+        ParamValue::F64(2.0),
+    );
+    assert_eq!(
+        low,
+        Distribution::try_new_with_stepped_float(-6.0, 6.0, 2.0).unwrap()
+    );
+    let float = Distribution::try_new_with_stepped_float(-2.0, 6.0, 2.0).unwrap();
+    let (high, _) = widened_after_boundary_pressure(
+        float.clone(),
+        Open::new(float).up().factor(1.5),
+        ParamValue::F64(6.0),
+        ParamValue::F64(2.0),
+    );
+    assert_eq!(
+        high,
+        Distribution::try_new_with_stepped_float(-2.0, 10.0, 2.0).unwrap()
+    );
+
+    let integer = Distribution::try_new_with_stepped_int(-9, 9, 3).unwrap();
+    let (low, _) = widened_after_boundary_pressure(
+        integer.clone(),
+        Open::new(integer).down().factor(1.5),
+        ParamValue::I64(-9),
+        ParamValue::I64(0),
+    );
+    assert_eq!(
+        low,
+        Distribution::try_new_with_stepped_int(-18, 9, 3).unwrap()
+    );
+    let integer = Distribution::try_new_with_stepped_int(-9, 9, 3).unwrap();
+    let (high, _) = widened_after_boundary_pressure(
+        integer.clone(),
+        Open::new(integer).up().factor(1.5),
+        ParamValue::I64(9),
+        ParamValue::I64(0),
+    );
+    assert_eq!(
+        high,
+        Distribution::try_new_with_stepped_int(-9, 18, 3).unwrap()
+    );
+}
+
+/// Log float growth uses the range ratio raised to the added span factor.
+#[test]
+fn logarithmic_float_growth_uses_the_range_ratio() {
+    let seed = Distribution::try_new_with_log_float(4.0, 16.0).unwrap();
+    assert_growth_proposal(
+        seed.clone(),
+        Side::Low,
+        1.5,
+        &Distribution::try_new_with_log_float(2.0, 16.0).unwrap(),
+        ParamValue::F64(4.0),
+        ParamValue::F64(8.0),
+    );
+    assert_growth_proposal(
+        seed.clone(),
+        Side::High,
+        1.5,
+        &Distribution::try_new_with_log_float(4.0, 32.0).unwrap(),
+        ParamValue::F64(16.0),
+        ParamValue::F64(8.0),
+    );
+    // Integral exponent 2 uses two exact multiplications: 4^2 = 16.
+    assert_growth_proposal(
+        seed.clone(),
+        Side::Low,
+        3.0,
+        &Distribution::try_new_with_log_float(0.25, 16.0).unwrap(),
+        ParamValue::F64(4.0),
+        ParamValue::F64(8.0),
+    );
+    assert_growth_proposal(
+        seed,
+        Side::High,
+        3.0,
+        &Distribution::try_new_with_log_float(4.0, 256.0).unwrap(),
+        ParamValue::F64(16.0),
+        ParamValue::F64(8.0),
+    );
+}
+
+/// Log integer growth rounds low and high bounds in opposite directions.
+#[test]
+fn logarithmic_integer_growth_rounds_each_bound_outward() {
+    let seed = Distribution::try_new_with_log_int(4, 16).unwrap();
+    assert_growth_proposal(
+        seed.clone(),
+        Side::Low,
+        1.5,
+        &Distribution::try_new_with_log_int(2, 16).unwrap(),
+        ParamValue::I64(4),
+        ParamValue::I64(8),
+    );
+    assert_growth_proposal(
+        seed,
+        Side::High,
+        1.5,
+        &Distribution::try_new_with_log_int(4, 32).unwrap(),
+        ParamValue::I64(16),
+        ParamValue::I64(8),
+    );
+    assert_growth_proposal(
+        Distribution::try_new_with_log_int(2, 4).unwrap(),
+        Side::Low,
+        2.0,
+        &Distribution::try_new_with_log_int(1, 4).unwrap(),
+        ParamValue::I64(2),
+        ParamValue::I64(3),
+    );
+    // The next factor after one can round to the old edge; one integer step
+    // still preserves movement on each side.
+    let next_factor = f64::from_bits(1.0_f64.to_bits() + 1);
+    assert_growth_proposal(
+        Distribution::try_new_with_log_int(2, 3).unwrap(),
+        Side::Low,
+        next_factor,
+        &Distribution::try_new_with_log_int(1, 3).unwrap(),
+        ParamValue::I64(2),
+        ParamValue::I64(3),
+    );
+    assert_growth_proposal(
+        Distribution::try_new_with_log_int(2, 3).unwrap(),
+        Side::High,
+        next_factor,
+        &Distribution::try_new_with_log_int(2, 4).unwrap(),
+        ParamValue::I64(3),
+        ParamValue::I64(2),
+    );
+}
+
+/// A public replay that cannot represent its proposed bound keeps the seed.
+#[test]
+fn growth_brakes_when_linear_or_log_bounds_are_not_representable() {
+    let cases = [
+        (
+            Distribution::try_new_with_float(-1e308, 1e308).unwrap(),
+            2.0,
+            1e308,
+            0.0,
+        ),
+        (
+            Distribution::try_new_with_float(1.0, 3.0).unwrap(),
+            f64::MAX,
+            3.0,
+            2.0,
+        ),
+        (
+            Distribution::try_new_with_float(1e308, 1.5e308).unwrap(),
+            3.0,
+            1.5e308,
+            1.2e308,
+        ),
+        (
+            Distribution::try_new_with_log_float(1e-308, 1e308).unwrap(),
+            2.0,
+            1e308,
+            1.0,
+        ),
+        (
+            Distribution::try_new_with_log_float(1.0, 2.0).unwrap(),
+            f64::MAX,
+            2.0,
+            1.5,
+        ),
+    ];
+
+    for (seed, factor, pressing_value, interior_value) in cases {
+        let open = Open::new(seed.clone()).up().factor(factor);
+        let (widened, decisions) = widened_after_boundary_pressure(
+            seed.clone(),
+            open,
+            ParamValue::F64(pressing_value),
+            ParamValue::F64(interior_value),
+        );
+        assert_eq!(widened, seed);
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].side, Side::High);
+        assert_eq!(decisions[0].reason, GrowthReason::NotRepresentable);
+    }
+}
+
+/// Legal limits stop stepped growth at an attainable grid point, with growth
+/// controls proving that the replay still expands when the cap permits it.
+#[test]
+fn stepped_growth_stops_at_legal_limits_and_expands_without_a_reached_cap() {
+    let high_seed = Distribution::try_new_with_stepped_float(0.0, 2.0, 2.0).unwrap();
+    let (high, decisions) = widened_after_boundary_pressure(
+        high_seed.clone(),
+        Open::new(high_seed).up().limit(..=5.0),
+        ParamValue::F64(2.0),
+        ParamValue::F64(0.0),
+    );
+    assert_eq!(
+        high,
+        Distribution::try_new_with_stepped_float(0.0, 4.0, 2.0).unwrap()
+    );
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].side, Side::High);
+    assert_eq!(decisions[0].reason, GrowthReason::Crowding);
+
+    let low_seed = Distribution::try_new_with_stepped_float(8.0, 10.0, 2.0).unwrap();
+    let (low, _) = widened_after_boundary_pressure(
+        low_seed.clone(),
+        Open::new(low_seed).down().limit(5.0..),
+        ParamValue::F64(8.0),
+        ParamValue::F64(10.0),
+    );
+    assert_eq!(
+        low,
+        Distribution::try_new_with_stepped_float(6.0, 10.0, 2.0).unwrap()
+    );
+
+    let int_seed = Distribution::try_new_with_stepped_int(0, 3, 1).unwrap();
+    let (int_high, _) = widened_after_boundary_pressure(
+        int_seed.clone(),
+        Open::new(int_seed).up().limit(..=5.0),
+        ParamValue::I64(3),
+        ParamValue::I64(1),
+    );
+    assert_eq!(
+        int_high,
+        Distribution::try_new_with_stepped_int(0, 5, 1).unwrap()
+    );
+
+    let int_seed = Distribution::try_new_with_stepped_int(8, 11, 1).unwrap();
+    let (int_low, _) = widened_after_boundary_pressure(
+        int_seed.clone(),
+        Open::new(int_seed).down().limit(5.0..),
+        ParamValue::I64(8),
+        ParamValue::I64(10),
+    );
+    assert_eq!(
+        int_low,
+        Distribution::try_new_with_stepped_int(5, 11, 1).unwrap()
+    );
+
+    let control_seed = Distribution::try_new_with_stepped_float(0.0, 4.0, 2.0).unwrap();
+    let (control, control_decisions) = widened_after_boundary_pressure(
+        control_seed.clone(),
+        Open::new(control_seed).up().limit(..=10.0),
+        ParamValue::F64(4.0),
+        ParamValue::F64(2.0),
+    );
+    assert_eq!(
+        control,
+        Distribution::try_new_with_stepped_float(0.0, 8.0, 2.0).unwrap()
+    );
+    assert_eq!(control_decisions.len(), 1);
+    assert_eq!(control_decisions[0].reason, GrowthReason::Crowding);
+}
+
 #[cfg(test)]
 thread_local! {
     /// The candidate comparisons this thread's growth replays made, read by
@@ -1037,15 +1423,15 @@ fn a_cold_replay_ranks_each_candidate_in_bounded_work() {
     }
 }
 
-/// The incremental top set is the one the replay sorted from scratch before
-/// every finish (`top_set_oracle`), for either direction, with
+/// The incremental top set matches [`top_set_oracle`] after every finish, for
+/// either direction, with
 /// finishes out of number order (gap fills that reset the replay), failed,
 /// pruned and unfinished trials, `NaN` and infinite objectives, and
 /// undeclared, satisfied, violated, overflowing, `NaN`, infinite and ragged
 /// constraint vectors.
 mod top_set_property {
     use super::super::{Candidate, GrowthReplay};
-    use super::{STUDY, complete};
+    use super::STUDY;
     use crate::pareto::{self, Point};
     use crate::space::ParamValue;
     use crate::space::growth::{Open, SpacePolicy, measurement};
@@ -1053,9 +1439,9 @@ mod top_set_property {
     use crate::trial::TrialState;
     use core::ops::Range;
     use core::slice;
+    use proptest::arbitrary;
     use proptest::prelude::{
-        Just, ProptestConfig, Strategy, TestCaseError, any, prop, prop_assert_eq, prop_oneof,
-        proptest,
+        Just, ProptestConfig, Strategy, TestCaseError, prop, prop_assert_eq, prop_oneof, proptest,
     };
 
     /// Constraint values reaching every branch of the constraint layer.
@@ -1098,7 +1484,7 @@ mod top_set_property {
         f64::NAN,
     ];
 
-    /// The pre- top set: front `0` of the pairwise constrained sort under
+    /// The earlier top set: front `0` of the pairwise constrained sort under
     /// a neutral objective (equal to the replay's linear selection,
     /// `the_linear_selection_is_the_pairwise_front`), stably sorted through
     /// the canonical quality order and cut to the top-set size.
@@ -1151,7 +1537,7 @@ mod top_set_property {
         // One declared width per study, declared by a study-wide share of its
         // rows (none, half, nearly all), or (`ragged`) each row its own width.
         (
-            any::<bool>(),
+            arbitrary::any::<bool>(),
             1_usize..=2,
             prop::sample::select(vec![0.0, 0.5, 0.95]),
         )
@@ -1210,7 +1596,8 @@ mod top_set_property {
         let mut replay = GrowthReplay::new(&policy, view.directions());
         for (step, &index) in finishes.iter().enumerate() {
             let generated = &trials[index];
-            let mut trial = complete(u64::try_from(index).unwrap(), vec![generated.objective]);
+            let mut trial =
+                super::complete(u64::try_from(index).unwrap(), vec![generated.objective]);
             trial.state = generated.state;
             trial.constraints.clone_from(&generated.constraints);
             trial.params.insert("x", ParamValue::F64(generated.x));
@@ -1236,7 +1623,7 @@ mod top_set_property {
         #[test]
         fn the_incremental_top_set_is_the_sorted_front(
             (trials, finishes) in studies(0..48, &CONSTRAINTS),
-            maximize in any::<bool>(),
+            maximize in arbitrary::any::<bool>(),
         ) {
             check(&trials, &finishes, maximize, 1)?;
         }
@@ -1250,7 +1637,7 @@ mod top_set_property {
         #[test]
         fn the_incremental_top_set_is_the_sorted_front_past_the_head(
             (trials, finishes) in studies(128..256, &FEASIBLE_MOSTLY),
-            maximize in any::<bool>(),
+            maximize in arbitrary::any::<bool>(),
         ) {
             check(&trials, &finishes, maximize, 8)?;
         }

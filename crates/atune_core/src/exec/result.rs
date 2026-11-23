@@ -122,59 +122,62 @@ pub(crate) fn parse_checkpoint(stdout: &[u8]) -> Option<(u64, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_objective;
 
     #[test]
     fn a_bare_number_on_the_last_line_is_the_objective() {
-        assert_eq!(parse_objective(b"0.37\n").unwrap(), vec![0.37]);
-        assert_eq!(parse_objective(b"-1e3").unwrap(), vec![-1000.0]);
+        assert_eq!(super::parse_objective(b"0.37\n").unwrap(), vec![0.37]);
+        assert_eq!(super::parse_objective(b"-1e3").unwrap(), vec![-1000.0]);
     }
 
     #[test]
     fn only_the_last_non_empty_line_matters() {
         let stdout = b"epoch 1 loss 0.9\nepoch 2 loss 0.4\n0.4\n\n";
-        assert_eq!(parse_objective(stdout).unwrap(), vec![0.4]);
+        assert_eq!(super::parse_objective(stdout).unwrap(), vec![0.4]);
     }
 
     #[test]
     fn a_json_object_carries_one_or_many_values() {
-        assert_eq!(parse_objective(br#"{"value": 0.37}"#).unwrap(), vec![0.37]);
         assert_eq!(
-            parse_objective(br#"{"values": [0.37, 12.0]}"#).unwrap(),
+            super::parse_objective(br#"{"value": 0.37}"#).unwrap(),
+            vec![0.37]
+        );
+        assert_eq!(
+            super::parse_objective(br#"{"values": [0.37, 12.0]}"#).unwrap(),
             vec![0.37, 12.0]
         );
         // Extra fields are ignored.
         assert_eq!(
-            parse_objective(br#"{"value": 1.0, "note": "ok"}"#).unwrap(),
+            super::parse_objective(br#"{"value": 1.0, "note": "ok"}"#).unwrap(),
             vec![1.0]
         );
     }
 
     #[test]
     fn a_non_finite_objective_is_reported_verbatim() {
-        assert!(parse_objective(b"NaN").unwrap()[0].is_nan());
-        assert_eq!(parse_objective(b"inf").unwrap(), vec![f64::INFINITY]);
+        assert!(super::parse_objective(b"NaN").unwrap()[0].is_nan());
+        assert_eq!(super::parse_objective(b"inf").unwrap(), vec![f64::INFINITY]);
     }
 
     #[test]
     fn a_checkpoint_reference_is_read_when_present() {
-        use super::parse_checkpoint;
         assert_eq!(
-            parse_checkpoint(br#"{"value": 0.37, "checkpoint": "runs/ppo/3", "step": 30000}"#),
+            super::parse_checkpoint(
+                br#"{"value": 0.37, "checkpoint": "runs/ppo/3", "step": 30000}"#
+            ),
             Some((30_000, "runs/ppo/3".to_owned()))
         );
         // No `step` defaults to 0.
         assert_eq!(
-            parse_checkpoint(br#"{"value": 1.0, "checkpoint": "runs/a"}"#),
+            super::parse_checkpoint(br#"{"value": 1.0, "checkpoint": "runs/a"}"#),
             Some((0, "runs/a".to_owned()))
         );
         // A bare number, or JSON without a checkpoint, records nothing.
-        assert_eq!(parse_checkpoint(b"0.5"), None);
-        assert_eq!(parse_checkpoint(br#"{"value": 0.5}"#), None);
-        assert_eq!(parse_checkpoint(b""), None);
+        assert_eq!(super::parse_checkpoint(b"0.5"), None);
+        assert_eq!(super::parse_checkpoint(br#"{"value": 0.5}"#), None);
+        assert_eq!(super::parse_checkpoint(b""), None);
     }
 
-    /// A line that opens a JSON object reports the JSON error, not the
+    /// a line that opens a JSON object reports the JSON error, not the
     /// numeric fallback's "not a number"; a bare number still parses.
     #[test]
     fn a_malformed_json_object_reports_the_json_error() {
@@ -183,7 +186,8 @@ mod tests {
             (&br#"{"value": "fast"}"#[..], "invalid type: string"),
             (&br#"{"values": [1.0, 2.0,]}"#[..], "trailing comma"),
         ] {
-            let error = parse_objective(line).expect_err("a malformed object must be rejected");
+            let error =
+                super::parse_objective(line).expect_err("a malformed object must be rejected");
             assert!(
                 error.contains("opens a JSON object") && error.contains(detail),
                 "{error}"
@@ -193,18 +197,20 @@ mod tests {
                 "the numeric fallback must not mask the JSON error: {error}"
             );
         }
-        assert_eq!(parse_objective(b"0.5\n").unwrap(), vec![0.5]);
-        assert_eq!(parse_objective(b"  -2  ").unwrap(), vec![-2.0]);
+        assert_eq!(super::parse_objective(b"0.5\n").unwrap(), vec![0.5]);
+        assert_eq!(super::parse_objective(b"  -2  ").unwrap(), vec![-2.0]);
     }
 
     #[test]
     fn garbage_is_a_clean_error_not_a_panic() {
-        parse_objective(b"").expect_err("empty objective must be rejected");
-        parse_objective(b"   \n  \n").expect_err("whitespace objective must be rejected");
-        parse_objective(b"not a number").expect_err("non-numeric objective must be rejected");
-        parse_objective(br#"{"unexpected": true}"#).expect_err("unknown object must be rejected");
-        parse_objective(br#"{"values": []}"#).expect_err("empty values must be rejected");
+        super::parse_objective(b"").expect_err("empty objective must be rejected");
+        super::parse_objective(b"   \n  \n").expect_err("whitespace objective must be rejected");
+        super::parse_objective(b"not a number")
+            .expect_err("non-numeric objective must be rejected");
+        super::parse_objective(br#"{"unexpected": true}"#)
+            .expect_err("unknown object must be rejected");
+        super::parse_objective(br#"{"values": []}"#).expect_err("empty values must be rejected");
         // A bare JSON array is not a `value`/`values` object.
-        parse_objective(b"[1, 2]").expect_err("bare array must be rejected");
+        super::parse_objective(b"[1, 2]").expect_err("bare array must be rejected");
     }
 }

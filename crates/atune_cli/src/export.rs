@@ -1,11 +1,13 @@
 //! `atune export --optuna` — write a study as an Optuna journal file.
 //!
-//! The dashboard on-ramp: read the atune study out of its journal and emit
+//! Read the atune study out of its journal and emit
 //! an Optuna journal-file op log, so an existing `optuna-dashboard` (or
 //! `optuna.load_study`, the whole Optuna viz stack) opens it with zero atune GUI
 //! code. The heavy lifting — the exact
 //! distribution/state/intermediate/attr mapping — lives in
 //! [`atune::optuna_compat`]; this module is the CLI shell around it.
+// Optuna serialization and mapping live in `atune::optuna_compat`.
+
 use std::io::BufWriter;
 use std::path::Path;
 
@@ -14,7 +16,7 @@ use atune::optuna_compat;
 use crate::cli::ExportArgs;
 use crate::common::{self, CliError, CliResult, WatchedStdout};
 use crate::summary;
-use atune::output::OutputPlan;
+use atune::output::{OutputPlan, StagedOutput};
 
 /// Runs `atune export` (`--optuna` and/or `--optuna-rdb`).
 ///
@@ -38,8 +40,6 @@ use atune::output::OutputPlan;
 /// [`CliError::Atune`] on a backend or export fault; [`CliError::Io`] if the
 /// journal output file cannot be written.
 pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
-    use std::io::Write as _;
-
     if !common::is_remote_storage_spec(&args.study) && !args.study.exists() {
         return Err(no_study(args));
     }
@@ -55,13 +55,7 @@ pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
         .chain(args.optuna_rdb.as_deref())
         .collect();
     let plan = OutputPlan::try_new(reader.backing_paths(), &destinations)?;
-    let mut journal = if let Some(path) = journal_path {
-        let mut staged = plan.stage(path)?;
-        optuna_compat::export_reader(&reader, staged.file_mut())?;
-        Some(staged)
-    } else {
-        None
-    };
+    let journal = stage_journal(&reader, &plan, journal_path)?;
 
     // The RDB-sqlite database (a file; never stdout).
     if let Some(path) = args.optuna_rdb.as_deref() {
@@ -69,42 +63,81 @@ pub(crate) fn export(args: &ExportArgs) -> CliResult<()> {
     }
 
     // The journal. Written unless the invocation asked *only* for the database.
-    let journal_result = (|| -> CliResult<()> {
-        match (args.optuna.as_deref(), args.optuna_rdb.is_some()) {
-            (Some(path), _) if path != Path::new("-") => {
-                if let Some(staged) = journal.take() {
-                    staged.publish()?;
-                }
-            }
-            // Explicit `-`, or no journal path while no database was requested either:
-            // stream the journal to stdout (the historical default).
-            (Some(_), _) | (None, false) => {
-                let mut writer = BufWriter::new(WatchedStdout::lock());
-                let streamed = optuna_compat::export_reader(&reader, &mut writer)
-                    .map_err(CliError::from)
-                    .and_then(|()| writer.flush().map_err(CliError::from));
-                // A closed downstream pipe ends the stream normally.
-                if !writer.get_ref().closed() {
-                    streamed?;
-                }
-            }
-            // Only `--optuna-rdb`: the database is the whole output.
-            (None, true) => {}
-        }
-        Ok(())
-    })();
-    if let Err(error) = journal_result {
-        return Err(match args.optuna_rdb.as_deref() {
-            Some(path) => atune::Error::Storage(format!(
-                "Optuna RDB output `{}` was already published; journal output failed: {error}",
-                path.display()
-            ))
-            .into(),
-            None => error,
-        });
-    }
+    publish_journal_output(args, &reader, journal)?;
     summary::emit_observer_status(reader.consistency(), reader.pending_finalizations());
     Ok(())
+}
+
+fn stage_journal(
+    reader: &atune::StudyReader,
+    plan: &OutputPlan,
+    journal_path: Option<&Path>,
+) -> CliResult<Option<StagedOutput>> {
+    let Some(path) = journal_path else {
+        return Ok(None);
+    };
+    let mut staged = plan.stage(path)?;
+    optuna_compat::export_reader(reader, staged.file_mut())?;
+    Ok(Some(staged))
+}
+
+fn publish_journal_output(
+    args: &ExportArgs,
+    reader: &atune::StudyReader,
+    journal: Option<StagedOutput>,
+) -> CliResult<()> {
+    let result = write_journal_output(args, reader, journal);
+    if let Err(error) = result {
+        return Err(journal_failure(args, error));
+    }
+    Ok(())
+}
+
+fn write_journal_output(
+    args: &ExportArgs,
+    reader: &atune::StudyReader,
+    journal: Option<StagedOutput>,
+) -> CliResult<()> {
+    match (args.optuna.as_deref(), args.optuna_rdb.is_some()) {
+        (Some(path), _) if path != Path::new("-") => publish_journal_file(journal),
+        // Explicit `-`, or no journal path while no database was requested either:
+        // stream the journal to stdout (the historical default).
+        (Some(_), _) | (None, false) => stream_journal(reader),
+        // Only `--optuna-rdb`: the database is the whole output.
+        (None, true) => Ok(()),
+    }
+}
+
+fn publish_journal_file(journal: Option<StagedOutput>) -> CliResult<()> {
+    if let Some(staged) = journal {
+        staged.publish()?;
+    }
+    Ok(())
+}
+
+fn stream_journal(reader: &atune::StudyReader) -> CliResult<()> {
+    use std::io::Write as _;
+
+    let mut writer = BufWriter::new(WatchedStdout::lock());
+    let streamed = optuna_compat::export_reader(reader, &mut writer)
+        .map_err(CliError::from)
+        .and_then(|()| writer.flush().map_err(CliError::from));
+    // A closed downstream pipe ends the stream normally.
+    if !writer.get_ref().closed() {
+        streamed?;
+    }
+    Ok(())
+}
+
+fn journal_failure(args: &ExportArgs, error: CliError) -> CliError {
+    match args.optuna_rdb.as_deref() {
+        Some(path) => atune::Error::Storage(format!(
+            "Optuna RDB output `{}` was already published; journal output failed: {error}",
+            path.display()
+        ))
+        .into(),
+        None => error,
+    }
 }
 
 /// The "no study yet" usage error for an absent or empty journal.
