@@ -149,7 +149,7 @@ fn reject_line_chunk<R: BufRead>(
     options: &ImportOptions,
 ) -> Result<Option<Vec<u8>>> {
     match limit {
-        LineLimitChunk::Source => reject_source_limit(reader, source_bytes, options),
+        LineLimitChunk::Source => reject_source_limit(reader, options),
         LineLimitChunk::Line {
             source_remaining,
             line_remaining,
@@ -252,13 +252,9 @@ fn bounded_scan_limit(
 
 fn reject_source_limit<R: BufRead>(
     reader: &mut R,
-    source_bytes: &mut usize,
     options: &ImportOptions,
 ) -> Result<Option<Vec<u8>>> {
     reader.consume(1);
-    *source_bytes = options.source_bytes.checked_add(1).ok_or_else(|| {
-        importer::resource_limit(IMPORT_SOURCE_BYTES_RESOURCE, options.source_bytes)
-    })?;
     Err(importer::resource_limit(
         IMPORT_SOURCE_BYTES_RESOURCE,
         options.source_bytes,

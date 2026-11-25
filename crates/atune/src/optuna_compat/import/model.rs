@@ -1201,11 +1201,34 @@ fn parse_directions(
 
 #[cfg(test)]
 mod tests {
-    use atune_core::error::Error;
+    use atune_core::error::{Error, Result};
+    use atune_core::storage::MemStorage;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
+    use std::io::Cursor;
 
     use super::{ModelAdmission, PendingTrial};
+
+    fn admission(max_entries: usize, max_json_bytes: usize) -> ModelAdmission {
+        ModelAdmission {
+            max_entries,
+            entries: 0,
+            max_json_bytes,
+            json_bytes: 0,
+        }
+    }
+
+    fn import_with_options(
+        journal: &str,
+        options: super::super::importer::ImportOptions,
+    ) -> Result<super::super::importer::ImportReport> {
+        let storage = MemStorage::new();
+        super::super::importer::import_journal_with_options(
+            Cursor::new(journal.as_bytes()),
+            &storage,
+            options,
+        )
+    }
 
     #[test]
     fn intermediate_ops_need_a_known_trial_and_keep_the_last_value_per_step() {
@@ -1249,5 +1272,135 @@ mod tests {
             super::checked_admission(usize::MAX, 1, usize::MAX, "bytes"),
             Err(Error::ResourceLimit { resource, limit: usize::MAX }) if resource == "bytes"
         ));
+    }
+
+    #[test]
+    fn json_object_member_colon_counts_toward_the_byte_limit() {
+        let mut admission = admission(8, 5);
+        let error = admission.admit_json(&json!({"x": 0})).unwrap_err();
+
+        assert!(matches!(error, Error::ResourceLimit { resource, limit: 5 }
+            if resource == super::super::importer::IMPORT_MODEL_BYTES_RESOURCE));
+    }
+
+    #[test]
+    fn json_object_member_colon_is_counted_at_the_exact_byte_limit() {
+        let mut admission = admission(8, 6);
+        let error = admission.admit_json(&json!({"x": 0})).unwrap_err();
+
+        assert!(matches!(error, Error::ResourceLimit { resource, limit: 6 }
+            if resource == super::super::importer::IMPORT_MODEL_BYTES_RESOURCE));
+    }
+
+    #[test]
+    fn json_object_nested_values_count_toward_the_entry_limit() {
+        let mut admission = admission(1, 64);
+        let error = admission.admit_json(&json!({"x": [0]})).unwrap_err();
+
+        assert!(matches!(error, Error::ResourceLimit { resource, limit: 1 }
+            if resource == super::super::importer::IMPORT_MODEL_ENTRIES_RESOURCE));
+    }
+
+    #[test]
+    fn json_array_separator_counts_toward_the_byte_limit() {
+        let mut admission = admission(8, 4);
+        let error = admission.admit_json(&json!([0, 1])).unwrap_err();
+
+        assert!(matches!(error, Error::ResourceLimit { resource, limit: 4 }
+            if resource == super::super::importer::IMPORT_MODEL_BYTES_RESOURCE));
+    }
+
+    #[test]
+    fn json_array_separator_is_counted_at_the_exact_byte_limit() {
+        let mut admission = admission(8, 5);
+
+        admission.admit_json(&json!([0, 1])).unwrap();
+        assert_eq!(admission.json_bytes, 5);
+    }
+
+    #[test]
+    fn retained_constraint_system_attr_is_charged_as_a_model_entry() {
+        let journal = concat!(
+            r#"{"op_code":0,"study_name":"s","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0}"#,
+            "\n",
+            r#"{"op_code":9,"trial_id":0,"system_attr":{"constraints":[]}}"#,
+            "\n",
+        );
+        let error = import_with_options(
+            journal,
+            super::super::importer::ImportOptions::new().max_model_entries(3),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, Error::ResourceLimit { resource, limit: 3 }
+            if resource == super::super::importer::IMPORT_MODEL_ENTRIES_RESOURCE));
+    }
+
+    #[test]
+    fn retained_constraint_system_attr_admits_its_entry_before_retaining() {
+        let mut trial = PendingTrial::new(0);
+        let mut admission = admission(0, 64);
+        let mut report = super::super::importer::ImportReport::default();
+        let attrs = serde_json::Map::from_iter([("constraints".to_owned(), json!([]))]);
+
+        let error =
+            super::retain_system_attrs(&mut trial, &attrs, false, &mut report, &mut admission)
+                .unwrap_err();
+
+        assert!(matches!(error, Error::ResourceLimit { resource, limit: 0 }
+            if resource == super::super::importer::IMPORT_MODEL_ENTRIES_RESOURCE));
+        assert!(trial.system_attrs.is_empty());
+    }
+
+    #[test]
+    fn string_constraints_parse_as_a_json_list() {
+        let journal = concat!(
+            r#"{"op_code":0,"study_name":"s","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0}"#,
+            "\n",
+            r#"{"op_code":9,"trial_id":0,"system_attr_str":{"constraints":"[0.5,-0.25]"}}"#,
+            "\n",
+            r#"{"op_code":6,"trial_id":0,"state":1,"values":[1.0]}"#,
+            "\n",
+        );
+        let report =
+            import_with_options(journal, super::super::importer::ImportOptions::new()).unwrap();
+
+        assert_eq!(report.parsed, 1);
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.committed, 1);
+        assert_eq!(report.incompatible, 0);
+    }
+
+    #[test]
+    fn template_param_record_is_charged_as_a_model_entry() {
+        let journal = concat!(
+            r#"{"op_code":0,"study_name":"s","directions":[1]}"#,
+            "\n",
+            r#"{"op_code":4,"study_id":0,"state":1,"value":1.0,"distributions":{"x":"{\"name\":\"FloatDistribution\",\"attributes\":{\"low\":0.0,\"high\":1.0,\"log\":false,\"step\":null}}"},"params":{"x":0.5}}"#,
+            "\n",
+        );
+        let error = import_with_options(
+            journal,
+            super::super::importer::ImportOptions::new().max_model_entries(9),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, Error::ResourceLimit { resource, .. }
+            if resource == super::super::importer::IMPORT_MODEL_ENTRIES_RESOURCE),
+            "{error}"
+        );
+
+        let report = import_with_options(
+            journal,
+            super::super::importer::ImportOptions::new().max_model_entries(10),
+        )
+        .unwrap();
+        assert_eq!(report.parsed, 1);
+        assert_eq!(report.committed, 1);
     }
 }

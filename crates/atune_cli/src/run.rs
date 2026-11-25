@@ -776,6 +776,7 @@ mod tests {
     use atune::atune_core::space::{GrowthReason, Side};
     use atune::atune_core::study::StudyEvent;
     use atune::atune_core::telemetry::OperationId;
+    use atune::space::Open;
     use clap::Parser;
 
     use crate::cli::{Cli, Command, RunArgs};
@@ -874,6 +875,14 @@ mod tests {
         for (reason, expected) in cases {
             assert_eq!(super::growth_verdict(reason), expected);
         }
+    }
+
+    #[test]
+    fn policies_agree_rejects_an_open_declaration_on_only_one_side() {
+        let open = Open::new_with_linear(0.0..=1.0);
+
+        assert!(!super::policies_agree(Some(&open), None));
+        assert!(!super::policies_agree(None, Some(&open)));
     }
 
     #[test]

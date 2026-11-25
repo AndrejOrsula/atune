@@ -183,6 +183,46 @@ all_nan = math.isnan(df["values_0"][0]) and math.isnan(df["values_1"][0])
     });
 }
 
+/// A full-width multi-objective result maps each direction to its own column.
+#[test]
+fn study_dataframe_preserves_each_objective_value() {
+    crate::init_python();
+    Python::attach(|py| {
+        if !support::numpy_or_skip(py, "the trials_dataframe test") {
+            return;
+        }
+        let module = support::run(
+            py,
+            c"dataframe_objective_columns",
+            cr#"
+import atune
+
+study = atune.create_study(direction=["minimize", "maximize"], seed=0)
+def objective(trial):
+    x = trial.suggest_float("x", 0.0, 1.0)
+    return [x, 1.0 - x]
+
+study.optimize(objective, n_trials=3)
+df = study.trials_dataframe()
+values_0 = df["values_0"].tolist()
+values_1 = df["values_1"].tolist()
+trial_values = [trial.values for trial in study.trials]
+"#,
+        );
+        let values_0: Vec<f64> = module.getattr("values_0").unwrap().extract().unwrap();
+        let values_1: Vec<f64> = module.getattr("values_1").unwrap().extract().unwrap();
+        let trial_values: Vec<Vec<f64>> =
+            module.getattr("trial_values").unwrap().extract().unwrap();
+        assert_eq!(values_0.len(), 3);
+        assert_eq!(values_1.len(), 3);
+        for (index, values) in trial_values.iter().enumerate() {
+            assert_eq!(values.len(), 2, "trial {index} stores both objectives");
+            assert_eq!(values_0[index], values[0], "first objective column");
+            assert_eq!(values_1[index], values[1], "second objective column");
+        }
+    });
+}
+
 /// 14. `lineage()` returns one node per trial, with correct numbers and roots.
 ///
 /// A PBT study is used; `optimize` now delegates to core, so fork children are

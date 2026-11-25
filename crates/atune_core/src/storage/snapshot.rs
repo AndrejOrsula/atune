@@ -516,6 +516,17 @@ mod outbox_snapshot_tests {
     }
 
     #[test]
+    fn continuation_rejects_a_matching_cursor_owned_by_another_study() {
+        let study = StudyId::new(4);
+        let foreign = cursor(StudyId::new(5), 19, 8, key(6));
+
+        conflict(
+            validate_outbox_continuation(study, 19, foreign, foreign, None),
+            "outbox page continuation does not follow its final item",
+        );
+    }
+
+    #[test]
     fn page_item_validation_checks_study_horizon_key_uniqueness_and_order() {
         let study = StudyId::new(4);
         let first = item(cursor(study, 19, 8, key(6)));

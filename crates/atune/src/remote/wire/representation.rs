@@ -502,3 +502,248 @@ impl From<CatalogLoadOutcomeRepr> for StudyLoadOutcome {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MIN_PAGE_BYTES, PageLimit, Payload, append_sync_delta, chunk_sync_page, chunk_trial,
+        try_sync_chunk,
+    };
+    use atune_core::id::{StudyId, TrialId, TrialNumber};
+    use atune_core::storage::{Cursor, SyncPage};
+    use atune_core::trial::{FrozenTrial, Intermediate, TrialDelta};
+
+    fn delta(seq: u64, report_count: u64) -> TrialDelta {
+        let mut trial =
+            FrozenTrial::new(TrialId::new(seq), TrialNumber::new(seq), StudyId::new(1), 0);
+        trial.intermediates = (0..report_count)
+            .map(|step| Intermediate {
+                step,
+                values: vec![0.5],
+            })
+            .collect();
+        TrialDelta::new(seq, trial)
+    }
+
+    #[test]
+    fn sync_packet_starts_at_zero_and_keeps_the_backend_cursor_when_complete() {
+        let page = SyncPage {
+            deltas: vec![delta(7, 2)],
+            cursor: Cursor::new(9),
+            more: false,
+        };
+        let payload = chunk_sync_page(page, PageLimit::default()).expect("page must chunk");
+        let Payload::Sync {
+            deltas,
+            cursor,
+            more,
+            ..
+        } = payload
+        else {
+            panic!("expected sync packet");
+        };
+
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].seq, 7);
+        assert_eq!(deltas[0].chunk.from, 0);
+        assert_eq!(deltas[0].chunk.trial.intermediates[0].0, 0);
+        assert!(deltas[0].chunk.is_complete());
+        assert_eq!(cursor.get(), 9);
+        assert!(!more);
+    }
+
+    #[test]
+    fn sync_packet_does_not_advance_past_an_unfitted_delta() {
+        let mut large_head = delta(20, 0);
+        large_head.trial.user_attrs.insert(
+            "large".to_owned(),
+            serde_json::Value::String("x".repeat(MIN_PAGE_BYTES)),
+        );
+        let page = SyncPage {
+            deltas: vec![delta(10, 0), large_head],
+            cursor: Cursor::new(20),
+            more: false,
+        };
+        let payload = chunk_sync_page(
+            page,
+            PageLimit {
+                max_bytes: u32::try_from(MIN_PAGE_BYTES).expect("page minimum fits a wire integer"),
+                ..PageLimit::default()
+            },
+        )
+        .expect("a later oversized delta should leave a partial packet");
+        let Payload::Sync {
+            deltas,
+            cursor,
+            more,
+            ..
+        } = payload
+        else {
+            panic!("expected sync packet");
+        };
+
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].seq, 10);
+        assert_eq!(cursor.get(), 10);
+        assert!(more);
+    }
+
+    #[test]
+    fn sync_packet_leaves_a_delta_uncovered_when_combined_bytes_exceed_budget() {
+        let mut first = delta(1, 0);
+        first.trial.user_attrs.insert(
+            "large".to_owned(),
+            serde_json::Value::String("x".repeat(MIN_PAGE_BYTES / 2 + 1024)),
+        );
+        let mut second = delta(2, 0);
+        second.trial.user_attrs.insert(
+            "large".to_owned(),
+            serde_json::Value::String("x".repeat(MIN_PAGE_BYTES / 2 + 1024)),
+        );
+        let page = SyncPage {
+            deltas: vec![first, second],
+            cursor: Cursor::new(2),
+            more: false,
+        };
+
+        let payload = chunk_sync_page(
+            page,
+            PageLimit {
+                max_bytes: u32::try_from(MIN_PAGE_BYTES).expect("page minimum fits a wire integer"),
+                ..PageLimit::default()
+            },
+        )
+        .expect("individually fitting deltas should produce a partial packet");
+        let Payload::Sync {
+            deltas,
+            cursor,
+            more,
+            ..
+        } = payload
+        else {
+            panic!("expected sync packet");
+        };
+
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].seq, 1);
+        assert_eq!(cursor.get(), 1);
+        assert!(more);
+    }
+
+    #[test]
+    fn a_first_oversized_sync_delta_is_an_error() {
+        let mut oversized = delta(1, 0);
+        oversized.trial.user_attrs.insert(
+            "large".to_owned(),
+            serde_json::Value::String("x".repeat(MIN_PAGE_BYTES)),
+        );
+
+        let result = try_sync_chunk(&oversized, PageLimit::default(), MIN_PAGE_BYTES, false);
+        assert!(
+            result
+                .expect_err("the first oversized item must fail closed")
+                .to_string()
+                .contains("page budget"),
+        );
+    }
+
+    #[test]
+    fn a_first_chunk_may_be_emitted_even_when_prior_state_is_spent() {
+        let first = delta(1, 0);
+        let mut chunks = Vec::new();
+        let mut used = 0;
+        let mut spent = true;
+
+        let cursor = append_sync_delta(
+            &first,
+            PageLimit::default(),
+            MIN_PAGE_BYTES,
+            &mut chunks,
+            &mut used,
+            &mut spent,
+        )
+        .expect("first item should not be rejected by empty packet state");
+
+        assert_eq!(cursor.expect("first item should be emitted").get(), 1);
+        assert_eq!(chunks.len(), 1);
+    }
+
+    #[test]
+    fn an_incomplete_chunk_spends_the_packet_and_blocks_later_deltas() {
+        let limit = PageLimit {
+            max_intermediates: 1,
+            ..PageLimit::default()
+        };
+        let first = delta(1, 2);
+        let second = delta(2, 0);
+        let mut chunks = Vec::new();
+        let mut used = 0;
+        let mut spent = false;
+
+        assert!(
+            append_sync_delta(
+                &first,
+                limit,
+                MIN_PAGE_BYTES,
+                &mut chunks,
+                &mut used,
+                &mut spent,
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(spent, "a partial first chunk spends the packet");
+        assert!(
+            append_sync_delta(
+                &second,
+                limit,
+                MIN_PAGE_BYTES,
+                &mut chunks,
+                &mut used,
+                &mut spent,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(chunks.len(), 1);
+    }
+
+    #[test]
+    fn deltas_that_exactly_fill_the_packet_budget_are_both_kept() {
+        let limit = PageLimit::default();
+        let first = delta(1, 0);
+        let second = delta(2, 0);
+        let (_, first_bytes) = chunk_trial(&first.trial, 0, limit, MIN_PAGE_BYTES).unwrap();
+        let (_, second_bytes) = chunk_trial(&second.trial, 0, limit, MIN_PAGE_BYTES).unwrap();
+        let budget = first_bytes + second_bytes;
+        let mut chunks = Vec::new();
+        let mut used = 0;
+        let mut spent = false;
+
+        for item in [&first, &second] {
+            assert!(
+                append_sync_delta(item, limit, budget, &mut chunks, &mut used, &mut spent,)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        assert_eq!(used, budget);
+        assert_eq!(chunks.len(), 2);
+    }
+
+    #[test]
+    fn a_page_item_too_large_after_a_previous_delta_is_left_for_retry() {
+        let mut oversized = delta(2, 0);
+        oversized.trial.user_attrs.insert(
+            "large".to_owned(),
+            serde_json::Value::String("x".repeat(MIN_PAGE_BYTES)),
+        );
+
+        assert!(
+            try_sync_chunk(&oversized, PageLimit::default(), MIN_PAGE_BYTES, true)
+                .expect("oversized later item should be omitted")
+                .is_none()
+        );
+    }
+}

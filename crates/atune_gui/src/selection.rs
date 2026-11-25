@@ -439,6 +439,25 @@ mod tests {
     }
 
     #[test]
+    fn route_rejects_study_index_equal_to_study_count() {
+        let map = BTreeMap::from([(String::from("study"), vec![String::from("0")])]);
+        let error = Selection::from_map(&map, &[]).expect_err("empty study list has no index 0");
+        assert_eq!(
+            error.to_string(),
+            "study index 0 is out of range (0 bundled/loaded studies)"
+        );
+    }
+
+    #[test]
+    fn route_without_trial_keeps_default_band_trial() {
+        let map = BTreeMap::from([(String::from("view"), vec![String::from("history")])]);
+        let selection = Selection::from_map(&map, &demo::demo_studies())
+            .expect("valid history route")
+            .expect("route present");
+        assert_eq!(selection.band_trial, 0);
+    }
+
+    #[test]
     fn route_accepts_parameters_from_running_failed_and_pruned_trials() {
         let studies = ongoing_fixture();
         for parameter in [

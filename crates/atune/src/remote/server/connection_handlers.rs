@@ -25,8 +25,8 @@ use std::thread;
 use std::time::Duration;
 
 /// Handshakes contain only version and capability metadata; keep unauthenticated
-/// peers from making the server buffer a general request-sized frame.
-/// The refusal desk drains a turned-away hello under the same cap.
+/// peers from making the server buffer a general request-sized frame. The
+/// server drains a turned-away hello under the same cap.
 pub(super) const MAX_HANDSHAKE_FRAME_BYTES: usize = 4 * 1024;
 
 #[cfg(test)]
@@ -82,7 +82,7 @@ pub(super) fn handle_connection_with_import(
     let _ = stream.set_nodelay(true);
     // A partitioned or stalled peer must not pin this handler thread forever: a
     // read that times out returns an error below, the thread returns, and the
-    // connection frees itself (FIX C).
+    // connection frees itself.
     wire::set_io_timeouts(&stream);
     let mut reader = BufReader::new(stream);
     let Some(capabilities) = handshake_with_capabilities(
@@ -231,7 +231,7 @@ fn dispatch_request_frame(
     }
     // `write_response` caps the write: an over-cap `Sync`/`GetTrial` snapshot
     // is replaced by a small aligned error frame instead of a giant one that
-    // would desync the client (FIX A).
+    // would desync the client.
     let write_result = if atomic_import_commit {
         wire::write_response_atomic_import_commit(reader.get_ref(), seq, request_id, &response)
     } else {
@@ -707,4 +707,123 @@ pub(super) fn lifecycle_digest(request: &Request) -> Result<Vec<u8>, WireError> 
         }),
         _ => Ok(Vec::new()),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_large_request_uses_the_regular_capped_response() {
+    use crate::remote::wire::{MAX_FRAME_BYTES, ResponseEnvelope};
+    use atune_core::storage::MemStorage;
+    use std::io::Write as _;
+    use std::iter::repeat_n;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener binds");
+    let address = listener.local_addr().expect("listener has an address");
+    let (mut peer, accepted) = thread::scope(|scope| {
+        let accept = scope.spawn(|| {
+            let (stream, _) = listener.accept().expect("peer connects");
+            stream
+        });
+        let peer = TcpStream::connect(address).expect("connect to request handler");
+        (peer, accept.join().expect("server accepts peer"))
+    });
+    let mut reader = BufReader::new(accepted);
+    let replay = ReplayCoordinator::new_with_limits(1, 1024);
+    let page_sessions = PageSessionCache::new_with_limits(1, 1, 1, Duration::from_secs(1));
+    let backend = MemStorage::new();
+    let context = DispatchContext {
+        backend: &backend,
+        capabilities: NegotiatedCapabilities {
+            lifecycle_v1: false,
+            outbox_pages: false,
+            atomic_import_version: 0,
+            finalization_ownership_v1: false,
+            storage_error_escaping_v1: false,
+            role: ClientRole::Writer,
+        },
+        page_sessions: &page_sessions,
+        import_sessions: None,
+        import_owner: 0,
+    };
+
+    // serde's unknown-variant diagnostic includes the variant name. A valid
+    // request frame can therefore fail decoding into an error response that
+    // itself crosses the frame cap, exercising the non-commit substitution.
+    let name_len = MAX_FRAME_BYTES - 256;
+    let mut bytes = Vec::with_capacity(name_len + 48);
+    write!(bytes, "{{\"seq\":1,\"request_id\":2,\"request\":{{\"").expect("write request prefix");
+    bytes.extend(repeat_n(b'x', name_len));
+    bytes.extend_from_slice(b"\":null}}");
+    assert!(
+        bytes.len() <= MAX_FRAME_BYTES,
+        "request stays within frame cap"
+    );
+
+    assert!(dispatch_request_frame(
+        &mut reader,
+        &bytes,
+        context,
+        &replay
+    ));
+    let response_bytes = wire::read_frame(&mut BufReader::new(&mut peer), MAX_FRAME_BYTES)
+        .expect("response frame reads")
+        .expect("response frame exists");
+    let response: ResponseEnvelope =
+        serde_json::from_slice(&response_bytes).expect("response decodes");
+    assert_eq!(response.seq, 1);
+    assert_eq!(response.request_id, 2);
+    assert!(matches!(
+        response.result,
+        WireResult::Err(WireError::Storage(message))
+            if message.contains("retry with a smaller page limit")
+                && !message.starts_with(wire::ATOMIC_IMPORT_UNKNOWN_PREFIX)
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn failed_response_write_stops_request_dispatch() {
+    use atune_core::storage::MemStorage;
+    use std::net::Shutdown;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener binds");
+    let address = listener.local_addr().expect("listener has an address");
+    let (peer, accepted) = thread::scope(|scope| {
+        let accept = scope.spawn(|| {
+            let (stream, _) = listener.accept().expect("peer connects");
+            stream
+        });
+        let peer = TcpStream::connect(address).expect("connect to request handler");
+        (peer, accept.join().expect("server accepts peer"))
+    });
+    let mut reader = BufReader::new(accepted);
+    reader
+        .get_ref()
+        .shutdown(Shutdown::Write)
+        .expect("server write half closes");
+    let replay = ReplayCoordinator::new_with_limits(1, 1024);
+    let page_sessions = PageSessionCache::new_with_limits(1, 1, 1, Duration::from_secs(1));
+    let backend = MemStorage::new();
+    let context = DispatchContext {
+        backend: &backend,
+        capabilities: NegotiatedCapabilities {
+            lifecycle_v1: false,
+            outbox_pages: false,
+            atomic_import_version: 0,
+            finalization_ownership_v1: false,
+            storage_error_escaping_v1: false,
+            role: ClientRole::Writer,
+        },
+        page_sessions: &page_sessions,
+        import_sessions: None,
+        import_owner: 0,
+    };
+
+    assert!(!dispatch_request_frame(
+        &mut reader,
+        b"{}",
+        context,
+        &replay
+    ));
+    drop(peer);
 }

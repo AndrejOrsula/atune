@@ -605,7 +605,9 @@ impl RemoteStorage {
 #[cfg(test)]
 mod tests {
     use atune_core::id::{StudyId, TrialId, TrialNumber};
-    use atune_core::trial::{FrozenTrial, TrialDelta};
+    use atune_core::trial::{FrozenTrial, Intermediate, TrialDelta};
+
+    use crate::remote::wire::{FrozenTrialRepr, PageToken, TrialChunkRepr, WireF64};
 
     fn delta(seq: u64, trial: u64) -> TrialDelta {
         TrialDelta::new(
@@ -652,5 +654,55 @@ mod tests {
             vec![(3, 8), (9, 7)],
             "distinct trials all survive, sorted by sequence"
         );
+    }
+
+    #[test]
+    fn trial_walk_admits_initial_reports_from_zero_retained_bytes() {
+        let mut trial = FrozenTrial::new(TrialId::new(1), TrialNumber::new(0), StudyId::new(0), 0);
+        trial.intermediates.push(Intermediate {
+            step: 1,
+            values: vec![2.5],
+        });
+        let window = vec![(1, WireF64::wrap_all(&[2.5]))];
+        let expected_retained = super::wire::encoded_len(&window).unwrap() - 2;
+        let chunk = TrialChunkRepr {
+            trial: FrozenTrialRepr::from(trial),
+            from: 0,
+            total: 1,
+            session: Some(PageToken::new(7, 1)),
+        };
+
+        let walk = super::TrialWalk::start(chunk).unwrap();
+
+        assert_eq!(
+            walk.retained, expected_retained,
+            "the first report window is charged without a prior comma"
+        );
+    }
+
+    #[test]
+    fn empty_complete_trial_chunk_is_not_a_stalled_continuation() {
+        let trial_id = TrialId::new(1);
+        let chunk = TrialChunkRepr {
+            trial: FrozenTrialRepr::from(FrozenTrial::new(
+                trial_id,
+                TrialNumber::new(0),
+                StudyId::new(0),
+                0,
+            )),
+            from: 0,
+            total: 0,
+            session: None,
+        };
+
+        let result = super::validate_trial_progress(
+            trial_id,
+            &chunk,
+            0,
+            PageToken::new(7, 1),
+            chunk.is_complete(),
+        );
+
+        result.expect("a complete empty chunk is valid");
     }
 }

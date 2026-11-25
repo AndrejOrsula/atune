@@ -215,3 +215,74 @@ pub(super) struct BuiltSampler {
     pub(super) dehb: Option<Arc<Dehb>>,
     pub(super) cmaes: Option<Arc<Cmaes>>,
 }
+
+#[cfg(test)]
+mod tests {
+    use atune::sampler::{GpEi, HyperFit, Qmc, Sampler};
+    use atune::space::{Assignment, Distribution, ParamSpec, SpaceSchema};
+    use atune::study::{Direction, StudyView};
+    use atune::trial::{FrozenTrial, TrialMeta, TrialState};
+    use atune_core::id::{StudyId, TrialId, TrialNumber};
+
+    use super::SamplerChoice;
+
+    #[test]
+    fn gp_ei_choice_keeps_the_showcase_search_after_warmup() {
+        let space = SpaceSchema::try_new([
+            ParamSpec::try_new("x", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
+            ParamSpec::try_new("y", Distribution::try_new_with_float(-5.0, 5.0).unwrap()).unwrap(),
+        ])
+        .unwrap();
+        let study_id = StudyId::new(1);
+        let mut view = StudyView::new(study_id, vec![Direction::Minimize], Some(space.clone()));
+        let qmc = Qmc::new();
+        for number in 0..5 {
+            let meta = TrialMeta::new_with_study_seed(
+                TrialId::new(number + 1),
+                TrialNumber::new(number),
+                42,
+            );
+            let params = qmc.sample_relative(&view, &meta, &space).unwrap();
+            let x = params.get("x").unwrap().as_f64().unwrap();
+            let y = params.get("y").unwrap().as_f64().unwrap();
+            let mut trial = FrozenTrial::new(
+                TrialId::new(number + 1),
+                TrialNumber::new(number),
+                study_id,
+                42,
+            );
+            trial.state = TrialState::Complete;
+            for spec in &space {
+                trial
+                    .distributions
+                    .insert(spec.name().to_owned(), spec.distribution().clone());
+            }
+            trial.params = params;
+            trial.values = Some(vec![x * x + y * y]);
+            view.upsert(trial);
+        }
+
+        let next = TrialMeta::new_with_study_seed(TrialId::new(6), TrialNumber::new(5), 42);
+        let built = SamplerChoice::GpEi.build(&space).unwrap();
+        let actual = built.sampler.sample_relative(&view, &next, &space).unwrap();
+        let expected = GpEi::new()
+            .with_optuna_search(false)
+            .with_hyperparameter_fit(HyperFit::MedianHeuristic)
+            .sample_relative(&view, &next, &space)
+            .unwrap();
+        let optuna_default = GpEi::new()
+            .with_hyperparameter_fit(HyperFit::MedianHeuristic)
+            .sample_relative(&view, &next, &space)
+            .unwrap();
+
+        let bits = |assignment: &Assignment| {
+            ["x", "y"].map(|name| assignment.get(name).unwrap().as_f64().unwrap().to_bits())
+        };
+        assert_eq!(bits(&actual), bits(&expected));
+        assert_ne!(
+            bits(&actual),
+            bits(&optuna_default),
+            "the showcase must retain its legacy GP-EI search"
+        );
+    }
+}

@@ -1160,6 +1160,53 @@ mod tests {
     }
 
     #[test]
+    fn asymmetric_zdt4_and_dtlz_evaluations_keep_each_coordinate() {
+        // For ZDT4, x₁ = ¼ contributes 20 + 1/16 and x₂ = −⅛ contributes
+        // 10 + 1/64, so g = 31.078125 and the standard f₂ is pinned below.
+        let zdt4 = MoProblem::try_new_with_zdt4(3).expect("valid zdt4 dimension");
+        let actual = zdt4.eval(&point(&[0.7, 0.25, -0.125]));
+        let expected = [0.7, 26.413_932_947_779_166];
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
+        }
+
+        // x₂ = 0.4 gives DTLZ3 radius 2. Unequal position coordinates set
+        // θ₀ = π/6 and θ₁ = π/12, yielding three distinct components.
+        let dtlz3 = MoProblem::try_new_with_dtlz3(3).expect("valid dtlz3 dimension");
+        let actual = dtlz3.eval(&point(&[1.0 / 3.0, 1.0 / 6.0, 0.4]));
+        let expected = [1.673_032_607_475_615_9, 0.448_287_736_084_026_8, 1.0];
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
+        }
+
+        // DTLZ5 has g = (1 − ½)² = ¼; its coordinates set θ₀ = π/6 and
+        // θ₁ = 9π/40, with radius 5/4.
+        let dtlz5 = MoProblem::try_new_with_dtlz5(3).expect("valid dtlz5 dimension");
+        let actual = dtlz5.eval(&point(&[1.0 / 3.0, 0.25, 1.0]));
+        let expected = [0.823_163_604_248_578_5, 0.703_048_135_365_203_7, 0.625];
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
+        }
+
+        // DTLZ6's x₂ = 2⁻¹⁰ gives g = ½; x₁ = ¾ sets θ₁ = 7π/24
+        // and x₀ = ⅕ sets θ₀ = π/10, with radius 3/2.
+        let dtlz6 = MoProblem::try_new_with_dtlz6(3).expect("valid dtlz6 dimension");
+        let actual = dtlz6.eval(&point(&[0.2, 0.75, 1.0 / 1024.0]));
+        let expected = [
+            0.868_449_785_891_839_9,
+            1.131_785_796_012_758_4,
+            0.463_525_491_562_421_07,
+        ];
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
     fn dtlz7_evaluation_averages_the_distance_variables() {
         // The distance variables ¼ and ¾ average to ½, so g = 5.5.
         // At f₁ = ⅙, q(f₁) = ⅓; at f₂ = ½, q(f₂) = 0. Thus

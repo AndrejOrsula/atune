@@ -938,4 +938,44 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_smoothed_categorical_sampler_keeps_one_choice_for_an_empty_domain() {
+        let smoothing = 0.5;
+        let draw = super::Dim::sample_categorical(0, Some(&smoothing), &[Some(0)], 0, 0.25);
+
+        assert!(matches!(draw, Draw::Cat(0)), "{draw:?}");
+    }
+
+    #[test]
+    fn smoothed_categorical_sampling_follows_the_weighted_intervals() {
+        let smoothing = 1.0 / 3.0;
+        let hit_first = super::Dim::sample_categorical(3, Some(&smoothing), &[Some(0)], 0, 0.3);
+        let hit_last = super::Dim::sample_categorical(3, Some(&smoothing), &[Some(2)], 0, 0.3);
+
+        // With ε=1/3, the first observed category owns [0, 4/3); an
+        // observation at 2 gives intervals [0, 1/3), [1/3, 2/3), [2/3, 2).
+        assert!(matches!(hit_first, Draw::Cat(0)), "{hit_first:?}");
+        assert!(matches!(hit_last, Draw::Cat(1)), "{hit_last:?}");
+    }
+
+    #[test]
+    fn smoothed_categorical_sampling_uses_the_next_interval_at_a_boundary() {
+        let smoothing = 1.0 / 3.0;
+        let draw = super::Dim::sample_categorical(3, Some(&smoothing), &[Some(0)], 0, 2.0 / 3.0);
+
+        // The target is exactly 4/3, the first interval's exclusive end.
+        assert!(matches!(draw, Draw::Cat(1)), "{draw:?}");
+    }
+
+    #[test]
+    fn smoothed_categorical_sampling_falls_back_to_the_last_valid_choice() {
+        let smoothing = 0.15;
+        let draw = f64::from_bits(1.0_f64.to_bits() - 1);
+        let sample = super::Dim::sample_categorical(2, Some(&smoothing), &[Some(1)], 0, draw);
+
+        // Rounded target and accumulated total both end at 1.2999999999999998;
+        // strict interval checks therefore take the final valid choice fallback.
+        assert!(matches!(sample, Draw::Cat(1)), "{sample:?}");
+    }
 }

@@ -686,7 +686,7 @@ mod tests {
         assert_eq!(calls, 2, "a real failure is not retried");
     }
 
-    /// Chunked input longer than the cap leaves exactly its last `cap`
+    /// chunked input longer than the cap leaves exactly its last `cap`
     /// bytes, whatever the chunking, including chunks longer than the cap.
     #[test]
     fn the_tail_buffer_keeps_exactly_the_last_cap_bytes() {
@@ -798,7 +798,7 @@ mod tests {
         assert_eq!(error.to_string(), "captured output reader panicked");
     }
 
-    /// Collecting the child's status disarms its cleanup in the same
+    /// collecting the child's status disarms its cleanup in the same
     /// step, so no later failure can send the guard's group kill to a pid the
     /// kernel may already have handed to another process.
     #[cfg(unix)]
@@ -927,5 +927,27 @@ mod tests {
             waited >= super::KILLED_REAP_GRACE && waited < super::KILLED_REAP_GRACE * 3,
             "the reap gives up at its grace, not before or long after: {waited:?}"
         );
+    }
+
+    /// A failure other than the bounded-reap timeout must escape the timeout
+    /// cleanup path rather than being mistaken for an abandoned child.
+    #[cfg(unix)]
+    #[test]
+    fn timeout_cleanup_propagates_a_non_timeout_reap_error() {
+        use rustix::io::Errno;
+        use rustix::process::{self, Pid, WaitOptions};
+        use std::process::Command;
+
+        let mut child = Command::new("true").spawn().expect("spawn test child");
+        let pid = Pid::from_raw(i32::try_from(child.id()).expect("pid fits i32"))
+            .expect("child pid is positive");
+        process::waitpid(Some(pid), WaitOptions::empty())
+            .expect("externally reap the exited child")
+            .expect("the child exited");
+
+        let mut cleanup = super::ChildCleanup::new(&mut child, false);
+        let error = super::reap_timed_out_child(&mut cleanup)
+            .expect_err("ECHILD must not be mistaken for a reap timeout");
+        assert_eq!(error.raw_os_error(), Some(Errno::CHILD.raw_os_error()));
     }
 }

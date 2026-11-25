@@ -431,3 +431,83 @@ fn scalar_draws(
     };
     (draws(&good), draws(&bad))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{append_multi_liars, multi_losses};
+    use crate::direction::Direction;
+    use crate::id::{StudyId, TrialId, TrialNumber};
+    use crate::pareto::ViolationRank;
+    use crate::trial::{FrozenTrial, TrialState};
+    use crate::view::StudyView;
+
+    #[test]
+    fn observer_rejects_malformed_multi_objective_values() {
+        let directions = [Direction::Minimize, Direction::Maximize];
+        assert_eq!(
+            multi_losses(&[3.0, 7.0], &directions),
+            Some(vec![3.0, -7.0])
+        );
+        assert_eq!(multi_losses(&[3.0], &directions), None);
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(multi_losses(&[3.0, non_finite], &directions), None);
+        }
+    }
+
+    #[test]
+    fn observer_appends_one_pending_observation_per_running_trial() {
+        let study_id = StudyId::new(1);
+        let mut study = StudyView::new(
+            study_id,
+            vec![Direction::Minimize, Direction::Maximize],
+            None,
+        );
+        for (number, state) in [
+            TrialState::Complete,
+            TrialState::Running,
+            TrialState::Running,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let number = number as u64;
+            let mut trial = FrozenTrial::new(
+                TrialId::new(number + 1),
+                TrialNumber::new(number),
+                study_id,
+                0,
+            );
+            trial.state = state;
+            if state == TrialState::Complete {
+                trial.values = Some(vec![1.0, 2.0]);
+            }
+            study.upsert(trial);
+        }
+
+        let violation = ViolationRank::from_constraints(&[0.5]);
+        let mut observations = Vec::new();
+        append_multi_liars(&mut observations, &study, &[], &[12.0, -4.0], &violation);
+
+        assert_eq!(
+            observations
+                .iter()
+                .map(|observation| observation.number)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        for observation in observations {
+            assert!(observation.pending);
+            assert_eq!(observation.loss.to_bits(), 12.0_f64.to_bits());
+            assert_eq!(
+                observation
+                    .losses
+                    .iter()
+                    .map(|loss| loss.to_bits())
+                    .collect::<Vec<_>>(),
+                [12.0_f64.to_bits(), (-4.0_f64).to_bits()]
+            );
+            assert_eq!(observation.violation, violation);
+            assert!(observation.coords.is_empty());
+        }
+    }
+}

@@ -645,6 +645,411 @@ mod tests {
         }
     }
 
+    /// Shared axes accumulate into the single raw lengthscale parameter.
+    /// The centered difference independently evaluates the loss on both sides.
+    #[test]
+    fn shared_gradient_matches_finite_difference() {
+        let inputs = vec![vec![0.1, 0.25], vec![0.7, 0.75], vec![0.4, 0.5]];
+        let targets = vec![0.8, -1.1, 0.4];
+        let problem = super::Problem {
+            inputs: &inputs,
+            targets: &targets,
+            categorical: &[],
+            dim: 2,
+            n: targets.len(),
+            shared: true,
+        };
+        let raw = [0.3, 0.2, -2.0];
+        let Some((_, gradient)) = problem.loss_and_gradient(&raw) else {
+            panic!("shared MAP loss and gradient must be finite");
+        };
+        let h = 1e-6;
+        for k in 0..raw.len() {
+            let mut up = raw;
+            let mut down = raw;
+            up[k] += h;
+            down[k] -= h;
+            let numeric = (problem.loss(&up).unwrap() - problem.loss(&down).unwrap()) / (2.0 * h);
+            assert!(
+                (gradient[k] - numeric).abs() <= 1e-6 * (1.0 + numeric.abs()),
+                "raw[{k}]: analytic {} vs numeric {numeric}",
+                gradient[k]
+            );
+        }
+    }
+
+    /// A projected gradient exactly at the tolerance still takes one optimizer
+    /// step; a strictly smaller one stops. The equality is constructed directly.
+    #[test]
+    fn projected_gradient_tolerance_is_strict() {
+        let inputs = vec![vec![0.0], vec![1.0]];
+        let targets = vec![-1.0, 1.0];
+        let problem = super::Problem::per_dimension(&inputs, &targets, &[]);
+        let mut at_tolerance = super::MapState {
+            x: vec![0.0; 3],
+            f: 1e100,
+            g: vec![super::GTOL, 0.0, 0.0],
+            history: Vec::new(),
+        };
+        assert!(super::minimize_iteration(&problem, &mut at_tolerance));
+
+        let mut below_tolerance = super::MapState {
+            x: vec![0.0; 3],
+            f: problem.loss(&[0.0, 0.0, 0.0]).unwrap(),
+            g: vec![super::GTOL / 2.0, 0.0, 0.0],
+            history: Vec::new(),
+        };
+        assert!(!super::minimize_iteration(&problem, &mut below_tolerance));
+    }
+
+    /// A fresh L-BFGS history scales a large gradient to unit infinity norm
+    /// before evaluating the candidate.
+    #[test]
+    fn first_step_scales_a_large_gradient() {
+        let inputs = vec![vec![0.0], vec![1.0]];
+        let targets = vec![-1.0, 1.0];
+        let problem = super::Problem::per_dimension(&inputs, &targets, &[]);
+        let mut state = super::MapState {
+            x: vec![0.0; 3],
+            f: 1e100,
+            g: vec![3.0, 4.0, 0.0],
+            history: Vec::new(),
+        };
+
+        assert!(super::minimize_iteration(&problem, &mut state));
+        assert!((state.x[0] + 0.75).abs() < 1e-12);
+        assert!((state.x[1] + 1.0).abs() < 1e-12);
+    }
+
+    /// A non-descent or undefined L-BFGS slope falls back to the negative
+    /// gradient, as derived from the steepest-descent direction.
+    #[test]
+    fn minimizer_restarts_for_non_descent_and_nan_slopes() {
+        let mut zero_curvature = vec![(vec![1.0], vec![-1.0])];
+        assert_eq!(
+            super::minimizer_direction(&[1.0], &mut zero_curvature),
+            vec![-1.0]
+        );
+
+        let mut nan_curvature = vec![(vec![f64::NAN], vec![1.0])];
+        assert_eq!(
+            super::minimizer_direction(&[1.0], &mut nan_curvature),
+            vec![-1.0]
+        );
+    }
+
+    /// A zero slope is not a descent direction; the stale curvature is cleared
+    /// even though the fallback direction is also zero.
+    #[test]
+    fn minimizer_restarts_at_zero_slope() {
+        let mut history = vec![(vec![1.0], vec![1.0])];
+        assert_eq!(super::minimizer_direction(&[0.0], &mut history), vec![0.0]);
+        assert!(history.is_empty());
+    }
+
+    /// Armijo accepts a stationary candidate at equality and returns the
+    /// first candidate without changing its coordinates.
+    #[test]
+    fn backtracking_accepts_armijo_equality_on_first_attempt() {
+        let inputs = vec![vec![0.0], vec![1.0]];
+        let targets = vec![-1.0, 1.0];
+        let problem = super::Problem::per_dimension(&inputs, &targets, &[]);
+        let x = [0.0, 0.0, 0.0];
+        let f = problem.loss(&x).unwrap();
+        let mut step = 1.0;
+        let candidate = super::backtrack_candidate(&problem, &x, f, &[], &[0.0; 3], &mut step);
+        let Some((candidate, candidate_loss)) = candidate else {
+            panic!("the stationary candidate must satisfy Armijo at equality");
+        };
+        assert!(
+            candidate
+                .iter()
+                .zip(x)
+                .all(
+                    |(candidate_value, start_value)| (candidate_value - start_value).abs()
+                        < f64::EPSILON
+                )
+        );
+        assert!((candidate_loss - f).abs() < f64::EPSILON * f.abs().max(1.0));
+        assert!((step - 1.0).abs() < f64::EPSILON);
+    }
+
+    /// Forty attempts halve the step from 1 to 2^-39. The chosen direction
+    /// makes the final candidate exactly -1; the preceding candidate -2 has a
+    /// larger MAP loss, so only the final attempt satisfies Armijo.
+    #[test]
+    fn backtracking_checks_the_fortieth_candidate() {
+        let inputs = vec![vec![0.5], vec![0.5]];
+        let targets = vec![0.0, 1.0];
+        let problem = super::Problem::per_dimension(&inputs, &targets, &[]);
+        let loss_at_minus_one = problem.loss(&[-1.0, 0.0, 0.0]).unwrap();
+        let loss_at_minus_two = problem.loss(&[-2.0, 0.0, 0.0]).unwrap();
+        assert!(loss_at_minus_two > loss_at_minus_one);
+        let armijo_gain = (loss_at_minus_two - loss_at_minus_one) / 4.0;
+        let f = loss_at_minus_one - armijo_gain;
+        let g = [-armijo_gain / super::ARMIJO, 0.0, 0.0];
+        let direction = [-(2.0_f64).powi(39), 0.0, 0.0];
+        let mut step = 1.0;
+        let Some((candidate, candidate_loss)) =
+            super::backtrack_candidate(&problem, &[0.0; 3], f, &g, &direction, &mut step)
+        else {
+            panic!("the final backtracking candidate must satisfy Armijo");
+        };
+        assert!((candidate[0] + 1.0).abs() < f64::EPSILON);
+        assert!((candidate_loss - loss_at_minus_one).abs() < f64::EPSILON);
+    }
+
+    /// Armijo compares the actual displacement from the starting point. A
+    /// descent step therefore returns a strictly lower loss.
+    #[test]
+    fn backtracking_uses_candidate_minus_origin_for_armijo() {
+        let inputs = vec![vec![0.0], vec![1.0]];
+        let targets = vec![-1.0, 1.0];
+        let problem = super::Problem::per_dimension(&inputs, &targets, &[]);
+        let x = [0.2, 0.0, 0.0];
+        let Some((f, gradient)) = problem.loss_and_gradient(&x) else {
+            panic!("the chosen MAP point must be finite");
+        };
+        let direction: Vec<f64> = gradient.iter().map(|value| -value).collect();
+        let mut step = 1.0;
+        let Some((candidate, candidate_loss)) =
+            super::backtrack_candidate(&problem, &x, f, &gradient, &direction, &mut step)
+        else {
+            panic!("a descent step must satisfy Armijo after backtracking");
+        };
+        assert!(
+            candidate
+                .iter()
+                .zip(x)
+                .any(
+                    |(candidate_value, start_value)| (candidate_value - start_value).abs() > 1e-12
+                )
+        );
+        assert!(candidate_loss < f, "{candidate_loss} is not below {f}");
+    }
+
+    /// A projected candidate at the box edge has zero displacement and cannot
+    /// satisfy Armijo when the supplied loss is above the candidate loss.
+    #[test]
+    fn backtracking_uses_zero_projected_displacement() {
+        let inputs = vec![vec![0.0], vec![1.0]];
+        let targets = vec![-1.0, 1.0];
+        let problem = super::Problem::per_dimension(&inputs, &targets, &[]);
+        let x = [super::RAW_MAX, 0.0, 0.0];
+        let candidate_loss = problem.loss(&x).unwrap();
+        let f = candidate_loss - 1e-3;
+        let mut step = 1.0;
+
+        assert!(
+            super::backtrack_candidate(
+                &problem,
+                &x,
+                f,
+                &[1.0, 0.0, 0.0],
+                &[1.0, 0.0, 0.0],
+                &mut step,
+            )
+            .is_none()
+        );
+    }
+
+    /// A failed line search reports no optimizer progress.
+    #[test]
+    fn minimize_iteration_reports_failed_backtracking() {
+        let inputs = vec![vec![0.0], vec![1.0]];
+        let targets = vec![-1.0, 1.0];
+        let problem = super::Problem::per_dimension(&inputs, &targets, &[]);
+        let mut state = super::MapState {
+            x: vec![0.0; 3],
+            f: -1e100,
+            g: vec![1.0, 0.0, 0.0],
+            history: Vec::new(),
+        };
+        assert!(!super::minimize_iteration(&problem, &mut state));
+    }
+
+    /// The relative decrease is zero for equal losses and remains below the
+    /// stopping tolerance for a tiny decrease against a large loss scale.
+    #[test]
+    fn map_update_uses_relative_loss_decrease() {
+        let inputs = vec![vec![0.0], vec![1.0]];
+        let targets = vec![-1_000.0, 1_000.0];
+        let problem = super::Problem::per_dimension(&inputs, &targets, &[]);
+        let candidate = vec![0.0; 3];
+        let loss = problem.loss(&candidate).unwrap();
+        let mut equal_state = super::MapState {
+            x: candidate.clone(),
+            f: loss,
+            g: vec![0.0; 3],
+            history: Vec::new(),
+        };
+        assert!(!super::update_map_state(
+            &problem,
+            &mut equal_state,
+            candidate.clone()
+        ));
+
+        let mut small_decrease_state = super::MapState {
+            x: candidate.clone(),
+            f: loss + 1e-3,
+            g: vec![0.0; 3],
+            history: Vec::new(),
+        };
+        assert!(!super::update_map_state(
+            &problem,
+            &mut small_decrease_state,
+            candidate
+        ));
+    }
+
+    /// Runs an accepted update, then observes its effect through the returned
+    /// L-BFGS direction rather than inspecting the optimizer's stored history.
+    fn direction_after_update(
+        problem: &super::Problem<'_>,
+        x: Vec<f64>,
+        g: Vec<f64>,
+        history: Vec<(Vec<f64>, Vec<f64>)>,
+        candidate: Vec<f64>,
+    ) -> Vec<f64> {
+        let mut state = super::MapState {
+            f: problem.loss(&candidate).unwrap(),
+            x,
+            g,
+            history,
+        };
+        super::update_map_state(problem, &mut state, candidate);
+        super::minimizer_direction(&state.g, &mut state.history)
+    }
+
+    fn assert_direction_near(actual: &[f64], expected: &[f64]) {
+        assert_eq!(actual.len(), expected.len());
+        for (index, (actual_value, expected_value)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual_value - expected_value).abs() <= 1e-8 * (1.0 + expected_value.abs()),
+                "direction[{index}]: {actual_value} vs {expected_value}"
+            );
+        }
+    }
+
+    /// The accepted curvature pair uses displacement and gradient change with
+    /// matching signs. For this pair, the hand-computed initial inverse-Hessian
+    /// scale is (s·y)/(y·y) = 1/2.
+    #[test]
+    fn map_update_direction_uses_displacement_and_gradient_change() {
+        let inputs = vec![vec![0.5], vec![0.5]];
+        let targets = vec![-1.0, 1.0];
+        let problem = super::Problem::per_dimension(&inputs, &targets, &[]);
+        let candidate = vec![0.0; 3];
+        let Some((_, gradient)) = problem.loss_and_gradient(&candidate) else {
+            panic!("the chosen MAP point must have a finite gradient");
+        };
+        assert!(gradient[1].abs() + gradient[2].abs() > 1e-8);
+        let mut old_gradient = gradient.clone();
+        old_gradient[0] -= 2.0;
+        let direction = direction_after_update(
+            &problem,
+            vec![-1.0, 0.0, 0.0],
+            old_gradient,
+            Vec::new(),
+            candidate,
+        );
+        let expected: Vec<f64> = gradient.iter().map(|value| -0.5 * value).collect();
+        assert_direction_near(&direction, &expected);
+    }
+
+    /// At exact curvature-floor equality the strict admission test keeps the
+    /// steepest-descent direction. The lengthscale gradient is zero for
+    /// duplicate inputs, making s·y exactly 1e-10 by construction.
+    #[test]
+    fn map_update_does_not_admit_curvature_at_the_floor() {
+        let inputs = vec![vec![0.5], vec![0.5]];
+        let targets = vec![-1.0, 1.0];
+        let problem = super::Problem::per_dimension(&inputs, &targets, &[]);
+        let candidate = vec![0.0; 3];
+        let Some((_, gradient)) = problem.loss_and_gradient(&candidate) else {
+            panic!("the chosen MAP point must have a finite gradient");
+        };
+        assert!(gradient[0].abs() < f64::EPSILON);
+        let mut old_gradient = gradient.clone();
+        old_gradient[0] -= super::CURVATURE_FLOOR;
+        let direction = direction_after_update(
+            &problem,
+            vec![-1.0, 0.0, 0.0],
+            old_gradient,
+            Vec::new(),
+            candidate,
+        );
+        let expected: Vec<f64> = gradient.iter().map(|value| -value).collect();
+        assert_direction_near(&direction, &expected);
+    }
+
+    /// When the ten-pair history is full, eviction removes its oldest pair.
+    /// The remaining coordinate-axis pairs are identity updates; retaining the
+    /// oldest (whose inverse-Hessian scale is 1/2) would halve direction[0].
+    #[test]
+    fn map_update_evicts_the_oldest_curvature_pair() {
+        let inputs = vec![vec![0.0], vec![1.0], vec![0.25]];
+        let targets = vec![-1.0, 1.0, 0.2];
+        let problem = super::Problem::per_dimension(&inputs, &targets, &[]);
+        let candidate = vec![0.0; 3];
+        let Some((_, gradient)) = problem.loss_and_gradient(&candidate) else {
+            panic!("the chosen MAP point must have a finite gradient");
+        };
+        assert!(gradient[0].abs() > 1e-8);
+        let mut history = vec![(vec![1.0, 0.0, 0.0], vec![2.0, 0.0, 0.0])];
+        history.extend((0..9).map(|_| (vec![0.0, 1.0, 0.0], vec![0.0, 1.0, 0.0])));
+        let mut old_gradient = gradient.clone();
+        old_gradient[2] -= 1.0;
+        let direction = direction_after_update(
+            &problem,
+            vec![0.0, 0.0, -1.0],
+            old_gradient,
+            history,
+            candidate,
+        );
+        let expected: Vec<f64> = gradient.iter().map(|value| -value).collect();
+        assert_direction_near(&direction, &expected);
+    }
+
+    /// A candidate with an unfactorable parameter point cannot update the MAP
+    /// state and reports failure.
+    #[test]
+    fn map_update_rejects_nonfinite_gradient() {
+        let inputs = vec![vec![0.0], vec![1.0]];
+        let targets = vec![1e150, -1e150];
+        let problem = super::Problem::per_dimension(&inputs, &targets, &[]);
+        let mut state = super::MapState {
+            x: vec![0.0; 3],
+            f: 0.0,
+            g: vec![0.0; 3],
+            history: Vec::new(),
+        };
+        assert!(!super::update_map_state(
+            &problem,
+            &mut state,
+            vec![0.0, 0.0, -30.0]
+        ));
+    }
+
+    /// A finite loss with an overflowing gradient cannot update the MAP state
+    /// and reports failure.
+    #[test]
+    fn map_update_rejects_nonfinite_gradient_after_finite_loss() {
+        let inputs = vec![vec![0.5], vec![0.5]];
+        let targets = vec![1e150, -1e150];
+        let problem = super::Problem::per_dimension(&inputs, &targets, &[]);
+        let candidate = vec![0.0, 0.0, -30.0];
+        assert!(problem.loss(&candidate).is_some());
+        assert!(problem.loss_and_gradient(&candidate).is_none());
+        let mut state = super::MapState {
+            x: vec![0.0; 3],
+            f: 0.0,
+            g: vec![0.0; 3],
+            history: Vec::new(),
+        };
+        assert!(!super::update_map_state(&problem, &mut state, candidate));
+    }
+
     /// Shared fitting ties all axes and improves the MAP objective from its
     /// all-ones start through the fitting entry point.
     #[test]

@@ -652,6 +652,48 @@ mod tests {
     }
 
     #[test]
+    fn owned_access_rejects_each_invalid_owner_component() {
+        let study = study();
+        let token = FinalizationToken::new(study, 1);
+        let held = state_blob(1, 0, true, true);
+        validate_guarded_access(
+            Some(&held),
+            study,
+            Some(token),
+            FinalizationWriteKind::CanonicalState,
+        )
+        .expect("matching active owner is accepted");
+
+        assert!(matches!(
+            validate_guarded_access(
+                Some(&held),
+                study,
+                Some(FinalizationToken::new(StudyId::new(8), 1)),
+                FinalizationWriteKind::CanonicalState,
+            ),
+            Err(Error::LeaseLost)
+        ));
+        assert!(matches!(
+            validate_guarded_access(
+                Some(&state_blob(1, 0, false, true)),
+                study,
+                Some(token),
+                FinalizationWriteKind::CanonicalState,
+            ),
+            Err(Error::LeaseLost)
+        ));
+        assert!(matches!(
+            validate_guarded_access(
+                Some(&state_blob(2, 0, true, true)),
+                study,
+                Some(token),
+                FinalizationWriteKind::CanonicalState,
+            ),
+            Err(Error::LeaseLost)
+        ));
+    }
+
+    #[test]
     fn held_claim_contends_without_stale_observation_and_reclaims_exactly() {
         let study = study();
         let (held, token) =

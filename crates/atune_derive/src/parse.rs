@@ -181,7 +181,7 @@ impl FieldPlan {
         }
         let openness = resolve_openness(&ident, &field.ty, &mut raw)?;
         let kind = resolve_field_kind(&ident, field, raw, openness.as_ref())?;
-        // `r#type` names parameter `type`.
+        // `r#type` names the parameter `type`.
         let name = ident.unraw().to_string();
         Ok(Self {
             ident,
@@ -849,5 +849,64 @@ mod tests {
                 .to_string()
                 .contains("`log` and `step` require a `range`")
         );
+    }
+
+    #[test]
+    fn fixed_fields_reject_range_choices_log_and_step() {
+        let invalid_fields = [
+            parse_quote! {
+                #[space(fixed, range = 0..=1)]
+                value: i32
+            },
+            parse_quote! {
+                #[space(fixed, choices = [1, 2])]
+                value: i32
+            },
+            parse_quote! {
+                #[space(fixed, log)]
+                value: i32
+            },
+            parse_quote! {
+                #[space(fixed, step = 1)]
+                value: i32
+            },
+        ];
+
+        for field in &invalid_fields {
+            let error = parse_error(field, "fixed cannot be combined with sampling attributes");
+            assert_eq!(
+                error.to_string(),
+                "`fixed` cannot be combined with `range`, `choices`, `log`, or `step`"
+            );
+        }
+    }
+
+    #[test]
+    fn categorical_fields_reject_range_log_and_step() {
+        let invalid_fields = [
+            parse_quote! {
+                #[space(choices = [1, 2], range = 0..=2)]
+                value: i32
+            },
+            parse_quote! {
+                #[space(choices = [1, 2], log)]
+                value: i32
+            },
+            parse_quote! {
+                #[space(choices = [1, 2], step = 1)]
+                value: i32
+            },
+        ];
+
+        for field in &invalid_fields {
+            let error = parse_error(
+                field,
+                "choices cannot be combined with other sampling attributes",
+            );
+            assert_eq!(
+                error.to_string(),
+                "`choices` cannot be combined with `range`, `log`, or `step`"
+            );
+        }
     }
 }

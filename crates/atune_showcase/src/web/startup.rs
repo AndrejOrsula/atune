@@ -71,7 +71,7 @@ fn new_session(
             .notice
             .replace(Some(request.problems.join(" ")));
     }
-    if let Some(worker) = WorkerService::new(Rc::clone(&egui_ctx)) {
+    if let Some(worker) = WorkerService::new(Rc::clone(egui_ctx)) {
         session.set_model_service(Box::new(worker));
     }
     Ok(Rc::new(RefCell::new(session)))

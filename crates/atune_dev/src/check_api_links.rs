@@ -1034,6 +1034,15 @@ mod tests {
     }
 
     #[test]
+    fn html_tag_offsets_advance_past_the_closing_delimiter() {
+        let tag = b"<div>";
+        let end = tag.len() - 1;
+
+        assert_eq!(super::recover_html_tag(tag, 0), tag.len());
+        assert_eq!(super::advance_html_tag(tag, end, "div", false), tag.len());
+    }
+
+    #[test]
     fn anchor_gate_does_not_parse_markup_inside_a_tag_attribute() {
         let fixture = TempDir::new("attribute-anchor");
         let site = fixture.path().join("site");

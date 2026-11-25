@@ -1446,12 +1446,181 @@ impl Study {
 mod tests {
     use super::*;
     use crate::error::Error;
+    use crate::id::StudyId;
     use crate::sampler::{Random, Sampler, SamplerState};
     use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
-    use crate::storage::{MemStorage, Storage};
-    use crate::study::{Budget, StudyConfig, StudyView};
-    use crate::trial::{FrozenTrial, TrialMeta};
-    use std::sync::Arc;
+    use crate::storage::{
+        AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
+        FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, LeaseObservation,
+        MemStorage, ParamWrite, RenewRequest, ReservationOutcome, ReserveAndCreateRequest, Storage,
+        SyncPage,
+    };
+    use crate::study::{Budget, StudyConfig, StudyEvent, StudyView};
+    use crate::trial::{FrozenTrial, TrialMeta, TrialRecord};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::{Arc, Mutex};
+
+    /// [`MemStorage`] that rejects the first owned terminal commit, then
+    /// delegates so the caller's failed-trial fallback can complete.
+    #[derive(Debug)]
+    struct FailFirstOwnedTerminal {
+        inner: MemStorage,
+        terminal_calls: AtomicUsize,
+    }
+
+    impl FailFirstOwnedTerminal {
+        fn new() -> Self {
+            Self {
+                inner: MemStorage::new(),
+                terminal_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Storage for FailFirstOwnedTerminal {
+        fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+            self.inner.create_study(cfg)
+        }
+
+        fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+            self.inner.study_config(study)
+        }
+
+        fn create_trial(
+            &self,
+            study: StudyId,
+            template: Option<TrialTemplate>,
+        ) -> Result<TrialRecord> {
+            self.inner.create_trial(study, template)
+        }
+
+        fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+            self.inner.try_transition(trial, from, to)
+        }
+
+        fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
+            self.inner.write_params(trial, batch)
+        }
+
+        fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+            self.inner.report(trial, step, values)
+        }
+
+        fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+            self.inner.set_values(trial, values)
+        }
+
+        fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+            self.inner.set_error(trial, message)
+        }
+
+        fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+            self.inner.heartbeat(trial, now_millis)
+        }
+
+        fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+            self.inner.put_state(scope, blob)
+        }
+
+        fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
+            self.inner.get_state(scope)
+        }
+
+        fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+            Some(self)
+        }
+
+        fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
+            self.inner.sync(study, cursor)
+        }
+
+        fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+            self.inner.get_trial(trial)
+        }
+    }
+
+    impl TrialLifecycleStorage for FailFirstOwnedTerminal {
+        fn reserve_and_create_if_budget(
+            &self,
+            request: ReserveAndCreateRequest,
+        ) -> Result<ReservationOutcome> {
+            TrialLifecycleStorage::reserve_and_create_if_budget(&self.inner, request)
+        }
+
+        fn abandon(&self, request: AbandonRequest) -> Result<bool> {
+            TrialLifecycleStorage::abandon(&self.inner, request)
+        }
+
+        fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
+            TrialLifecycleStorage::observe(&self.inner, trial)
+        }
+
+        fn observe_finalization(&self, study: StudyId) -> Result<FinalizationObservation> {
+            TrialLifecycleStorage::observe_finalization(&self.inner, study)
+        }
+
+        fn acquire_finalization(
+            &self,
+            request: FinalizationAcquireRequest,
+        ) -> Result<FinalizationToken> {
+            TrialLifecycleStorage::acquire_finalization(&self.inner, request)
+        }
+
+        fn renew_finalization(&self, token: FinalizationToken) -> Result<FinalizationObservation> {
+            TrialLifecycleStorage::renew_finalization(&self.inner, token)
+        }
+
+        fn release_finalization(&self, token: FinalizationToken) -> Result<()> {
+            TrialLifecycleStorage::release_finalization(&self.inner, token)
+        }
+
+        fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
+            TrialLifecycleStorage::claim(&self.inner, request)
+        }
+
+        fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
+            TrialLifecycleStorage::renew(&self.inner, request)
+        }
+
+        fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
+            TrialLifecycleStorage::fail_stale(&self.inner, request)
+        }
+
+        fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
+            TrialLifecycleStorage::fenced_mutate(&self.inner, request)
+        }
+
+        fn terminal(&self, request: TerminalRequest) -> Result<()> {
+            TrialLifecycleStorage::terminal(&self.inner, request)
+        }
+
+        fn terminal_with_intent_owned(
+            &self,
+            owner: FinalizationToken,
+            request: TerminalRequest,
+            intent: FinalizationIntent,
+        ) -> Result<OutboxKey> {
+            if self.terminal_calls.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                return Err(Error::Storage(
+                    "injected owned terminal commit failure".into(),
+                ));
+            }
+            TrialLifecycleStorage::terminal_with_intent_owned(&self.inner, owner, request, intent)
+        }
+
+        fn get_outbox(&self, key: OutboxKey) -> Result<Option<OutboxRecord>> {
+            TrialLifecycleStorage::get_outbox(&self.inner, key)
+        }
+
+        fn advance_outbox_owned(
+            &self,
+            owner: FinalizationToken,
+            request: OutboxAdvanceRequest,
+            operation: OperationId,
+        ) -> Result<OutboxPhase> {
+            TrialLifecycleStorage::advance_outbox_owned(&self.inner, owner, request, operation)
+        }
+    }
 
     #[derive(Debug)]
     struct StateFailingSampler;
@@ -1516,10 +1685,10 @@ mod tests {
             panic!("owned trial is durably failed after terminal preparation fails");
         };
         assert_eq!(failed.state, TrialState::Failed);
-        assert!(failed.error.as_deref().is_some_and(|message| {
-            message.contains("external terminal preparation failed")
-                && message.contains("injected state capture failure")
-        }));
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("external terminal preparation failed: sampler: injected state capture failure")
+        );
         assert_eq!(failed.values, None);
         assert_eq!(
             storage
@@ -1528,5 +1697,168 @@ mod tests {
                 .state,
             TrialState::Failed
         );
+    }
+
+    #[test]
+    fn owned_terminal_commit_failure_records_failed_trial_and_returns_error() {
+        let storage = Arc::new(FailFirstOwnedTerminal::new());
+        let study = Study::builder()
+            .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+            .budget(Budget::new_with_trials(1))
+            .create(StudyConfig::new("owned-terminal-commit-failure"))
+            .expect("study creation succeeds");
+        let context = study.ask().expect("ask succeeds").expect("trial exists");
+        let trial_id = context.meta().id;
+        let token = context.handoff_token().expect("handoff token exists");
+        drop(context);
+
+        let result = study.finalize_owned(token, TerminalOutcome::Complete(vec![0.25]));
+        assert!(
+            matches!(result, Err(Error::Storage(ref message))
+            if message == "injected owned terminal commit failure"),
+            "{result:?}"
+        );
+
+        let trial = storage.get_trial(trial_id).expect("trial is readable");
+        assert_eq!(trial.state, TrialState::Failed);
+        assert_eq!(
+            trial.error.as_deref(),
+            Some(
+                "external terminalization failed: storage: injected owned terminal commit failure"
+            )
+        );
+        assert_eq!(trial.values, None);
+        assert_eq!(storage.terminal_calls.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_owned_terminal_retry_emits_only_its_committed_transition() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed_events = Arc::clone(&events);
+        let storage = Arc::new(MemStorage::new());
+        let study = Study::builder()
+            .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+            .observer(Arc::new(move |event: &StudyEvent| {
+                observed_events
+                    .lock()
+                    .expect("observer event lock is healthy")
+                    .push(*event);
+            }))
+            .budget(Budget::new_with_trials(1))
+            .create(StudyConfig::new("owned-terminal-idempotent-retry"))
+            .expect("study creation succeeds");
+        let context = study.ask().expect("ask succeeds").expect("trial exists");
+        let trial = context.meta().id;
+        let token = context.handoff_token().expect("handoff token exists");
+        drop(context);
+
+        study
+            .finalize_owned(token, TerminalOutcome::Complete(vec![0.25]))
+            .expect("first finalization succeeds");
+        study
+            .finalize_owned(token, TerminalOutcome::Complete(vec![0.25]))
+            .expect("same-outcome retry succeeds");
+
+        let transitions = events
+            .lock()
+            .expect("observer event lock is healthy")
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    StudyEvent::TrialStateChanged {
+                        trial: changed,
+                        from: TrialState::Running,
+                        to: TrialState::Complete,
+                        ..
+                    } if *changed == trial
+                )
+            })
+            .count();
+        assert_eq!(
+            transitions, 1,
+            "one durable completion emits one running-to-complete transition"
+        );
+        assert_eq!(
+            storage.get_trial(trial).expect("trial is readable").state,
+            TrialState::Complete
+        );
+    }
+
+    #[test]
+    fn a_failed_finalization_hands_an_accepted_rescan_back_to_its_caller() {
+        let study = Study::builder()
+            .budget(Budget::new_with_trials(1))
+            .create(StudyConfig::new("failed-finalization-with-rescan"))
+            .expect("study creation succeeds");
+        let mut admission = study
+            .enter_finalization_for_recovery()
+            .expect("recovery admission succeeds");
+        assert!(
+            study
+                .request_finalization_rescan()
+                .expect("rescan request succeeds"),
+            "the active drainer accepts a rescan"
+        );
+
+        let (rescan, error) = study.finish_failed_finalization_owned(
+            &mut admission,
+            Error::Storage("primary finalization failure".into()),
+        );
+
+        assert!(rescan, "the caller must run the requested recovery rescan");
+        assert!(
+            matches!(error, Error::Storage(message) if message == "primary finalization failure")
+        );
+    }
+
+    #[test]
+    fn a_failed_finalization_does_not_request_an_unneeded_rescan() {
+        let study = Study::builder()
+            .budget(Budget::new_with_trials(1))
+            .create(StudyConfig::new("failed-finalization-without-rescan"))
+            .expect("study creation succeeds");
+        let mut admission = study
+            .enter_finalization_for_recovery()
+            .expect("recovery admission succeeds");
+
+        let (rescan, error) = study.finish_failed_finalization_owned(
+            &mut admission,
+            Error::Storage("primary finalization failure".into()),
+        );
+
+        assert!(
+            !rescan,
+            "the caller returns without a spurious recovery pass"
+        );
+        assert!(
+            matches!(error, Error::Storage(message) if message == "primary finalization failure")
+        );
+    }
+
+    #[test]
+    fn a_failed_finalization_reports_release_errors_without_rescanning() {
+        let study = Study::builder()
+            .budget(Budget::new_with_trials(1))
+            .create(StudyConfig::new("failed-finalization-release-error"))
+            .expect("study creation succeeds");
+        let mut admission = study
+            .enter_finalization_for_recovery()
+            .expect("recovery admission succeeds");
+        study
+            .lifecycle()
+            .expect("lifecycle storage exists")
+            .release_finalization(admission.token())
+            .expect("the test releases the claim before cleanup");
+
+        let (rescan, error) = study.finish_failed_finalization_owned(
+            &mut admission,
+            Error::Storage("primary finalization failure".into()),
+        );
+
+        assert!(!rescan, "failed release cleanup cannot request a rescan");
+        assert!(matches!(error, Error::Storage(message)
+            if message.contains("primary finalization failure")
+                && message.contains("cleanup error")));
     }
 }

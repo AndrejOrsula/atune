@@ -716,3 +716,178 @@ impl DehbState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{DehbState, Job, Schedule, ScheduleCursor, SubPop};
+    use crate::error::Error;
+    use std::collections::BTreeMap;
+
+    /// Builds the small schedule shared by the state validation cases.
+    fn schedule() -> Schedule {
+        Schedule::try_new(1, 9, 3).unwrap()
+    }
+
+    /// Builds a valid initialized state for the supplied schedule.
+    fn initialised_state(schedule: &Schedule) -> DehbState {
+        let n_fid = schedule.n_fid();
+        DehbState {
+            ladder: schedule.ladder_id(),
+            dim: 2,
+            initialised: true,
+            init_seed: Some(7),
+            subpops: schedule
+                .pop_sizes
+                .iter()
+                .map(|&size| SubPop {
+                    vectors: vec![vec![0.5; 2]; size],
+                    fitness: vec![None; size],
+                })
+                .collect(),
+            parent_counter: vec![0; n_fid],
+            cursor: ScheduleCursor::default(),
+            promotion_queue: vec![Vec::new(); n_fid],
+            trial_jobs: BTreeMap::new(),
+        }
+    }
+
+    /// Checks that invalid state is rejected as a sampler error.
+    fn assert_sampler_error(state: &DehbState, schedule: &Schedule) {
+        let error = state
+            .validate(schedule)
+            .expect_err("invalid state must be rejected");
+        assert!(matches!(error, Error::Sampler(_)));
+    }
+
+    #[test]
+    fn uninitialised_state_rejects_each_kind_of_live_de_data() {
+        let schedule = schedule();
+        let mut base = DehbState {
+            ladder: schedule.ladder_id(),
+            ..DehbState::default()
+        };
+
+        base.init_seed = Some(7);
+        assert_sampler_error(&base, &schedule);
+
+        base = DehbState {
+            ladder: schedule.ladder_id(),
+            ..DehbState::default()
+        };
+        base.subpops.push(SubPop::default());
+        assert_sampler_error(&base, &schedule);
+
+        base = DehbState {
+            ladder: schedule.ladder_id(),
+            ..DehbState::default()
+        };
+        base.parent_counter.push(0);
+        assert_sampler_error(&base, &schedule);
+
+        base = DehbState {
+            ladder: schedule.ladder_id(),
+            ..DehbState::default()
+        };
+        base.cursor.iteration = 1;
+        assert_sampler_error(&base, &schedule);
+
+        base = DehbState {
+            ladder: schedule.ladder_id(),
+            ..DehbState::default()
+        };
+        base.promotion_queue.push(Vec::new());
+        assert_sampler_error(&base, &schedule);
+
+        base = DehbState {
+            ladder: schedule.ladder_id(),
+            ..DehbState::default()
+        };
+        base.trial_jobs.insert(
+            1,
+            Job {
+                fidelity: 0,
+                slot: 0,
+                vector: vec![0.5; 2],
+            },
+        );
+        assert_sampler_error(&base, &schedule);
+    }
+
+    #[test]
+    fn initialised_state_requires_a_dimension_and_seed() {
+        let schedule = schedule();
+
+        let mut no_dimension = initialised_state(&schedule);
+        no_dimension.dim = 0;
+        for subpop in &mut no_dimension.subpops {
+            for vector in &mut subpop.vectors {
+                vector.clear();
+            }
+        }
+        assert_sampler_error(&no_dimension, &schedule);
+
+        let mut no_seed = initialised_state(&schedule);
+        no_seed.init_seed = None;
+        assert_sampler_error(&no_seed, &schedule);
+    }
+
+    #[test]
+    fn fidelity_state_checks_counter_and_promotion_queue_capacity() {
+        let schedule = schedule();
+
+        let mut counter = initialised_state(&schedule);
+        counter.parent_counter[0] = schedule.pop_size(0);
+        assert_sampler_error(&counter, &schedule);
+
+        let mut full_queue = initialised_state(&schedule);
+        full_queue.promotion_queue[1] = vec![vec![0.5; 2]; schedule.pop_size(1)];
+        full_queue
+            .validate(&schedule)
+            .expect("a queue at capacity is valid");
+
+        let mut oversized_queue = initialised_state(&schedule);
+        oversized_queue.promotion_queue[1] = vec![vec![0.5; 2]; schedule.pop_size(1) + 1];
+        assert_sampler_error(&oversized_queue, &schedule);
+    }
+
+    #[test]
+    fn schedule_cursor_rejects_invalid_rung_and_config_independently() {
+        let schedule = schedule();
+
+        let mut rung = initialised_state(&schedule);
+        rung.cursor.rung = schedule.n_fid();
+        assert_sampler_error(&rung, &schedule);
+
+        let mut config = initialised_state(&schedule);
+        let (_, config_limits) = schedule.bracket(config.cursor.iteration);
+        config.cursor.config = config_limits[config.cursor.rung];
+        assert_sampler_error(&config, &schedule);
+    }
+
+    #[test]
+    fn pending_job_rejects_invalid_fidelity_and_slot_independently() {
+        let schedule = schedule();
+
+        let mut fidelity = initialised_state(&schedule);
+        fidelity.trial_jobs.insert(
+            1,
+            Job {
+                fidelity: schedule.n_fid(),
+                slot: 0,
+                vector: vec![0.5; 2],
+            },
+        );
+        assert_sampler_error(&fidelity, &schedule);
+
+        let mut slot = initialised_state(&schedule);
+        slot.trial_jobs.insert(
+            1,
+            Job {
+                fidelity: 0,
+                slot: schedule.pop_size(0),
+                vector: vec![0.5; 2],
+            },
+        );
+        assert_sampler_error(&slot, &schedule);
+    }
+}

@@ -30,25 +30,26 @@ pub(super) fn requested(search: &str) -> Requested {
     // `URLSearchParams` reads `+` as a space, as the form encoding that
     // shared links may use does; the page's own links escape it.
     let query = UrlSearchParams::new_with_str(search).ok();
+    let query = query.as_ref();
     let mut problems = Vec::new();
     let mut formula_problem = None;
-    let problem = requested_problem(&query, &mut problems, &mut formula_problem);
+    let problem = requested_problem(query, &mut problems, &mut formula_problem);
     let sampler = known(
         "sampler",
-        first(&query, "sampler"),
+        first(query, "sampler"),
         SamplerChoice::from_slug,
         &mut problems,
     )
     .unwrap_or(SamplerChoice::Tpe);
     let scheduler = known(
         "scheduler",
-        first(&query, "scheduler"),
+        first(query, "scheduler"),
         SchedulerChoice::from_slug,
         &mut problems,
     )
     .unwrap_or(SchedulerChoice::None);
-    let config = requested_config(&query, problem, sampler, scheduler, &mut problems);
-    let (view, pace) = requested_view(&query, &mut problems);
+    let config = requested_config(query, problem, sampler, scheduler, &mut problems);
+    let (view, pace) = requested_view(query, &mut problems);
     Requested {
         config,
         pace,
@@ -59,7 +60,7 @@ pub(super) fn requested(search: &str) -> Requested {
 }
 
 fn requested_problem(
-    query: &Option<UrlSearchParams>,
+    query: Option<&UrlSearchParams>,
     problems: &mut Vec<String>,
     formula_problem: &mut Option<String>,
 ) -> Problem {
@@ -86,7 +87,7 @@ fn requested_problem(
 }
 
 fn requested_config(
-    query: &Option<UrlSearchParams>,
+    query: Option<&UrlSearchParams>,
     problem: Problem,
     sampler: SamplerChoice,
     scheduler: SchedulerChoice,
@@ -123,7 +124,7 @@ fn requested_config(
 }
 
 fn requested_view(
-    query: &Option<UrlSearchParams>,
+    query: Option<&UrlSearchParams>,
     problems: &mut Vec<String>,
 ) -> (View, Option<Pace>) {
     let defaults = View::default();
@@ -150,8 +151,8 @@ fn requested_view(
     (view, pace)
 }
 
-fn first(query: &Option<UrlSearchParams>, key: &str) -> Option<String> {
-    query.as_ref().and_then(|query| query.get(key))
+fn first(query: Option<&UrlSearchParams>, key: &str) -> Option<String> {
+    query.and_then(|query| query.get(key))
 }
 
 /// Parses a query value with `parse`, adding a sentence to `problems` when a

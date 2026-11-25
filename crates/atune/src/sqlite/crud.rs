@@ -566,3 +566,36 @@ impl StudyCatalog for SqliteStorage {
         })
     }
 }
+
+#[cfg(test)]
+mod transition_trial_tests {
+    use super::*;
+
+    #[test]
+    fn ignored_transition_update_returns_false_to_the_storage_caller() {
+        let storage = SqliteStorage::try_new_in_memory().unwrap();
+        let study = storage
+            .create_study(StudyConfig::new("ignored transition"))
+            .unwrap();
+        let trial = storage.create_trial(study, None).unwrap();
+        storage
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER ignore_trial_state_update
+                 BEFORE UPDATE OF state ON trial
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+
+        let transitioned = storage
+            .try_transition(trial.id, TrialState::Waiting, TrialState::Running)
+            .unwrap();
+
+        assert!(!transitioned);
+        assert_eq!(
+            storage.get_trial(trial.id).unwrap().state,
+            TrialState::Waiting
+        );
+    }
+}

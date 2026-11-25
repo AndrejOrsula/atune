@@ -414,3 +414,44 @@ fn candidate_contribution<V: Volume>(
         boxed - wfg::hv_minimised::<V>(&limited, reference)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::tighten_contribution_bounds;
+
+    #[test]
+    fn tightens_a_cached_bound_by_subtracting_the_pairwise_overlap() {
+        let candidates = [vec![2.0, 2.0]];
+        let inclusive = [9.0];
+        let mut contributions = [8.0];
+
+        tighten_contribution_bounds(
+            &mut contributions,
+            &candidates,
+            &inclusive,
+            &[3.0, 3.0],
+            &[5.0, 5.0],
+        );
+
+        assert_eq!(contributions[0].to_bits(), 5.0_f64.to_bits());
+    }
+
+    #[test]
+    fn does_not_increase_a_cached_bound_below_the_pairwise_bound() {
+        let candidates = [vec![2.0, 2.0]];
+        let inclusive = [9.0];
+        // An earlier cached contribution can be tighter than this independent
+        // pairwise bound; tightening must never widen it.
+        let mut contributions = [4.0];
+
+        tighten_contribution_bounds(
+            &mut contributions,
+            &candidates,
+            &inclusive,
+            &[3.0, 3.0],
+            &[5.0, 5.0],
+        );
+
+        assert_eq!(contributions[0].to_bits(), 4.0_f64.to_bits());
+    }
+}

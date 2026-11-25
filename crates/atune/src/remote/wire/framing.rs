@@ -406,3 +406,20 @@ pub(super) fn page_item_too_large(kind: &str, item_bytes: usize, budget: usize) 
 pub(crate) fn is_page_item_too_large(error: &io::Error) -> bool {
     error.to_string().starts_with(PAGE_ITEM_TOO_LARGE_PREFIX)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::append_frame_chunk;
+
+    #[test]
+    fn unterminated_chunk_at_exact_cap_is_accepted() {
+        let mut frame = vec![b'a'; 3];
+        let chunk = b"bc";
+
+        assert_eq!(
+            append_frame_chunk(&mut frame, chunk, 5).unwrap(),
+            (false, 2)
+        );
+        assert_eq!(frame, b"aaabc");
+    }
+}

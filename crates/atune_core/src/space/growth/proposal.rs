@@ -651,3 +651,191 @@ fn int_through_constructor(low: i64, high: i64, log: bool, step: i64) -> Option<
     let scale = if log { Scale::Log } else { Scale::Linear };
     Distribution::try_new_with_int_options(low, high, scale, step).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Distribution, GrowthReason, Proposal, clamp_float_high, clamp_float_low, clamp_int_high,
+        clamp_int_low, float_crosses_zero, float_sign_barrier, integer_growth_delta,
+        integer_reaches_zero, linear_float_delta, log_int_scale, propose_linear_int,
+        propose_log_float,
+    };
+    use crate::space::growth::Side;
+
+    #[test]
+    fn linear_delta_rejects_non_positive_spans_and_accepts_valid_span() {
+        assert_eq!(linear_float_delta(0.0, 2.0, None), None);
+        assert_eq!(linear_float_delta(-1.0, 2.0, None), None);
+        assert_eq!(linear_float_delta(4.0, 2.0, None), Some(4.0));
+    }
+
+    #[test]
+    fn zero_is_not_a_float_sign_crossing() {
+        assert!(!float_crosses_zero(0.0, 4.0, Side::Low, -1.0));
+        assert!(!float_crosses_zero(-4.0, 0.0, Side::High, 1.0));
+        assert!(float_crosses_zero(1.0, 4.0, Side::Low, 0.0));
+        assert!(float_crosses_zero(-4.0, -1.0, Side::High, 0.0));
+    }
+
+    #[test]
+    fn stepped_float_barrier_allows_exactly_one_step_to_zero() {
+        assert_eq!(
+            float_sign_barrier(3.0, 8.0, Some(3.0), Side::Low),
+            Proposal::AtSignBarrier(Distribution::Float {
+                low: 0.0,
+                high: 8.0,
+                log: false,
+                step: Some(3.0),
+            })
+        );
+        assert_eq!(
+            float_sign_barrier(-8.0, -3.0, Some(3.0), Side::High),
+            Proposal::AtSignBarrier(Distribution::Float {
+                low: -8.0,
+                high: 0.0,
+                log: false,
+                step: Some(3.0),
+            })
+        );
+    }
+
+    #[test]
+    fn high_float_barrier_counts_negative_grid_steps() {
+        assert_eq!(
+            float_sign_barrier(-12.0, -7.0, Some(3.0), Side::High),
+            Proposal::AtSignBarrier(Distribution::Float {
+                low: -12.0,
+                high: -1.0,
+                log: false,
+                step: Some(3.0),
+            })
+        );
+    }
+
+    #[test]
+    fn log_float_ratio_must_strictly_exceed_one() {
+        assert_eq!(
+            propose_log_float(2.0, 2.0, Side::Low, 2.0),
+            Proposal::Brake(GrowthReason::NotRepresentable)
+        );
+        assert!(matches!(
+            propose_log_float(2.0, 4.0, Side::Low, 2.0),
+            Proposal::Grow(Distribution::Float { low: 1.0, .. }, 2.0)
+        ));
+    }
+
+    #[test]
+    fn log_float_low_must_remain_normal_and_positive() {
+        assert_eq!(
+            propose_log_float(f64::MIN_POSITIVE, 2.0 * f64::MIN_POSITIVE, Side::Low, 2.0),
+            Proposal::Brake(GrowthReason::NotRepresentable)
+        );
+        assert!(matches!(
+            propose_log_float(2.0, 4.0, Side::High, 2.0),
+            Proposal::Grow(Distribution::Float { high: 8.0, .. }, 4.0)
+        ));
+    }
+
+    #[test]
+    fn integer_proposal_normalizes_a_zero_grid_to_unit_steps() {
+        assert_eq!(
+            propose_linear_int(-10, -4, 0, Side::Low, 2.0),
+            Proposal::Grow(
+                Distribution::Int {
+                    low: -16,
+                    high: -4,
+                    log: false,
+                    step: 0,
+                },
+                -10.0,
+            )
+        );
+    }
+
+    #[test]
+    fn integer_growth_rounds_delta_up_to_a_whole_grid() {
+        assert_eq!(
+            propose_linear_int(-20, -13, 3, Side::Low, 2.0),
+            Proposal::Grow(
+                Distribution::Int {
+                    low: -29,
+                    high: -13,
+                    log: false,
+                    step: 3,
+                },
+                -20.0,
+            )
+        );
+        assert_eq!(integer_growth_delta(7, 2.5), Some(11));
+        assert_eq!(integer_growth_delta(10, 2.0), Some(10));
+    }
+
+    #[test]
+    fn integer_zero_reach_uses_strict_inner_sign_and_inclusive_outer_sign() {
+        assert!(integer_reaches_zero(1, 4, 0, Side::Low));
+        assert!(!integer_reaches_zero(0, 4, -1, Side::Low));
+        assert!(integer_reaches_zero(-4, -1, 0, Side::High));
+        assert!(!integer_reaches_zero(-4, 0, 1, Side::High));
+        assert!(!integer_reaches_zero(-4, 1, 1, Side::High));
+    }
+
+    #[test]
+    fn log_integer_scale_requires_a_strictly_greater_ratio() {
+        assert_eq!(log_int_scale(5, 5), None);
+        assert_eq!(log_int_scale(5, 10), Some((5.0, 10.0, 2.0)));
+    }
+
+    #[test]
+    fn float_clamps_only_when_the_limit_is_outside_the_bound() {
+        assert_eq!(clamp_float_low(0.0, 8.0, false, None, 0.0), None);
+        assert_eq!(
+            clamp_float_low(-4.0, 8.0, false, None, 0.0),
+            Some(Distribution::Float {
+                low: 0.0,
+                high: 8.0,
+                log: false,
+                step: None,
+            })
+        );
+        assert_eq!(clamp_float_high(-4.0, 8.0, false, None, 8.0), None);
+        assert_eq!(
+            clamp_float_high(-4.0, 12.0, false, None, 8.0),
+            Some(Distribution::Float {
+                low: -4.0,
+                high: 8.0,
+                log: false,
+                step: None,
+            })
+        );
+    }
+
+    #[test]
+    fn stepped_float_clamps_snap_to_supported_grid_points() {
+        assert_eq!(
+            clamp_float_low(-10.0, 20.0, false, Some(4.0), -3.0),
+            Some(Distribution::Float {
+                low: -2.0,
+                high: 18.0,
+                log: false,
+                step: Some(4.0),
+            })
+        );
+        assert_eq!(
+            clamp_float_high(0.0, 20.0, false, Some(4.0), 10.0),
+            Some(Distribution::Float {
+                low: 0.0,
+                high: 8.0,
+                log: false,
+                step: Some(4.0),
+            })
+        );
+    }
+
+    #[test]
+    fn integer_clamps_skip_equal_bounds_and_use_unit_grid_for_zero_step() {
+        assert_eq!(clamp_int_low(3, 12, false, 0, 3.0), None);
+        assert_eq!(clamp_int_high(3, 12, false, 0, 12.0), None);
+        assert_eq!(clamp_int_low(1, 12, false, 0, 3.0), None);
+        assert_eq!(clamp_int_high(1, 12, false, 0, 9.0), None);
+    }
+}

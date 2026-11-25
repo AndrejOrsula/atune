@@ -736,7 +736,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
     #[cfg(unix)]
     use std::thread;
-    #[cfg(unix)]
     use std::time;
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Record};
@@ -1177,12 +1176,22 @@ mod tests {
     struct ExecEventFields {
         key: String,
         event: String,
+        timeout_ms: Option<String>,
     }
 
     impl Visit for ExecEventFields {
         fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
             if field.name() == "key" {
                 self.key = format!("{value:?}");
+            }
+            if field.name() == "timeout_ms" {
+                self.timeout_ms = Some(format!("{value:?}"));
+            }
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            if field.name() == "timeout_ms" {
+                self.timeout_ms = Some(value.to_string());
             }
         }
 
@@ -1196,8 +1205,10 @@ mod tests {
     /// A scoped subscriber recording every `atune_core::exec` event's level,
     /// `key`, and `event` fields.
     struct ExecEvents {
-        events: Arc<Mutex<Vec<(tracing::Level, String, String)>>>,
+        events: Arc<Mutex<Vec<RecordedExecEvent>>>,
     }
+
+    type RecordedExecEvent = (tracing::Level, String, String, Option<String>);
 
     impl Subscriber for ExecEvents {
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
@@ -1218,7 +1229,12 @@ mod tests {
             self.events
                 .lock()
                 .expect("test event mutex poisoned")
-                .push((*event.metadata().level(), fields.key, fields.event));
+                .push((
+                    *event.metadata().level(),
+                    fields.key,
+                    fields.event,
+                    fields.timeout_ms,
+                ));
         }
 
         fn enter(&self, _span: &span::Id) {}
@@ -1265,9 +1281,38 @@ mod tests {
             [(
                 tracing::Level::WARN,
                 "ATUNE_PARAM_lr".to_owned(),
-                "reserved_env_dropped".to_owned()
+                "reserved_env_dropped".to_owned(),
+                None,
             )],
             "exactly one warning, naming the dropped key"
+        );
+    }
+
+    #[test]
+    fn timeout_without_a_configured_deadline_logs_a_zero_timeout() {
+        let template = super::CommandTemplate::try_new("prog", ["--lr={lr}"]).unwrap();
+        let executor = Subprocess::try_new(schema(), template).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+
+        tests::open_global_gates();
+        let (measured, result) = subscriber::with_default(
+            ExecEvents {
+                events: Arc::clone(&events),
+            },
+            || executor.classify_timeout(b"", time::Instant::now()),
+        );
+
+        assert_eq!(measured, super::Measured::Lost);
+        assert!(matches!(result, Err(Error::Objective(_))));
+        assert_eq!(
+            events.lock().expect("test event mutex poisoned").as_slice(),
+            [(
+                tracing::Level::WARN,
+                String::new(),
+                "child_timed_out".to_owned(),
+                Some("0".to_owned()),
+            )],
+            "an absent deadline must log a zero timeout"
         );
     }
 

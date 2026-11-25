@@ -1373,6 +1373,16 @@ mod tests {
     use tracing::span::{Attributes, Record};
     use tracing::{Subscriber, span, subscriber};
 
+    #[test]
+    fn backoff_doubles_after_a_contended_retry() {
+        let mut backoff = Duration::from_micros(200);
+
+        super::sleep_with_backoff(&mut backoff);
+
+        // The retry sequence doubles 200 µs to 400 µs before applying the cap.
+        assert_eq!(backoff, Duration::from_micros(400));
+    }
+
     #[derive(Debug)]
     struct PanicSubscriber;
 
@@ -1762,6 +1772,57 @@ mod tests {
     }
 
     #[test]
+    fn empty_directory_recovery_starts_epoch_one_and_records_contention() {
+        tests::open_global_gates();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let dir = super::super::tests::temp_dir("lock-empty-recovery-outcome");
+        let path = dir.path().join("study.jsonl.lock");
+        fs::create_dir(&path).unwrap();
+        let clock = Arc::new(ManualClock::new(1_550));
+
+        subscriber::with_default(
+            OutcomeCapture {
+                events: Arc::clone(&events),
+            },
+            || {
+                let recovered = lock(&path, 2, &clock, 10);
+                assert_eq!(super::read_owner(&path).unwrap().epoch, 1);
+                drop(recovered);
+            },
+        );
+
+        let outcomes: Vec<String> = events
+            .lock()
+            .expect("lock event capture mutex poisoned")
+            .iter()
+            .filter(|event| event.metric == "journal_lock_wait")
+            .map(|event| event.outcome.clone())
+            .collect();
+        assert_eq!(outcomes, ["contended"]);
+    }
+
+    #[test]
+    fn unreadable_nonempty_directory_times_out_without_waiting() {
+        let dir = super::super::tests::temp_dir("lock-unreadable-zero-timeout");
+        let path = dir.path().join("study.jsonl.lock");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("unreadable-owner"), b"not an owner").unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(1_575));
+
+        let error = FileLock::acquire(&path, WorkerId::new(2), &clock, 10, 0)
+            .expect_err("a nonempty directory without an owner is not recoverable");
+        let message = error.to_string();
+        assert!(
+            message.contains("is unreadable: timed out after 0 ms"),
+            "{message}"
+        );
+        assert_eq!(
+            fs::read(path.join("unreadable-owner")).unwrap(),
+            b"not an owner"
+        );
+    }
+
+    #[test]
     fn released_generations_stale_epoch_marker_is_swept_at_next_open() {
         let dir = super::super::tests::temp_dir("lock-release-revoke-cleanup");
         let path = dir.path().join("study.jsonl.lock");
@@ -1914,10 +1975,8 @@ mod tests {
         // a non-zero grace -- the successor's acquisition depends on scheduler
         // progress through a real-time observation window, while the `lock`
         // helper allows only a 50 ms acquire budget. That is not a budget a
-        // loaded runner honours. Observed failing in CI on 2026-09-06 with
-        // `journal lock ... is held by worker#1 ... since 2000 ms: timed out
-        // after 50 ms`, on a machine where 40 local repetitions and five full
-        // pinned-to-two-cores runs of this binary had not reproduced it.
+        // loaded runner honours. This setup used to depend on scheduler
+        // progress through a real-time observation window.
         //
         // What this test is about is the identity/epoch recheck in
         // `break_stale`, which the assertions below still make in full. Only
@@ -1956,9 +2015,30 @@ mod tests {
         let successor = FileLock::acquire(&path, WorkerId::new(2), &clock_dyn, 0, 50)
             .expect("zero grace makes stale hand-off deterministic");
 
+        assert!(
+            !old.append_ticket_path().exists(),
+            "stale takeover removes the old append ticket before publishing a successor"
+        );
         assert!(matches!(old.assert_current(), Err(error::Error::LeaseLost)));
         drop(old);
         drop(successor);
+    }
+
+    #[test]
+    fn stale_break_keeps_owner_when_append_ticket_cannot_be_unlinked() {
+        let dir = super::super::tests::temp_dir("lock-ticket-unlink-failure");
+        let path = dir.path().join("study.jsonl.lock");
+        let clock = Arc::new(ManualClock::new(3_500));
+        let mut old = lock(&path, 1, &clock, 10);
+        stop_renewer(&mut old);
+        let held = super::read_owner(&path).unwrap();
+        fs::remove_file(old.append_ticket_path()).unwrap();
+        fs::create_dir(old.append_ticket_path()).unwrap();
+
+        assert_eq!(super::break_stale(&path, &held), StaleBreak::Kept);
+        assert_eq!(super::read_owner(&path).unwrap(), held);
+        assert!(old.append_ticket_path().is_dir());
+        drop(old);
     }
 
     /// A restarted container's worker often has the same process id as the
@@ -2324,8 +2404,8 @@ mod tests {
 
     /// A breaker that fences the epoch a renewal is about to publish wins:
     /// the renewal that finds its marker after replacing the heartbeat is
-    /// lost, and stays lost even once the marker is gone (the loss is latched until
-    /// proof).
+    /// lost, and stays lost even once the marker is gone; the lease loss is
+    /// latched as soon as it is proven.
     #[test]
     fn a_renewal_fenced_after_its_replacement_stays_lost() {
         use crate::error::Error;

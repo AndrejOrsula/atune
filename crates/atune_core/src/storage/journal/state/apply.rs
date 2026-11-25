@@ -1347,3 +1347,221 @@ fn replacement_plan(plan: LifecyclePlan) -> Result<(TrialId, u64, StateBlob)> {
         )),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::space::Assignment;
+    use crate::trial::TrialTemplate;
+    use std::fmt::Debug;
+
+    fn expect_error<T: Debug>(result: Result<T>) {
+        let _error = result.unwrap_err();
+    }
+
+    fn state_with_trial(
+        trial_state: TrialState,
+        owner: Option<WorkerId>,
+    ) -> (JournalState, StudyId, TrialId) {
+        let study = StudyId::new(1);
+        let trial = TrialId::new(1);
+        let mut state = JournalState::default();
+        state.studies.insert(
+            study,
+            StudyEntry {
+                cfg: StudyConfig::new("apply-test"),
+                user_attrs: UserAttrs::new(),
+                next_number: 1,
+                seq: 0,
+                trials: vec![trial],
+                updates: BTreeSet::new(),
+                seen: BTreeMap::new(),
+                constraint_arity: None,
+            },
+        );
+        let mut frozen = FrozenTrial::new(trial, TrialNumber::new(0), study, 0);
+        frozen.state = trial_state;
+        state.trials.insert(
+            trial,
+            TrialEntry {
+                study,
+                seq: 0,
+                trial: frozen,
+            },
+        );
+        state.lifecycle.insert(
+            trial,
+            LifecycleEntry {
+                managed: true,
+                owner,
+                epoch: 3,
+                heartbeat_seq: 4,
+            },
+        );
+        (state, study, trial)
+    }
+
+    #[test]
+    fn claim_source_only_accepts_unowned_waiting_or_paused_trials() {
+        for trial_state in [TrialState::Waiting, TrialState::Paused] {
+            let (state, study, trial) = state_with_trial(trial_state, None);
+            let (actual_study, _) = validate_claim_source(&state, trial, trial_state).unwrap();
+            assert_eq!(actual_study, study);
+        }
+
+        for trial_state in [
+            TrialState::Running,
+            TrialState::Complete,
+            TrialState::Failed,
+        ] {
+            let (state, _, trial) = state_with_trial(trial_state, None);
+            expect_error(validate_claim_source(&state, trial, trial_state));
+        }
+
+        let (state, _, trial) = state_with_trial(TrialState::Waiting, Some(WorkerId::new(8)));
+        expect_error(validate_claim_source(&state, trial, TrialState::Waiting));
+    }
+
+    #[test]
+    fn renewal_requires_the_current_owner_epoch_and_next_heartbeat() {
+        let worker = WorkerId::new(8);
+        let (state, _, trial) = state_with_trial(TrialState::Running, Some(worker));
+        validate_renewal(&state, trial, worker, 3, 5).unwrap();
+        expect_error(validate_renewal(&state, trial, WorkerId::new(9), 3, 5));
+        expect_error(validate_renewal(&state, trial, worker, 2, 5));
+        expect_error(validate_renewal(&state, trial, worker, 3, 4));
+
+        let (state, _, trial) = state_with_trial(TrialState::Paused, None);
+        expect_error(validate_renewal(&state, trial, worker, 3, 5));
+    }
+
+    #[test]
+    fn claim_plan_requires_the_derived_epoch_and_heartbeat_sequence() {
+        let (state, _, trial) = state_with_trial(TrialState::Waiting, None);
+        let worker = WorkerId::new(8);
+        let request = claim_request(trial, TrialState::Waiting, worker, 99, &[], None);
+        let states = BTreeMap::new();
+
+        validate_claim_plan(&state, trial, &request, (4, 5), &states).unwrap();
+        expect_error(validate_claim_plan(
+            &state,
+            trial,
+            &request,
+            (3, 5),
+            &states,
+        ));
+        expect_error(validate_claim_plan(
+            &state,
+            trial,
+            &request,
+            (4, 4),
+            &states,
+        ));
+    }
+
+    #[test]
+    fn replacement_source_and_identity_must_match_the_outbox_effect() {
+        let study = StudyId::new(2);
+        let trial = TrialId::new(3);
+        let worker = WorkerId::new(4);
+        let key = OutboxEffectKey::new(OutboxKey::new(trial, worker, 1), 0);
+        validate_replacement_source(study, study, Some(trial), key).unwrap();
+        expect_error(validate_replacement_source(
+            study,
+            StudyId::new(5),
+            Some(trial),
+            key,
+        ));
+        expect_error(validate_replacement_source(
+            study,
+            study,
+            Some(TrialId::new(6)),
+            key,
+        ));
+
+        let replacement = TrialId::new(7);
+        let number = 8;
+        let attempt = 2;
+        let retry_of = Some(trial);
+        let metadata = StateBlob::new(
+            storage::REPLACEMENT_BLOB_KIND,
+            storage::REPLACEMENT_BLOB_VERSION,
+            serde_json::json!({"attempt": attempt, "retry_of": retry_of}),
+        );
+        validate_replacement_identity(
+            replacement,
+            TrialNumber::new(number),
+            replacement,
+            number,
+            &metadata,
+            attempt,
+            retry_of,
+        )
+        .unwrap();
+        expect_error(validate_replacement_identity(
+            replacement,
+            TrialNumber::new(number),
+            TrialId::new(9),
+            number,
+            &metadata,
+            attempt,
+            retry_of,
+        ));
+        expect_error(validate_replacement_identity(
+            replacement,
+            TrialNumber::new(number + 1),
+            replacement,
+            number,
+            &metadata,
+            attempt,
+            retry_of,
+        ));
+        let wrong_metadata = StateBlob::new(
+            storage::REPLACEMENT_BLOB_KIND,
+            storage::REPLACEMENT_BLOB_VERSION,
+            serde_json::json!({"attempt": 99, "retry_of": retry_of}),
+        );
+        expect_error(validate_replacement_identity(
+            replacement,
+            TrialNumber::new(number),
+            replacement,
+            number,
+            &wrong_metadata,
+            attempt,
+            retry_of,
+        ));
+    }
+
+    #[test]
+    fn replacement_payload_must_match_attempt_lineage_and_template() {
+        let parent = TrialId::new(3);
+        let template = TrialTemplate::new_with_parent_and_mutation(parent, Assignment::default());
+        let replacement = storage::ReplacementSpec {
+            template: template.clone(),
+            attempt: 2,
+            retry_of: Some(parent),
+            max_trials: None,
+            restart: None,
+        };
+        let template_repr = TrialTemplateRepr::from(&template);
+        validate_replacement_payload(&replacement, 2, Some(parent), Some(&template_repr)).unwrap();
+        expect_error(validate_replacement_payload(
+            &replacement,
+            1,
+            Some(parent),
+            Some(&template_repr),
+        ));
+        expect_error(validate_replacement_payload(
+            &replacement,
+            2,
+            None,
+            Some(&template_repr),
+        ));
+        expect_error(validate_replacement_payload(
+            &replacement,
+            2,
+            Some(parent),
+            Some(&TrialTemplateRepr::default()),
+        ));
+    }
+}

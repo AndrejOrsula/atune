@@ -433,3 +433,41 @@ fn revalidate_existing_destination(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::OutputPlan;
+
+    #[test]
+    fn protected_directory_does_not_block_unrelated_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let destination = directory.path().join("output");
+        fs::create_dir(&source).unwrap();
+
+        OutputPlan::try_new(Some(vec![source]), &[destination.as_path()])
+            .expect("a protected directory must not protect unrelated paths");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliased_protected_directory_blocks_missing_descendant() {
+        use std::os::unix::fs as unix_fs;
+
+        use crate::Error;
+
+        let directory = tempfile::tempdir().unwrap();
+        let protected = directory.path().join("protected");
+        let alias = directory.path().join("alias");
+        fs::create_dir(&protected).unwrap();
+        unix_fs::symlink(&protected, &alias).unwrap();
+        let destination = protected.join("not-created");
+
+        assert!(matches!(
+            OutputPlan::try_new(Some(vec![alias]), &[destination.as_path()]),
+            Err(Error::Conflict(_))
+        ));
+    }
+}

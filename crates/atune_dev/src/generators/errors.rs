@@ -301,12 +301,39 @@ fn documentation(attrs: &[Attribute]) -> Result<Vec<String>> {
 mod tests {
     use super::ErrorCatalog;
     use crate::generated_doc::GeneratedDoc;
-    use syn::ItemStruct;
+    use syn::{ItemEnum, ItemStruct};
 
     /// One synthetic item's doc comment, as the page would carry it.
     fn docs_of(source: &str) -> Vec<String> {
         let item: ItemStruct = syn::parse_str(source).unwrap();
         super::documentation(&item.attrs).unwrap()
+    }
+
+    /// One variant's payload, as the page would render it.
+    fn payload_of(source: &str) -> String {
+        let declaration: ItemEnum = syn::parse_str(source).unwrap();
+        let variant = declaration.variants.first().unwrap();
+        let mut output = String::new();
+        super::render_payload(&mut output, &variant.fields).unwrap();
+        output
+    }
+
+    #[test]
+    fn undocumented_tuple_payload_does_not_add_a_fields_section() {
+        let payload = payload_of("enum Payload { Tuple(i32) }");
+        assert_eq!(payload, "");
+    }
+
+    #[test]
+    fn undocumented_named_payload_keeps_its_field_name() {
+        let payload = payload_of("enum Payload { Named { value: i32 } }");
+        assert_eq!(payload, "**Fields**\n\n- `value`\n\n");
+    }
+
+    #[test]
+    fn empty_named_payload_does_not_add_an_empty_fields_section() {
+        let payload = payload_of("enum Payload { Empty {} }");
+        assert_eq!(payload, "");
     }
 
     #[test]

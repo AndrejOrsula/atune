@@ -1134,4 +1134,73 @@ mod tests {
 
         fs::remove_dir_all(root).expect("remove inventory fixture");
     }
+
+    #[test]
+    fn fallback_replacement_is_not_reported_as_unexpected_too() {
+        let key = ("fixture.rs".to_owned(), Kind::Block);
+        let exact = super::Operation {
+            file: "fixture.rs",
+            kind: Kind::Block,
+            what: "first block",
+            identity: "first()",
+            reason: "fixture record",
+            safety: "first proof",
+        };
+        let changed = super::Operation {
+            file: "fixture.rs",
+            kind: Kind::Block,
+            what: "second block",
+            identity: "recorded()",
+            reason: "fixture record",
+            safety: "second proof",
+        };
+        let found_first = super::ObservedOperation {
+            file: "fixture.rs".to_owned(),
+            kind: Kind::Block,
+            identity: "first()".to_owned(),
+            safety: Some("first proof".to_owned()),
+        };
+        let found_changed = super::ObservedOperation {
+            file: "fixture.rs".to_owned(),
+            kind: Kind::Block,
+            identity: "replacement()".to_owned(),
+            safety: Some("second proof".to_owned()),
+        };
+        let expected = [&exact, &changed];
+        let actual = [&found_first, &found_changed];
+        let mut failures = Vec::new();
+
+        super::compare_operation_group(&key, &expected, &actual, &mut failures);
+
+        let [failure] = failures.as_slice() else {
+            panic!("the replacement is one drift, not an extra operation: {failures:?}");
+        };
+        assert!(
+            failure
+                .to_string()
+                .contains("does not match its recorded AST identity"),
+            "the changed record is reported: {failure}"
+        );
+    }
+
+    #[test]
+    fn fallback_search_skips_consumed_operations() {
+        let first = super::ObservedOperation {
+            file: "fixture.rs".to_owned(),
+            kind: Kind::Block,
+            identity: "first()".to_owned(),
+            safety: Some("first proof".to_owned()),
+        };
+        let second = super::ObservedOperation {
+            file: "fixture.rs".to_owned(),
+            kind: Kind::Block,
+            identity: "second()".to_owned(),
+            safety: Some("second proof".to_owned()),
+        };
+        let actual = [&first, &second];
+
+        let unused = super::first_unused_operation(&actual, &[true, false]);
+
+        assert_eq!(unused, Some((1, &second)));
+    }
 }

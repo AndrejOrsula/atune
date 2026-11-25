@@ -71,6 +71,27 @@ fn dominance_is_direction_aware_per_objective() {
     ));
 }
 
+/// A tie on a maximized objective still allows domination through another
+/// objective that is strictly better.
+#[test]
+fn sorting_keeps_a_tied_maximized_objective_comparable() {
+    let values = [[1.0, 5.0], [2.0, 5.0]];
+    let points: Vec<Point<'_>> = values
+        .iter()
+        .map(|values| Point::new_with_unconstrained(values))
+        .collect();
+    let directions = [Minimize, Maximize];
+
+    // Point 0 is better on the minimized objective (1 < 2) and equal on the
+    // maximized objective (5 = 5), so it dominates point 1. The Pareto front
+    // is therefore [0], with point 1 on the next front.
+    assert_eq!(super::pareto_front_indices(&points, &directions), vec![0]);
+    assert_eq!(
+        super::fast_non_dominated_sort(&points, &directions),
+        vec![vec![0], vec![1]]
+    );
+}
+
 /// One objective degenerates to ordinary ranking.
 #[test]
 fn a_single_objective_degenerates_to_ranking() {
@@ -780,6 +801,26 @@ fn crowding_distance_is_the_hand_computed_normalised_gap() {
             "crowding[{index}]: {got} != {want}"
         );
     }
+}
+
+/// A three-point front has exactly one interior rank; its distance is the
+/// gap between the two objective extremes, normalized by their range. Results
+/// stay aligned with `front` even when the objective order differs from input.
+#[test]
+fn crowding_distance_scores_the_single_interior_rank() {
+    let values = [[4.0], [0.0], [2.0]];
+    let points: Vec<Point<'_>> = values
+        .iter()
+        .map(|value| Point::new_with_unconstrained(value))
+        .collect();
+    let front = [2, 0, 1];
+
+    // Values in front order are [2, 4, 0]. The extremes (0 and 4) are
+    // boundaries; the point at 2 has neighbour gap (4 - 0) / (4 - 0) = 1.
+    assert_eq!(
+        super::crowding_distance(&points, &front, 1),
+        vec![1.0, f64::INFINITY, f64::INFINITY]
+    );
 }
 
 /// Normalisation really is per objective: scaling one objective by a million

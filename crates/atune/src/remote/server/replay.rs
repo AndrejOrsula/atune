@@ -596,8 +596,10 @@ fn outcome_uncertain(message: &str) -> WireResult {
 
 #[cfg(test)]
 mod tests {
-    use super::InFlight;
-    use crate::remote::wire::{Payload, WireResult};
+    use super::{InFlight, ReplayCoordinator, ReplayDecision};
+    use crate::remote::wire::{
+        LifecycleAttempt, LifecycleOperationId, Payload, WireError, WireResult,
+    };
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, mpsc};
     use std::thread;
@@ -624,5 +626,35 @@ mod tests {
             waiter.join().expect("waiter joins"),
             Ok(WireResult::Ok(Payload::Unit))
         ));
+    }
+
+    #[test]
+    fn activity_limit_rejects_a_duplicate_waiter_at_capacity() {
+        let coordinator =
+            ReplayCoordinator::new_with_all_limits(8, 8 * 1024, 1, 1, 3, Duration::from_secs(1));
+        let operation = LifecycleOperationId::new(1, 1);
+        let owner = match coordinator
+            .decide(operation, b"request".to_vec(), LifecycleAttempt::Initial)
+            .expect("healthy coordinator")
+        {
+            ReplayDecision::Execute(owner) => owner,
+            other => panic!("owner admission failed: {other:?}"),
+        };
+
+        let duplicate = coordinator
+            .decide(operation, b"request".to_vec(), LifecycleAttempt::Replay)
+            .expect("healthy coordinator");
+        assert!(matches!(
+            duplicate,
+            ReplayDecision::Return(response)
+                if matches!(response.as_ref(),
+                    WireResult::Err(WireError::Storage(message))
+                        if message.starts_with("remote backpressure:"))
+        ));
+        let state = coordinator.state.lock().expect("healthy coordinator state");
+        assert_eq!(state.owners, 1);
+        assert_eq!(state.waiters, 0);
+        drop(state);
+        ReplayCoordinator::finish(owner, WireResult::Ok(Payload::Unit));
     }
 }

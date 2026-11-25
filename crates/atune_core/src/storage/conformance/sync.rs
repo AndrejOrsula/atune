@@ -952,3 +952,591 @@ pub fn check_sync_survives_interleaved_writers(new_storage: &dyn Fn() -> Box<dyn
         let _ = new_storage;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{Error, Result};
+    use crate::storage::{MemStorage, ParamWrite, Scope, StateBlob};
+    use crate::study::StudyConfig;
+    use crate::trial::{FrozenTrial, TrialRecord, TrialTemplate};
+    use std::any::Any;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::thread;
+
+    /// Supplies scripted sync pages while rejecting unrelated storage calls.
+    struct SyncScriptStorage {
+        sync_pages: Mutex<VecDeque<SyncPage>>,
+        limited_pages: Mutex<VecDeque<SyncPage>>,
+    }
+
+    impl SyncScriptStorage {
+        /// Creates a storage that returns the provided pages in order.
+        fn new(sync_pages: Vec<SyncPage>, limited_pages: Vec<SyncPage>) -> Self {
+            Self {
+                sync_pages: Mutex::new(sync_pages.into()),
+                limited_pages: Mutex::new(limited_pages.into()),
+            }
+        }
+
+        /// Returns the next scripted page or reports a fixture error.
+        fn next_page(pages: &Mutex<VecDeque<SyncPage>>) -> Result<SyncPage> {
+            pages
+                .lock()
+                .map_err(|_| Error::Storage("sync fixture lock poisoned".into()))?
+                .pop_front()
+                .ok_or_else(|| Error::Storage("no scripted sync page".into()))
+        }
+    }
+
+    impl Storage for SyncScriptStorage {
+        fn create_study(&self, _cfg: StudyConfig) -> Result<StudyId> {
+            Err(Error::Unsupported("unused sync fixture method".into()))
+        }
+
+        fn study_config(&self, _study: StudyId) -> Result<StudyConfig> {
+            Err(Error::Unsupported("unused sync fixture method".into()))
+        }
+
+        fn create_trial(
+            &self,
+            _study: StudyId,
+            _template: Option<TrialTemplate>,
+        ) -> Result<TrialRecord> {
+            Err(Error::Unsupported("unused sync fixture method".into()))
+        }
+
+        fn try_transition(
+            &self,
+            _trial: TrialId,
+            _from: TrialState,
+            _to: TrialState,
+        ) -> Result<bool> {
+            Err(Error::Unsupported("unused sync fixture method".into()))
+        }
+
+        fn write_params(&self, _trial: TrialId, _batch: &[ParamWrite]) -> Result<()> {
+            Err(Error::Unsupported("unused sync fixture method".into()))
+        }
+
+        fn report(&self, _trial: TrialId, _step: u64, _values: &[f64]) -> Result<()> {
+            Err(Error::Unsupported("unused sync fixture method".into()))
+        }
+
+        fn set_values(&self, _trial: TrialId, _values: &[f64]) -> Result<()> {
+            Err(Error::Unsupported("unused sync fixture method".into()))
+        }
+
+        fn set_error(&self, _trial: TrialId, _message: &str) -> Result<()> {
+            Err(Error::Unsupported("unused sync fixture method".into()))
+        }
+
+        fn heartbeat(&self, _trial: TrialId, _now_millis: u64) -> Result<()> {
+            Err(Error::Unsupported("unused sync fixture method".into()))
+        }
+
+        fn put_state(&self, _scope: Scope, _blob: StateBlob) -> Result<()> {
+            Err(Error::Unsupported("unused sync fixture method".into()))
+        }
+
+        fn get_state(&self, _scope: &Scope) -> Result<Option<StateBlob>> {
+            Err(Error::Unsupported("unused sync fixture method".into()))
+        }
+
+        fn sync(&self, _study: StudyId, _cursor: Cursor) -> Result<SyncPage> {
+            Self::next_page(&self.sync_pages)
+        }
+
+        fn sync_limited(
+            &self,
+            _study: StudyId,
+            _cursor: Cursor,
+            _max_trials: usize,
+        ) -> Result<SyncPage> {
+            Self::next_page(&self.limited_pages)
+        }
+
+        fn get_trial(&self, _trial: TrialId) -> Result<FrozenTrial> {
+            Err(Error::Unsupported("unused sync fixture method".into()))
+        }
+    }
+
+    /// Creates two deltas for the sync-page validation cases.
+    fn sample_deltas() -> Vec<TrialDelta> {
+        let storage = MemStorage::new();
+        let study = support::single_objective("sync unit checks", &storage, "sync-unit-checks");
+        support::new_trial("sync unit checks", &storage, study);
+        support::new_trial("sync unit checks", &storage, study);
+        support::expect_ok(
+            "sync unit checks",
+            "sample sync must succeed",
+            storage.sync(study, Cursor::BEGIN),
+        )
+        .deltas
+    }
+
+    /// Creates complete snapshots with the accepted writes the coalescing check expects.
+    fn sample_coalesced_deltas() -> (StudyId, TrialId, TrialId, Vec<TrialDelta>) {
+        let storage = MemStorage::new();
+        let study = support::single_objective("sync unit checks", &storage, "coalesced-checks");
+        let first = support::new_trial("sync unit checks", &storage, study);
+        support::expect_ok(
+            "sync unit checks",
+            "first trial starts running",
+            storage.try_transition(first, TrialState::Waiting, TrialState::Running),
+        );
+        support::expect_ok(
+            "sync unit checks",
+            "first trial parameters are written",
+            storage.write_params(first, &[support::float_param("lr", 0.0, 1.0, 0.5)]),
+        );
+        support::expect_ok(
+            "sync unit checks",
+            "first trial report is written",
+            storage.report(first, 1, &[0.5]),
+        );
+        support::expect_ok(
+            "sync unit checks",
+            "first trial values are written",
+            storage.set_values(first, &[0.5]),
+        );
+        support::expect_ok(
+            "sync unit checks",
+            "first trial error is written",
+            storage.set_error(first, "note"),
+        );
+        let second = support::new_trial("sync unit checks", &storage, study);
+        support::expect_ok(
+            "sync unit checks",
+            "second trial heartbeat is written",
+            storage.heartbeat(second, 7),
+        );
+        support::expect_ok(
+            "sync unit checks",
+            "latest first trial heartbeat is written",
+            storage.heartbeat(first, 100),
+        );
+        let deltas = support::expect_ok(
+            "sync unit checks",
+            "coalesced snapshots are read",
+            storage.sync(study, Cursor::BEGIN),
+        )
+        .deltas;
+        (study, first, second, deltas)
+    }
+
+    /// Runs a check on a thread and returns its panic text.
+    fn failure_report(check: impl FnOnce() + Send + 'static) -> String {
+        let outcome = thread::spawn(check).join();
+        let Err(payload) = outcome else {
+            panic!("the malformed sync page was accepted");
+        };
+        panic_message(payload)
+    }
+
+    /// Converts a thread panic payload into its string message.
+    fn panic_message(payload: Box<dyn Any + Send>) -> String {
+        match payload.downcast::<String>() {
+            Ok(message) => *message,
+            Err(payload) => match payload.downcast::<&str>() {
+                Ok(message) => (*message).to_owned(),
+                Err(_) => String::new(),
+            },
+        }
+    }
+
+    /// Asserts that a malformed page fails with the named invariant.
+    fn expect_failure_with(invariant: &str, check: impl FnOnce() + Send + 'static) {
+        let report = failure_report(check);
+        assert!(
+            report.contains(invariant),
+            "expected `{invariant}` failure, got:\n{report}"
+        );
+    }
+
+    #[test]
+    fn sync_page_after_cursor_checks_bounds_order_and_continuation_progress() {
+        let deltas = sample_deltas();
+        let cursor = Cursor::new(deltas[0].seq);
+        let ordered = SyncPage {
+            deltas: deltas.clone(),
+            cursor: Cursor::new(deltas[1].seq),
+            more: false,
+        };
+        check_sync_page_after_cursor("ordered page", &ordered, Cursor::BEGIN, 2);
+
+        let page = SyncPage {
+            deltas: vec![deltas[1].clone()],
+            cursor: Cursor::new(deltas[1].seq),
+            more: false,
+        };
+        check_sync_page_after_cursor("valid page", &page, cursor, 1);
+
+        let empty_at_cursor = SyncPage {
+            deltas: Vec::new(),
+            cursor,
+            more: false,
+        };
+        check_sync_page_after_cursor("empty page at cursor", &empty_at_cursor, cursor, 1);
+
+        let oversized = SyncPage {
+            deltas: deltas.clone(),
+            cursor: Cursor::new(deltas[1].seq),
+            more: false,
+        };
+        expect_failure_with("bounded page and strict sequence order", move || {
+            check_sync_page_after_cursor("oversized page", &oversized, Cursor::BEGIN, 1);
+        });
+
+        let stale = SyncPage {
+            deltas: vec![deltas[0].clone()],
+            cursor,
+            more: false,
+        };
+        expect_failure_with("bounded page and strict sequence order", move || {
+            check_sync_page_after_cursor("stale page", &stale, cursor, 1);
+        });
+
+        let mut unordered = deltas.clone();
+        unordered.reverse();
+        let unordered = SyncPage {
+            deltas: unordered,
+            cursor: Cursor::new(3),
+            more: false,
+        };
+        expect_failure_with("bounded page and strict sequence order", move || {
+            check_sync_page_after_cursor("unordered page", &unordered, Cursor::BEGIN, 2);
+        });
+
+        let mut tied = deltas;
+        tied[1].seq = tied[0].seq;
+        let tied = SyncPage {
+            deltas: tied,
+            cursor,
+            more: false,
+        };
+        expect_failure_with("bounded page and strict sequence order", move || {
+            check_sync_page_after_cursor("tied page", &tied, Cursor::BEGIN, 2);
+        });
+
+        let stalled = SyncPage {
+            deltas: vec![page.deltas[0].clone()],
+            cursor,
+            more: true,
+        };
+        expect_failure_with("continuations advance", move || {
+            check_sync_page_after_cursor("stalled continuation", &stalled, cursor, 1);
+        });
+    }
+
+    #[test]
+    fn filtered_pages_match_the_cursor_count_sequence_and_snapshot() {
+        let deltas = sample_deltas();
+        let expected = [&deltas[0], &deltas[1]];
+        let head = Cursor::new(deltas[1].seq);
+        check_pages_match_filtered_feed("matching page", 2, &deltas, head, &expected, head);
+
+        let wrong_cursor = head.get().saturating_add(1);
+        let bad_cursor = deltas.clone();
+        expect_failure_with(
+            "pages after cursor equal the filtered full feed",
+            move || {
+                let expected = [&bad_cursor[0], &bad_cursor[1]];
+                check_pages_match_filtered_feed(
+                    "wrong cursor",
+                    2,
+                    &bad_cursor,
+                    Cursor::new(wrong_cursor),
+                    &expected,
+                    head,
+                );
+            },
+        );
+
+        let short_expected = deltas.clone();
+        let short_page = vec![deltas[0].clone()];
+        expect_failure_with(
+            "pages after cursor equal the filtered full feed",
+            move || {
+                let expected = [&short_expected[0], &short_expected[1]];
+                check_pages_match_filtered_feed(
+                    "short page",
+                    2,
+                    &short_page,
+                    head,
+                    &expected,
+                    head,
+                );
+            },
+        );
+
+        let sequence_expected = deltas.clone();
+        let mut wrong_sequence = deltas.clone();
+        wrong_sequence[0].seq = wrong_sequence[0].seq.saturating_add(1);
+        expect_failure_with(
+            "pages after cursor equal the filtered full feed",
+            move || {
+                let expected = [&sequence_expected[0], &sequence_expected[1]];
+                check_pages_match_filtered_feed(
+                    "wrong sequence",
+                    2,
+                    &wrong_sequence,
+                    head,
+                    &expected,
+                    head,
+                );
+            },
+        );
+
+        let snapshot_expected = deltas.clone();
+        let mut wrong_snapshot = deltas.clone();
+        wrong_snapshot[0].trial = wrong_snapshot[1].trial.clone();
+        expect_failure_with(
+            "pages after cursor equal the filtered full feed",
+            move || {
+                let expected = [&snapshot_expected[0], &snapshot_expected[1]];
+                check_pages_match_filtered_feed(
+                    "wrong snapshot",
+                    2,
+                    &wrong_snapshot,
+                    head,
+                    &expected,
+                    head,
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn paging_after_a_nonzero_cursor_keeps_the_first_page() {
+        let storage = MemStorage::new();
+        let study = support::single_objective("first page", &storage, "first-page");
+        support::new_trial("first page", &storage, study);
+        let before = support::expect_ok(
+            "first page",
+            "initial sync",
+            storage.sync(study, Cursor::BEGIN),
+        )
+        .cursor;
+        support::new_trial("first page", &storage, study);
+        support::new_trial("first page", &storage, study);
+        let full = support::expect_ok(
+            "first page",
+            "full sync",
+            storage.sync(study, Cursor::BEGIN),
+        );
+        let expected: Vec<_> = full
+            .deltas
+            .iter()
+            .filter(|delta| delta.seq > before.get())
+            .cloned()
+            .collect();
+
+        let (folded, cursor) =
+            fold_pages_after_cursor("first page", &storage, study, before, 1, expected.len());
+        assert_eq!(folded, expected);
+        assert_eq!(cursor, full.cursor);
+    }
+
+    #[test]
+    fn valid_coalesced_cursor_boundaries_are_accepted() {
+        check_sync_coalesces_latest_snapshot_per_changed_trial(&|| {
+            Box::new(MemStorage::new()) as Box<dyn Storage>
+        });
+    }
+
+    #[test]
+    fn coalesced_sync_requires_the_cursor_to_advance_past_its_input() {
+        let (study, first, second, deltas) = sample_coalesced_deltas();
+        let cursor = Cursor::new(deltas[1].seq);
+        let page = SyncPage {
+            deltas,
+            cursor,
+            more: false,
+        };
+        let storage = SyncScriptStorage::new(
+            vec![
+                page,
+                SyncPage {
+                    deltas: Vec::new(),
+                    cursor,
+                    more: false,
+                },
+            ],
+            Vec::new(),
+        );
+        expect_failure_with(
+            "the cursor advances to cover all coalesced mutations",
+            move || {
+                check_coalesced_latest_snapshot(
+                    "coalesced cursor boundary",
+                    &storage,
+                    study,
+                    first,
+                    second,
+                    cursor,
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn coalesced_sync_rejects_an_inconsistent_repeated_page() {
+        let (study, first, second, deltas) = sample_coalesced_deltas();
+        let next = Cursor::new(deltas[1].seq.saturating_add(1));
+        let first_page = SyncPage {
+            deltas: deltas.clone(),
+            cursor: next,
+            more: false,
+        };
+        let repeated_page = SyncPage {
+            deltas,
+            cursor: next,
+            more: true,
+        };
+        let storage = SyncScriptStorage::new(vec![first_page, repeated_page], Vec::new());
+        expect_failure_with(
+            "repeating at the returned cursor is empty and idempotent",
+            move || {
+                check_coalesced_latest_snapshot(
+                    "coalesced repeat boundary",
+                    &storage,
+                    study,
+                    first,
+                    second,
+                    Cursor::BEGIN,
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn coalesced_sync_rejects_a_changed_empty_page_cursor() {
+        let (study, first, second, deltas) = sample_coalesced_deltas();
+        let next = Cursor::new(deltas[1].seq.saturating_add(1));
+        let first_page = SyncPage {
+            deltas,
+            cursor: next,
+            more: false,
+        };
+        let empty_page = SyncPage {
+            deltas: Vec::new(),
+            cursor: Cursor::new(next.get().saturating_add(1)),
+            more: true,
+        };
+        let storage = SyncScriptStorage::new(vec![first_page, empty_page], Vec::new());
+
+        expect_failure_with(
+            "repeating at the returned cursor is empty and idempotent",
+            move || {
+                check_coalesced_latest_snapshot(
+                    "coalesced empty-page cursor",
+                    &storage,
+                    study,
+                    first,
+                    second,
+                    Cursor::BEGIN,
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn paging_rejects_a_nonadvancing_continuation_at_the_iteration_bound() {
+        let delta = sample_deltas().remove(0);
+        let cursor = Cursor::new(delta.seq);
+        let storage = SyncScriptStorage::new(
+            Vec::new(),
+            vec![
+                SyncPage {
+                    deltas: vec![delta],
+                    cursor,
+                    more: true,
+                },
+                SyncPage {
+                    deltas: Vec::new(),
+                    cursor,
+                    more: true,
+                },
+            ],
+        );
+
+        expect_failure_with("continuations advance", move || {
+            fold_pages_after_cursor(
+                "bounded continuation",
+                &storage,
+                StudyId::new(1),
+                Cursor::BEGIN,
+                1,
+                1,
+            );
+        });
+    }
+
+    #[test]
+    fn roomy_sync_page_must_be_complete() {
+        let (_study, _first, _second, deltas) = sample_coalesced_deltas();
+        let head = Cursor::new(deltas[1].seq);
+        let full = SyncPage {
+            deltas: deltas.clone(),
+            cursor: head,
+            more: false,
+        };
+        let falsely_truncated = SyncPage {
+            more: true,
+            ..full.clone()
+        };
+        let storage = SyncScriptStorage::new(Vec::new(), vec![full, falsely_truncated]);
+
+        expect_failure_with("a page that fits is not marked as truncated", move || {
+            check_sync_limited_boundaries(
+                "roomy sync boundary",
+                &storage,
+                StudyId::new(1),
+                &deltas,
+                head,
+                deltas.len(),
+            );
+        });
+    }
+
+    #[test]
+    fn sync_at_the_head_must_be_empty_and_complete() {
+        let empty = SyncPage {
+            deltas: Vec::new(),
+            cursor: Cursor::BEGIN,
+            more: false,
+        };
+        let falsely_truncated = SyncPage {
+            more: true,
+            ..empty.clone()
+        };
+        let storage = SyncScriptStorage::new(
+            Vec::new(),
+            vec![
+                empty.clone(),
+                empty.clone(),
+                empty.clone(),
+                empty.clone(),
+                empty.clone(),
+                empty,
+                falsely_truncated,
+            ],
+        );
+
+        expect_failure_with(
+            "a bounded sync at the head is empty and idempotent",
+            move || {
+                check_sync_limited_boundaries(
+                    "head sync boundary",
+                    &storage,
+                    StudyId::new(1),
+                    &[],
+                    Cursor::BEGIN,
+                    0,
+                );
+            },
+        );
+    }
+}

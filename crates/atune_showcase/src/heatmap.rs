@@ -591,6 +591,49 @@ mod tests {
     }
 
     #[test]
+    fn contour_cells_use_the_right_and_left_edges_and_strict_corner_levels() {
+        let level = 0.5;
+        let right_corner = Field {
+            size: 2,
+            values: vec![0.0, 1.0, 0.0, 0.0],
+        };
+        assert_eq!(
+            right_corner.contours(&[level]),
+            vec![[[0.5, 0.75], [0.75, 0.5]]]
+        );
+
+        let left_corner = Field {
+            size: 2,
+            values: vec![1.0, 0.25, 0.0, 0.0],
+        };
+        assert_eq!(
+            left_corner.contours(&[level]),
+            vec![[[0.25, 0.5], [0.583_333_333_333_333_3, 0.75]]]
+        );
+
+        let on_level_corner = Field {
+            size: 2,
+            values: vec![level, 0.0, 0.0, 1.0],
+        };
+        assert_eq!(
+            on_level_corner.contours(&[level]),
+            vec![[[0.75, 0.5], [0.5, 0.25]]]
+        );
+    }
+
+    #[test]
+    fn a_saddle_whose_centre_equals_the_level_takes_the_below_branch() {
+        let field = Field {
+            size: 2,
+            values: vec![1.0, 0.0, 0.0, 1.0],
+        };
+        assert_eq!(
+            field.contours(&[0.5]),
+            vec![[[0.25, 0.5], [0.5, 0.75]], [[0.75, 0.5], [0.5, 0.25]],]
+        );
+    }
+
+    #[test]
     fn a_bowl_has_closed_round_contours() {
         let field = Field::sample(64, |[u, v]| (u - 0.5).powi(2) + (v - 0.5).powi(2));
         let segments = field.contours(&[0.04]);

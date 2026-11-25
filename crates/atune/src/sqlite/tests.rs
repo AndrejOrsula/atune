@@ -4278,3 +4278,166 @@ fn poisoned_sqlite_locks_report_storage_error_with_resource_name() {
         Error::Storage(message) if message == "sqlite :memory:: operation lock poisoned"
     ));
 }
+
+#[test]
+fn stale_failure_obeys_finalization_fence_for_each_state_kind() {
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("stale-state-fence"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    lifecycle
+        .acquire_finalization(FinalizationAcquireRequest::new(study))
+        .unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
+    };
+    lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(31),
+            10,
+        ))
+        .unwrap();
+    let observation = lifecycle.observe(reservation.trial_id()).unwrap();
+
+    // The active finalization claim owns both canonical state scopes; a
+    // stale writer supplies no finalization token for either one.
+    for intent in [
+        FinalizationIntent::new().with_sampler_state(StateBlob::new(
+            "sampler",
+            1,
+            serde_json::json!({"generation": 2}),
+        )),
+        FinalizationIntent::new().with_scheduler_state(StateBlob::new(
+            "scheduler",
+            1,
+            serde_json::json!({"rung": 2}),
+        )),
+    ] {
+        assert!(matches!(
+            lifecycle.fail_stale(
+                FailStaleRequest::new(observation, 0, u64::MAX, "stale").with_intent(intent),
+            ),
+            Err(Error::LeaseLost)
+        ));
+    }
+    assert_eq!(
+        lifecycle.observe_finalization(study).unwrap(),
+        // One acquire advances the fence from zero to one; no canonical write
+        // advanced its generation, and the acquire still holds the claim.
+        FinalizationObservation::new(study, 1, 0, FinalizationHold::Held)
+    );
+    assert_eq!(
+        storage.get_trial(reservation.trial_id()).unwrap().state,
+        TrialState::Running
+    );
+    assert_eq!(storage.get_state(&Scope::Sampler(study)).unwrap(), None);
+    assert_eq!(storage.get_state(&Scope::Scheduler(study)).unwrap(), None);
+}
+
+#[test]
+fn stale_failure_persists_both_states_and_reports_success() {
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("stale-state-persistence"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
+    };
+    lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(32),
+            10,
+        ))
+        .unwrap();
+    let observation = lifecycle.observe(reservation.trial_id()).unwrap();
+    let sampler = StateBlob::new("sampler", 1, serde_json::json!({"generation": 2}));
+    let scheduler = StateBlob::new("scheduler", 1, serde_json::json!({"rung": 2}));
+
+    // The expected blobs are the exact values supplied by this request;
+    // successful stale finalization publishes both canonical scopes.
+    assert!(
+        lifecycle
+            .fail_stale(
+                FailStaleRequest::new(observation, 0, u64::MAX, "stale").with_intent(
+                    FinalizationIntent::new()
+                        .with_sampler_state(sampler.clone())
+                        .with_scheduler_state(scheduler.clone()),
+                ),
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        storage.get_state(&Scope::Sampler(study)).unwrap(),
+        Some(sampler)
+    );
+    assert_eq!(
+        storage.get_state(&Scope::Scheduler(study)).unwrap(),
+        Some(scheduler)
+    );
+    let failed = storage.get_trial(reservation.trial_id()).unwrap();
+    assert_eq!(failed.state, TrialState::Failed);
+    assert_eq!(failed.error.as_deref(), Some("stale"));
+}
+
+#[test]
+fn stale_failure_reports_lost_trial_update_as_noop() {
+    let storage = SqliteStorage::try_new_in_memory().unwrap();
+    let study = storage
+        .create_study(StudyConfig::new("stale-update-lost-race"))
+        .unwrap();
+    let lifecycle = storage.trial_lifecycle().unwrap();
+    let reservation = match lifecycle
+        .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+        .unwrap()
+    {
+        ReservationOutcome::Created(reservation) => reservation,
+        ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
+    };
+    let owner = lifecycle
+        .claim(ClaimRequest::new(
+            ClaimTarget::Reservation(reservation),
+            WorkerId::new(33),
+            10,
+        ))
+        .unwrap();
+    let observation = lifecycle.observe(reservation.trial_id()).unwrap();
+
+    // Force the guarded state update to affect zero rows after stale planning.
+    storage
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER ignore_stale_trial_failure
+             BEFORE UPDATE OF state ON trial
+             WHEN NEW.state = 'failed'
+             BEGIN
+                 SELECT RAISE(IGNORE);
+             END;",
+        )
+        .unwrap();
+
+    assert!(
+        !lifecycle
+            .fail_stale(FailStaleRequest::new(observation, 0, u64::MAX, "stale"))
+            .unwrap()
+    );
+    assert_eq!(
+        lifecycle.observe(reservation.trial_id()).unwrap(),
+        observation
+    );
+    assert_eq!(lifecycle.list_outbox().unwrap(), []);
+    assert_eq!(lifecycle.observe_finalization(study).unwrap().fence(), 0);
+    assert_eq!(owner.trial_id(), reservation.trial_id());
+}

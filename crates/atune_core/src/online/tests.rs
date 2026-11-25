@@ -10,7 +10,7 @@
     reason = "unit tests compare exact reproduced constants"
 )]
 
-use super::{Mabc, OnlineTuner, PbtLite};
+use super::{MAX_WINDOW, Mabc, OnlineTuner, PbtLite};
 use crate::error;
 use crate::storage::StateBlob;
 use crate::study::Direction;
@@ -852,6 +852,58 @@ fn builder_rejects_malformed_configurations() {
         .unwrap();
     assert_eq!(tuner.clusters(), 1);
     assert_eq!(tuner.direction(), Direction::Maximize);
+}
+
+#[test]
+fn mabc_builder_checks_window_and_exploration_boundaries() {
+    let build_window = |window| {
+        OnlineTuner::builder()
+            .cluster("x", &[1.0])
+            .policy(Mabc::new_with_ucb(window))
+            .build()
+    };
+
+    let _ = build_window(0).expect_err("a zero window is invalid");
+    let _ = build_window(MAX_WINDOW + 1).expect_err("a window above the limit is invalid");
+    let _ = build_window(1).expect("the smallest positive window is valid");
+    let _ = build_window(MAX_WINDOW).expect("the maximum window is valid");
+
+    let build_exploration = |exploration| {
+        OnlineTuner::builder()
+            .cluster("x", &[1.0])
+            .policy(Mabc::new_with_ucb(1).exploration(exploration))
+            .build()
+    };
+
+    for exploration in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -f64::EPSILON] {
+        let _ = build_exploration(exploration)
+            .expect_err("exploration must be finite and non-negative");
+    }
+    let _ = build_exploration(0.0).expect("zero exploration is valid");
+    let _ = build_exploration(1.0).expect("positive finite exploration is valid");
+}
+
+#[test]
+fn pbt_lite_builder_requires_positive_finite_factors() {
+    let build = |down, up| {
+        OnlineTuner::builder()
+            .cluster("x", &[1.0, 2.0])
+            .policy(PbtLite::new(2).factors(down, up))
+            .build()
+    };
+
+    for invalid in [
+        0.0,
+        -f64::EPSILON,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let _ = build(invalid, 1.2).expect_err("down factor must be positive and finite");
+        let _ = build(0.8, invalid).expect_err("up factor must be positive and finite");
+    }
+    let _ = build(1.0, 1.0).expect("unit factors are positive and finite");
+    let _ = build(1.5, 0.5).expect("any positive finite factors are allowed");
 }
 
 #[test]

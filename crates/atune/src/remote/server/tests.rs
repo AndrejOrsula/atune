@@ -527,7 +527,11 @@ impl Subscriber for RemoteEventCapture {
     fn exit(&self, _span: &span::Id) {}
 }
 
-fn open_remote_event_gates() {
+/// Installs a permissive global subscriber once, so a scoped capture always
+/// sees every metric callsite: with only the capture registered, a callsite a
+/// subscriber-less test thread reaches first is cached as never-interested and
+/// the capture misses its events (see `atune_core`'s `open_global_gates`).
+pub(in crate::remote) fn open_remote_event_gates() {
     struct Permissive;
     impl Subscriber for Permissive {
         fn enabled(&self, _metadata: &Metadata<'_>) -> bool {

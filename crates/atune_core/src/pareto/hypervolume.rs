@@ -343,3 +343,60 @@ pub(super) fn hv_3d<V: super::arithmetic::Volume>(points: &[Vec<f64>], reference
     }
     total
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{hypervolume, nadir_point};
+    use crate::study::Direction::{Maximize, Minimize};
+
+    #[test]
+    fn hypervolume_scaled_one_objective_preserves_the_smallest_subnormal() {
+        let reference = f64::from_bits(1);
+        assert_eq!(
+            hypervolume(&[vec![0.0]], &[reference], &[Minimize])
+                .unwrap()
+                .to_bits(),
+            reference.to_bits()
+        );
+    }
+
+    #[test]
+    fn hypervolume_scaled_three_objectives_preserves_a_representable_product() {
+        let points = [vec![0.0, 0.0, 0.0]];
+        let reference = [1.0e-200, 1.0e-200, 1.0e308];
+        let expected = 1.0e-92;
+        let actual = hypervolume(&points, &reference, &[Minimize; 3]).unwrap();
+        assert!(
+            (actual / expected - 1.0).abs() < 1.0e-12,
+            "scaled box volume should remain 1e-92, got {actual}"
+        );
+    }
+
+    #[test]
+    fn hypervolume_nadir_tracks_the_worst_value_for_each_direction() {
+        let points = [vec![1.0, 9.0], vec![4.0, 2.0], vec![3.0, 5.0]];
+        assert_eq!(
+            nadir_point(&points, &[Minimize, Minimize]),
+            Some(vec![4.0, 9.0])
+        );
+        assert_eq!(
+            nadir_point(&points, &[Maximize, Maximize]),
+            Some(vec![1.0, 2.0])
+        );
+    }
+
+    #[test]
+    fn hypervolume_nadir_keeps_the_first_signed_zero_on_a_tie() {
+        let minimize = [vec![-0.0], vec![0.0]];
+        let maximize = [vec![0.0], vec![-0.0]];
+
+        assert_eq!(
+            nadir_point(&minimize, &[Minimize]).unwrap()[0].to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        assert_eq!(
+            nadir_point(&maximize, &[Maximize]).unwrap()[0].to_bits(),
+            0.0_f64.to_bits()
+        );
+    }
+}

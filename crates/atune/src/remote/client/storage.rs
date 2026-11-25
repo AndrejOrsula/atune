@@ -440,3 +440,108 @@ impl StudyCatalog for RemoteStorage {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::client::paging::{MAX_CLIENT_PAGE_SESSIONS, SnapshotPage};
+    use crate::remote::client::{Connection, RemoteStorage};
+    use crate::remote::wire::{ClientRole, REQUEST_ID_FIRST};
+    use atune_core::id::WorkerId;
+    use atune_core::storage::{FinalizationIntent, OutboxKey, OutboxPhase, TerminalOutcome};
+    use std::io::BufReader;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+
+    fn disconnected_remote() -> RemoteStorage {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).unwrap();
+        let _peer = listener.accept().unwrap();
+        RemoteStorage {
+            conn: Mutex::new(Connection {
+                reader: BufReader::new(stream),
+                addr,
+                lifecycle_v1: false,
+                outbox_pages: false,
+                atomic_import_version: 0,
+                finalization_ownership_v1: false,
+                storage_error_escaping_v1: false,
+                server_incarnation: 1,
+                poisoned: false,
+                next_seq: 1,
+                next_request_id: REQUEST_ID_FIRST,
+            }),
+            control: Mutex::new(None),
+            page_sessions: Mutex::new(BTreeMap::new()),
+            active_page_walks: Mutex::new(BTreeSet::new()),
+            addr,
+            role: ClientRole::Writer,
+            lifecycle_v1: false,
+            outbox_pages: false,
+            atomic_import_version: 0,
+            finalization_ownership_v1: false,
+            client_namespace: 1,
+            next_operation: AtomicU64::new(1),
+            _server: None,
+        }
+    }
+
+    #[test]
+    fn page_walk_limit_allows_exactly_the_configured_number() {
+        let remote = disconnected_remote();
+        let mut active = remote.active_page_walks.lock().unwrap();
+        for index in 0..MAX_CLIENT_PAGE_SESSIONS - 1 {
+            active.insert(PageWalkKey::new(
+                StudyId::new(index as u64 + 1),
+                Cursor::BEGIN,
+                PageLimit::default(),
+            ));
+        }
+        drop(active);
+
+        let key = PageWalkKey::new(
+            StudyId::new(MAX_CLIENT_PAGE_SESSIONS as u64),
+            Cursor::BEGIN,
+            PageLimit::default(),
+        );
+        let active_walk =
+            begin_page_walk(&remote, key).expect("the configured limit must be inclusive");
+        assert_eq!(
+            remote.active_page_walks.lock().unwrap().len(),
+            MAX_CLIENT_PAGE_SESSIONS
+        );
+        drop(active_walk);
+        assert_eq!(
+            remote.active_page_walks.lock().unwrap().len(),
+            MAX_CLIENT_PAGE_SESSIONS - 1
+        );
+    }
+
+    #[test]
+    fn unseen_outbox_record_counts_as_snapshot_walk_progress() {
+        let key = OutboxKey::new(TrialId::new(1), WorkerId::new(2), 3);
+        let outbox = OutboxRecord {
+            key,
+            terminal: TerminalOutcome::Complete(vec![1.0]),
+            phase: OutboxPhase::Initial,
+            intent: FinalizationIntent::new(),
+            completed_effects: Vec::new(),
+        };
+        let page = SnapshotPage {
+            deltas: Vec::new(),
+            cursor: Cursor::BEGIN,
+            states: BTreeMap::new(),
+            outboxes: vec![outbox],
+            consistency: SnapshotConsistency::Atomic,
+            more: true,
+            session: None,
+        };
+        let mut accumulator = SnapshotAccumulator::new(Cursor::BEGIN);
+        let mut progress = WalkProgress::new("snapshot", Cursor::BEGIN);
+
+        let appended = accumulator.append(page, &mut progress);
+        assert!(matches!(appended, Ok(true)), "{appended:?}");
+    }
+}

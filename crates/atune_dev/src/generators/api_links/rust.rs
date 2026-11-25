@@ -246,9 +246,9 @@ pub(super) fn rust_symbols(crates: &BTreeMap<String, bool>) -> Result<BTreeMap<S
     };
 
     // Every crate's own root page. `/api/rust/` publishes every tree it builds
-    // so `atune_gui`'s root is as linkable as the facade's — and until these
+    // This keeps `atune_gui`'s root as linkable as the facade's — and until these
     // existed, `docs/api/rust.md` had to spell four `https://docs.rs/<crate>` URLs
-    // by hand, which breaks the crate-linking rule on the one page about the Rust reference.
+    // by hand, which would break the rule on the one page about the Rust reference.
     for name in super::registry::crates_with_own_tree(crates)? {
         insert(
             &mut walk.collected,
@@ -611,7 +611,7 @@ fn public_module_names(items: &[Item], scope: &str) -> Vec<String> {
 ///
 /// `crates/atune/src/gp` → `atune/gp`, `crates/atune/src` → `atune`. The crate's
 /// own name is the first path segment of every page in its tree, which is what
-/// [`check_crates_cover_rust`](super::registry::check_crates_cover_rust) reads to validate Rustdoc coverage.
+/// [`check_crates_cover_rust`](super::registry::check_crates_cover_rust) reads to apply the Rust-link policy.
 fn doc_dir_of(scope: &str) -> String {
     let trimmed = scope.trim_start_matches(&format!("{CRATES_DIR}/"));
     match trimmed.split_once("/src") {
@@ -1540,6 +1540,71 @@ mod tests {
                 visible.0
             );
         }
+    }
+
+    #[test]
+    fn a_hidden_item_in_a_public_module_does_not_leak_through_a_reexport() {
+        let rust = synthetic_rust(
+            "
+                pub mod source;
+                pub use crate::source::{Hidden as HiddenAlias, Visible as VisibleAlias};
+            ",
+            &[(
+                "crates/fake/src/source.rs",
+                "#[doc(hidden)] pub struct Hidden; pub struct Visible;",
+            )],
+        );
+
+        assert!(!rust.contains_key("fake::HiddenAlias"));
+        assert_eq!(
+            rust.get("fake::VisibleAlias").map(String::as_str),
+            Some("fake/source/struct.Visible.html")
+        );
+    }
+
+    #[test]
+    fn a_cyclic_reexport_is_reported_once_as_unresolved() {
+        let files = vec![SourceFile {
+            path: "crates/fake/src/lib.rs".to_owned(),
+            file: syn::parse_file(
+                "pub use crate::LoopB as LoopA;\n\
+                 pub use crate::LoopA as LoopB;\n\
+                 pub use crate::LoopA as Public;",
+            )
+            .unwrap(),
+        }];
+        let groups = [files];
+        let borrowed: Vec<&[SourceFile]> = groups.iter().map(Vec::as_slice).collect();
+        let sources = Sources::index(&borrowed, BTreeSet::from(["fake".to_owned()]));
+        let files: BTreeMap<&str, &SourceFile> = groups[0]
+            .iter()
+            .map(|file| (file.path.as_str(), file))
+            .collect();
+        let mut walk = Walk {
+            sources: &sources,
+            files,
+            collected: BTreeMap::new(),
+            unresolved: Vec::new(),
+            queue: Vec::new(),
+            walked: BTreeSet::new(),
+        };
+
+        walk.module(
+            "crates/fake/src/lib.rs",
+            "fake",
+            "fake",
+            &groups[0][0].file.items,
+        );
+
+        assert_eq!(
+            walk.unresolved
+                .iter()
+                .filter(|detail| detail.starts_with("`fake::Public`"))
+                .count(),
+            1,
+            "{:#?}",
+            walk.unresolved
+        );
     }
 
     #[test]

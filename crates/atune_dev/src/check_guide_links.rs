@@ -1066,6 +1066,80 @@ mod tests {
     }
 
     #[test]
+    fn scanning_files_updates_counts_routes_and_keeps_source_line_numbers() {
+        let fixture = TempDir::new("guide-links-scan-report");
+        let root = fixture.path();
+        let docs = root.join("docs/reference");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("example.md"), "# Example\n").unwrap();
+
+        let counted = root.join("crates/atune_dev/src/example.rs");
+        fs::create_dir_all(counted.parent().unwrap()).unwrap();
+        fs::write(
+            &counted,
+            format!(
+                "//! cites {}.md\nSee [the page]({SITE_PAGE_PREFIX}reference/example/)\n",
+                super::INTERNAL_CORPUS
+            ),
+        )
+        .unwrap();
+
+        let registry = root.join("crates/atune_core/src/lib.rs");
+        fs::create_dir_all(registry.parent().unwrap()).unwrap();
+        fs::write(
+            &registry,
+            format!("// build note\n/// cites {}.md\n", super::INTERNAL_CORPUS),
+        )
+        .unwrap();
+
+        let mut report = super::ScanReport::default();
+        super::scan_file(root, &counted, &mut report);
+        assert_eq!(report.scanned, 1);
+        assert_eq!(report.resolved, 1);
+        assert_eq!(report.corpus_debt.get("atune_dev"), Some(&1));
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+
+        super::scan_file(root, &registry, &mut report);
+        assert_eq!(report.scanned, 2);
+        assert_eq!(report.resolved, 1);
+        assert_eq!(report.corpus_debt.get("atune_dev"), Some(&1));
+        let [failure] = report.failures.as_slice() else {
+            panic!("expected one registry failure, got: {:?}", report.failures);
+        };
+        let message = failure.to_string();
+        assert!(
+            message.contains("crates/atune_core/src/lib.rs:2"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn markdown_link_boundaries_toggle_destination_state() {
+        let mut markup = super::HeadingMarkup::default();
+
+        assert!(!super::consume_link_boundary('(', "", &mut markup));
+        assert!(!markup.in_link_target);
+        assert!(super::consume_link_boundary('(', "]", &mut markup));
+        assert!(markup.in_link_target);
+        assert!(!super::consume_link_boundary('x', "]", &mut markup));
+        assert!(markup.in_link_target);
+        assert!(super::consume_link_boundary(')', "", &mut markup));
+        assert!(!markup.in_link_target);
+        assert!(!super::consume_link_boundary('x', "", &mut markup));
+    }
+
+    #[test]
+    fn html_tag_boundaries_toggle_markup_state() {
+        let mut markup = super::HeadingMarkup::default();
+
+        assert!(super::consume_html_boundary('<', &mut markup));
+        assert!(markup.in_html_tag);
+        assert!(super::consume_html_boundary('>', &mut markup));
+        assert!(!markup.in_html_tag);
+        assert!(!super::consume_html_boundary('x', &mut markup));
+    }
+
+    #[test]
     fn a_citation_ending_a_sentence_keeps_the_page_and_drops_the_full_stop() {
         // The delimiter set stopped at `,` and not at `.`, so a bare citation closing
         // a sentence resolved to a page named `storage/.` and was reported missing:

@@ -1848,3 +1848,116 @@ fn assemble_mutation(axes: &[(String, Distribution)], theta: &[f64]) -> Assignme
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod exploit_boundary_tests {
+    use super::{Pb2, validate_fraction};
+    use atune_core::id::{StudyId, TrialId, TrialNumber};
+    use atune_core::scheduler::{Decision, Scheduler};
+    use atune_core::study::{Direction, StudyView};
+    use atune_core::trial::{FrozenTrial, Intermediate, TrialMeta, TrialState};
+
+    fn trial(number: u64) -> FrozenTrial {
+        FrozenTrial::new(
+            TrialId::new(number),
+            TrialNumber::new(number),
+            StudyId::new(1),
+            0,
+        )
+    }
+
+    #[test]
+    fn reporter_at_the_exploit_quantile_boundary_is_underperforming() {
+        let trials: Vec<_> = (0..9).map(trial).collect();
+        let members: Vec<_> = trials
+            .iter()
+            .zip(0..9)
+            .map(|(trial, value)| (trial, f64::from(value)))
+            .collect();
+        let reporter = TrialMeta::new_with_study_seed(TrialId::new(99), TrialNumber::new(99), 42);
+        let scheduler = Pb2::try_new(2).unwrap();
+
+        // Ten ranks, bottom fraction 0.2: exactly eight members are strictly
+        // better than this reporter, meeting the exploit cutoff.
+        assert!(scheduler.is_underperformer(&members, &reporter, 2, 8.0, Direction::Minimize, 2,));
+    }
+
+    #[test]
+    fn variance_aware_exploit_skips_noise_but_keeps_real_deficits() {
+        let trials: Vec<_> = (0..4).map(trial).collect();
+        let members: Vec<_> = trials.iter().zip([10.0, 12.0, 13.0, 40.0]).collect();
+        let reporter = TrialMeta::new_with_study_seed(TrialId::new(99), TrialNumber::new(99), 42);
+        let scheduler = Pb2::try_new(2)
+            .unwrap()
+            .with_bottom_fraction(0.75)
+            .with_variance_aware(true);
+
+        assert!(!scheduler.should_exploit(&members, &reporter, 2, 11.0, Direction::Maximize, 4,));
+        assert!(scheduler.should_exploit(&members, &reporter, 2, -30.0, Direction::Maximize, 4,));
+    }
+
+    #[test]
+    fn disabled_exploit_or_donor_quantile_continues_through_report() {
+        let mut view = StudyView::new(StudyId::new(1), vec![Direction::Minimize], None);
+        for number in 0_u32..4 {
+            let mut member = trial(u64::from(number));
+            member.state = TrialState::Complete;
+            member.intermediates = vec![Intermediate {
+                step: 2,
+                values: vec![f64::from(number)],
+            }];
+            view.upsert(member);
+        }
+        let reporter = TrialMeta::new_with_study_seed(TrialId::new(99), TrialNumber::new(99), 42);
+        let positive = Pb2::try_new(2).unwrap().with_gp_exploit(false);
+        assert!(matches!(
+            positive.on_report(&view, &reporter, 2, &[99.0]).unwrap(),
+            Decision::Fork { .. }
+        ));
+
+        for disabled in [
+            Pb2::try_new(2)
+                .unwrap()
+                .with_bottom_fraction(0.0)
+                .with_gp_exploit(false),
+            Pb2::try_new(2)
+                .unwrap()
+                .with_top_fraction(0.0)
+                .with_gp_exploit(false),
+        ] {
+            assert_eq!(
+                disabled.on_report(&view, &reporter, 2, &[99.0]).unwrap(),
+                Decision::Continue
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_fraction_is_rejected_at_report_boundary() {
+        let view = StudyView::new(StudyId::new(1), vec![Direction::Minimize], None);
+        let reporter = TrialMeta::new_with_study_seed(TrialId::new(99), TrialNumber::new(99), 42);
+        for scheduler in [
+            Pb2::try_new(2)
+                .unwrap()
+                .with_bottom_fraction(f64::NEG_INFINITY),
+            Pb2::try_new(2).unwrap().with_top_fraction(f64::NAN),
+        ] {
+            let _ = scheduler
+                .on_report(&view, &reporter, 2, &[1.0])
+                .expect_err("non-finite fractions are invalid at the report boundary");
+        }
+    }
+
+    #[test]
+    fn zero_donor_quantile_has_no_quantile_sizes() {
+        let scheduler = Pb2::try_new(2).unwrap().with_top_fraction(0.0);
+
+        assert_eq!(scheduler.quantile_sizes(4), None);
+    }
+
+    #[test]
+    fn finite_fraction_outside_unit_interval_is_rejected() {
+        assert!(validate_fraction("bottom", -0.1).is_err());
+        assert!(validate_fraction("top", 1.1).is_err());
+    }
+}

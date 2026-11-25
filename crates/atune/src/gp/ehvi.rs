@@ -279,6 +279,42 @@ mod tests {
         assert_eq!(boxes.improvement(&[1.5, 1.5]), 0.0, "dominated point");
     }
 
+    /// A single 3-D front point removes a 1 × 2 × 3 corner from a 2 × 3 × 4
+    /// probe's volume, leaving exact improvement 24 − 6 = 18.
+    #[test]
+    fn three_objective_box_partition_matches_hand_computed_improvement() {
+        let boxes = NonDominatedBoxes::new(&[vec![1.0, 2.0, 3.0]], &[0.0, 0.0, 0.0]).unwrap();
+
+        assert_eq!(boxes.len(), 4);
+        assert_eq!(boxes.improvement(&[2.0, 3.0, 4.0]), 18.0);
+    }
+
+    /// The mixed-radix grid visits every cell once, advancing the second
+    /// objective before the third and retaining each cell's lower corner.
+    #[test]
+    fn three_objective_boxes_cover_the_mixed_radix_grid() {
+        let boxes = NonDominatedBoxes::new(&[vec![1.0, 2.0, 3.0]], &[0.0, 0.0, 0.0]).unwrap();
+
+        assert_eq!(
+            boxes.lower,
+            vec![
+                vec![1.0, 0.0, 0.0],
+                vec![0.0, 2.0, 0.0],
+                vec![0.0, 0.0, 3.0],
+                vec![0.0, 2.0, 3.0],
+            ]
+        );
+        assert_eq!(
+            boxes.intervals,
+            vec![
+                vec![f64::INFINITY, 2.0, 3.0],
+                vec![f64::INFINITY, f64::INFINITY, 3.0],
+                vec![f64::INFINITY, 2.0, f64::INFINITY],
+                vec![f64::INFINITY, f64::INFINITY, f64::INFINITY],
+            ]
+        );
+    }
+
     /// A malformed point is ignored while a valid point still contributes to log EHVI.
     #[test]
     fn malformed_points_do_not_change_the_log_score() {

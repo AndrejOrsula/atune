@@ -313,6 +313,12 @@ fn wire_share(dom: &Shared<Dom>) -> Result<(), String> {
     })
 }
 
+/// A control's effect on the session, run between frames.
+type Action = Box<dyn Fn(&mut Session)>;
+
+/// A boxed control handler, ready to attach to a DOM event.
+type Handler = Box<dyn Fn() + 'static>;
+
 /// Wraps `action` as a control handler. Every handler mutates the session
 /// between frames, then refreshes the DOM and asks for a frame. Stale work
 /// cannot run after a Reset: the frame loop advances only a Running
@@ -321,7 +327,7 @@ fn handler(
     dom: &Shared<Dom>,
     session: &Shared<Session>,
     egui_ctx: &Shared<Option<egui::Context>>,
-    action: Box<dyn Fn(&mut Session)>,
+    action: Action,
 ) -> impl Fn() + 'static {
     let dom = Rc::clone(dom);
     let session = Rc::clone(session);
@@ -346,7 +352,7 @@ fn action_factory<'a>(
     dom: &'a Shared<Dom>,
     session: &'a Shared<Session>,
     egui_ctx: &'a Shared<Option<egui::Context>>,
-) -> impl Fn(Box<dyn Fn(&mut Session)>) -> Box<dyn Fn() + 'static> + 'a {
+) -> impl Fn(Action) -> Handler + 'a {
     move |action| Box::new(handler(dom, session, egui_ctx, action))
 }
 

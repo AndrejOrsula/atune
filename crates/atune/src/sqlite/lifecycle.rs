@@ -1516,3 +1516,171 @@ pub(super) fn abandon_tx<C: Deref<Target = Connection>>(
     super::touch(tx, trial, &lock)?;
     Ok(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::SqliteStorage;
+    use atune_core::error::Error;
+    use atune_core::id::WorkerId;
+    use atune_core::storage::finalization::FinalizationAcquireRequest;
+    use atune_core::storage::{
+        ClaimRequest, ClaimTarget, FinalizationIntent, OutboxAdvanceRequest, OutboxPhase,
+        ReservationOutcome, ReserveAndCreateRequest, StateBlob, Storage, TerminalOutcome,
+        TerminalRequest,
+    };
+    use atune_core::study::StudyConfig;
+    use atune_core::telemetry::OperationId;
+
+    #[test]
+    fn stale_finalization_owner_cannot_advance_outbox_without_state() {
+        let storage = SqliteStorage::try_new_in_memory().unwrap();
+        let study = storage
+            .create_study(StudyConfig::new("sqlite-stale-outbox-owner"))
+            .unwrap();
+        let lifecycle = storage.trial_lifecycle().unwrap();
+        let reservation = match lifecycle
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+            .unwrap()
+        {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
+        };
+        let trial = lifecycle
+            .claim(ClaimRequest::new(
+                ClaimTarget::Reservation(reservation),
+                WorkerId::new(7),
+                7,
+            ))
+            .unwrap();
+        let key = lifecycle
+            .terminal_with_intent(
+                TerminalRequest::new(trial, TerminalOutcome::Complete(vec![1.0])),
+                FinalizationIntent::default(),
+            )
+            .unwrap();
+        lifecycle
+            .advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Initial))
+            .unwrap();
+        let stale_owner = lifecycle
+            .acquire_finalization(FinalizationAcquireRequest::new(study))
+            .unwrap();
+        lifecycle.release_finalization(stale_owner).unwrap();
+
+        assert!(
+            matches!(
+                lifecycle.advance_outbox_owned(
+                    stale_owner,
+                    OutboxAdvanceRequest::new(key, OutboxPhase::Scheduler),
+                    OperationId::NONE,
+                ),
+                Err(Error::LeaseLost)
+            ),
+            "an owned phase advance must validate its owner even without state writes"
+        );
+        assert_eq!(
+            lifecycle.get_outbox(key).unwrap().unwrap().phase,
+            OutboxPhase::Sampler,
+            "a stale owner must not publish the next outbox phase"
+        );
+    }
+
+    #[test]
+    fn legacy_outbox_advance_persists_sampler_state_with_phase() {
+        let storage = SqliteStorage::try_new_in_memory().unwrap();
+        let study = storage
+            .create_study(StudyConfig::new("sqlite-legacy-outbox-state"))
+            .unwrap();
+        let lifecycle = storage.trial_lifecycle().unwrap();
+        let reservation = match lifecycle
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+            .unwrap()
+        {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
+        };
+        let trial = lifecycle
+            .claim(ClaimRequest::new(
+                ClaimTarget::Reservation(reservation),
+                WorkerId::new(11),
+                11,
+            ))
+            .unwrap();
+        let key = lifecycle
+            .terminal_with_intent(
+                TerminalRequest::new(trial, TerminalOutcome::Complete(vec![3.0])),
+                FinalizationIntent::default(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            lifecycle
+                .advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Initial))
+                .unwrap(),
+            OutboxPhase::Sampler,
+            "legacy initial advance exposes the sampler phase"
+        );
+        let sampler_state = StateBlob::new("sampler", 1, serde_json::json!({"count": 11}));
+        assert_eq!(
+            lifecycle
+                .advance_outbox(
+                    OutboxAdvanceRequest::new(key, OutboxPhase::Sampler)
+                        .with_sampler_state(sampler_state.clone()),
+                )
+                .unwrap(),
+            OutboxPhase::Scheduler,
+            "legacy sampler advance commits the next phase"
+        );
+
+        let record = lifecycle.get_outbox(key).unwrap().unwrap();
+        assert_eq!(record.phase, OutboxPhase::Scheduler);
+        assert_eq!(record.intent.sampler_state, Some(sampler_state));
+    }
+
+    #[test]
+    fn legacy_outbox_state_advance_is_fenced_after_finalization_activates() {
+        let storage = SqliteStorage::try_new_in_memory().unwrap();
+        let study = storage
+            .create_study(StudyConfig::new("sqlite-legacy-outbox-state-fenced"))
+            .unwrap();
+        let lifecycle = storage.trial_lifecycle().unwrap();
+        let reservation = match lifecycle
+            .reserve_and_create_if_budget(ReserveAndCreateRequest::new(study, None))
+            .unwrap()
+        {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => panic!("unbounded reservation exhausted"),
+        };
+        let trial = lifecycle
+            .claim(ClaimRequest::new(
+                ClaimTarget::Reservation(reservation),
+                WorkerId::new(13),
+                13,
+            ))
+            .unwrap();
+        let key = lifecycle
+            .terminal_with_intent(
+                TerminalRequest::new(trial, TerminalOutcome::Complete(vec![5.0])),
+                FinalizationIntent::default(),
+            )
+            .unwrap();
+        lifecycle
+            .advance_outbox(OutboxAdvanceRequest::new(key, OutboxPhase::Initial))
+            .unwrap();
+        let owner = lifecycle
+            .acquire_finalization(FinalizationAcquireRequest::new(study))
+            .unwrap();
+        let sampler_state = StateBlob::new("sampler", 1, serde_json::json!({"count": 13}));
+
+        assert!(matches!(
+            lifecycle.advance_outbox(
+                OutboxAdvanceRequest::new(key, OutboxPhase::Sampler)
+                    .with_sampler_state(sampler_state),
+            ),
+            Err(Error::LeaseLost)
+        ));
+        let record = lifecycle.get_outbox(key).unwrap().unwrap();
+        assert_eq!(record.phase, OutboxPhase::Sampler);
+        assert_eq!(record.intent.sampler_state, None);
+        lifecycle.release_finalization(owner).unwrap();
+    }
+}

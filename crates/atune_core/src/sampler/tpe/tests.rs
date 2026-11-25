@@ -14,7 +14,9 @@
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
+use super::super::joint::{DimSpec, JointParzen};
 use super::super::motpe;
+use super::super::parzen::Bandwidth;
 use super::{Draw, Observation, ParamEstimator, Tpe};
 use crate::clock::ManualClock;
 use crate::error::Result;
@@ -29,6 +31,8 @@ use crate::study::{Budget, Direction, Study, StudyConfig};
 use crate::test_support::TempDir;
 use crate::trial::{FrozenTrial, TrialMeta, TrialState};
 use crate::view::StudyView;
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
 use std::collections::BTreeMap;
 use std::f64::consts;
 use std::sync::Arc;
@@ -1330,6 +1334,39 @@ fn sharpening_stands_aside_once_the_space_moved() {
     assert_eq!(decide(Tpe::new(), Some(3)), unsharpened);
 }
 
+/// Joint candidate ties retain the first candidate, matching the strict
+/// argmax used by the marginal path.
+#[test]
+fn joint_candidates_keep_the_first_draw_on_a_score_tie() {
+    let specs = [DimSpec::Continuous];
+    let rows = [(vec![Draw::Unit(0.5)], 1.0)];
+    let estimator = JointParzen::new(&specs, &rows, 1.0, Bandwidth::Floor(0.1));
+    let mut expected_rng = ChaCha8Rng::seed_from_u64(42);
+    let first = estimator.sample(&mut expected_rng);
+    let last = estimator.sample(&mut expected_rng);
+    let unit_bits = |draws: &[Draw]| match draws {
+        [Draw::Unit(value)] => value.to_bits(),
+        _ => panic!("expected one continuous draw, got {draws:?}"),
+    };
+    assert_ne!(
+        unit_bits(&first),
+        unit_bits(&last),
+        "the seeded candidate draws must differ"
+    );
+
+    let mut rng = ChaCha8Rng::seed_from_u64(42);
+    let (_, chosen) = Tpe::new()
+        .with_ei_candidates(2)
+        .joint_candidates(&estimator, &estimator, false, None, &mut rng)
+        .unwrap();
+
+    assert_eq!(
+        unit_bits(&chosen),
+        unit_bits(&first),
+        "equal scores keep the first candidate"
+    );
+}
+
 /// The default TPE carries a one-parameter open range to an optimum far
 /// outside its seed, as the `open_range` example promises: sharpening alone
 /// would creep toward it and leave the range stalled at `[0, 80]`.
@@ -1897,6 +1934,106 @@ fn motpe_samples_from_a_multi_objective_view() {
         .sample_relative(&view, &meta(100, 5), &space)
         .unwrap();
     assert_ne!(sampled, fallback, "HSSP must replace the fallback's draw");
+}
+
+/// Independent multi-objective sampling uses the uniform fallback unless HSSP
+/// is enabled.
+#[test]
+fn motpe_independent_sampling_is_opt_in() {
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
+    let view = motpe_view(&dist, &space);
+    let trial = meta(100, 5);
+    let fallback = Random::new()
+        .sample_independent(&view, &trial, "x", &dist)
+        .unwrap();
+
+    let disabled = Tpe::new()
+        .sample_independent(&view, &trial, "x", &dist)
+        .unwrap();
+    assert_eq!(disabled, fallback, "HSSP is disabled by default");
+
+    let enabled = Tpe::new()
+        .with_hssp(true)
+        .with_startup_trials(0)
+        .sample_independent(&view, &trial, "x", &dist)
+        .unwrap();
+    assert_ne!(enabled, fallback, "enabled HSSP models the objective front");
+}
+
+/// Independent MOTPE startup counts completed observations only and begins
+/// modelling as soon as that count reaches its configured threshold.
+#[test]
+fn motpe_independent_startup_counts_completed_observations() {
+    let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+    let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
+    let view_with = |completed: usize, pending: usize| {
+        let mut view = StudyView::new(
+            STUDY,
+            vec![Direction::Minimize, Direction::Minimize],
+            Some(space.clone()),
+        );
+        for number in 0..completed + pending {
+            let x = f64::from(u32::try_from(number).unwrap()) / 20.0;
+            let trial_number = u64::try_from(number).unwrap();
+            let mut trial = FrozenTrial::new(
+                TrialId::new(trial_number + 1),
+                TrialNumber::new(trial_number),
+                STUDY,
+                0,
+            );
+            if number < completed {
+                trial.state = TrialState::Complete;
+                trial.values = Some(vec![x, 1.0 - x]);
+            } else {
+                trial.state = TrialState::Running;
+            }
+            trial.params.insert("x", ParamValue::F64(x));
+            trial.distributions.insert("x".to_owned(), dist.clone());
+            view.upsert(trial);
+        }
+        view
+    };
+    let sampler = Tpe::new()
+        .with_hssp(true)
+        .with_startup_trials(10)
+        .with_ei_candidates(64);
+    let uniform = |view: &StudyView, seed| {
+        Random::new()
+            .sample_independent(view, &meta(100, seed), "x", &dist)
+            .unwrap()
+    };
+    let sample = |view: &StudyView, seed| {
+        sampler
+            .sample_independent(view, &meta(100, seed), "x", &dist)
+            .unwrap()
+    };
+
+    let below_threshold = view_with(9, 1);
+    for seed in [0, 1, 2, 5, 7, 42] {
+        assert_eq!(
+            sample(&below_threshold, seed),
+            uniform(&below_threshold, seed),
+            "a pending observation does not count toward startup (seed={seed})"
+        );
+    }
+
+    let at_threshold = view_with(10, 1);
+    assert!(
+        [0, 1, 2, 5, 7, 42]
+            .into_iter()
+            .any(|seed| sample(&at_threshold, seed) != uniform(&at_threshold, seed)),
+        "HSSP starts at the configured completed-trial count"
+    );
+    // On x86_64 Linux, this fixed ten-completion front, pending row, and seed
+    // select this exact unit draw with 64 HSSP candidates. libm goldens are
+    // target-specific, as in `motpe_seeded_proposals_are_pinned`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert_eq!(
+        sample(&at_threshold, 0).as_f64().unwrap().to_bits(),
+        0x3fe9_2bda_068e_73ea,
+        "the configured completed-trial count enters the pinned HSSP model"
+    );
 }
 
 /// The linear split sizes the HSSP good set too, and does not read `gamma`:

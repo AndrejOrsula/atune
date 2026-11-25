@@ -418,6 +418,36 @@ fn trial_head_identity_compares_distribution_variants_and_float_bits() {
 }
 
 #[test]
+fn trial_head_identity_distinguishes_missing_float_step_from_present_step() {
+    let mut unstepped_trial = dense_trial(1, 0);
+    unstepped_trial.distributions.insert(
+        "float".to_owned(),
+        Distribution::Float {
+            low: 0.0,
+            high: 1.0,
+            log: false,
+            step: None,
+        },
+    );
+    let unstepped = FrozenTrialRepr::from(unstepped_trial);
+
+    let mut stepped_trial = dense_trial(1, 0);
+    stepped_trial.distributions.insert(
+        "float".to_owned(),
+        Distribution::Float {
+            low: 0.0,
+            high: 1.0,
+            log: false,
+            step: Some(0.25),
+        },
+    );
+    let stepped = FrozenTrialRepr::from(stepped_trial);
+
+    assert!(!unstepped.same_head(&stepped));
+    assert!(!stepped.same_head(&unstepped));
+}
+
+#[test]
 fn a_single_report_over_the_page_budget_is_rejected_before_emission() {
     let mut trial = dense_trial(1, 0);
     trial.intermediates = vec![Intermediate {

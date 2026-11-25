@@ -783,3 +783,14 @@ fn hssp_refuses_malformed_requests() {
         Err(Error::InvalidSpace(_))
     ));
 }
+
+/// Empty direction lists are rejected for that reason before the reference
+/// point is checked, even when the reference is empty too.
+#[test]
+fn hssp_reports_empty_directions_before_reference_mismatch() {
+    assert!(matches!(
+        hssp(&[], 0, &[], &[]),
+        Err(Error::InvalidSpace(message))
+            if message == "hypervolume subset selection needs at least one objective direction"
+    ));
+}

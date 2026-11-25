@@ -71,7 +71,7 @@ pub(crate) fn encode_request(request: ModelRequest) -> Result<JsValue, JsValue> 
             key,
             inputs,
             targets,
-        } => encode_fit_request(key, inputs, targets)?,
+        } => encode_fit_request(key, inputs, &targets)?,
         ModelRequest::Hover { key, unit } => encode_hover_request(key, unit)?,
     };
     Ok(message.into())
@@ -80,13 +80,13 @@ pub(crate) fn encode_request(request: ModelRequest) -> Result<JsValue, JsValue> 
 fn encode_fit_request(
     key: ModelKey,
     inputs: Vec<Vec<f64>>,
-    targets: Vec<f64>,
+    targets: &[f64],
 ) -> Result<Object, JsValue> {
     let message = object("fit")?;
     set_key(&message, key)?;
     let flat: Vec<f64> = inputs.into_iter().flatten().collect();
     set_array(&message, "inputs", &flat)?;
-    set_array(&message, "targets", &targets)?;
+    set_array(&message, "targets", targets)?;
     Ok(message)
 }
 

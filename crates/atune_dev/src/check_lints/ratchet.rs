@@ -630,4 +630,30 @@ mod tests {
                 .contains("not a lint list")
         );
     }
+    #[test]
+    fn expect_arguments_require_a_lint_and_only_accept_string_reason() {
+        assert_eq!(
+            count_source(
+                Path::new("src/lib.rs"),
+                "#[expect(unused, reason = \"documented\")] fn valid() {}",
+            )
+            .unwrap()
+            .expects,
+            1
+        );
+
+        for source in [
+            "#[expect(reason = \"missing lint\")] fn invalid() {}",
+            "#[expect(unused, note = \"unknown argument\")] fn invalid() {}",
+            "#[expect(unused, reason = 7)] fn invalid() {}",
+            "#[expect(unused, reason(\"nested\"))] fn invalid() {}",
+        ] {
+            assert!(
+                count_source(Path::new("src/lib.rs"), source)
+                    .unwrap_err()
+                    .contains("not a lint list"),
+                "expected invalid expect arguments to fail: {source}"
+            );
+        }
+    }
 }

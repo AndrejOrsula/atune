@@ -125,9 +125,9 @@ pub(in crate::generators) fn introspect() -> Result<Vec<ModuleSurface>> {
             .collect::<Result<_>>()?;
         // Pure Python owns its inline annotations, not a fifth hand-written
         // stub. Load the shipped source beside the embedded native API so its
-        // exports still get coverage and generated API links without a
+        // exports still get annotation coverage and generated API links without a
         // wheel or the optional Optuna dependency. The `atune.optuna` package
-        // also carries the Optuna-compatible facade, whose surface is
+        // also carries an Optuna-compatible facade, whose surface is
         // Optuna's own API rather than atune's; the generator covers only the
         // self-contained adapter module, loaded under the package's name.
         let source = CString::new(include_str!(
@@ -817,4 +817,55 @@ fn docstring(value: &Bound<'_, PyAny>) -> Result<Option<String>> {
     // same way.
     let doc = markdown::strip_intra_doc_links(GENERATOR, &code_span_labels(doc.trim_end()))?;
     Ok((!doc.is_empty()).then_some(doc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MemberKind, class_member};
+    use pyo3::prelude::{PyAnyMethods, Python};
+    use pyo3::types::PyModule;
+    use std::ffi::CString;
+
+    #[test]
+    fn near_dunder_property_names_are_not_special_methods() {
+        atune_python::init_python();
+        Python::attach(|py| {
+            let builtins = py.import("builtins")?;
+            let owner = builtins.getattr("object")?.call0()?;
+            let getter = py.eval(c"lambda self: 1", None, None)?;
+            let property = builtins.getattr("property")?.call1((getter,))?;
+
+            for name in ["__cache", "cache__"] {
+                let member = class_member(&owner, "probe", name.to_owned(), &property)
+                    .expect("a near-dunder property is a supported class member");
+                assert!(matches!(
+                    member.map(|member| member.kind),
+                    Some(MemberKind::Property)
+                ));
+            }
+            Ok::<(), pyo3::PyErr>(())
+        })
+        .expect("Python fixture setup succeeds");
+    }
+
+    #[test]
+    fn signature_lookup_errors_use_the_false_fallback() {
+        atune_python::init_python();
+        let error = Python::attach(|py| {
+            let source = CString::new(
+                "class ExplodingAttribute:\n    def __getattribute__(self, name):\n        if name == '__text_signature__':\n            raise RuntimeError('signature lookup failed')\n        return object.__getattribute__(self, name)\n\nattribute = ExplodingAttribute()\n",
+            )
+            .expect("fixture source has no NUL byte");
+            let module = PyModule::from_code(py, &source, c"test.py", c"test")
+                .expect("Python fixture compiles");
+            let attribute = module
+                .getattr("attribute")
+                .expect("Python fixture creates the attribute");
+            class_member(&attribute, "probe", "value".to_owned(), &attribute)
+                .expect_err("a plain object is neither callable nor a getter")
+                .to_string()
+        });
+
+        assert!(error.contains("neither a callable nor a getter"), "{error}");
+    }
 }

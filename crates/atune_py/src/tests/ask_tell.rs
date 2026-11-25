@@ -1,8 +1,73 @@
 //! Manual `ask`/`tell`: terminal states, parked-trial ownership and liveness.
 
 use pyo3::prelude::{PyAnyMethods, Python};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::study::{HandleSettings, Study};
+use atune_facade::sampler::Sampler;
+use atune_facade::scheduler::{NopScheduler, Scheduler};
+use atune_facade::space::{Assignment, Distribution, ParamValue, SpaceSchema};
+use atune_facade::storage::{MemStorage, StateBlob, Storage};
+use atune_facade::trial::{FrozenTrial, TrialMeta};
+use atune_facade::{Error, Result, StudyConfig, StudyView};
 
 use super::support;
+
+#[derive(Debug)]
+struct FailsOnceCapturingFinalizedSamplerState {
+    saw_terminal_callback: AtomicBool,
+    fail_next_state: AtomicBool,
+}
+
+impl Sampler for FailsOnceCapturingFinalizedSamplerState {
+    fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
+        atune_facade::Random::new().infer_relative_space(study)
+    }
+
+    fn sample_relative(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        space: &SpaceSchema,
+    ) -> Result<Assignment> {
+        atune_facade::Random::new().sample_relative(study, trial, space)
+    }
+
+    fn sample_independent(
+        &self,
+        study: &StudyView,
+        trial: &TrialMeta,
+        name: &str,
+        dist: &Distribution,
+    ) -> Result<ParamValue> {
+        atune_facade::Random::new().sample_independent(study, trial, name, dist)
+    }
+
+    fn after_trial(&self, _study: &StudyView, _trial: &FrozenTrial) -> Result<()> {
+        if !self.saw_terminal_callback.swap(true, Ordering::SeqCst) {
+            self.fail_next_state.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn state(&self) -> Result<Option<StateBlob>> {
+        if self.fail_next_state.swap(false, Ordering::SeqCst) {
+            return Err(Error::Sampler("injected terminal callback failure".into()));
+        }
+        Ok(Some(StateBlob::new(
+            "manual-tell-finalization-test",
+            1,
+            serde_json::Value::Null,
+        )))
+    }
+
+    fn restore_state(&self, _blob: &StateBlob) -> Result<()> {
+        Ok(())
+    }
+
+    fn reseed(&self, _seed: u64) {}
+}
 
 /// 5. The manual `ask`/`tell` round-trip drives the study and updates
 ///    `best_trial`.
@@ -148,6 +213,76 @@ values = study.trials[0].values
         assert!(message.contains("2 objective"), "arity error: {message}");
         assert_eq!(state, "complete");
         assert_eq!(values, [1.0, 2.0]);
+    });
+}
+
+/// A terminal commit followed by a finalization callback error still retires
+/// the parked owner; the next ask recovers the outbox and proceeds.
+#[test]
+fn study_committed_manual_tell_retires_owner_when_finalization_errors() {
+    crate::init_python();
+    Python::attach(|py| {
+        let storage: Arc<dyn Storage> = Arc::new(MemStorage::new());
+        let sampler: Arc<dyn Sampler> = Arc::new(FailsOnceCapturingFinalizedSamplerState {
+            saw_terminal_callback: AtomicBool::new(false),
+            fail_next_state: AtomicBool::new(false),
+        });
+        let scheduler: Arc<dyn Scheduler> = Arc::new(NopScheduler::new());
+        let inner = atune_facade::Study::builder()
+            .storage(Arc::clone(&storage))
+            .sampler(Arc::clone(&sampler))
+            .scheduler(Arc::clone(&scheduler))
+            .create(StudyConfig::new("python-tell-finalization-recovery"))
+            .unwrap();
+        let study = pyo3::Bound::new(
+            py,
+            Study::new(
+                inner,
+                storage,
+                sampler,
+                scheduler,
+                HandleSettings::default(),
+            ),
+        )
+        .unwrap();
+
+        let trial = study.call_method0("ask").unwrap();
+        trial
+            .call_method1("suggest_float", ("x", 0.0, 1.0))
+            .unwrap();
+        let error = study
+            .call_method1("tell", (&trial, 0.5))
+            .expect_err("the post-commit sampler state capture fails once");
+        assert!(
+            error
+                .to_string()
+                .contains("injected terminal callback failure"),
+            "tell error: {error}"
+        );
+        let states: Vec<String> = study
+            .getattr("trials")
+            .unwrap()
+            .try_iter()
+            .unwrap()
+            .map(|trial| trial.unwrap().getattr("state").unwrap().extract().unwrap())
+            .collect();
+        assert_eq!(states, ["complete"], "terminal write already committed");
+
+        let next_trial = study
+            .call_method0("ask")
+            .expect("the completed owner is retired and finalization retries");
+        next_trial
+            .call_method1("suggest_float", ("x", 0.0, 1.0))
+            .unwrap();
+        study.call_method1("tell", (&next_trial, 0.25)).unwrap();
+        let states: Vec<String> = study
+            .getattr("trials")
+            .unwrap()
+            .try_iter()
+            .unwrap()
+            .map(|trial| trial.unwrap().getattr("state").unwrap().extract().unwrap())
+            .collect();
+        assert_eq!(states, ["complete", "complete"]);
     });
 }
 

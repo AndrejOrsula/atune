@@ -1582,3 +1582,295 @@ fn improvement_means(values: &[f64]) -> Option<(f64, f64)> {
 #[cfg(test)]
 #[path = "../ipbt_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod restore_and_builder_tests {
+    use super::*;
+    use atune_core::space::ParamSpec;
+
+    fn controller() -> Ipbt {
+        let axes = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        Ipbt::builder(axes, 2, 100.0, 1.0)
+            .oversample(1)
+            .patience(1)
+            .build()
+            .unwrap()
+    }
+
+    fn complete_round(controller: &mut Ipbt, fitness: f64) {
+        for slot in controller.active() {
+            let round = controller.round().unwrap();
+            if round.evaluate_start {
+                controller.report_start(slot, fitness).unwrap();
+            }
+            controller
+                .report(slot, fitness, Feasibility::Feasible)
+                .unwrap();
+        }
+        controller.decide().unwrap();
+    }
+
+    fn rejects_snapshot(controller: &mut Ipbt, mutate: impl FnOnce(&mut Snapshot)) {
+        let original = controller.snapshot().unwrap();
+        let mut snapshot: Snapshot = original.decode().unwrap();
+        mutate(&mut snapshot);
+        let malformed = StateBlob::encode("atune.ipbt", 1, &snapshot).unwrap();
+        assert!(controller.restore(&malformed).is_err());
+        assert_eq!(controller.snapshot().unwrap(), original);
+    }
+
+    #[test]
+    fn rows_are_labeled_by_the_restart_that_created_them() {
+        let axes = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let mut controller = Ipbt::builder(axes, 2, 100.0, 1.0)
+            .oversample(1)
+            .patience(3)
+            .build()
+            .unwrap();
+        complete_round(&mut controller, 1.0);
+        let initial_start_rows: Vec<&Row> = controller
+            .state
+            .rows
+            .iter()
+            .filter(|row| row.time.total_cmp(&controller.state.spans[0].0).is_eq())
+            .collect();
+        assert!(!initial_start_rows.is_empty());
+        assert!(initial_start_rows.iter().all(|row| !row.bo));
+        for _ in 0..4 {
+            complete_round(&mut controller, 1.0);
+            if controller.restarts() > 0 {
+                break;
+            }
+        }
+        assert_eq!(controller.restarts(), 1);
+        complete_round(&mut controller, 1.0);
+        let restarted_start_rows: Vec<&Row> = controller
+            .state
+            .rows
+            .iter()
+            .filter(|row| row.time.total_cmp(&controller.state.spans[1].0).is_eq())
+            .collect();
+        assert!(!restarted_start_rows.is_empty());
+        assert!(restarted_start_rows.iter().all(|row| row.bo));
+        for row in &controller.state.rows {
+            let restart = controller.state.sources[row.source].restart;
+            if row
+                .time
+                .total_cmp(&controller.state.spans[restart as usize].0)
+                .is_eq()
+            {
+                assert_eq!(row.bo, restart != 0);
+            }
+        }
+    }
+
+    #[test]
+    fn member_validation_rejects_non_finite_start_and_final_reports() {
+        let mut member = controller().state.members[0].clone();
+        assert!(member_values_valid(&member));
+        member.start = Some(Report::Valid(f64::NAN));
+        assert!(!member_values_valid(&member));
+        member.start = Some(Report::Valid(1.0));
+        member.final_report = Some(Report::Valid(f64::INFINITY));
+        assert!(!member_values_valid(&member));
+    }
+
+    #[test]
+    fn restore_rejects_active_members_pointing_at_prior_restart_sources() {
+        let mut controller = controller();
+        complete_round(&mut controller, 1.0);
+        complete_round(&mut controller, 1.0);
+        assert_eq!(controller.restarts(), 1);
+        complete_round(&mut controller, 1.0);
+        assert!(!controller.state.evaluate_start);
+        assert!(controller.state.sources[0].restart < controller.restarts());
+        rejects_snapshot(&mut controller, |snapshot| {
+            let member = snapshot
+                .state
+                .members
+                .iter_mut()
+                .find(|member| member.active)
+                .unwrap();
+            member.source = Some(0);
+        });
+    }
+
+    #[test]
+    fn restore_rejects_each_invalid_span_boundary_and_discontinuity() {
+        let mut controller = controller();
+        complete_round(&mut controller, 1.0);
+        complete_round(&mut controller, 1.0);
+        complete_round(&mut controller, 1.0);
+        assert!(controller.state.spans.len() >= 2);
+
+        rejects_snapshot(&mut controller, |snapshot| {
+            let clock = snapshot.state.clock;
+            snapshot.state.spans.last_mut().unwrap().0 = clock + 1.0;
+        });
+        rejects_snapshot(&mut controller, |snapshot| {
+            let clock = snapshot.state.clock;
+            snapshot.state.spans.last_mut().unwrap().1 = clock + 1.0;
+        });
+        rejects_snapshot(&mut controller, |snapshot| {
+            snapshot.state.spans.last_mut().unwrap().0 = -1.0;
+        });
+        rejects_snapshot(&mut controller, |snapshot| {
+            let previous_end = snapshot.state.spans[0].1;
+            snapshot.state.spans[1].0 = previous_end + 0.25;
+        });
+    }
+
+    #[test]
+    fn span_predicates_check_each_boundary_and_join() {
+        assert!(span_valid(0.0, 1.0, 1.0));
+        assert!(!span_valid(f64::NAN, 1.0, 1.0));
+        assert!(!span_valid(0.0, f64::INFINITY, 1.0));
+        assert!(!span_valid(2.0, 1.0, 1.0));
+        assert!(!span_valid(0.0, 2.0, 1.0));
+        assert!(!span_valid(-1.0, 1.0, 1.0));
+
+        let mut controller = controller();
+        complete_round(&mut controller, 1.0);
+        complete_round(&mut controller, 1.0);
+        assert!(span_continues(
+            &controller.state,
+            1,
+            controller.state.spans[0].1
+        ));
+        assert!(!span_continues(
+            &controller.state,
+            1,
+            controller.state.spans[0].1 + 0.25
+        ));
+        let mut broken = controller.state.clone();
+        broken.spans[1].0 += 0.25;
+        assert!(!Ipbt::state_spans_valid(&broken));
+    }
+
+    #[test]
+    fn builder_rejects_zero_budget_and_invalid_patience_settings() {
+        let axes = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        for builder in [
+            Ipbt::builder(axes.clone(), 2, 0.0, 1.0),
+            Ipbt::builder(axes.clone(), 2, 1.0, 1.0).quantile(0.0),
+            Ipbt::builder(axes.clone(), 2, 1.0, 1.0).quantile(0.5 + f64::EPSILON),
+            Ipbt::builder(axes.clone(), 2, 1.0, 1.0).patience(0),
+            Ipbt::builder(axes, 2, 1.0, 1.0).slow_window(1),
+        ] {
+            assert!(matches!(builder.build(), Err(Error::InvalidSpace(_))));
+        }
+    }
+
+    fn axes() -> SpaceSchema {
+        SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()])
+        .unwrap()
+    }
+
+    #[test]
+    fn restore_rejects_a_span_that_breaks_its_join() {
+        let mut state = controller().state;
+        state.clock = 1.0;
+        state.spans = vec![(0.0, 0.0), (0.5, 1.0)];
+        assert!(!Ipbt::state_spans_valid(&state));
+    }
+
+    #[test]
+    fn restore_accepts_active_members_sourced_from_the_live_restart() {
+        let mut initial = controller();
+        let initial_snapshot = initial.snapshot().unwrap();
+        initial
+            .restore(&initial_snapshot)
+            .expect("initial snapshot is valid");
+
+        let mut controller = controller();
+        complete_round(&mut controller, 1.0);
+        complete_round(&mut controller, 1.0);
+        complete_round(&mut controller, 1.0);
+        assert_eq!(controller.restarts(), 1);
+        assert!(!controller.state.evaluate_start);
+
+        let snapshot = controller.snapshot().unwrap();
+        let mut restored = controller.clone();
+        restored
+            .restore(&snapshot)
+            .expect("live restart snapshot is valid");
+    }
+
+    #[test]
+    fn restore_accepts_retired_members_without_sources() {
+        let mut controller = Ipbt::builder(axes(), 2, 100.0, 1.0)
+            .oversample(2)
+            .build()
+            .unwrap();
+        complete_round(&mut controller, 1.0);
+        assert!(!controller.state.evaluate_start);
+        assert!(
+            controller
+                .state
+                .members
+                .iter()
+                .any(|member| !member.active && member.source.is_none())
+        );
+
+        let snapshot = controller.snapshot().unwrap();
+        controller
+            .restore(&snapshot)
+            .expect("retired member snapshot is valid");
+    }
+
+    #[test]
+    fn a_nonempty_restart_span_continues_at_the_previous_end() {
+        let mut controller = controller();
+        complete_round(&mut controller, 1.0);
+        complete_round(&mut controller, 1.0);
+        complete_round(&mut controller, 1.0);
+        let state = &controller.state;
+        assert!(state.spans[1].1 > state.spans[1].0);
+        assert!(span_continues(state, 1, state.spans[0].1));
+    }
+
+    #[test]
+    fn zero_budget_is_invalid_even_when_the_initial_step_is_zero() {
+        let builder = Ipbt::builder(axes(), 2, 0.0, 0.0).oversample(1);
+        assert!(matches!(builder.build(), Err(Error::InvalidSpace(_))));
+    }
+
+    #[test]
+    fn non_finite_budget_is_invalid() {
+        let builder = Ipbt::builder(axes(), 2, f64::NAN, 1.0).oversample(1);
+        assert!(matches!(builder.build(), Err(Error::InvalidSpace(_))));
+    }
+
+    #[test]
+    fn maximum_quantile_is_valid() {
+        Ipbt::builder(axes(), 2, 1.0, 1.0)
+            .oversample(1)
+            .quantile(0.5)
+            .build()
+            .expect("maximum quantile is valid");
+        Ipbt::builder(axes(), 2, 1.0, 1.0)
+            .oversample(1)
+            .slow_window(2)
+            .build()
+            .expect("minimum slow window is valid");
+    }
+}

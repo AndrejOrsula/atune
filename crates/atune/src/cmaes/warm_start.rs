@@ -242,3 +242,127 @@ fn scale_covariance(sigma_matrix: &[f64], scales: &[f64], dim: usize) -> (f64, V
     let cov: Vec<f64> = sigma_matrix.iter().map(|v| v * normalizer).collect();
     (sigma, cov)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Source, estimate};
+    use atune_core::error::Error;
+    use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
+    use atune_core::study::Direction;
+    use std::collections::BTreeMap;
+    use std::iter;
+
+    fn space() -> SpaceSchema {
+        SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float(0.0, 1.0).unwrap(),
+        )
+        .unwrap()])
+        .unwrap()
+    }
+
+    fn source(params: Assignment, distributions: BTreeMap<String, Distribution>) -> Source {
+        Source {
+            params,
+            distributions,
+            value: 1.0,
+        }
+    }
+
+    fn params_with_x() -> Assignment {
+        iter::once(("x", ParamValue::F64(0.25))).collect()
+    }
+
+    fn x_distribution() -> Distribution {
+        Distribution::try_new_with_float(0.0, 1.0).unwrap()
+    }
+
+    #[test]
+    fn estimate_returns_the_warm_start_distribution_for_a_single_source() {
+        // With one selected x = 0.25 source and α = 0.1, the hand-derived
+        // distribution is μ = 0.25, σ = 0.1, and C = [1].
+        let result = estimate(
+            &[source(
+                params_with_x(),
+                iter::once(("x".to_owned(), x_distribution())).collect(),
+            )],
+            &space(),
+            &["x".to_owned()],
+            Direction::Minimize,
+            1.0,
+            0.1,
+        )
+        .expect("a matching finite source defines a warm-start distribution");
+
+        assert_eq!(result.mean[0].to_bits(), 0.25_f64.to_bits());
+        assert!((result.sigma - 0.1).abs() < 1e-15);
+        assert!((result.cov[0] - 1.0).abs() < 1e-14);
+    }
+
+    #[test]
+    fn estimate_rejects_an_extra_source_parameter() {
+        let params = [
+            ("x", ParamValue::F64(0.25)),
+            ("extra", ParamValue::F64(0.5)),
+        ]
+        .into_iter()
+        .collect();
+        let distributions = iter::once(("x".to_owned(), x_distribution())).collect();
+
+        let result = estimate(
+            &[source(params, distributions)],
+            &space(),
+            &["x".to_owned()],
+            Direction::Minimize,
+            1.0,
+            0.1,
+        );
+
+        assert!(
+            matches!(result, Err(Error::Sampler(message)) if message.contains("no matching source trial"))
+        );
+    }
+
+    #[test]
+    fn estimate_rejects_an_extra_source_distribution() {
+        let params = params_with_x();
+        let distributions = [
+            ("x".to_owned(), x_distribution()),
+            ("extra".to_owned(), x_distribution()),
+        ]
+        .into_iter()
+        .collect();
+
+        let result = estimate(
+            &[source(params, distributions)],
+            &space(),
+            &["x".to_owned()],
+            Direction::Minimize,
+            1.0,
+            0.1,
+        );
+
+        assert!(
+            matches!(result, Err(Error::Sampler(message)) if message.contains("no matching source trial"))
+        );
+    }
+
+    #[test]
+    fn estimate_rejects_a_distribution_missing_a_live_name() {
+        let params = params_with_x();
+        let distributions = iter::once(("other".to_owned(), x_distribution())).collect();
+
+        let result = estimate(
+            &[source(params, distributions)],
+            &space(),
+            &["x".to_owned()],
+            Direction::Minimize,
+            1.0,
+            0.1,
+        );
+
+        assert!(
+            matches!(result, Err(Error::Sampler(message)) if message.contains("no matching source trial"))
+        );
+    }
+}

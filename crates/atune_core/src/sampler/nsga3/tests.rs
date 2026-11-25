@@ -186,6 +186,55 @@ fn normalization_is_the_hand_worked_intercept_rescale() {
     );
 }
 
+/// The extreme-point hyperplane can have different intercepts from each
+/// axis maximum; normalization must use the solved intercepts when they are
+/// positive. The extreme rows `(6, 10⁻⁶)` and `(1, 8·10⁻⁶)` give inverse
+/// intercepts `(7/47, 5/(47·10⁻⁶))`.
+#[test]
+fn normalization_uses_the_solved_intercepts_when_they_are_positive() {
+    let mut objectives = vec![
+        vec![10.0, 0.0],
+        vec![6.0, 1.0e-6],
+        vec![1.0, 8.0e-6],
+        vec![0.0, 2.0e6],
+    ];
+    niching::normalize(&mut objectives);
+
+    assert!(
+        (objectives[1][0] - 42.0 / 47.0).abs() < 1.0e-12,
+        "{objectives:?}"
+    );
+    assert!(
+        (objectives[1][1] - 5.0 / 47.0).abs() < 1.0e-12,
+        "{objectives:?}"
+    );
+    assert!(
+        (objectives[2][0] - 7.0 / 47.0).abs() < 1.0e-12,
+        "{objectives:?}"
+    );
+    assert!(
+        (objectives[2][1] - 40.0 / 47.0).abs() < 1.0e-12,
+        "{objectives:?}"
+    );
+}
+
+/// The extreme rows differ by one ULP and the last pivot is at the solver's
+/// `n·ε·scale` singularity threshold, so normalization falls back to maxima.
+#[test]
+fn normalization_falls_back_for_extremes_at_the_rank_threshold() {
+    let delta = f64::EPSILON;
+    let mut objectives = vec![
+        vec![2.0e6, 0.0],
+        vec![1.0, 1.0 + delta],
+        vec![1.0 + delta, 1.0],
+        vec![0.0, 2.0e6],
+    ];
+    niching::normalize(&mut objectives);
+
+    assert_eq!(objectives[0], vec![1.0, 0.0]);
+    assert_eq!(objectives[3], vec![0.0, 1.0]);
+}
+
 /// Finite source objectives spanning the full f64 range normalize to the
 /// same hand-computed tradeoff coordinates as their unit-scale counterparts.
 #[test]
@@ -545,6 +594,15 @@ fn reference_points_of_the_wrong_width_are_a_typed_error() {
         .expect_err("two-coordinate points for three objectives");
     assert!(
         matches!(err, Error::Sampler(ref m) if m.contains("3 objectives")),
+        "{err:?}"
+    );
+
+    let one_objective_study = view(&space, vec![Minimize]);
+    let err = nsga3
+        .sample_relative(&one_objective_study, &meta(0), &space)
+        .expect_err("two-coordinate points for one objective");
+    assert!(
+        matches!(err, Error::Sampler(ref m) if m.contains("1 objectives")),
         "{err:?}"
     );
 }

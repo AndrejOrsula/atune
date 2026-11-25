@@ -775,6 +775,58 @@ mod tests {
     }
 
     #[test]
+    fn grid_includes_the_256_configuration_ceiling() {
+        let mut space = SpaceSchema::new();
+        for index in 0..8 {
+            space
+                .declare(format!("b{index}"), Distribution::new_with_boolean())
+                .unwrap();
+        }
+        assert_eq!(space.cardinality(), Some(256));
+
+        let choice = super::auto_sampler_choice(
+            &space,
+            &Budget::new_with_trials(256),
+            &MIN,
+            &SpacePolicy::new(),
+        )
+        .unwrap();
+        assert_eq!(choice, SamplerChoice::Grid);
+    }
+
+    #[test]
+    fn grid_requires_budget_for_every_configuration() {
+        let mut space = SpaceSchema::new();
+        for index in 0..8 {
+            space
+                .declare(format!("b{index}"), Distribution::new_with_boolean())
+                .unwrap();
+        }
+        assert_eq!(space.cardinality(), Some(256));
+
+        let choice = super::auto_sampler_choice(
+            &space,
+            &Budget::new_with_trials(255),
+            &MIN,
+            &SpacePolicy::new(),
+        )
+        .unwrap();
+        assert_eq!(choice, SamplerChoice::Tpe);
+    }
+
+    #[test]
+    fn grid_accepts_a_budget_equal_to_cardinality() {
+        let choice = super::auto_sampler_choice(
+            &categoricals(2),
+            &Budget::new_with_trials(9),
+            &MIN,
+            &SpacePolicy::new(),
+        )
+        .unwrap();
+        assert_eq!(choice, SamplerChoice::Grid);
+    }
+
+    #[test]
     fn tiny_budget_picks_qmc() {
         // Three continuous params, but only three trials: too few to model, so
         // a space-filling QMC design is chosen.
@@ -830,6 +882,19 @@ mod tests {
             SamplerChoice::Tpe,
             "without `gp`, it falls back to TPE"
         );
+    }
+
+    #[cfg(feature = "gp")]
+    #[test]
+    fn gp_ei_includes_eight_continuous_dimensions() {
+        let choice = super::auto_sampler_choice(
+            &floats(8),
+            &Budget::new_with_trials(32),
+            &MIN,
+            &SpacePolicy::new(),
+        )
+        .unwrap();
+        assert_eq!(choice, SamplerChoice::GpEi);
     }
 
     #[cfg(feature = "cmaes")]

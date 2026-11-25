@@ -667,3 +667,38 @@ pub(super) fn euclid(a: &[f64], b: &[f64]) -> f64 {
         .sum::<f64>()
         .sqrt()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, MoProblem, TrueFront};
+
+    fn problem_with_samples(samples: Vec<Vec<f64>>) -> MoProblem {
+        MoProblem::try_new_with_definition(
+            Kind::Zdt1,
+            "nearest-sample-test",
+            &[(0.0, 1.0)],
+            2,
+            TrueFront {
+                samples,
+                curve: None,
+                surface: None,
+                reference_set: Vec::new(),
+            },
+            vec![1.0, 1.0],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn nearest_sample_keeps_zero_for_empty_samples_and_first_exact_tie() {
+        let empty = problem_with_samples(Vec::new());
+        let (index, distance) = empty.nearest_sample(&[3.0, 4.0]);
+        assert_eq!(index, 0);
+        assert!(distance.is_infinite());
+
+        let tied = problem_with_samples(vec![vec![0.0, 0.0], vec![2.0, 0.0]]);
+        let (index, distance) = tied.nearest_sample(&[1.0, 0.0]);
+        assert_eq!(index, 0);
+        assert_eq!(distance.to_bits(), 1.0_f64.to_bits());
+    }
+}

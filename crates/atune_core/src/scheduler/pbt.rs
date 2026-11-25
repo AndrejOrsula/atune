@@ -2092,6 +2092,128 @@ mod tests {
         }
     }
 
+    /// The interval starts after resource step zero, even though zero is a multiple of it.
+    #[test]
+    fn pbt_does_not_decide_at_step_zero() {
+        let mut study = view(Direction::Minimize);
+        for (number, value) in [10.0, 20.0, 30.0, 40.0, 50.0].into_iter().enumerate() {
+            study.upsert(member(number as u64, 0, value, 0.1));
+        }
+
+        let decision = Pbt::try_new(10)
+            .unwrap()
+            .on_report(&study, &reporter(5), 0, &[99.0])
+            .unwrap();
+
+        assert_eq!(decision, Decision::Continue);
+    }
+
+    /// A zero bottom quantile has no candidates, even when the reporter diverges.
+    #[test]
+    fn a_zero_bottom_quantile_cannot_fork_a_diverged_reporter() {
+        let study = population(Direction::Minimize);
+        let decision = Pbt::try_new(10)
+            .unwrap()
+            .with_bottom_fraction(0.0)
+            .on_report(&study, &reporter(5), 10, &[f64::NAN])
+            .unwrap();
+
+        assert_eq!(decision, Decision::Continue);
+    }
+
+    /// Six total trials and a bottom fraction of 0.34 require four rank slots;
+    /// three peers beat 40, so its single tied slot decides whether it forks.
+    #[test]
+    fn seeded_single_peer_ties_use_both_rank_positions() {
+        let mut study = view(Direction::Minimize);
+        for (number, value) in [10.0, 20.0, 30.0, 40.0, 50.0].into_iter().enumerate() {
+            study.upsert(member(number as u64, 10, value, 0.1));
+        }
+        let scheduler = Pbt::try_new(10)
+            .unwrap()
+            .with_bottom_fraction(0.34)
+            .with_tie_break(TieBreak::Seeded);
+
+        let fork = scheduler
+            .on_report(
+                &study,
+                &TrialMeta::new(TrialId::new(9), TrialNumber::new(5), 0),
+                10,
+                &[40.0],
+            )
+            .unwrap();
+        let continue_decision = scheduler
+            .on_report(
+                &study,
+                &TrialMeta::new(TrialId::new(9), TrialNumber::new(5), 1),
+                10,
+                &[40.0],
+            )
+            .unwrap();
+
+        assert!(matches!(
+            fork,
+            Decision::Fork { parent, .. } if parent == TrialId::new(100)
+        ));
+        assert_eq!(continue_decision, Decision::Continue);
+    }
+
+    /// Four peers beat 45, short of the five needed for the bottom one of six ranks.
+    #[test]
+    fn seeded_tie_break_does_not_invent_a_tie() {
+        let study = population(Direction::Minimize);
+        let decision = Pbt::try_new(10)
+            .unwrap()
+            .with_tie_break(TieBreak::Seeded)
+            .on_report(
+                &study,
+                &TrialMeta::new(TrialId::new(9), TrialNumber::new(5), 42),
+                10,
+                &[45.0],
+            )
+            .unwrap();
+
+        assert_eq!(decision, Decision::Continue);
+    }
+
+    /// Ten total ranks make value 8 the eighth; it remains in the top eight after
+    /// excluding the rank-seven reporter from the donor count.
+    #[test]
+    fn a_reporter_is_removed_from_donor_rank_counts() {
+        let mut study = view(Direction::Minimize);
+        for (number, value) in [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 9.0, 10.0]
+            .into_iter()
+            .enumerate()
+        {
+            study.upsert(member(number as u64, 10, value, 0.1));
+        }
+        let mut reporting_trial = FrozenTrial::new(TrialId::new(9), TrialNumber::new(99), STUDY, 0);
+        reporting_trial.state = TrialState::Complete;
+        reporting_trial.intermediates = vec![Intermediate {
+            step: 10,
+            values: vec![7.0],
+        }];
+        study.upsert(reporting_trial);
+        let scheduler = Pbt::try_new(10)
+            .unwrap()
+            .with_bottom_fraction(0.4)
+            .with_top_fraction(0.8);
+
+        let decision = scheduler
+            .on_report(
+                &study,
+                &TrialMeta::new(TrialId::new(9), TrialNumber::new(99), 6),
+                10,
+                &[7.0],
+            )
+            .unwrap();
+
+        assert!(matches!(
+            decision,
+            Decision::Fork { parent, .. } if parent == TrialId::new(106)
+        ));
+    }
+
     /// The synthetic-population oracle: eight members train in lockstep on a
     /// landscape whose loss is the squared log-distance of `lr` from `1e-2`.
     /// Each boundary reports the whole population in one batch, and every

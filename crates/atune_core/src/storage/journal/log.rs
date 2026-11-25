@@ -2615,6 +2615,66 @@ mod tests {
     }
 
     #[test]
+    fn extent_catch_up_extends_a_resumed_prefix_hash_and_reuses_validated_chain() {
+        let scratch = Scratch::new();
+        let path = v6_fixture(&scratch, "resumed-hash.atj");
+        let stream = test_support::virtual_bytes(&path);
+        let header_end = stream.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let first_op_end = stream[header_end..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| header_end + offset + 1)
+            .expect("first operation boundary");
+        let expected_hash = stream_hash(&stream);
+
+        let mut resumed = legacy_log(&path);
+        let (extent, payload) = resumed.chain(None).unwrap().pop().unwrap();
+        let mut resumed_hash = Some(stream_hash(&stream[..first_op_end]));
+        super::extend_catch_up_hash(&extent, &payload, first_op_end as u64, &mut resumed_hash)
+            .expect("extend the hash from a record boundary inside the extent");
+        assert_eq!(resumed_hash, Some(expected_hash));
+
+        let header_end = stream.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        assert!(
+            resumed
+                .resume_at(0, header_end as u64, stream_hash(&stream[..header_end]))
+                .expect("resume at the header boundary")
+        );
+        assert_eq!(
+            resumed
+                .catch_up(&mut super::JournalState::default())
+                .expect("apply the validated extent after the header"),
+            test_support::head(&path)["ops"].as_u64().unwrap()
+        );
+        assert_eq!(resumed.stream_hash().unwrap(), expected_hash);
+
+        let head = test_support::head(&path);
+        let mut at_tip = legacy_log(&path);
+        assert!(
+            at_tip
+                .resume_at(
+                    head["ops"].as_u64().unwrap(),
+                    head["bytes"].as_u64().unwrap(),
+                    expected_hash,
+                )
+                .expect("resume at the committed tip")
+        );
+        assert_eq!(
+            at_tip
+                .catch_up(&mut super::JournalState::default())
+                .expect("skip the already validated extent"),
+            0
+        );
+        assert_eq!(at_tip.stream_hash().unwrap(), expected_hash);
+        assert_eq!(
+            at_tip
+                .catch_up(&mut super::JournalState::default())
+                .expect("replay an empty chain after the cached chain was consumed"),
+            0
+        );
+    }
+
+    #[test]
     fn extent_snapshot_resume_propagates_same_generation_corruption() {
         // `resume_at` decodes and validates every record before caching this
         // chain. Catch-up's validated-chain fast path therefore skips only

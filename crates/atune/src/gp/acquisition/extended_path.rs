@@ -1265,6 +1265,53 @@ mod search_tests {
     }
 
     #[test]
+    fn ordinary_model_fit_starts_at_the_warmup_boundary() {
+        let (view, space) = populated_view(10);
+        let trial = TrialMeta::new_with_study_seed(TrialId::new(11), TrialNumber::new(10), 17);
+
+        let models = GpEi::new()
+            .with_warmup(10)
+            .fit_search_models(&view, &trial, &space, 1, 17);
+
+        assert!(models.is_some(), "the tenth observation reaches warmup");
+    }
+
+    #[test]
+    fn ordinary_model_fit_accepts_exactly_the_warmup_count() {
+        let (view, space) = populated_view(10);
+        let trial = TrialMeta::new_with_study_seed(TrialId::new(11), TrialNumber::new(10), 17);
+
+        let models = GpEi::new()
+            .with_optuna_search(false)
+            .with_warmup(10)
+            .fit_search_models(&view, &trial, &space, 1, 17);
+
+        assert!(models.is_some(), "the tenth observation reaches warmup");
+    }
+
+    #[test]
+    fn padded_bounds_require_finite_strict_padding_and_positive_log_bounds() {
+        let cases = [
+            (1.0, 3.0, f64::NEG_INFINITY, 3.5, false, false),
+            (1.0, 3.0, 0.5, f64::INFINITY, false, false),
+            (1.0, 3.0, 1.0, 3.5, false, false),
+            (1.0, 3.0, 0.5, 3.0, false, false),
+            (1.0, 3.0, -0.5, 3.5, false, true),
+            (1.0, 3.0, 0.0, 3.5, true, false),
+            (1.0, 3.0, -0.5, 3.5, true, false),
+            (1.0, 3.0, 0.5, 3.5, true, true),
+        ];
+
+        for (low, high, padded_low, padded_high, log, expected) in cases {
+            assert_eq!(
+                super::Axes::padded_bounds_valid(low, high, padded_low, padded_high, log),
+                expected,
+                "bounds ({low}, {high}) padded to ({padded_low}, {padded_high}), log={log}"
+            );
+        }
+    }
+
+    #[test]
     fn configured_warm_start_is_the_initial_candidate() {
         let acquisition = scalar_acquisition(&[vec![0.0], vec![1.0]], &[0.0, 1.0]);
         let space = SpaceSchema::try_new([ParamSpec::try_new(
@@ -1282,6 +1329,26 @@ mod search_tests {
             super::initial_candidate(&acquisition, &axes, vec![candidate.clone()], 1, 0, &mut rng);
 
         assert_eq!(best.point, candidate);
+    }
+
+    #[test]
+    fn seeded_candidate_search_can_improve_on_the_warm_start() {
+        let acquisition = scalar_acquisition(&[vec![0.5]], &[0.0]);
+        let space = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_float(0.0, 1.0).expect("the unit interval is valid"),
+        )
+        .expect("x is a valid parameter")])
+        .expect("one parameter forms a valid space");
+        let axes = super::Axes::new(&space, false);
+        let mut rng = seed::rng_from_seed(seed::seed_for_name(17, super::ACQ_STREAM));
+
+        let best = super::initial_candidate(&acquisition, &axes, Vec::new(), 1, 1, &mut rng);
+
+        assert!(
+            best.value > acquisition.eval(&[0.5]),
+            "the seeded candidate improves on the default midpoint"
+        );
     }
 
     /// Runs one exhaustive mixed-axis refinement and returns its decoded value.
@@ -1338,6 +1405,104 @@ mod search_tests {
     }
 
     #[test]
+    fn exhaustive_refinement_includes_the_maximum_numeric_grid_size() {
+        let acquisition = scalar_acquisition(&[vec![0.5]], &[0.0]);
+        let distribution =
+            Distribution::try_new_with_float_options(0.0, 1.0, Scale::Linear, Some(1.0 / 15.0))
+                .expect("sixteen evenly spaced choices are valid");
+
+        assert!(
+            matches!(
+                refined_value(&acquisition, distribution),
+                    ParamValue::F64(value) if value.abs() < 1e-15
+            ),
+            "exhaustive search reaches the lower endpoint from the midpoint"
+        );
+    }
+
+    #[test]
+    fn categorical_refinement_exhausts_more_than_the_numeric_limit() {
+        let acquisition = scalar_acquisition(&[vec![0.5]], &[0.0]);
+        let labels = (0..17).map(|index| format!("choice-{index}"));
+        let categorical = Distribution::try_new_with_categorical_labels(labels)
+            .expect("seventeen categorical choices are valid");
+
+        assert_eq!(
+            refined_value(&acquisition, categorical),
+            ParamValue::Cat(0),
+            "categorical search checks the known improving endpoint"
+        );
+    }
+
+    /// The space of one float parameter `x` on the unit interval.
+    fn unit_float_space() -> SpaceSchema {
+        let unit = Distribution::try_new_with_float(0.0, 1.0).expect("the unit interval is valid");
+        let x = ParamSpec::try_new("x", unit).expect("x is a valid parameter");
+        SpaceSchema::try_new([x]).expect("one parameter forms a valid space")
+    }
+
+    #[test]
+    fn refinement_rounds_move_toward_an_improving_neighbor() {
+        let acquisition = scalar_acquisition(&[vec![0.5]], &[0.0]);
+        let axes = super::Axes::new(&unit_float_space(), false);
+        let center = [0.5];
+        let mut best = BestCandidate {
+            value: acquisition.eval(&center),
+            point: center.to_vec(),
+        };
+
+        super::refine_candidate(&acquisition, &axes, &mut best, 1, 1);
+
+        assert_ne!(
+            best.point,
+            vec![0.5],
+            "one refinement round tests neighbors"
+        );
+    }
+
+    #[test]
+    fn refinement_visits_the_first_axis_in_multiple_dimensions() {
+        let acquisition = Acquisition {
+            objectives: vec![
+                Gp::try_new(&[vec![0.5, 0.5]], &[0.0])
+                    .expect("the center observation defines a model"),
+            ],
+            target: Target::Single {
+                best: 0.0,
+                direction: Direction::Minimize,
+            },
+            constraints: Vec::new(),
+        };
+        let space = SpaceSchema::try_new([
+            ParamSpec::try_new(
+                "x",
+                Distribution::try_new_with_float(0.0, 1.0)
+                    .expect("the first unit interval is valid"),
+            )
+            .expect("x is a valid parameter"),
+            ParamSpec::try_new(
+                "y",
+                Distribution::try_new_with_float(0.0, 1.0)
+                    .expect("the second unit interval is valid"),
+            )
+            .expect("y is a valid parameter"),
+        ])
+        .expect("two parameters form a valid space");
+        let axes = super::Axes::new(&space, false);
+        let mut best = BestCandidate {
+            point: vec![0.5, 0.5],
+            value: acquisition.eval(&[0.5, 0.5]),
+        };
+
+        super::refine_candidate(&acquisition, &axes, &mut best, 2, 1);
+
+        assert!(
+            (best.point[0] - 0.5).abs() > super::CHOICE_TOL,
+            "refinement visits the first coordinate"
+        );
+    }
+
+    #[test]
     fn symmetric_refinement_tie_keeps_the_positive_step_first() {
         let acquisition = scalar_acquisition(&[vec![0.5]], &[0.0]);
         let space = SpaceSchema::try_new([ParamSpec::try_new(
@@ -1355,6 +1520,44 @@ mod search_tests {
         super::refine_axis(&acquisition, &axes, &mut best, 0, 0.25);
 
         assert_eq!(best.point, vec![0.75]);
+    }
+
+    #[test]
+    fn discrete_refinement_skips_choices_within_the_tolerance() {
+        let acquisition = scalar_acquisition(&[vec![0.5]], &[0.0]);
+        let axes = super::Axes::new(&unit_float_space(), true);
+        let choice = 0.4 + super::CHOICE_TOL / 2.0;
+        let mut axes = axes;
+        axes.kinds[0] = super::AxisKind::Discrete {
+            choices: vec![choice],
+            categorical: false,
+        };
+        let mut best = BestCandidate {
+            point: vec![0.4],
+            value: f64::NEG_INFINITY,
+        };
+
+        super::refine_axis(&acquisition, &axes, &mut best, 0, 0.1);
+
+        assert_eq!(best.point, vec![0.4]);
+    }
+
+    #[test]
+    fn discrete_refinement_skips_a_choice_exactly_at_the_tolerance() {
+        let acquisition = scalar_acquisition(&[vec![0.5]], &[0.0]);
+        let mut axes = super::Axes::new(&unit_float_space(), true);
+        axes.kinds[0] = super::AxisKind::Discrete {
+            choices: vec![super::CHOICE_TOL],
+            categorical: false,
+        };
+        let mut best = BestCandidate {
+            point: vec![0.0],
+            value: f64::NEG_INFINITY,
+        };
+
+        super::refine_axis(&acquisition, &axes, &mut best, 0, 0.1);
+
+        assert_eq!(best.point, vec![0.0]);
     }
 
     #[test]
@@ -1379,6 +1582,47 @@ mod search_tests {
             .normalize(0, &ParamValue::F64(1.0))
             .expect("the low endpoint is legal");
         assert!((low - (1.0 / 6.0)).abs() < 1e-15);
+    }
+
+    #[test]
+    fn optuna_axis_keeps_native_normalization_when_padding_rounds_to_a_bound() {
+        // At 2^52 the float spacing is 1.0, so a quarter-step half padding of
+        // 0.125 rounds back onto the bound it pads. The axis then keeps the
+        // native [lower, upper] normalization: upper maps to 1 and lower to 0.
+        let base = f64::from(1_u32 << 22) * f64::from(1_u32 << 30);
+        let cases = [
+            (
+                base,
+                base + 1.0,
+                base + 1.0,
+                1.0,
+                "the low padding rounds onto lower",
+            ),
+            (
+                base + 1.0,
+                base + 2.0,
+                base + 1.0,
+                0.0,
+                "the high padding rounds onto upper",
+            ),
+        ];
+        for (lower, upper, value, expected, case) in cases {
+            let distribution =
+                Distribution::try_new_with_float_options(lower, upper, Scale::Linear, Some(0.25))
+                    .expect("the finite stepped interval is valid");
+            let parameter = ParamSpec::try_new("x", distribution).expect("the parameter is valid");
+            let space =
+                SpaceSchema::try_new([parameter]).expect("one parameter forms a valid space");
+            let axes = super::Axes::new_with_optuna(&space);
+
+            let normalized = axes
+                .normalize(0, &ParamValue::F64(value))
+                .expect("the endpoint is legal");
+            assert!(
+                (normalized - expected).abs() < 1e-15,
+                "{case}: {normalized}"
+            );
+        }
     }
 
     #[test]

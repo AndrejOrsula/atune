@@ -578,3 +578,51 @@ pub(super) fn diamond(painter: &Painter, centre: Pos2, radius: f32) {
     ));
     painter.add(Shape::closed_line(points, Stroke::new(2.0, Color32::WHITE)));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::frame_and_axes;
+    use crate::app::session::palette;
+    use crate::problem::Problem;
+    use egui::epaint::Shape;
+    use egui::{Pos2, RawInput, Rect, Vec2};
+
+    #[test]
+    fn named_axes_paint_endpoint_ticks_and_centered_axis_names() {
+        let ctx = egui::Context::default();
+        let plot = Rect::from_min_size(Pos2::new(100.0, 80.0), Vec2::new(200.0, 160.0));
+        let output = crate::run_headless(
+            &ctx,
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let painter = ui.painter();
+                frame_and_axes(
+                    painter,
+                    plot,
+                    &Problem::Cartpole,
+                    palette(egui::Theme::Dark),
+                );
+            },
+        );
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                _ => None,
+            })
+            .collect();
+
+        let count = |label: &str| texts.iter().filter(|(text, _)| text == label).count();
+        assert_eq!(count("-2.5"), 2, "both axes retain their low endpoint tick");
+        assert_eq!(count("0"), 2, "both axes retain their high endpoint tick");
+        assert!(texts.iter().any(|(text, _)| text == "log10 step size"));
+        assert!(texts.iter().any(|(text, _)| text == "log10 noise"));
+
+        let midpoint = super::super::tick(-2.5, 0.0);
+        assert!(!texts.iter().any(|(text, _)| text == &midpoint));
+    }
+}

@@ -463,4 +463,32 @@ mod tests {
             "{stdout}"
         );
     }
+
+    #[test]
+    fn print_verdicts_boundary_child() {
+        let problem = Problem::new_with_branin();
+        super::print_verdicts(
+            &problem,
+            &[(SamplerKind::Random, 1.0), (SamplerKind::Sobol, 1.0)],
+        );
+    }
+
+    #[test]
+    fn print_verdicts_reports_nonzero_optimum_gap_and_treats_tie_as_not_beating() {
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::print_verdicts_boundary_child",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("random  final gap 6.0211e-1\n"), "{stdout}");
+        assert!(
+            stdout.contains("sobol   final gap 6.0211e-1  (DID NOT beat random)\n"),
+            "{stdout}"
+        );
+    }
 }

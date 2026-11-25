@@ -310,7 +310,62 @@ fn det3(m: [[f64; 3]; 3]) -> f64 {
 
 #[cfg(test)]
 mod regression_tests {
-    use super::fit_pow3;
+    use super::{finish_fit, fit_pow3, optimize_fit, validate_fit_points};
+
+    #[test]
+    fn point_validation_rejects_each_unsupported_coordinate() {
+        assert!(validate_fit_points(&[(f64::NAN, 1.0), (2.0, 2.0), (3.0, 3.0)]).is_none());
+        assert!(validate_fit_points(&[(1.0, f64::INFINITY), (2.0, 2.0), (3.0, 3.0)]).is_none());
+        assert!(validate_fit_points(&[(0.5, 1.0), (2.0, 2.0), (3.0, 3.0)]).is_none());
+    }
+
+    #[test]
+    fn validation_returns_observed_range_not_sum() {
+        assert_eq!(
+            validate_fit_points(&[(1.0, -2.0), (2.0, 1.0), (3.0, 4.0)]),
+            Some((4.0, 6.0))
+        );
+    }
+
+    #[test]
+    fn optimizer_fits_a_curve_with_a_nonunit_first_step() {
+        let points = [
+            (2.0, -1.0 - 2.0 / 2.0_f64.sqrt()),
+            (3.0, -1.0 - 2.0 / 3.0_f64.sqrt()),
+            (4.0, -2.0),
+            (5.0, -1.0 - 2.0 / 5.0_f64.sqrt()),
+            (6.0, -1.0 - 2.0 / 6.0_f64.sqrt()),
+        ];
+        let max_y = -1.0 - 2.0 / 6.0_f64.sqrt();
+        let fitted = optimize_fit(&points, max_y, 2.0 / 2.0_f64.sqrt());
+        assert!((fitted.0 - 2.0).abs() < 1e-5, "a = {}", fitted.0);
+        assert!((fitted.1 - 0.5).abs() < 1e-5, "α = {}", fitted.1);
+        assert!((fitted.2 + 1.0).abs() < 1e-5, "c = {}", fitted.2);
+    }
+
+    #[test]
+    fn finish_fit_requires_each_parameter_and_residual_to_be_finite() {
+        for result in [
+            (f64::NAN, 1.0, 1.0, 0.0),
+            (1.0, f64::INFINITY, 1.0, 0.0),
+            (1.0, 1.0, f64::NEG_INFINITY, 0.0),
+            (1.0, 1.0, 1.0, f64::INFINITY),
+        ] {
+            assert!(finish_fit(result, 4, 0.5, 0.5).is_none());
+        }
+    }
+
+    #[test]
+    fn finish_fit_uses_one_residual_degree_for_three_points() {
+        let fit = finish_fit((0.5, 1.0, 1.0, 4.0), 3, 0.5, 0.5).unwrap();
+        assert!((fit.sigma - 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn finish_fit_divides_residual_by_residual_degrees_of_freedom() {
+        let fit = finish_fit((0.5, 1.0, 1.0, 4.0), 5, 0.5, 0.5).unwrap();
+        assert!((fit.sigma - 2.0_f64.sqrt()).abs() < 1e-12);
+    }
 
     /// The initial SSE of this curve overflows to infinity, so the first
     /// improving step's relative improvement is NaN. The loop treats NaN as

@@ -283,7 +283,6 @@ impl RemoteStorage {
         let operation = lifecycle_metric_operation(request);
         let mut control = self.lifecycle_control(queued, operation)?;
         let Some(conn) = control.as_mut() else {
-            telemetry::record(Metric::RemoteRequestLatency, Outcome::Failed, 0, operation);
             return Err(Error::Storage(
                 "remote: lifecycle control connection was not installed".to_owned(),
             ));
@@ -768,6 +767,7 @@ impl TrialLifecycleStorage for RemoteStorage {
 #[cfg(test)]
 mod tests {
     use super::RemoteStorage;
+    use crate::remote::server::tests::open_remote_event_gates;
     use crate::remote::wire::{
         self, ClientHello, LifecycleAttempt, LifecycleCapability, LifecycleRequestEnvelope,
         LifecycleResponseEnvelope, LifecycleV1Response, MAX_FRAME_BYTES, Payload, Request,
@@ -1138,6 +1138,7 @@ mod tests {
             );
         });
 
+        open_remote_event_gates();
         let capture = MetricCapture::default();
         let result = subscriber::with_default(capture.clone(), || {
             remote.claim(ClaimRequest::new(

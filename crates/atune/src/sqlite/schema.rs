@@ -18,7 +18,7 @@
 //!
 //! Version `0` means "fresh" only when the file also holds no tables: a
 //! version-0 file with tables is another program's database and is refused
-//! ([`refuse_foreign`]).
+//! See [`refuse_foreign`].
 
 use super::encode;
 use atune_core::error::{Error, Result};
@@ -871,8 +871,71 @@ pub(super) fn check_readable(conn: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::read_v5_outbox_rows;
+    use super::{
+        decode_legacy_effect_key, legacy_nested_object, read_v5_outbox_rows,
+        validate_legacy_entry_shape,
+    };
+    use atune_core::id::{TrialId, WorkerId};
+    use atune_core::storage::{OutboxEffectKey, OutboxKey};
     use rusqlite::Connection;
+    use serde_json::json;
+
+    fn legacy_key() -> OutboxKey {
+        OutboxKey::new(TrialId::new(1), WorkerId::new(7), 4)
+    }
+
+    #[test]
+    fn rejects_each_invalid_outer_legacy_key_shape() {
+        let key = legacy_key();
+        let valid_outbox = json!({ "trial": 1, "epoch": 4 });
+
+        for entry in [
+            json!({ "outbox": valid_outbox, "effect": 3, "extra": true }),
+            json!({ "outbox": valid_outbox, "extra": true }),
+            json!({ "extra": true, "effect": 3 }),
+        ] {
+            assert!(legacy_nested_object(key, 0, &entry).is_err(), "{entry}");
+        }
+    }
+
+    #[test]
+    fn rejects_each_invalid_nested_legacy_key_shape() {
+        let key = legacy_key();
+
+        for entry in [
+            json!({ "outbox": { "trial": 1, "epoch": 4, "extra": true }, "effect": 3 }),
+            json!({ "outbox": { "epoch": 4, "extra": true }, "effect": 3 }),
+            json!({ "outbox": { "trial": 1, "extra": true }, "effect": 3 }),
+        ] {
+            assert!(
+                validate_legacy_entry_shape(key, 0, &entry).is_err(),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_each_mismatched_legacy_key_identity() {
+        let key = legacy_key();
+
+        for entry in [
+            json!({ "outbox": { "trial": 2, "worker": 7, "epoch": 4 }, "effect": 3 }),
+            json!({ "outbox": { "trial": 1, "worker": 7, "epoch": 5 }, "effect": 3 }),
+        ] {
+            assert!(
+                decode_legacy_effect_key(key, 0, &entry, true).is_err(),
+                "{entry}"
+            );
+        }
+
+        let entry = json!({ "outbox": { "trial": 1, "worker": 8, "epoch": 4 }, "effect": 3 });
+        let decoded: OutboxEffectKey = serde_json::from_value(entry.clone()).unwrap();
+        assert_ne!(decoded.outbox().worker(), key.worker());
+        assert!(
+            decode_legacy_effect_key(key, 0, &entry, true).is_err(),
+            "{entry}"
+        );
+    }
 
     #[test]
     fn reads_v5_outbox_rows_in_key_order() {

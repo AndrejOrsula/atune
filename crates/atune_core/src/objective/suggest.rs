@@ -579,12 +579,179 @@ fn wrong_kind(name: &str, expected: &str, value: ParamValue) -> Error {
 #[cfg(test)]
 mod tests {
     use crate::clock::ManualClock;
-    use crate::error::Error;
-    use crate::sampler::Random;
-    use crate::space::Distribution;
+    use crate::error::{Error, Result};
+    use crate::id::{StudyId, TrialId};
+    use crate::sampler::{Random, Sampler};
+    use crate::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
+    use crate::storage::{
+        AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutation,
+        FencedMutationRequest, LeaseObservation, MemStorage, ParamWrite, RenewRequest,
+        ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, SyncPage,
+        TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
+    };
     use crate::study::{Budget, Study, StudyConfig};
+    use crate::trial::{FrozenTrial, TrialMeta, TrialRecord, TrialState, TrialTemplate};
+    use crate::view::StudyView;
     use std::iter;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts lifecycle parameter batches while retaining the reference backend.
+    #[derive(Debug)]
+    struct CountingStorage {
+        inner: MemStorage,
+        claim_parameter_batches: AtomicUsize,
+        fenced_parameter_batches: AtomicUsize,
+    }
+
+    impl CountingStorage {
+        fn new() -> Self {
+            Self {
+                inner: MemStorage::new(),
+                claim_parameter_batches: AtomicUsize::new(0),
+                fenced_parameter_batches: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Storage for CountingStorage {
+        fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+            self.inner.create_study(cfg)
+        }
+
+        fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+            self.inner.study_config(study)
+        }
+
+        fn create_trial(
+            &self,
+            study: StudyId,
+            template: Option<TrialTemplate>,
+        ) -> Result<TrialRecord> {
+            self.inner.create_trial(study, template)
+        }
+
+        fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+            self.inner.try_transition(trial, from, to)
+        }
+
+        fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
+            self.inner.write_params(trial, batch)
+        }
+
+        fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+            self.inner.report(trial, step, values)
+        }
+
+        fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+            self.inner.set_values(trial, values)
+        }
+
+        fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+            self.inner.set_error(trial, message)
+        }
+
+        fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+            self.inner.heartbeat(trial, now_millis)
+        }
+
+        fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+            self.inner.put_state(scope, blob)
+        }
+
+        fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
+            self.inner.get_state(scope)
+        }
+
+        fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
+            self.inner.sync(study, cursor)
+        }
+
+        fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+            self.inner.get_trial(trial)
+        }
+
+        fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+            Some(self)
+        }
+    }
+
+    impl TrialLifecycleStorage for CountingStorage {
+        fn reserve_and_create_if_budget(
+            &self,
+            request: ReserveAndCreateRequest,
+        ) -> Result<ReservationOutcome> {
+            self.inner.reserve_and_create_if_budget(request)
+        }
+
+        fn abandon(&self, request: AbandonRequest) -> Result<bool> {
+            self.inner.abandon(request)
+        }
+
+        fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
+            self.inner.observe(trial)
+        }
+
+        fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
+            if !request.params.is_empty() {
+                self.claim_parameter_batches.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.claim(request)
+        }
+
+        fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
+            self.inner.renew(request)
+        }
+
+        fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
+            self.inner.fail_stale(request)
+        }
+
+        fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
+            if matches!(request.mutation, FencedMutation::WriteParams(_)) {
+                self.fenced_parameter_batches.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.fenced_mutate(request)
+        }
+
+        fn terminal(&self, request: TerminalRequest) -> Result<()> {
+            self.inner.terminal(request)
+        }
+    }
+
+    /// Makes the relative result observably different from independent fallback.
+    struct RelativeFirstSampler;
+
+    impl Sampler for RelativeFirstSampler {
+        fn infer_relative_space(&self, study: &StudyView) -> Result<SpaceSchema> {
+            Random::new().infer_relative_space(study)
+        }
+
+        fn sample_relative(
+            &self,
+            _study: &StudyView,
+            _trial: &TrialMeta,
+            space: &SpaceSchema,
+        ) -> Result<Assignment> {
+            let mut assignment = Assignment::new();
+            for spec in space {
+                assignment.insert(spec.name(), ParamValue::F64(0.25));
+            }
+            Ok(assignment)
+        }
+
+        fn sample_independent(
+            &self,
+            _study: &StudyView,
+            _trial: &TrialMeta,
+            _name: &str,
+            _dist: &Distribution,
+        ) -> Result<ParamValue> {
+            Ok(ParamValue::F64(0.75))
+        }
+
+        fn reseed(&self, _seed: u64) {}
+    }
 
     fn study() -> Study {
         Study::builder()
@@ -644,5 +811,46 @@ mod tests {
             ctx.suggest_cat("duplicate", ["adam", "adam"]),
             Err(Error::InvalidSpace(_))
         ));
+    }
+
+    #[test]
+    fn exact_relative_suggest_does_not_write_the_parameter_again() {
+        let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
+        let space = SpaceSchema::try_new([ParamSpec::try_new("x", dist.clone()).unwrap()]).unwrap();
+        let storage = Arc::new(CountingStorage::new());
+        let study = Study::builder()
+            .storage(Arc::<CountingStorage>::clone(&storage))
+            .sampler(Arc::new(RelativeFirstSampler))
+            .clock(Arc::new(ManualClock::new(0)))
+            .create(
+                StudyConfig::new("relative-suggest-write")
+                    .with_seed(42)
+                    .with_space(space),
+            )
+            .unwrap();
+        let mut ctx = study.ask().unwrap().unwrap();
+        assert_eq!(
+            storage.claim_parameter_batches.load(Ordering::SeqCst),
+            1,
+            "ask persists the relative sample in one batch"
+        );
+        assert_eq!(
+            storage.fenced_parameter_batches.load(Ordering::SeqCst),
+            0,
+            "ask includes its initial parameters in the claim"
+        );
+
+        let value = ctx.suggest("x", &dist).unwrap();
+
+        assert_eq!(
+            value,
+            ParamValue::F64(0.25),
+            "an exact suggest reuses the relative draw instead of independent fallback"
+        );
+        assert_eq!(
+            storage.fenced_parameter_batches.load(Ordering::SeqCst),
+            0,
+            "the exact relative suggest reuses the ask-time parameter write"
+        );
     }
 }

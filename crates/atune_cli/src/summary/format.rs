@@ -151,3 +151,39 @@ pub(crate) const fn no_best_reason(any_complete: bool) -> &'static str {
         "no completed trials yet"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{float_param_point, integer_param_point};
+    use atune::space::{Distribution, Scale};
+
+    #[test]
+    fn float_param_points_use_log_scale_only_for_positive_log_values() {
+        let log = Distribution::try_new_with_float_options(1.0, 100.0, Scale::Log, None)
+            .expect("valid log float distribution");
+        assert_eq!(float_param_point(Some(&log), 10.0), (1.0, "10".to_owned()));
+
+        let linear =
+            Distribution::try_new_with_float(0.0, 100.0).expect("valid linear float distribution");
+        assert_eq!(
+            float_param_point(Some(&linear), 10.0),
+            (10.0, "10".to_owned())
+        );
+        assert_eq!(float_param_point(Some(&log), 0.0), (0.0, "0".to_owned()));
+    }
+
+    #[test]
+    fn integer_param_points_use_log_scale_only_for_positive_log_values() {
+        let log = Distribution::try_new_with_int_options(1, 100, Scale::Log, 1)
+            .expect("valid log integer distribution");
+        assert_eq!(integer_param_point(Some(&log), 10), (1.0, "10".to_owned()));
+
+        let linear =
+            Distribution::try_new_with_int(0, 100).expect("valid linear integer distribution");
+        assert_eq!(
+            integer_param_point(Some(&linear), 10),
+            (10.0, "10".to_owned())
+        );
+        assert_eq!(integer_param_point(Some(&log), 0), (0.0, "0".to_owned()));
+    }
+}

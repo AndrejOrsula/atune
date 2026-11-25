@@ -368,7 +368,7 @@ impl Drop for ImportOwnerGuard<'_> {
 mod tests {
     use super::ImportSessionCache;
     use atune_core::error::Error;
-    use atune_core::storage::ImportStudy;
+    use atune_core::storage::{ImportBatch, ImportOutcome, ImportStudy, ImportTrial};
     use atune_core::study::StudyConfig;
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -390,6 +390,95 @@ mod tests {
             .append_for_owner(owner, token, vec![study(name)], Vec::new())
             .expect("the chunk fits");
         token
+    }
+
+    #[test]
+    fn incomplete_session_rejects_each_missing_component() {
+        let studies_only = super::ImportSessionRecord {
+            owner: 1,
+            batch: ImportBatch {
+                studies: vec![study("complete-study")],
+                trials: Vec::new(),
+            },
+            expected_studies: 1,
+            expected_trials: 1,
+            bytes: 0,
+            touched: Instant::now(),
+        };
+        assert!(matches!(
+            super::validate_complete_session(&studies_only),
+            Err(Error::Conflict(message)) if message.contains("0 of 1 trials")
+        ));
+
+        let trials_only = super::ImportSessionRecord {
+            owner: 1,
+            batch: ImportBatch {
+                studies: Vec::new(),
+                trials: vec![import_trial()],
+            },
+            expected_studies: 1,
+            expected_trials: 1,
+            bytes: 0,
+            touched: Instant::now(),
+        };
+        assert!(matches!(
+            super::validate_complete_session(&trials_only),
+            Err(Error::Conflict(message)) if message.contains("0 of 1 studies")
+        ));
+    }
+
+    #[test]
+    fn append_byte_limit_accepts_exact_capacity_and_rejects_each_overflow() {
+        let limit = 10;
+        let mut record = super::ImportSessionRecord {
+            owner: 1,
+            batch: ImportBatch {
+                studies: Vec::new(),
+                trials: Vec::new(),
+            },
+            expected_studies: 0,
+            expected_trials: 0,
+            bytes: 0,
+            touched: Instant::now(),
+        };
+
+        super::validate_append(&record, 0, 0, limit, limit, 0)
+            .expect("a chunk exactly at the byte limit fits");
+        assert!(matches!(
+            super::validate_append(&record, 0, 0, limit + 1, limit, 0),
+            Err(Error::ResourceLimit { resource, limit: 10 })
+                if resource == "atomic import staging bytes"
+        ));
+
+        record.bytes = limit - 1;
+        super::validate_append(&record, 0, 0, 1, limit, 0)
+            .expect("a session exactly at the byte limit fits");
+        record.bytes = limit;
+        assert!(matches!(
+            super::validate_append(&record, 0, 0, 1, limit, 0),
+            Err(Error::ResourceLimit { resource, limit: 10 })
+                if resource == "atomic import staging bytes"
+        ));
+
+        record.bytes = 0;
+        super::validate_append(&record, 0, 0, 1, limit, limit - 1)
+            .expect("retained bytes exactly at the byte limit fit");
+        assert!(matches!(
+            super::validate_append(&record, 0, 0, 1, limit, limit),
+            Err(Error::ResourceLimit { resource, limit: 10 })
+                if resource == "atomic import staging bytes"
+        ));
+    }
+
+    fn import_trial() -> ImportTrial {
+        ImportTrial {
+            study: 0,
+            params: Vec::new(),
+            intermediates: Vec::new(),
+            user_attrs: BTreeMap::new(),
+            constraints: None,
+            outcome: ImportOutcome::Unfinished,
+        }
     }
 
     #[test]

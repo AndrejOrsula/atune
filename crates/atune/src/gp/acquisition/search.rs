@@ -841,8 +841,8 @@ fn bounded_local_search(
 mod tests {
     use super::Axes;
     use atune_core::space::{Distribution, ParamSpec, SpaceSchema};
-    use rand::SeedableRng;
     use rand::rngs::Xoshiro256PlusPlus;
+    use rand::{RngExt, SeedableRng};
     use std::cell::Cell;
 
     /// Builds a unit-interval space with the requested continuous axes.
@@ -1021,6 +1021,35 @@ mod tests {
     }
 
     #[test]
+    fn bounded_search_expands_only_after_the_first_iteration() {
+        let axes = Axes::new(&continuous_space(&["x"]), /* mixed */ false);
+        let eval = |point: &[f64]| {
+            let distance = point[0] - 0.2;
+            let gain = if distance <= 0.0 {
+                0.1 * distance
+            } else if distance <= 0.1 {
+                0.1 * distance - 0.025 * distance * distance
+            } else {
+                0.1 * 0.1 - 0.025 * 0.01 + 0.095 * (distance - 0.1)
+                    - 0.075 * (distance - 0.1) * (distance - 0.1)
+            };
+            -1e8 + gain
+        };
+        let gradient = |point: &[f64]| {
+            let distance = point[0] - 0.2;
+            Some(vec![if distance <= 0.0 {
+                0.1
+            } else if distance <= 0.1 {
+                0.1 - 0.05 * distance
+            } else {
+                0.095 - 0.15 * (distance - 0.1)
+            }])
+        };
+        let (point, _) = super::bounded_lbfgs_with_gradient(&eval, &gradient, &axes, vec![0.2]);
+        assert!((point[0] - 0.3).abs() < 1e-14, "{point:?}");
+    }
+
+    #[test]
     fn limited_memory_hessian_and_cauchy_path_match_dense_golden() {
         let history = vec![
             (vec![0.2, -0.1], vec![0.4, 0.05], 1.0 / 0.075),
@@ -1097,5 +1126,730 @@ mod tests {
         let (point, value) = super::bounded_lbfgs(&eval, &axes, start.clone());
         assert_eq!(point[0].to_bits(), start[0].to_bits());
         assert!(value.abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn cauchy_path_handles_outward_boundary_gradients_and_ordered_breakpoints() {
+        let (path, breaks) =
+            super::cauchy_breakpoints(&[1.0, 0.5, 0.5], &[-1.0, -1.0, 1.0], &[1.0, 1.0, 1.0]);
+        assert_eq!(path, vec![0.0, 1.0, -1.0]);
+        assert_eq!(breaks, vec![(0.5, 1), (0.5, 2), (f64::INFINITY, 3)]);
+        let (zero_path, zero_breaks) =
+            super::cauchy_breakpoints(&[0.5, 0.5], &[0.0, 0.0], &[1.0, 1.0]);
+        assert_eq!(zero_path, vec![0.0, 0.0]);
+        assert_eq!(zero_breaks, vec![(f64::INFINITY, 2)]);
+        let (_, zero_bound_breaks) = super::cauchy_breakpoints(&[1.0], &[0.0], &[1.0]);
+        assert_eq!(zero_bound_breaks, vec![(f64::INFINITY, 1)]);
+
+        let point =
+            super::SearchHessian::new(&[]).cauchy_point(&[0.5, 1.0], &[-1.0, -1.0], &[1.0, 1.0]);
+        assert_eq!(point, vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn projected_gradient_and_outward_direction_respect_both_bounds() {
+        let x = [0.0, 0.0, 1.0, 1.0, 0.5];
+        let upper = [1.0; 5];
+        let gradient = [2.0, -2.0, -3.0, 3.0, 4.0];
+        assert_eq!(
+            super::projected_gradient(&x, &gradient, &upper),
+            vec![0.0, -2.0, 0.0, 3.0, 4.0]
+        );
+
+        let mut direction = [-1.0, 1.0, 1.0, -1.0, 2.0];
+        super::zero_outward_direction(&mut direction, &x, &upper);
+        assert!(
+            direction
+                .iter()
+                .zip([0.0, 1.0, 0.0, -1.0, 2.0])
+                .all(|(actual, expected)| (actual - expected).abs() < 1e-12)
+        );
+    }
+
+    #[test]
+    fn projected_convergence_uses_maximum_projected_coordinate_norm() {
+        let state = super::LbfgsState {
+            x: vec![0.5, 1.0],
+            best_x: vec![0.5, 1.0],
+            best_value: 0.0,
+            loss: 0.0,
+            gradient: vec![0.009, -2.0],
+            history: Vec::new(),
+        };
+        assert!(super::projected_converged(&state, &[1.0, 1.0]));
+
+        let state = super::LbfgsState {
+            gradient: vec![0.01, 0.0],
+            ..state
+        };
+        assert!(!super::projected_converged(&state, &[1.0, 1.0]));
+    }
+
+    #[test]
+    fn search_direction_falls_back_from_non_descent_and_rejects_zero_motion() {
+        let mut state = super::LbfgsState {
+            x: vec![0.0],
+            best_x: vec![0.0],
+            best_value: 0.0,
+            loss: 0.0,
+            gradient: vec![1.0],
+            history: vec![(vec![1.0], vec![1.0], 1.0)],
+        };
+        assert!(super::lbfgs_search_direction(&mut state, &[1.0]).is_none());
+        assert!(state.history.is_empty());
+
+        state.gradient[0] = 0.0;
+        assert!(super::lbfgs_search_direction(&mut state, &[1.0]).is_none());
+    }
+
+    #[test]
+    fn accepted_steps_keep_bounded_history_and_only_replace_a_better_winner() {
+        let mut state = super::LbfgsState {
+            x: vec![0.0],
+            best_x: vec![0.0],
+            best_value: 0.0,
+            loss: 0.0,
+            gradient: vec![-1.0],
+            history: (0..super::OPTUNA_LBFGS_HISTORY)
+                .map(|_| (vec![1.0], vec![1.0], 1.0))
+                .collect(),
+        };
+        state.history[0] = (vec![0.25], vec![0.5], 2.0);
+        let keep_going = super::accept_lbfgs_step(&mut state, vec![1.0], -1.0, vec![0.0]);
+        assert!(keep_going);
+        assert_eq!(state.history.len(), super::OPTUNA_LBFGS_HISTORY);
+        assert_eq!(state.history[0].0, vec![1.0]);
+        assert_eq!(state.best_x, vec![1.0]);
+
+        let continue_after_nan =
+            super::accept_lbfgs_step(&mut state, vec![0.5], f64::NAN, vec![0.0]);
+        assert!(continue_after_nan);
+        assert_eq!(state.best_x, vec![1.0]);
+
+        let mut curvature_floor = super::LbfgsState {
+            x: vec![0.0],
+            best_x: vec![0.0],
+            best_value: 0.0,
+            loss: 0.0,
+            gradient: vec![0.0],
+            history: Vec::new(),
+        };
+        assert!(super::accept_lbfgs_step(
+            &mut curvature_floor,
+            vec![1.0],
+            -1.0,
+            vec![1e-12],
+        ));
+        assert!(curvature_floor.history.is_empty());
+
+        state.best_x = vec![0.5];
+        state.best_value = 1.0;
+        state.loss = -1.0;
+        assert!(!super::accept_lbfgs_step(
+            &mut state,
+            vec![0.25],
+            -1.0,
+            vec![0.0]
+        ));
+        assert_eq!(state.best_x, vec![0.5]);
+    }
+
+    #[test]
+    fn line_search_enforces_bounds_armijo_and_strong_wolfe_conditions() {
+        let space = continuous_space(&["x"]);
+        let axes = Axes::new_with_optuna(&space);
+        let increasing = |point: &[f64]| -((point[0] - 0.8).powi(2));
+        let gradient = |point: &[f64]| Some(vec![-2.0 * (point[0] - 0.8)]);
+        assert!(
+            super::acquisition_line_search(
+                &increasing,
+                &gradient,
+                &axes,
+                &[1.0],
+                &[1.0],
+                (-(increasing(&[1.0])), &[-0.4], false),
+                &[1.0],
+            )
+            .is_none()
+        );
+
+        let result = super::acquisition_line_search(
+            &increasing,
+            &gradient,
+            &axes,
+            &[1.0],
+            &[0.2],
+            (-(increasing(&[0.2])), &[-1.2], false),
+            &[1.0],
+        )
+        .expect("a bounded ascent step should satisfy the line search");
+        assert!(result.0[0] <= 1.0);
+        assert!(result.1 <= -increasing(&[0.2]));
+        assert!((result.0[0] - 1.0).abs() < 1e-12, "{result:?}");
+        assert!((result.2[0] - 0.4).abs() < 1e-12, "{result:?}");
+    }
+
+    #[test]
+    fn line_search_rejects_nonfinite_trials_and_brackets_the_next_step() {
+        let space = continuous_space(&["x"]);
+        let axes = Axes::new_with_optuna(&space);
+        let eval = |point: &[f64]| {
+            if point[0] > 0.3 { f64::NAN } else { point[0] }
+        };
+        let gradient = |_: &[f64]| Some(vec![1.0]);
+        let context = super::LineSearchContext {
+            eval: &eval,
+            analytic: &gradient,
+            axes: &axes,
+            upper: &[1.0],
+            x: &[0.0],
+            direction: &[1.0],
+            loss: 0.0,
+            slope: -1.0,
+            maximum: 1.0,
+        };
+        let mut state = super::LineSearchState {
+            left: 0.0,
+            right: f64::INFINITY,
+            best: None,
+        };
+        assert!(!super::line_search_step(&context, 0.5, &mut state));
+        assert!((state.right - 0.5).abs() < 1e-12);
+        assert_eq!(state.best, None);
+        assert!((super::next_line_step(0.5, 0.0, 0.5, 1.0) - 0.25).abs() < 1e-12);
+        assert!((super::next_line_step(0.5, 0.5, f64::INFINITY, 2.0) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn line_search_backtracks_after_an_invalid_first_candidate() {
+        let space = continuous_space(&["x"]);
+        let axes = Axes::new_with_optuna(&space);
+        let eval = |point: &[f64]| {
+            if point[0] > 0.3 {
+                f64::NAN
+            } else {
+                -(point[0] - 0.25).powi(2)
+            }
+        };
+        let gradient = |point: &[f64]| Some(vec![-2.0 * (point[0] - 0.25)]);
+        let result = super::acquisition_line_search(
+            &eval,
+            &gradient,
+            &axes,
+            &[1.0],
+            &[0.0],
+            (0.0625, &[-0.5], false),
+            &[1.0],
+        )
+        .expect("a smaller line-search step is finite and improving");
+        assert!((result.0[0] - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn line_search_accepts_exact_armijo_equality_and_brackets_zero_slope() {
+        let space = continuous_space(&["x"]);
+        let axes = Axes::new_with_optuna(&space);
+        let eval = |point: &[f64]| {
+            if (point[0] - 0.5).abs() < f64::EPSILON {
+                -0.9995
+            } else {
+                0.0
+            }
+        };
+        let analytic = |_: &[f64]| Some(vec![0.0]);
+        let context = super::LineSearchContext {
+            eval: &eval,
+            analytic: &analytic,
+            axes: &axes,
+            upper: &[1.0],
+            x: &[0.0],
+            direction: &[1.0],
+            loss: 1.0,
+            slope: -1.0,
+            maximum: 1.0,
+        };
+        let mut search = super::LineSearchState {
+            left: 0.0,
+            right: f64::INFINITY,
+            best: None,
+        };
+        assert!(super::line_search_step(&context, 0.5, &mut search));
+        assert!((search.right - 0.5).abs() < 1e-12);
+        assert!((search.best.expect("Armijo equality is accepted").0[0] - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn discrete_refinement_checks_exhaustive_categorical_snapped_and_large_axes() {
+        let small = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_int(0, 4).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let small_axes = Axes::new_with_optuna(&small);
+        let choices = super::discrete_choices(&small_axes.kinds[0], &small_axes, 0, &[0.5])
+            .expect("small discrete axis choices");
+        assert_eq!(choices.len(), 5);
+        let categorical_choices = vec![
+            0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+            16.0,
+        ];
+        let categorical = super::AxisKind::Discrete {
+            choices: categorical_choices.clone(),
+            categorical: true,
+        };
+        assert_eq!(
+            super::discrete_choices(&categorical, &small_axes, 0, &[0.5])
+                .expect("categorical axes always enumerate"),
+            categorical_choices
+        );
+
+        let large = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_int(0, 1000).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let large_axes = Axes::new_with_optuna(&large);
+        let neighbors = super::discrete_choices(&large_axes.kinds[0], &large_axes, 0, &[0.5])
+            .expect("large discrete neighbors");
+        assert_eq!(neighbors.len(), 16);
+        assert!(neighbors.iter().all(|choice| (0.0..=1.0).contains(choice)));
+        assert_eq!(
+            super::discrete_neighbors(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0], 4.0),
+            vec![2.0, 6.0, 3.0, 5.0]
+        );
+        assert_eq!(super::discrete_neighbors(&[0.0, 1.0], 0.5), vec![0.0]);
+
+        let stepped = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_stepped_float(0.0, 1_048_576.0, 1.0).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let stepped_axes = Axes::new_with_optuna(&stepped);
+        assert!(matches!(stepped_axes.kinds[0], super::AxisKind::Snapped));
+        let snapped = super::discrete_choices(&stepped_axes.kinds[0], &stepped_axes, 0, &[0.5])
+            .expect("stepped axis neighbors");
+        assert_eq!(snapped.len(), 4);
+        assert!(snapped.iter().all(|choice| (0.0..=1.0).contains(choice)));
+        let expected = [0.75, 0.25, 0.625, 0.375].map(|choice| stepped_axes.snap(0, choice));
+        assert!(
+            snapped
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| (actual - expected).abs() < 1e-12)
+        );
+
+        let mut point = vec![0.0];
+        let mut value = 0.0;
+        assert!(super::refine_discrete_axes(
+            &|point: &[f64]| point[0],
+            &large_axes,
+            &mut point,
+            &mut value,
+        ));
+        assert!(value > 0.0);
+        assert!(!super::refine_discrete_axes(
+            &|_: &[f64]| 0.0,
+            &large_axes,
+            &mut point,
+            &mut value,
+        ));
+    }
+
+    #[test]
+    fn roulette_scores_handle_ties_nonfinite_values_warm_starts_and_cdf_edges() {
+        assert_eq!(super::best_score_index(&[1.0, 1.0]), Some(0));
+        assert_eq!(super::best_score_index(&[]), None);
+        assert_eq!(
+            super::roulette_weights(&[2.0, 1.0, f64::NAN, f64::NEG_INFINITY], 0),
+            vec![0.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(super::cumulative_weights(&[1.0, 1.0], 2.0), vec![0.5, 1.0]);
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(9);
+        let selected = super::optuna_start_indices(&[1.0, 0.0, -1.0], 100, &mut rng);
+        assert_eq!(selected, vec![0]);
+    }
+
+    #[test]
+    fn roulette_batch_handles_cdf_equality_without_repeating_an_index() {
+        let mut probe = Xoshiro256PlusPlus::seed_from_u64(71);
+        let draw = probe.random::<f64>();
+        let weights = [draw, 1.0 - draw];
+        let cdf = super::cumulative_weights(&weights, weights.iter().sum());
+        assert!((cdf[0] - draw).abs() < f64::EPSILON);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(71);
+        assert_eq!(super::roulette_batch(&cdf, &weights, 1, &mut rng), vec![1]);
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(13);
+        assert_eq!(
+            super::roulette_batch(&[1.0, 1.0], &[1.0, 0.0], 2, &mut rng),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn cauchy_segment_preserves_early_stop_and_breakpoint_results() {
+        let hessian = super::SearchHessian::new(&[]);
+
+        let x = [0.5];
+        let gradient = [1.0];
+        let upper = [4.0];
+        let mut point = x;
+        let mut path = [1.0];
+        let mut state = super::CauchyPath {
+            x: &x,
+            gradient: &gradient,
+            upper: &upper,
+            point: &mut point,
+            path: &mut path,
+            elapsed: 0.0,
+        };
+        assert!(hessian.advance_cauchy_segment(&mut state, 1.0, 0));
+        assert_eq!(point.map(f64::to_bits), x.map(f64::to_bits));
+
+        let x = [0.0];
+        let gradient = [-1.0];
+        let upper = [4.0];
+        let mut point = x;
+        let mut path = [1.0];
+        let mut state = super::CauchyPath {
+            x: &x,
+            gradient: &gradient,
+            upper: &upper,
+            point: &mut point,
+            path: &mut path,
+            elapsed: 0.0,
+        };
+        assert!(hessian.advance_cauchy_segment(&mut state, 1.0, 0));
+        assert_eq!(point.map(f64::to_bits), [1.0_f64.to_bits()]);
+
+        let mut point = x;
+        let mut path = [1.0];
+        let mut state = super::CauchyPath {
+            x: &x,
+            gradient: &gradient,
+            upper: &upper,
+            point: &mut point,
+            path: &mut path,
+            elapsed: 0.0,
+        };
+        assert!(hessian.advance_cauchy_segment(&mut state, 2.0, 0));
+        assert_eq!(point.map(f64::to_bits), [1.0_f64.to_bits()]);
+
+        let gradient = [-3.0];
+        let mut point = x;
+        let mut path = [1.0];
+        let mut state = super::CauchyPath {
+            x: &x,
+            gradient: &gradient,
+            upper: &upper,
+            point: &mut point,
+            path: &mut path,
+            elapsed: 1.0,
+        };
+        assert!(!hessian.advance_cauchy_segment(&mut state, 3.0, 0));
+        assert_eq!(point.map(f64::to_bits), upper.map(f64::to_bits));
+
+        let flat_hessian = super::SearchHessian::new(&[(vec![1.0], vec![0.0], 1.0)]);
+        let gradient = [-1.0];
+        let mut point = x;
+        let mut path = [1.0];
+        let mut state = super::CauchyPath {
+            x: &x,
+            gradient: &gradient,
+            upper: &upper,
+            point: &mut point,
+            path: &mut path,
+            elapsed: 0.0,
+        };
+        assert!(flat_hessian.advance_cauchy_segment(&mut state, f64::INFINITY, 0));
+        assert_eq!(point.map(f64::to_bits), x.map(f64::to_bits));
+    }
+
+    #[test]
+    fn projected_stops_and_search_direction_use_strict_thresholds() {
+        let state = super::LbfgsState {
+            x: vec![0.01],
+            best_x: vec![0.01],
+            best_value: 0.0,
+            loss: 0.0,
+            gradient: vec![0.01],
+            history: Vec::new(),
+        };
+        assert!(!super::projected_converged(&state, &[1.0]));
+
+        let mut state = super::LbfgsState {
+            x: vec![0.5],
+            best_x: vec![0.5],
+            best_value: 0.0,
+            loss: 0.0,
+            gradient: vec![1e-6],
+            history: Vec::new(),
+        };
+        assert!(super::lbfgs_search_direction(&mut state, &[1.0]).is_none());
+    }
+
+    #[test]
+    fn accepted_step_tolerance_scales_with_large_losses_and_small_reductions() {
+        let mut state = super::LbfgsState {
+            x: vec![0.0],
+            best_x: vec![0.0],
+            best_value: -1.0,
+            loss: 1.0,
+            gradient: vec![0.0],
+            history: Vec::new(),
+        };
+        assert!(super::accept_lbfgs_step(
+            &mut state,
+            vec![0.0],
+            1.0 - 1e-8,
+            vec![0.0],
+        ));
+
+        state.loss = 1e8;
+        state.x = vec![0.0];
+        state.gradient = vec![0.0];
+        assert!(!super::accept_lbfgs_step(
+            &mut state,
+            vec![0.0],
+            1e8 - 0.1,
+            vec![0.0],
+        ));
+    }
+
+    #[test]
+    fn line_search_rejects_loss_between_armijo_sign_thresholds() {
+        let axes = Axes::new_with_optuna(&continuous_space(&["x"]));
+        let eval = |point: &[f64]| {
+            if point[0].to_bits() == 0.5_f64.to_bits() {
+                -0.0002
+            } else {
+                0.0
+            }
+        };
+        let analytic = |_: &[f64]| Some(vec![-0.5]);
+        let context = super::LineSearchContext {
+            eval: &eval,
+            analytic: &analytic,
+            axes: &axes,
+            upper: &[1.0],
+            x: &[0.0],
+            direction: &[1.0],
+            loss: 0.0,
+            slope: -1.0,
+            maximum: 1.0,
+        };
+        let mut search = super::LineSearchState {
+            left: 0.0,
+            right: f64::INFINITY,
+            best: None,
+        };
+        assert!(!super::line_search_step(&context, 0.5, &mut search));
+        assert_eq!(search.right.to_bits(), 0.5_f64.to_bits());
+        assert!(search.best.is_none());
+    }
+
+    #[test]
+    fn line_search_uses_armijo_step_scaling_and_wolfe_conjunction() {
+        let axes = Axes::new_with_optuna(&continuous_space(&["x"]));
+        let eval = |point: &[f64]| {
+            if point[0].to_bits() == 2.0_f64.to_bits() || point[0].to_bits() == 0.5_f64.to_bits() {
+                0.001
+            } else {
+                0.0
+            }
+        };
+        let analytic = |_: &[f64]| Some(vec![1.0]);
+        let context = super::LineSearchContext {
+            eval: &eval,
+            analytic: &analytic,
+            axes: &axes,
+            upper: &[4.0],
+            x: &[0.0],
+            direction: &[1.0],
+            loss: 0.0,
+            slope: -1.0,
+            maximum: 4.0,
+        };
+        let mut search = super::LineSearchState {
+            left: 0.0,
+            right: f64::INFINITY,
+            best: None,
+        };
+        assert!(!super::line_search_step(&context, 2.0, &mut search));
+        assert_eq!(search.right.to_bits(), 2.0_f64.to_bits());
+        assert!(search.best.is_none());
+
+        let context = super::LineSearchContext {
+            slope: -0.1,
+            maximum: 2.0,
+            ..context
+        };
+        let mut search = super::LineSearchState {
+            left: 0.0,
+            right: f64::INFINITY,
+            best: None,
+        };
+        assert!(!super::line_search_step(&context, 0.5, &mut search));
+        assert!(search.best.is_some());
+    }
+
+    #[test]
+    fn line_search_accepts_exact_wolfe_and_bound_equalities() {
+        let axes = Axes::new_with_optuna(&continuous_space(&["x"]));
+        let eval = |point: &[f64]| {
+            if point[0].to_bits() == 0.5_f64.to_bits() || point[0].to_bits() == 1.0_f64.to_bits() {
+                0.001
+            } else {
+                0.0
+            }
+        };
+        let at_wolfe_boundary = |_: &[f64]| Some(vec![0.9]);
+        let context = super::LineSearchContext {
+            eval: &eval,
+            analytic: &at_wolfe_boundary,
+            axes: &axes,
+            upper: &[2.0],
+            x: &[0.0],
+            direction: &[1.0],
+            loss: 0.0,
+            slope: -1.0,
+            maximum: 2.0,
+        };
+        let mut search = super::LineSearchState {
+            left: 0.0,
+            right: f64::INFINITY,
+            best: None,
+        };
+        assert!(super::line_search_step(&context, 0.5, &mut search));
+
+        let at_negative_slope = |_: &[f64]| Some(vec![1.0]);
+        let context = super::LineSearchContext {
+            eval: &eval,
+            analytic: &at_negative_slope,
+            axes: &axes,
+            upper: &[2.0],
+            x: &[0.0],
+            direction: &[1.0],
+            loss: 0.0,
+            slope: -1.0,
+            maximum: 1.0,
+        };
+        let mut search = super::LineSearchState {
+            left: 0.0,
+            right: f64::INFINITY,
+            best: None,
+        };
+        assert!(super::line_search_step(&context, 1.0, &mut search));
+
+        let at_moderate_slope = |_: &[f64]| Some(vec![1.0]);
+        let context = super::LineSearchContext {
+            eval: &eval,
+            analytic: &at_moderate_slope,
+            axes: &axes,
+            upper: &[2.0],
+            x: &[0.0],
+            direction: &[1.0],
+            loss: 0.0,
+            slope: -2.0,
+            maximum: 2.0,
+        };
+        let mut search = super::LineSearchState {
+            left: 0.0,
+            right: f64::INFINITY,
+            best: None,
+        };
+        assert!(super::line_search_step(&context, 0.5, &mut search));
+    }
+
+    #[test]
+    fn line_search_uses_its_twentieth_backtracking_evaluation() {
+        let axes = Axes::new_with_optuna(&continuous_space(&["x"]));
+        let start = 0.25;
+        let target = start + 2.0_f64.powi(-19);
+        let eval = |point: &[f64]| {
+            if point[0].to_bits() == target.to_bits() {
+                0.002 * 2.0_f64.powi(-19)
+            } else {
+                f64::NAN
+            }
+        };
+        let gradient = |_: &[f64]| Some(vec![-0.5]);
+        let result = super::acquisition_line_search(
+            &eval,
+            &gradient,
+            &axes,
+            &[10.0],
+            &[start],
+            (0.0, &[-1.0], false),
+            &[1.0],
+        )
+        .expect("the twentieth backtracking trial is finite and satisfies Wolfe");
+        assert_eq!(
+            result
+                .0
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            vec![target.to_bits()]
+        );
+    }
+
+    #[test]
+    fn discrete_choice_threshold_enumerates_every_choice() {
+        let choices: Vec<f64> = (0..super::MAX_EXHAUSTIVE)
+            .map(|choice| f64::from(u32::try_from(choice).unwrap()))
+            .collect();
+        let kind = super::AxisKind::Discrete {
+            choices: choices.clone(),
+            categorical: false,
+        };
+        let axes = Axes::new(&continuous_space(&["x"]), /* mixed */ false);
+        assert_eq!(
+            super::discrete_choices(&kind, &axes, 0, &[0.5]),
+            Some(choices)
+        );
+
+        let integer_space = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_int(0, 4).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let integer_axes = Axes::new(&integer_space, /* mixed */ true);
+        let mut point = vec![0.0];
+        let mut value = 0.0;
+        assert!(!super::refine_discrete_axes(
+            &|_: &[f64]| 0.0,
+            &integer_axes,
+            &mut point,
+            &mut value,
+        ));
+        assert_eq!(point, vec![0.0]);
+        assert_eq!(value.to_bits(), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn roulette_selection_ignores_zero_weight_candidates() {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(3);
+        let selected = super::optuna_start_indices(&[2.0, 1.0, f64::NEG_INFINITY], 0, &mut rng);
+        assert_eq!(selected, vec![0, 1]);
+        let mut expected_rng = Xoshiro256PlusPlus::seed_from_u64(3);
+        let _ = expected_rng.random::<f64>();
+        assert_eq!(
+            rng.random::<f64>().to_bits(),
+            expected_rng.random::<f64>().to_bits()
+        );
+
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(3);
+        assert!(super::roulette_batch(&[1.0], &[0.0], 1, &mut rng).is_empty());
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(13);
+        assert_eq!(
+            super::roulette_batch(&[1.0, 1.0], &[1.0, 0.0], 2, &mut rng),
+            vec![0]
+        );
     }
 }

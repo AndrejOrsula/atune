@@ -661,3 +661,152 @@ impl Session {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use egui::{Color32, Context, RawInput, Rect, Shape, TextureOptions};
+
+    use super::super::ModelPicture;
+    use super::super::paint::{screen_mapper, unit_to_screen};
+    use super::super::session::palette;
+    use super::Session;
+    use crate::belief::ModelMap;
+    use crate::controller::{Controller, RunConfig, SamplerChoice, SchedulerChoice};
+    use crate::problem::Problem;
+
+    fn session_with_trial() -> Session {
+        let config = RunConfig::new_with_demo(
+            Problem::Rastrigin,
+            SamplerChoice::Random,
+            SchedulerChoice::None,
+        );
+        let mut controller = Controller::try_new(config).unwrap();
+        assert!(controller.start());
+        assert!(controller.tick());
+        Session::new(controller, super::super::Pace::Max, false)
+    }
+
+    fn picture(ctx: &Context, marker: [f64; 2]) -> ModelPicture {
+        ModelPicture {
+            belief: None,
+            points: 1,
+            texture: ctx.load_texture(
+                "canvas-test-model",
+                egui::ColorImage::filled([1, 1], Color32::WHITE),
+                TextureOptions::default(),
+            ),
+            contours: Vec::new(),
+            marker: Some(marker),
+        }
+    }
+
+    fn render_model(session: &mut Session, ctx: &Context, plot: Rect) -> egui::FullOutput {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        crate::run_headless(ctx, input, |ui| {
+            session.show_model(ui, plot, plot, palette(egui::Theme::Dark));
+        })
+    }
+
+    #[test]
+    fn model_trials_keep_the_fixed_fill_and_no_newest_ring() {
+        let mut session = session_with_trial();
+        let ctx = Context::default();
+        let plot = Rect::from_min_max(egui::pos2(30.0, 20.0), egui::pos2(270.0, 260.0));
+        let expected = screen_mapper(&session.controller.config().problem, plot)(
+            &session.controller.records()[0].params,
+        )
+        .unwrap();
+
+        let output = render_model(&mut session, &ctx, plot);
+        let trial = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Circle(circle) if circle.center == expected && circle.fill.a() == 230 => {
+                    Some(circle)
+                }
+                _ => None,
+            });
+        assert!(trial.is_some(), "model trial keeps its fixed-opacity point");
+        assert!(
+            !output.shapes.iter().any(|clipped| matches!(
+                &clipped.shape,
+                Shape::Circle(circle)
+                    if circle.center == expected
+                        && circle.radius.to_bits() == 11.0_f32.to_bits()
+            )),
+            "the model map does not add the function map's newest-trial ring"
+        );
+    }
+
+    #[test]
+    fn model_marker_is_drawn_at_its_unit_square_position() {
+        let mut session = session_with_trial();
+        let ctx = Context::default();
+        let plot = Rect::from_min_max(egui::pos2(30.0, 20.0), egui::pos2(270.0, 260.0));
+        let marker = [0.25, 0.75];
+        session.view.map = ModelMap::Mean;
+        session.model.picture = Some(picture(&ctx, marker));
+        let expected = unit_to_screen(plot, marker[0], marker[1]);
+        let vertices = [
+            expected + egui::vec2(0.0, -7.0),
+            expected + egui::vec2(7.0, 0.0),
+            expected + egui::vec2(0.0, 7.0),
+            expected + egui::vec2(-7.0, 0.0),
+        ];
+
+        let output = render_model(&mut session, &ctx, plot);
+        let marker_shapes: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Path(path)
+                    if path.points.len() == 4
+                        && vertices.iter().all(|vertex| {
+                            path.points
+                                .iter()
+                                .any(|point| point.distance(*vertex) < 0.001)
+                        }) =>
+                {
+                    Some(path)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marker_shapes.len(), 2, "black and white marker outlines");
+        assert!(marker_shapes.iter().all(|path| {
+            vertices.iter().all(|vertex| {
+                path.points
+                    .iter()
+                    .any(|point| point.distance(*vertex) < 0.001)
+            })
+        }));
+    }
+
+    #[test]
+    fn model_hover_places_model_reading_between_point_and_value() {
+        let mut session = session_with_trial();
+        let ctx = Context::default();
+        session.model.picture = Some(picture(&ctx, [0.5, 0.5]));
+        let plot = Rect::from_min_max(egui::pos2(30.0, 20.0), egui::pos2(270.0, 260.0));
+        let pointer = egui::pos2(90.0, 80.0);
+
+        let (lines, unit, at) = session
+            .model_hover_reading(&session.controller.config().problem, plot, pointer, &[])
+            .unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(at, 1);
+        assert_eq!(
+            unit.map(f64::to_bits),
+            [0.25_f64.to_bits(), 0.75_f64.to_bits()]
+        );
+        assert!(lines[0].starts_with("x = "));
+        assert!(lines[1].starts_with("f(x, y) = "));
+    }
+}

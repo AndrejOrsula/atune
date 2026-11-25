@@ -385,4 +385,63 @@ mod method_tests {
         };
         assert_eq!(lifecycle.method(), "lifecycle.list_outbox");
     }
+
+    #[test]
+    fn request_serialization_preserves_direct_storage_ids() {
+        // These numeric values are the IDs a server receives in the JSON wire request.
+        let study_request = Request::GetState {
+            scope: Scope::Study(StudyId::new(41)),
+        };
+        assert_eq!(
+            serde_json::to_value(study_request).expect("study request serializes"),
+            serde_json::json!({"GetState": {"scope": {"Study": 41}}})
+        );
+
+        let trial_request = Request::SetError {
+            trial: TrialId::new(73),
+            message: "failure".to_owned(),
+        };
+        assert_eq!(
+            serde_json::to_value(trial_request).expect("trial request serializes"),
+            serde_json::json!({"SetError": {"trial": 73, "message": "failure"}})
+        );
+    }
+
+    #[test]
+    fn atomic_import_serialization_preserves_source_counts() {
+        // Begin advertises the independently supplied study and trial totals.
+        let request = AtomicImportRequestEnvelope::new(
+            AtomicImportV1Request::Begin {
+                studies: 3,
+                trials: 5,
+            },
+            1,
+        );
+        assert_eq!(
+            serde_json::to_value(Request::AtomicImport { request })
+                .expect("atomic import request serializes"),
+            serde_json::json!({"AtomicImport": {"request": {"AtomicImportV1": {
+                "Begin": {"studies": 3, "trials": 5}
+            }}}})
+        );
+    }
+
+    #[test]
+    fn lifecycle_serialization_preserves_replay_identity() {
+        let request = Request::Lifecycle {
+            envelope: LifecycleRequestEnvelope::LifecycleV1(LifecycleV1RequestEnvelope {
+                operation_id: LifecycleOperationId::new(23, 29),
+                attempt: LifecycleAttempt::Initial,
+                correlation: OperationId::NONE,
+                request: LifecycleV1Request::ListOutbox,
+            }),
+        };
+        let serialized = serde_json::to_value(request).expect("lifecycle request serializes");
+
+        // The replay identity contains client namespace 23 and sequence 29.
+        assert_eq!(
+            serialized["Lifecycle"]["envelope"]["LifecycleV1"]["operation_id"],
+            serde_json::json!({"version": 1, "client": 23, "sequence": 29})
+        );
+    }
 }

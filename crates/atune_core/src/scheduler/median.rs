@@ -440,6 +440,14 @@ mod tests {
         trial
     }
 
+    fn view_with_competitors(values: &[f64]) -> StudyView {
+        let mut study = view(Direction::Minimize);
+        for (number, value) in (0..).zip(values.iter().copied()) {
+            study.upsert(completed(number, &[(1, value)]));
+        }
+        study
+    }
+
     fn meta() -> TrialMeta {
         TrialMeta::new_with_study_seed(TrialId::new(9), TrialNumber::new(9), 0)
     }
@@ -575,6 +583,39 @@ mod tests {
         assert_eq!(
             pruner.on_report(&v, &meta(), 1, &[0.80]).unwrap(),
             Decision::Prune
+        );
+    }
+
+    #[test]
+    fn equal_reference_gap_does_not_prune() {
+        let study = view_with_competitors(&[0.5]);
+        let pruner = MedianPruner::new().with_startup_trials(0);
+
+        assert_eq!(
+            pruner.on_report(&study, &meta(), 1, &[0.5]).unwrap(),
+            Decision::Continue
+        );
+    }
+
+    #[test]
+    fn two_competitors_are_enough_for_variance_aware_pruning() {
+        let study = view_with_competitors(&[0.0, 10.0]);
+        let pruner = MedianPruner::new_with_variance_aware().with_startup_trials(0);
+
+        assert_eq!(
+            pruner.on_report(&study, &meta(), 1, &[20.0]).unwrap(),
+            Decision::Prune
+        );
+    }
+
+    #[test]
+    fn gap_equal_to_kappa_spread_does_not_prune() {
+        let study = view_with_competitors(&[0.0, 2.0]);
+        let pruner = MedianPruner::new_with_variance_aware().with_startup_trials(0);
+
+        assert_eq!(
+            pruner.on_report(&study, &meta(), 1, &[2.0]).unwrap(),
+            Decision::Continue
         );
     }
 

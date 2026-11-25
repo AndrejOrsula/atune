@@ -433,3 +433,184 @@ fn handle_hover_reply(
         state.hover.answer = prediction.map(|prediction| (key, unit, prediction));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{MODEL_SLICE, Session};
+    use crate::belief::ModelMap;
+    use crate::controller::{Controller, RunConfig, SamplerChoice, SchedulerChoice};
+    use crate::model_job::{ModelReply, ModelRequest, ModelService};
+    use crate::problem::Problem;
+    use core::cell::Cell;
+    use egui::{FullOutput, RawInput, Rect, Shape};
+    use std::rc::Rc;
+
+    #[derive(Debug)]
+    struct CountingService(Rc<Cell<usize>>);
+
+    impl ModelService for CountingService {
+        fn request(&mut self, _request: ModelRequest) -> Result<(), String> {
+            self.0.set(self.0.get() + 1);
+            Ok(())
+        }
+
+        fn poll(&mut self) -> Result<Vec<ModelReply>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn session(points: usize) -> Session {
+        let config = RunConfig::new_with_demo(
+            Problem::Rastrigin,
+            SamplerChoice::Random,
+            SchedulerChoice::None,
+        )
+        .with_budget(16);
+        let mut controller = Controller::try_new(config).unwrap();
+        controller.start();
+        for _ in 0..points {
+            assert!(controller.tick());
+        }
+        Session::new(controller, super::super::Pace::Max, false)
+    }
+
+    fn frame(session: &mut Session, ctx: &egui::Context, clock: &dyn Fn() -> f64) -> FullOutput {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1232.0, 424.0),
+            )),
+            ..Default::default()
+        };
+        crate::run_headless(ctx, input, |ui| {
+            session.show_timed(ui, clock);
+        })
+    }
+
+    fn has_text(output: &FullOutput, expected: &str) -> bool {
+        fn contains(shape: &Shape, expected: &str) -> bool {
+            match shape {
+                Shape::Text(text) => text.galley.text().contains(expected),
+                Shape::Vec(shapes) => shapes.iter().any(|shape| contains(shape, expected)),
+                _ => false,
+            }
+        }
+        output
+            .shapes
+            .iter()
+            .any(|clipped| contains(&clipped.shape, expected))
+    }
+
+    fn one_row_clock() -> impl Fn() -> f64 {
+        let calls = Cell::new(0);
+        move || {
+            let call = calls.get();
+            calls.set(call + 1);
+            if call == 0 { 0.0 } else { MODEL_SLICE }
+        }
+    }
+
+    #[test]
+    fn the_model_appears_as_soon_as_three_trials_are_complete() {
+        let mut session = session(3);
+        let ctx = egui::Context::default();
+
+        assert!(!session.refresh_model(&ctx, &|| 0.0));
+
+        assert_eq!(session.model_points(), Some(3));
+    }
+
+    #[test]
+    fn a_worker_fit_starts_when_three_trials_are_complete() {
+        let mut session = session(3);
+        let requests = Rc::new(Cell::new(0));
+        session.set_model_service(Box::new(CountingService(Rc::clone(&requests))));
+
+        assert!(!session.refresh_model(&egui::Context::default(), &|| 0.0));
+
+        assert_eq!(requests.get(), 1);
+    }
+
+    #[test]
+    fn an_empty_model_slice_uses_elapsed_time_from_its_start() {
+        let mut session = session(3);
+        let ctx = egui::Context::default();
+
+        assert!(!session.refresh_model(&ctx, &|| 10.0));
+
+        assert_eq!(session.model_points(), Some(3));
+    }
+
+    #[test]
+    fn model_sampling_yields_when_elapsed_time_reaches_the_slice() {
+        let mut session = session(3);
+        let ctx = egui::Context::default();
+        let calls = Cell::new(0);
+        let clock = || {
+            let call = calls.get();
+            calls.set(call + 1);
+            if call == 0 { 0.0 } else { MODEL_SLICE }
+        };
+
+        assert!(session.refresh_model(&ctx, &clock));
+    }
+
+    #[test]
+    fn an_old_map_is_hidden_while_the_selected_map_is_fitting() {
+        let mut session = session(3);
+        let ctx = egui::Context::default();
+
+        let output = frame(&mut session, &ctx, &|| 0.0);
+        assert!(has_text(&output, "3 trials"));
+
+        session.view.map = ModelMap::Deviation;
+        let output = frame(&mut session, &ctx, &one_row_clock());
+
+        assert!(!has_text(&output, "3 trials"));
+    }
+
+    #[test]
+    fn an_old_run_map_is_hidden_while_the_new_run_is_fitting() {
+        let mut session = session(3);
+        let ctx = egui::Context::default();
+        let output = frame(&mut session, &ctx, &|| 0.0);
+        assert!(has_text(&output, "3 trials"));
+
+        session.controller.reset().unwrap();
+        session.controller.start();
+        for _ in 0..3 {
+            assert!(session.controller.tick());
+        }
+        let output = frame(&mut session, &ctx, &one_row_clock());
+
+        assert!(!has_text(&output, "3 trials"));
+    }
+
+    #[test]
+    fn a_partial_job_restarts_when_the_map_changes() {
+        let mut session = session(3);
+        let ctx = egui::Context::default();
+        assert!(session.refresh_model(&ctx, &one_row_clock()));
+
+        session.view.map = ModelMap::Deviation;
+        assert!(!session.refresh_model(&ctx, &|| 0.0));
+
+        assert_eq!(session.model_points(), Some(3));
+    }
+
+    #[test]
+    fn a_partial_job_restarts_when_the_run_changes() {
+        let mut session = session(3);
+        let ctx = egui::Context::default();
+        assert!(session.refresh_model(&ctx, &one_row_clock()));
+
+        session.controller.reset().unwrap();
+        session.controller.start();
+        for _ in 0..3 {
+            assert!(session.controller.tick());
+        }
+        assert!(!session.refresh_model(&ctx, &|| 0.0));
+
+        assert_eq!(session.model_points(), Some(3));
+    }
+}

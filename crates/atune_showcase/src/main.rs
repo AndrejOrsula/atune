@@ -176,4 +176,39 @@ mod native {
             controller.sequence_digest()
         );
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{DEFAULT_BUDGET, DEFAULT_SEED, parse_args, selected};
+
+        fn arguments<'a>(values: &'a [&'a str]) -> impl Iterator<Item = String> + 'a {
+            values.iter().map(|value| (*value).to_owned())
+        }
+
+        #[test]
+        fn no_options_keep_trial_rows_off_and_use_the_documented_defaults() {
+            let options = parse_args(arguments(&[])).expect("empty arguments are valid");
+
+            assert!(!options.trials);
+            assert_eq!(options.seed, DEFAULT_SEED);
+            assert_eq!(options.budget, DEFAULT_BUDGET);
+            assert!(options.only.is_empty());
+        }
+
+        #[test]
+        fn trials_option_enables_trial_rows() {
+            let options = parse_args(arguments(&["--trials"])).expect("--trials is a valid option");
+
+            assert!(options.trials);
+        }
+
+        #[test]
+        fn run_selection_accepts_all_when_unfiltered_and_only_requested_keys() {
+            let only = vec!["rastrigin/random/none".to_owned()];
+
+            assert!(selected(&[], "ackley/tpe/asha"));
+            assert!(selected(&only, "rastrigin/random/none"));
+            assert!(!selected(&only, "ackley/tpe/asha"));
+        }
+    }
 }

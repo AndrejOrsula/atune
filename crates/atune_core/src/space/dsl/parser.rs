@@ -968,6 +968,10 @@ mod tests {
             "int(2, 512, log)"
         );
         assert_eq!(
+            parser::parse("int(2, 512)").unwrap().to_string(),
+            "int(2, 512)"
+        );
+        assert_eq!(
             parser::parse("int(0, 10, step=3)").unwrap().to_string(),
             "int(0, 9, step=3)"
         );

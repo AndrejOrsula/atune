@@ -226,6 +226,25 @@ mod tests {
     use atune_core::trial::{FrozenTrial, TrialState};
     use std::collections::BTreeMap;
 
+    #[test]
+    fn depth_state_tracks_trace_and_resolution_flags() {
+        let mut state = super::DepthState::new(1);
+        assert!(!state.cycle);
+
+        state.trace(0, &[None]);
+        assert!(!state.cycle);
+        assert!(state.resolved[0]);
+
+        state.resolve_cycle();
+        assert!(state.resolved[0]);
+
+        let mut ancestry = super::DepthState::new(1);
+        ancestry.path.push(0);
+        ancestry.resolve_ancestry(&[None]);
+        assert_eq!(ancestry.depths, [0]);
+        assert!(ancestry.resolved[0]);
+    }
+
     fn trial(number: u64, parent: Option<TrialId>, value: f64) -> FrozenTrial {
         let mut t = FrozenTrial::new(
             TrialId::new(number + 1),

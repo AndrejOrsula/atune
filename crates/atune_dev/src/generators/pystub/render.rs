@@ -544,3 +544,67 @@ pub(super) fn docstring_block(doc: &str, indent: usize) -> String {
     let _ = writeln!(out, "{pad}\"\"\"");
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Member, MemberKind, ModuleSurface, Param, render_module};
+    use crate::generators::pystub::table::{SymbolTypes, TypeTable};
+
+    #[test]
+    fn callable_render_preserves_keyword_only_boundary() {
+        let dotted = "atune.example";
+        let params = vec![
+            Param {
+                name: "value".to_owned(),
+                default: None,
+                keyword_only: false,
+            },
+            Param {
+                name: "label".to_owned(),
+                default: None,
+                keyword_only: true,
+            },
+            Param {
+                name: "enabled".to_owned(),
+                default: Some("False".to_owned()),
+                keyword_only: true,
+            },
+        ];
+        let mut table = TypeTable::default();
+        table.symbols.insert(
+            format!("{dotted}.inspect"),
+            SymbolTypes {
+                returns: "None".to_owned(),
+                params: [
+                    ("value".to_owned(), "int".to_owned()),
+                    ("label".to_owned(), "str".to_owned()),
+                    ("enabled".to_owned(), "bool".to_owned()),
+                ]
+                .into(),
+            },
+        );
+        let surfaces = [ModuleSurface {
+            dotted,
+            doc: None,
+            members: vec![Member {
+                name: "inspect".to_owned(),
+                doc: None,
+                live_type_identity: None,
+                kind: MemberKind::Callable {
+                    params,
+                    is_method: false,
+                    is_class_method: false,
+                },
+            }],
+        }];
+
+        let stub = render_module(&table, &surfaces, dotted).unwrap();
+
+        assert!(
+            stub.lines().any(|line| {
+                line == "def inspect(value: int, *, label: str, enabled: bool = False) -> None: ..."
+            }),
+            "{stub}"
+        );
+    }
+}

@@ -6,6 +6,7 @@ use super::Study;
 use crate::clock::ManualClock;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
+use crate::space::{Assignment, ParamValue, Scale};
 use crate::storage::{
     AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
     FinalizationAcquireRequest, FinalizationIntent, FinalizationObservation, FinalizationToken,
@@ -28,6 +29,8 @@ struct FaultCreate {
     seen: AtomicUsize,
     /// How many of the first calls fault before one is allowed through.
     faults: usize,
+    /// How many lifecycle budget checks report exhaustion before delegating.
+    exhausted: AtomicUsize,
 }
 
 impl FaultCreate {
@@ -36,6 +39,16 @@ impl FaultCreate {
             inner: MemStorage::new(),
             seen: AtomicUsize::new(0),
             faults,
+            exhausted: AtomicUsize::new(0),
+        }
+    }
+
+    fn with_exhaustions(faults: usize, exhausted: usize) -> Self {
+        Self {
+            inner: MemStorage::new(),
+            seen: AtomicUsize::new(0),
+            faults,
+            exhausted: AtomicUsize::new(exhausted),
         }
     }
 }
@@ -93,6 +106,15 @@ impl TrialLifecycleStorage for FaultCreate {
         &self,
         request: ReserveAndCreateRequest,
     ) -> Result<ReservationOutcome> {
+        if self
+            .exhausted
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Ok(ReservationOutcome::Exhausted);
+        }
         if self.seen.fetch_add(1, Ordering::SeqCst) < self.faults {
             return Err(Error::Storage(
                 "injected: reserve_and_create_if_budget faulted".into(),
@@ -211,6 +233,34 @@ fn study(faults: usize, budget: u64) -> Study {
         .budget(Budget::new_with_trials(budget))
         .create(StudyConfig::new("carryover").with_seed(1))
         .unwrap()
+}
+
+#[test]
+fn backend_budget_exhaustion_keeps_queued_template_for_next_ask() {
+    let backend = Arc::new(FaultCreate::with_exhaustions(0, 1));
+    let study = Study::builder()
+        .storage(backend)
+        .clock(Arc::new(ManualClock::new(0)))
+        .budget(Budget::new_with_trials(2))
+        .create(StudyConfig::new("backend-budget-carryover").with_seed(1))
+        .unwrap();
+    let mut fixed = Assignment::new();
+    fixed.insert("x", ParamValue::F64(0.125));
+    study
+        .enqueue(TrialTemplate::new_with_fixed_params(fixed))
+        .unwrap();
+
+    assert!(study.ask().unwrap().is_none());
+
+    let mut ctx = study
+        .ask()
+        .unwrap()
+        .expect("the later ask should claim the released local slot");
+    assert!(
+        (ctx.suggest_f64("x", 0.0..=1.0, Scale::Linear).unwrap() - 0.125).abs() < 1e-12,
+        "the queued template must be the next trial handed out"
+    );
+    study.tell(ctx, 0.125.into()).unwrap();
 }
 
 #[test]

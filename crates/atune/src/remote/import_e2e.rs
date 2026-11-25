@@ -172,7 +172,7 @@ fn accept_proxy_client(listener: &TcpListener) -> TcpStream {
         match listener.accept() {
             Ok(accepted) => break accepted,
             Err(error)
-                if error.kind() == ErrorKind::WouldBlock && Instant::now() < accept_deadline =>
+                if should_retry_proxy_accept(error.kind(), Instant::now(), accept_deadline) =>
             {
                 thread::sleep(Duration::from_millis(1));
             }
@@ -185,6 +185,32 @@ fn accept_proxy_client(listener: &TcpListener) -> TcpStream {
         .set_nonblocking(false)
         .expect("accepted client socket uses blocking mode");
     client
+}
+
+fn should_retry_proxy_accept(error_kind: ErrorKind, now: Instant, deadline: Instant) -> bool {
+    error_kind == ErrorKind::WouldBlock && now < deadline
+}
+
+#[test]
+fn proxy_accept_retries_only_would_block_before_its_deadline() {
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(1);
+
+    assert!(should_retry_proxy_accept(
+        ErrorKind::WouldBlock,
+        now,
+        deadline
+    ));
+    assert!(!should_retry_proxy_accept(
+        ErrorKind::Interrupted,
+        now,
+        deadline
+    ));
+    assert!(!should_retry_proxy_accept(
+        ErrorKind::WouldBlock,
+        deadline,
+        deadline
+    ));
 }
 
 fn configure_proxy_timeouts(stream: &TcpStream, client: bool) {
@@ -214,6 +240,35 @@ fn configure_proxy_nodelay(stream: &TcpStream, client: bool) {
         "server socket uses nodelay"
     };
     stream.set_nodelay(true).expect(message);
+}
+
+#[test]
+fn proxy_socket_options_apply_to_both_endpoints() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("test listener binds");
+    let client = TcpStream::connect(
+        listener
+            .local_addr()
+            .expect("listener address is available"),
+    )
+    .expect("test client connects");
+    let (server, _) = listener.accept().expect("test server accepts client");
+
+    configure_proxy_timeouts(&client, true);
+    configure_proxy_timeouts(&server, false);
+    configure_proxy_nodelay(&client, true);
+    configure_proxy_nodelay(&server, false);
+
+    for stream in [&client, &server] {
+        assert_eq!(
+            stream.read_timeout().expect("read timeout is available"),
+            Some(PROXY_IO_TIMEOUT)
+        );
+        assert_eq!(
+            stream.write_timeout().expect("write timeout is available"),
+            Some(PROXY_IO_TIMEOUT)
+        );
+        assert!(stream.nodelay().expect("nodelay option is available"));
+    }
 }
 
 fn forward_proxy_handshake(

@@ -89,6 +89,79 @@ n_trials = len(study.trials)
     });
 }
 
+/// Even a single-seed study validates protocol names instead of silently
+/// treating an unknown aggregate or pairing as the default.
+#[test]
+fn single_seed_study_rejects_unknown_protocol_settings() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"single_seed_protocol_validation",
+            cr#"
+import atune
+
+def outcome(**settings):
+    try:
+        atune.create_study(**settings)
+    except atune.AtuneError as error:
+        return "atune-error:" + str(error)
+    except BaseException as error:
+        return "other:" + type(error).__name__
+    return "accepted"
+
+bad_aggregate = outcome(aggregate="average")
+bad_pairing = outcome(pairing="unpaired")
+"#,
+        );
+        let bad_aggregate: String = module.getattr("bad_aggregate").unwrap().extract().unwrap();
+        let bad_pairing: String = module.getattr("bad_pairing").unwrap().extract().unwrap();
+        assert!(
+            bad_aggregate.starts_with("atune-error:")
+                && bad_aggregate.contains("unknown aggregate \"average\""),
+            "an unknown aggregate is refused even with default n_seeds: {bad_aggregate:?}"
+        );
+        assert!(
+            bad_pairing.starts_with("atune-error:")
+                && bad_pairing.contains("unknown pairing \"unpaired\""),
+            "an unknown pairing is refused even with default n_seeds: {bad_pairing:?}"
+        );
+    });
+}
+
+/// A zero tune-seed width remains in the persisted protocol even though it
+/// executes as one seed. This keeps the caller's configuration on disk.
+#[test]
+fn zero_tune_seed_width_is_preserved_in_the_journal() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"zero_tune_seed_width",
+            cr#"
+import os
+import tempfile
+from pathlib import Path
+import atune
+
+tmp = tempfile.TemporaryDirectory()
+path = os.path.join(tmp.name, "zero.atj")
+atune.create_study(storage=path, n_seeds=0)
+contents = "".join(
+    file.read_bytes().decode("utf-8", errors="replace")
+    for file in Path(path + ".d").rglob("*")
+    if file.is_file()
+)
+"#,
+        );
+        let contents: String = module.getattr("contents").unwrap().extract().unwrap();
+        assert!(
+            contents.contains(r#""tune_seeds":0"#),
+            "n_seeds=0 must remain represented in the persisted protocol: {contents:?}"
+        );
+    });
+}
+
 /// 18b. The callback scheduler remains transparent for fan capability and
 /// aligned reports: callbacks still run once per logical (not replicate)
 /// terminal trial.

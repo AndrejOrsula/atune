@@ -93,6 +93,71 @@ frozen_round_trip = frozen_attrs == {"metrics": {"losses": [1, 2], "ok": True}}
     });
 }
 
+/// Nested JSON attrs report failure paths and enforce the nesting limit.
+#[test]
+fn nested_non_json_user_attrs_report_full_paths() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"nested_non_json_user_attrs",
+            cr#"
+import atune
+
+study = atune.create_study(direction="minimize")
+errors = []
+for key, value in [
+    ("sequence", {"measurements": [0.25, object()]}),
+    ("object", {"settings": {"invalid": object()}}),
+]:
+    try:
+        study.set_user_attr(key, value)
+    except atune.AtuneError as error:
+        errors.append(str(error))
+
+deep_sequence = object()
+for _ in range(129):
+    deep_sequence = [deep_sequence]
+try:
+    study.set_user_attr("deep_sequence", deep_sequence)
+except atune.AtuneError as error:
+    errors.append(str(error))
+
+deep_object = object()
+for _ in range(130):
+    deep_object = {"branch": deep_object}
+try:
+    study.set_user_attr("deep_object", deep_object)
+except atune.AtuneError as error:
+    errors.append(str(error))
+"#,
+        );
+        let errors: Vec<String> = module.getattr("errors").unwrap().extract().unwrap();
+
+        assert_eq!(
+            &errors[..2],
+            [
+                "user attribute value at $.measurements[1] must be JSON-compatible: unsupported Python type object",
+                "user attribute value at $.settings.invalid must be JSON-compatible: unsupported Python type object",
+            ]
+        );
+        assert_eq!(
+            errors[2],
+            format!(
+                "user attribute value at ${} must be JSON-compatible: nesting is deeper than 128 levels",
+                "[0]".repeat(129)
+            )
+        );
+        assert_eq!(
+            errors[3],
+            format!(
+                "user attribute value at ${} must be JSON-compatible: nesting is deeper than 128 levels",
+                ".branch".repeat(129)
+            )
+        );
+    });
+}
+
 /// Study and trial user attributes reject the reserved `atune:` namespace.
 #[test]
 fn reserved_user_attrs_are_rejected() {

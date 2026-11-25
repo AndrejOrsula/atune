@@ -990,8 +990,15 @@ fn read_snapshot_outboxes<S: Storage + ?Sized>(
 mod tests {
     use super::{Cursor, Scope, SnapshotRequest, StateBlob, Storage};
     use crate::error::{Error, Result};
-    use crate::id::{StudyId, TrialId, TrialNumber};
-    use crate::trial::{FrozenTrial, TrialDelta};
+    use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
+    use crate::storage::{
+        AbandonRequest, ClaimRequest, FailStaleRequest, FencedMutationRequest, FinalizationIntent,
+        LeaseObservation, OutboxKey, OutboxPhase, OutboxRecord, ParamWrite, RenewRequest,
+        ReservationOutcome, ReserveAndCreateRequest, TerminalOutcome, TerminalRequest,
+        TrialLifecycleStorage, TrialOwnerToken,
+    };
+    use crate::study_data::StudyConfig;
+    use crate::trial::{FrozenTrial, TrialDelta, TrialRecord, TrialState, TrialTemplate};
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeMap;
 
@@ -999,6 +1006,166 @@ mod tests {
     #[expect(dead_code, reason = "compile-time assertion only")]
     fn assert_object_safe(storage: &dyn Storage) -> &dyn Storage {
         storage
+    }
+
+    fn fixture_unavailable<T>() -> Result<T> {
+        Err(Error::Unsupported("outbox snapshot fixture".into()))
+    }
+
+    struct OutboxFixture {
+        records: Vec<OutboxRecord>,
+    }
+
+    impl TrialLifecycleStorage for OutboxFixture {
+        fn reserve_and_create_if_budget(
+            &self,
+            _request: ReserveAndCreateRequest,
+        ) -> Result<ReservationOutcome> {
+            fixture_unavailable()
+        }
+
+        fn abandon(&self, _request: AbandonRequest) -> Result<bool> {
+            fixture_unavailable()
+        }
+
+        fn observe(&self, _trial: TrialId) -> Result<LeaseObservation> {
+            fixture_unavailable()
+        }
+
+        fn claim(&self, _request: ClaimRequest) -> Result<TrialOwnerToken> {
+            fixture_unavailable()
+        }
+
+        fn renew(&self, _request: RenewRequest) -> Result<LeaseObservation> {
+            fixture_unavailable()
+        }
+
+        fn fail_stale(&self, _request: FailStaleRequest) -> Result<bool> {
+            fixture_unavailable()
+        }
+
+        fn fenced_mutate(&self, _request: FencedMutationRequest) -> Result<()> {
+            fixture_unavailable()
+        }
+
+        fn terminal(&self, _request: TerminalRequest) -> Result<()> {
+            fixture_unavailable()
+        }
+
+        fn list_outbox(&self) -> Result<Vec<OutboxRecord>> {
+            Ok(self.records.clone())
+        }
+    }
+
+    struct SnapshotFixture {
+        lifecycle: OutboxFixture,
+        trials: BTreeMap<TrialId, FrozenTrial>,
+    }
+
+    impl Storage for SnapshotFixture {
+        fn create_study(&self, _cfg: StudyConfig) -> Result<StudyId> {
+            fixture_unavailable()
+        }
+
+        fn study_config(&self, _study: StudyId) -> Result<StudyConfig> {
+            fixture_unavailable()
+        }
+
+        fn create_trial(
+            &self,
+            _study: StudyId,
+            _template: Option<TrialTemplate>,
+        ) -> Result<TrialRecord> {
+            fixture_unavailable()
+        }
+
+        fn try_transition(
+            &self,
+            _trial: TrialId,
+            _from: TrialState,
+            _to: TrialState,
+        ) -> Result<bool> {
+            fixture_unavailable()
+        }
+
+        fn write_params(&self, _trial: TrialId, _batch: &[ParamWrite]) -> Result<()> {
+            fixture_unavailable()
+        }
+
+        fn report(&self, _trial: TrialId, _step: u64, _values: &[f64]) -> Result<()> {
+            fixture_unavailable()
+        }
+
+        fn set_values(&self, _trial: TrialId, _values: &[f64]) -> Result<()> {
+            fixture_unavailable()
+        }
+
+        fn set_error(&self, _trial: TrialId, _message: &str) -> Result<()> {
+            fixture_unavailable()
+        }
+
+        fn heartbeat(&self, _trial: TrialId, _now_millis: u64) -> Result<()> {
+            fixture_unavailable()
+        }
+
+        fn put_state(&self, _scope: Scope, _blob: StateBlob) -> Result<()> {
+            fixture_unavailable()
+        }
+
+        fn get_state(&self, _scope: &Scope) -> Result<Option<StateBlob>> {
+            fixture_unavailable()
+        }
+
+        fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+            Some(&self.lifecycle)
+        }
+
+        fn sync(&self, _study: StudyId, _cursor: Cursor) -> Result<super::SyncPage> {
+            fixture_unavailable()
+        }
+
+        fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+            self.trials
+                .get(&trial)
+                .cloned()
+                .ok_or_else(|| Error::Storage("fixture trial not found".into()))
+        }
+    }
+
+    #[test]
+    fn unpaged_snapshot_outbox_fallback_filters_foreign_studies() {
+        let study = StudyId::new(7);
+        let foreign_study = StudyId::new(8);
+        let included_trial = TrialId::new(11);
+        let excluded_trial = TrialId::new(12);
+        let record = |trial| OutboxRecord {
+            key: OutboxKey::new(trial, WorkerId::new(13), 1),
+            terminal: TerminalOutcome::Complete(vec![1.0]),
+            phase: OutboxPhase::Initial,
+            intent: FinalizationIntent::default(),
+            completed_effects: Vec::new(),
+        };
+        let storage = SnapshotFixture {
+            lifecycle: OutboxFixture {
+                records: vec![record(included_trial), record(excluded_trial)],
+            },
+            trials: BTreeMap::from([
+                (
+                    included_trial,
+                    FrozenTrial::new(included_trial, TrialNumber::new(0), study, 0),
+                ),
+                (
+                    excluded_trial,
+                    FrozenTrial::new(excluded_trial, TrialNumber::new(0), foreign_study, 0),
+                ),
+            ]),
+        };
+
+        let outboxes =
+            super::read_snapshot_outboxes(&storage, &SnapshotRequest::new(study).with_outbox())
+                .unwrap();
+
+        assert_eq!(outboxes, vec![record(included_trial)]);
     }
 
     #[test]

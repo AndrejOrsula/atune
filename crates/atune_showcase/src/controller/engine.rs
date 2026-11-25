@@ -870,3 +870,38 @@ fn fork_parent(snapshot: &StudySnapshot, number: u64) -> Option<u64> {
         .find(|trial| trial.id == parent)
         .map(|trial| trial.number.get())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Controller;
+    use crate::controller::{
+        RunConfig, SamplerChoice, SchedulerChoice, TrialOrigin, TrialOutcome, TrialRecord,
+    };
+    use crate::problem::Problem;
+
+    #[test]
+    fn sequence_digest_pins_the_pruned_outcome_marker() {
+        let config = RunConfig::new_with_demo(
+            Problem::Rastrigin,
+            SamplerChoice::Random,
+            SchedulerChoice::None,
+        );
+        let mut controller = Controller::try_new(config).expect("valid demo study");
+        controller.records.push(TrialRecord {
+            number: 7,
+            sampler_seed: 42,
+            params: vec![1.5, -2.0],
+            value: 3.25,
+            cost: None,
+            best_so_far: None,
+            outcome: TrialOutcome::Pruned { step: 4 },
+            origin: TrialOrigin::Fresh,
+            policy: None,
+        });
+
+        assert_eq!(
+            format!("{:016x}", controller.sequence_digest()),
+            "7f3bdc48683807f2"
+        );
+    }
+}

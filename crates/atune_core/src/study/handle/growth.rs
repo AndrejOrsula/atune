@@ -333,3 +333,56 @@ impl GrowthCache {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Distribution, GrowthCache, Open, SpacePolicy, SpaceSchema, Storage, Study, space_policy,
+    };
+    use crate::clock::ManualClock;
+    use crate::space::ParamSpec;
+    use crate::storage::{MemStorage, StateBlob};
+    use crate::study::StudyConfig;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    /// A cached policy avoids exposing a later invalid replacement to the reader.
+    #[test]
+    fn a_cached_policy_survives_a_bad_later_storage_slot() {
+        let storage = Arc::new(MemStorage::new());
+        let seed = Distribution::try_new_with_float(0.0, 100.0)
+            .expect("the test seed is a valid float range");
+        let schema = SpaceSchema::try_new([
+            ParamSpec::try_new("x", seed).expect("the test parameter is valid")
+        ])
+        .expect("the one-parameter schema is valid");
+        let policy = SpacePolicy::new()
+            .insert("x", Open::new_with_linear(0.0..=100.0).up())
+            .expect("the open policy is valid");
+        let study = Study::builder()
+            .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+            .clock(Arc::new(ManualClock::new(0)))
+            .policy(policy)
+            .create(
+                StudyConfig::new("cached-open-policy")
+                    .with_seed(11)
+                    .with_space(schema),
+            )
+            .expect("the test study is valid");
+
+        let mut cache = GrowthCache::default();
+        cache
+            .refresh_policy_name(&*storage, study.id(), "x".to_owned())
+            .expect("the policy is cached from its valid slot");
+        storage
+            .put_state(
+                space_policy::scope(study.id(), "x"),
+                StateBlob::new("foreign", 1, json!({})),
+            )
+            .expect("storage accepts the replacement slot");
+
+        cache
+            .refresh_policy_name(&*storage, study.id(), "x".to_owned())
+            .expect("the cached policy does not reread the replacement slot");
+    }
+}

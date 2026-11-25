@@ -1421,6 +1421,8 @@ mod tests {
     use atune_core::space::{Assignment, Distribution, ParamSpec, ParamValue, SpaceSchema};
     use atune_core::storage::StateBlob;
     use atune_core::study::Direction;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
 
     fn space() -> SpaceSchema {
         SpaceSchema::try_new([
@@ -2224,6 +2226,25 @@ mod tests {
             restored.restore(&invalid_progress),
             Err(error::Error::Storage(_))
         ));
+    }
+
+    #[test]
+    fn anchor_values_require_both_values_to_be_finite() {
+        let mut population = InRunPopulation::builder(space(), 2).build().unwrap();
+        let member = &mut population.members[0];
+        member.anchor = Some((f64::NAN, 1.0));
+        assert!(!super::anchor_values_valid(member));
+        member.anchor = Some((1.0, f64::INFINITY));
+        assert!(!super::anchor_values_valid(member));
+    }
+
+    #[test]
+    fn initial_thetas_preserves_seeded_samples() {
+        // Seed 17 selects stratum 0 first and jitters by 0.22375109458918474;
+        // its first coordinate is therefore (0 + jitter) / 2.
+        let mut rng = ChaCha8Rng::seed_from_u64(17);
+        let thetas = super::InRunPopulationBuilder::initial_thetas(1, 2, &mut rng);
+        assert!((thetas[0][0] - 0.111_875_547_294_592_37).abs() < 1e-15);
     }
 
     #[test]

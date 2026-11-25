@@ -411,6 +411,54 @@ except BaseException as error:
     });
 }
 
+/// Reopening with `load_if_exists=True` checks an explicitly requested space
+/// against the one already persisted, while accepting an identical space.
+#[test]
+fn create_study_load_if_exists_checks_the_declared_search_space() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"load_if_exists_space",
+            cr#"
+import os
+import tempfile
+import atune
+
+tmp = tempfile.TemporaryDirectory()
+path = os.path.join(tmp.name, "space.atj")
+space = {"x": {"kind": "float", "low": 0.0, "high": 1.0}}
+different_space = {"x": {"kind": "float", "low": -1.0, "high": 1.0}}
+
+created = atune.create_study(storage=path, search_space=space, name="space")
+reopened = atune.create_study(storage=path, search_space=space, name="space",
+                              load_if_exists=True)
+same_name = reopened.name
+
+kind = "accepted"
+message = ""
+try:
+    atune.create_study(storage=path, search_space=different_space, name="space",
+                       load_if_exists=True)
+except atune.AtuneError as error:
+    kind = "atune-error"
+    message = str(error)
+except BaseException as error:
+    kind = "other:" + type(error).__name__
+"#,
+        );
+        let same_name: String = module.getattr("same_name").unwrap().extract().unwrap();
+        let kind: String = module.getattr("kind").unwrap().extract().unwrap();
+        let message: String = module.getattr("message").unwrap().extract().unwrap();
+        assert_eq!(same_name, "space", "the same declared space reopens");
+        assert_eq!(kind, "atune-error", "a different declared space is refused");
+        assert!(
+            message.contains("search_space must match the stored study search_space"),
+            "the mismatch identifies the incompatible setting: {message:?}"
+        );
+    });
+}
+
 /// Concurrent Python callers racing on one durable storage have exactly one
 /// creator. The catalog operation is the binding's identity boundary; a
 /// check-then-create implementation can let both callers pass the empty check.

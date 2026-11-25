@@ -367,7 +367,7 @@ fn inner(area: Rect, left: f32) -> Option<Rect> {
 /// The last trial number on the trial axis: the budget's last up to the
 /// default budget, and past it the last created so far, so a large budget's
 /// trials are not squeezed against the axis's start (budgets have no upper
-/// limit).
+/// limit.
 fn axis_last(controller: &Controller) -> u64 {
     controller
         .config()
@@ -457,9 +457,9 @@ fn short_gap(gap: f64) -> String {
 mod tests {
     use egui::{Context, RawInput, Rect};
 
-    use super::{ChartKind, Palette};
-    use crate::controller::{Controller, RunConfig, SamplerChoice, SchedulerChoice};
-    use crate::problem::Problem;
+    use super::{ChartKind, Palette, TrialOutcome, TrialRecord};
+    use crate::controller::{Controller, RunConfig, SamplerChoice, SchedulerChoice, TrialOrigin};
+    use crate::problem::{Bound, Problem};
 
     /// The trial axis spans a budget up to the default one, and past it grows
     /// with the trials created, so a large budget's first trials spread out.
@@ -544,5 +544,324 @@ mod tests {
             });
             assert!(output.shapes.len() > 10, "{trials} trials");
         }
+    }
+
+    fn trial_record(
+        number: u64,
+        value: f64,
+        params: Vec<f64>,
+        outcome: TrialOutcome,
+    ) -> TrialRecord {
+        TrialRecord {
+            number,
+            sampler_seed: number,
+            params,
+            value,
+            cost: None,
+            best_so_far: (outcome == TrialOutcome::Complete).then_some(value),
+            outcome,
+            origin: TrialOrigin::Fresh,
+            policy: None,
+        }
+    }
+
+    fn chart_palette() -> Palette {
+        Palette {
+            text: egui::Color32::WHITE,
+            weak: egui::Color32::GRAY,
+            grid: egui::Color32::DARK_GRAY,
+            point: egui::Color32::LIGHT_GRAY,
+            line: egui::Color32::LIGHT_BLUE,
+            best: egui::Color32::RED,
+            reference: egui::Color32::WHITE,
+        }
+    }
+
+    fn assert_chart_coordinate(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() <= 0.01, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn gap_plot_uses_reference_floor_and_non_degenerate_log_range() {
+        let rect = Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(210.0, 120.0));
+        let records = [trial_record(0, 5.0, vec![], TrialOutcome::Complete)];
+        let plot = super::GapPlot::new(rect, &records, 5.0);
+
+        assert_eq!(plot.gap(4.0).to_bits(), super::GAP_FLOOR.to_bits());
+        assert_eq!(plot.gap(5.0).to_bits(), super::GAP_FLOOR.to_bits());
+        assert_eq!(plot.gap(7.0).to_bits(), 2.0_f64.to_bits());
+        assert_eq!(plot.low.to_bits(), (-6.0_f64).to_bits());
+        assert_eq!(plot.high.to_bits(), (-4.0_f64).to_bits());
+        assert_eq!(plot.y(super::GAP_FLOOR).to_bits(), rect.bottom().to_bits());
+        assert_eq!(plot.y(1e-5).to_bits(), rect.center().y.to_bits());
+        assert_eq!(plot.y(1e-4).to_bits(), rect.top().to_bits());
+
+        let empty = super::GapPlot::new(rect, &[], 5.0);
+        assert_eq!(
+            (empty.low.to_bits(), empty.high.to_bits()),
+            ((-2.0_f64).to_bits(), 2.0_f64.to_bits())
+        );
+    }
+
+    #[test]
+    fn parameter_coordinates_clamp_to_strip_and_inner_requires_room() {
+        let strip = Rect::from_min_max(egui::pos2(20.0, 30.0), egui::pos2(220.0, 130.0));
+        let bound = Bound {
+            name: "x",
+            label: "x",
+            low: -2.0,
+            high: 2.0,
+        };
+        assert_eq!(
+            super::parameter_y(-3.0, &bound, strip).to_bits(),
+            strip.bottom().to_bits()
+        );
+        assert_eq!(
+            super::parameter_y(-2.0, &bound, strip).to_bits(),
+            strip.bottom().to_bits()
+        );
+        assert_eq!(
+            super::parameter_y(0.0, &bound, strip).to_bits(),
+            strip.center().y.to_bits()
+        );
+        assert_eq!(
+            super::parameter_y(2.0, &bound, strip).to_bits(),
+            strip.top().to_bits()
+        );
+        assert_eq!(
+            super::parameter_y(3.0, &bound, strip).to_bits(),
+            strip.top().to_bits()
+        );
+
+        let enough = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(120.0, 100.0));
+        assert_eq!(
+            super::inner(enough, 46.0),
+            Some(Rect::from_min_max(
+                egui::pos2(46.0, 8.0),
+                egui::pos2(110.0, 70.0)
+            ))
+        );
+        let too_narrow = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(115.0, 100.0));
+        assert_eq!(super::inner(too_narrow, 46.0), None);
+    }
+
+    #[test]
+    fn gap_grid_draws_each_decade_and_marks_the_floor_label() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_max(egui::pos2(100.0, 20.0), egui::pos2(300.0, 200.0));
+        let records = [
+            trial_record(0, 5.0, vec![], TrialOutcome::Complete),
+            trial_record(1, 1e19, vec![], TrialOutcome::Complete),
+        ];
+        let plot = super::GapPlot::new(rect, &records, 5.0);
+        let output = crate::run_headless(&ctx, RawInput::default(), |ui| {
+            super::paint_gap_grid(ui.painter(), &plot, chart_palette());
+        });
+
+        let lines: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::LineSegment { points, .. } => Some(points),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 26);
+        assert!(lines.iter().all(|[left, right]| {
+            left.x.to_bits() == rect.left().to_bits() && right.x.to_bits() == rect.right().to_bits()
+        }));
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => {
+                    Some((text.galley.job.text.as_str(), text.pos, text.galley.size()))
+                }
+                _ => None,
+            })
+            .collect();
+        let floor_label = labels
+            .iter()
+            .find_map(|(text, pos, size)| (*text == "≤1e-6").then_some((*pos, *size)))
+            .expect("floor label");
+        let label_texts: Vec<_> = labels.iter().map(|(text, _, _)| *text).collect();
+        assert_eq!(label_texts, ["≤1e-6", "0.1", "1e4", "1e9", "1e14", "1e19"]);
+        assert_chart_coordinate(floor_label.0.x + floor_label.1.x, rect.left() - 4.0);
+        assert_chart_coordinate(
+            floor_label.0.y + floor_label.1.y / 2.0,
+            plot.y(super::GAP_FLOOR),
+        );
+    }
+
+    #[test]
+    fn gap_trials_label_the_lowest_completed_gap() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_max(egui::pos2(100.0, 20.0), egui::pos2(300.0, 200.0));
+        let records = [
+            trial_record(0, 7.0, vec![], TrialOutcome::Complete),
+            trial_record(1, 6.0, vec![], TrialOutcome::Complete),
+        ];
+        let plot = super::GapPlot::new(rect, &records, 5.0);
+        let x =
+            |record: &TrialRecord| 120.0 + f32::from(u16::try_from(record.number).unwrap()) * 20.0;
+        let output = crate::run_headless(&ctx, RawInput::default(), |ui| {
+            super::paint_gap_trials(ui.painter(), &records, &plot, &x, chart_palette());
+        });
+        let caption = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "best gap 1.00" => Some(text),
+                _ => None,
+            })
+            .expect("best gap caption");
+        let requested_y = plot.y(plot.gap(6.0)) - 3.0;
+        assert_chart_coordinate(caption.pos.y + caption.galley.rect.bottom(), requested_y);
+        assert_chart_coordinate(
+            caption.pos.x + caption.galley.rect.right(),
+            rect.right() - 2.0,
+        );
+    }
+
+    #[test]
+    fn parameter_axis_names_values_and_different_label_are_painted() {
+        let ctx = Context::default();
+        let strip = Rect::from_min_max(egui::pos2(60.0, 30.0), egui::pos2(260.0, 90.0));
+        let bound = Bound {
+            name: "x-axis",
+            label: "X Parameter",
+            low: -2.0,
+            high: 2.0,
+        };
+        let output = crate::run_headless(&ctx, RawInput::default(), |ui| {
+            super::paint_param_axis(ui.painter(), strip, &bound, chart_palette());
+        });
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => {
+                    Some((text.galley.job.text.as_str(), text.pos, text.galley.size()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        for label in ["2", "-2", "x-axis", "X Parameter"] {
+            assert!(
+                texts.iter().any(|(text, _, _)| *text == label),
+                "missing {label}"
+            );
+        }
+        let high = texts
+            .iter()
+            .find_map(|(text, pos, size)| (*text == "2").then_some((*pos, *size)))
+            .unwrap();
+        assert_chart_coordinate(high.0.x + high.1.x, strip.left() - 4.0);
+        assert_chart_coordinate(high.0.y, strip.top());
+        let low = texts
+            .iter()
+            .find_map(|(text, pos, size)| (*text == "-2").then_some((*pos, *size)))
+            .unwrap();
+        assert_chart_coordinate(low.0.x + low.1.x, strip.left() - 4.0);
+        assert_chart_coordinate(low.0.y + low.1.y, strip.bottom());
+        let parameter_label = texts
+            .iter()
+            .find_map(|(text, pos, _)| (*text == "X Parameter").then_some(*pos))
+            .unwrap();
+        assert_chart_coordinate(parameter_label.x, strip.left() + 4.0);
+        assert_chart_coordinate(parameter_label.y, strip.top() + 3.0);
+        let name = texts
+            .iter()
+            .find_map(|(text, pos, size)| (*text == "x-axis").then_some((*pos, *size)))
+            .unwrap();
+        assert_chart_coordinate(name.0.x + name.1.x / 2.0, strip.left() - 22.0);
+        assert_chart_coordinate(name.0.y + name.1.y / 2.0, strip.center().y);
+    }
+
+    #[test]
+    fn parameter_trials_draw_partial_records_hollow_and_only_complete_best_ring() {
+        let ctx = Context::default();
+        let strip = Rect::from_min_max(egui::pos2(20.0, 10.0), egui::pos2(180.0, 70.0));
+        let bound = Bound {
+            name: "x",
+            label: "x",
+            low: 0.0,
+            high: 10.0,
+        };
+        let mut controller = Controller::try_new(RunConfig::new_with_demo(
+            Problem::Rosenbrock,
+            SamplerChoice::Tpe,
+            SchedulerChoice::Asha,
+        ))
+        .unwrap();
+        controller.start();
+        while controller.records().len() < 64 && controller.tick() {}
+        let best = controller.best().map(|record| record.number);
+        assert!(best.is_some());
+        assert!(
+            controller
+                .records()
+                .iter()
+                .any(|record| record.outcome != TrialOutcome::Complete)
+        );
+
+        let output = crate::run_headless(&ctx, RawInput::default(), |ui| {
+            let painter = ui.painter().clone();
+            let x = |record: &TrialRecord| {
+                20.0 + f32::from(u16::try_from(record.number).unwrap()) * 40.0
+            };
+            super::paint_param_trials(&painter, strip, &bound, 0, &controller, &x, chart_palette());
+        });
+        let circles: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) => Some(circle),
+                _ => None,
+            })
+            .collect();
+        let complete_count = controller
+            .records()
+            .iter()
+            .filter(|record| record.outcome == TrialOutcome::Complete)
+            .count();
+        assert!(
+            circles
+                .iter()
+                .filter(|circle| circle.radius.to_bits() == 2.5_f32.to_bits())
+                .count()
+                >= controller.records().len()
+        );
+        assert_eq!(
+            circles
+                .iter()
+                .filter(|circle| {
+                    circle.radius.to_bits() == 2.5_f32.to_bits()
+                        && circle.fill == egui::Color32::LIGHT_GRAY
+                })
+                .count(),
+            complete_count
+        );
+        assert_eq!(
+            circles
+                .iter()
+                .filter(|circle| {
+                    circle.radius.to_bits() == 2.5_f32.to_bits()
+                        && circle.fill == egui::Color32::TRANSPARENT
+                })
+                .count(),
+            controller.records().len() - complete_count
+        );
+        assert_eq!(
+            circles
+                .iter()
+                .filter(|circle| {
+                    circle.radius.to_bits() == 5.5_f32.to_bits()
+                        && circle.stroke.color == egui::Color32::RED
+                })
+                .count(),
+            1
+        );
     }
 }

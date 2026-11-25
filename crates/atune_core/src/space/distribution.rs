@@ -730,17 +730,9 @@ impl Distribution {
         if float_grid(low, high, step).is_none() {
             return true;
         }
+        // `float_grid` found `high - low` indexable, and `value - low` is no
+        // wider, so this count is finite too.
         let cells = cells_between(value, low, step);
-        if !cells.is_finite() {
-            // The grid is finer than `f64` can index (a subnormal
-            // step overflows the division to infinity, and
-            // `inf - inf` is NaN, which would compare false and
-            // make the distribution contain *nothing* — not even
-            // the values its own `from_unit` returns). Treat it as
-            // `cardinality` and `from_unit` already do: every
-            // in-range value is on such a grid.
-            return true;
-        }
         float_grid_match(value, cells.round().mul_add(step, low), step)
     }
 
@@ -1976,6 +1968,21 @@ mod tests {
         }
     }
 
+    /// A grid too fine to index still answers membership by its bounds: every
+    /// in-range value is contained and values just outside are not.
+    #[test]
+    fn an_unindexable_grid_contains_exactly_its_range() {
+        let d = Distribution::try_new_with_stepped_float(0.0, 1.0, 1e-320).unwrap();
+        for value in [0.0, 0.5, 1.0] {
+            assert!(
+                d.contains(&f(value)),
+                "an unindexable grid contains every in-range value; got {value}"
+            );
+        }
+        assert!(!d.contains(&f(-f64::EPSILON)));
+        assert!(!d.contains(&f(1.0 + f64::EPSILON)));
+    }
+
     // ------------------------------------------------------- cardinality etc.
 
     #[test]
@@ -2481,6 +2488,10 @@ mod tests {
         let int_expansion = Distribution::try_new_with_stepped_int(-2, 12, 2).unwrap();
         assert!(int_expansion.is_expansion_of(&int_seed));
 
+        let int_seed = Distribution::try_new_with_stepped_int(1, 10, 3).unwrap();
+        let shifted_off_grid = Distribution::try_new_with_stepped_int(-1, 11, 3).unwrap();
+        assert!(!shifted_off_grid.is_expansion_of(&int_seed));
+
         let linear_scale = Distribution::try_new_with_int_options(1, 10, Scale::Linear, 1).unwrap();
         let log_scale = Distribution::try_new_with_int_options(1, 10, Scale::Log, 1).unwrap();
         assert!(!log_scale.is_expansion_of(&linear_scale));
@@ -2648,6 +2659,34 @@ mod tests {
                 .unwrap(),
             i(i64::MAX)
         );
+    }
+
+    #[test]
+    fn log_integer_transform_preserves_an_inexact_lower_bound() {
+        let low = (1_i64 << 53) + 1;
+        let high = low + 127;
+        let distribution = Distribution::try_new_with_log_int(low, high).unwrap();
+
+        // `low` rounds down to 2^53 as an f64, while `high` is exactly 2^53+128.
+        // Their logarithms differ, so the relative-log path must preserve the
+        // odd lower bound: 12.7 cells round to 13.
+        assert_eq!(distribution.from_unit(0.1).unwrap(), i(low + 13));
+
+        let low = 1_i64 << 53;
+        let high = low + 129;
+        let distribution = Distribution::try_new_with_log_int(low, high).unwrap();
+
+        // Here the upper bound is inexact and rounds down to 2^53+128 as an
+        // f64. The relative-log transform still uses the full 129-cell span.
+        assert_eq!(distribution.from_unit(0.1).unwrap(), i(low + 13));
+
+        let low = (1_i64 << 53) - 100;
+        let high = 1_i64 << 53;
+        let distribution = Distribution::try_new_with_log_int(low, high).unwrap();
+
+        // Exact bounds with distinct f64 logarithms use the ordinary log path;
+        // its rounded result is part of the transform's caller-visible output.
+        assert_eq!(distribution.from_unit(0.1).unwrap(), i(low + 30));
     }
 
     // ----------------------------------------------------------------- serde

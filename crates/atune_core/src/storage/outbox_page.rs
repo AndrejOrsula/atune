@@ -587,4 +587,45 @@ mod tests {
             vec![1, 2, 3]
         );
     }
+
+    #[test]
+    fn continuation_excludes_the_cursor_and_earlier_records() {
+        let study = StudyId::new(1);
+        let records: Vec<_> = (1..=3_u64)
+            .map(|position| {
+                let key = OutboxKey::new(TrialId::new(position), WorkerId::new(1), 1);
+                OutboxRecord {
+                    key,
+                    terminal: TerminalOutcome::Complete(vec![1.0]),
+                    phase: OutboxPhase::Initial,
+                    intent: FinalizationIntent::default(),
+                    completed_effects: Vec::new(),
+                }
+            })
+            .collect();
+        let cursor = OutboxCursor::new(study, 3, 2, records[1].key);
+        let candidates = records.iter().map(|record| {
+            Ok(BorrowedOutboxRecord {
+                terminal_seq: record.key.trial_id().get(),
+                key: record.key,
+                record,
+            })
+        });
+
+        let page = super::collect_bounded(
+            &OutboxPageRequest::new(study, 2, 4096).with_after(cursor),
+            3,
+            candidates,
+        )
+        .expect("continuation page");
+
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0].cursor,
+            OutboxCursor::new(study, 3, 3, records[2].key)
+        );
+        assert_eq!(page.items[0].record.key, records[2].key);
+        assert!(page.next.is_none());
+        assert!(!page.more);
+    }
 }

@@ -706,4 +706,31 @@ mod tests {
         }
         assert!(trials.get(TrialNumber::new(1_000_000)).is_none());
     }
+
+    #[test]
+    fn scalar_history_caches_a_block_at_the_row_limit() {
+        let mut trials = Trials::default();
+        for raw in 0..SCALAR_BLOCK_ROWS as u64 {
+            let key = TrialNumber::new(raw);
+            let mut trial = FrozenTrial::new(TrialId::new(raw), key, StudyId::new(1), 0);
+            trial.state = TrialState::Complete;
+            let value = f64::from(u32::try_from(raw).unwrap());
+            trial.values = Some(vec![value]);
+            trial.params.insert("x", ParamValue::F64(value));
+            trials.insert(key, trial);
+        }
+
+        let history = trials.scalar_float_history("x").collect::<Vec<_>>();
+
+        assert_eq!(history.len(), SCALAR_BLOCK_ROWS);
+        assert_eq!(
+            history.first().map(|row| (row.0, row.4)),
+            Some((0, Some(0.0)))
+        );
+        assert_eq!(
+            history.last().map(|row| (row.0, row.4)),
+            Some((127, Some(127.0)))
+        );
+        assert!(trials.root.as_ref().unwrap().scalar_block.get().is_some());
+    }
 }

@@ -106,4 +106,4 @@ use request_handlers::execute_lifecycle;
 use std::process;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -318,3 +318,82 @@ fn corrected_tails(low: f64, up: f64, mid: f64, floor: f64) -> Option<(f64, f64)
 pub(super) fn norm_upper_quantile(p: f64) -> f64 {
     -special::norm_ppf(p)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CLIP, correct, corrected_tails};
+
+    #[test]
+    fn edge_correction_moves_inward_on_either_side() {
+        let lower = correct(-3.0, 1.0, 1.0, 0.1, (0.0, 0.0));
+        let upper = correct(3.0, 1.0, 1.0, 0.1, (0.0, 0.0));
+        let quantile = 1.281_551_565_544_600_4;
+
+        assert!((lower.mean + quantile).abs() < 1e-8, "{lower:?}");
+        assert!((upper.mean - quantile).abs() < 1e-8, "{upper:?}");
+        assert!((lower.scale - 1.0).abs() < 1e-15);
+        assert!((upper.scale - 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn corrected_tails_redistribute_excess_for_each_floored_side() {
+        let expected_low = 0.05;
+        let expected_high = 0.288_764_044_943_820_2;
+
+        let low_floored = corrected_tails(0.01, 0.30, 0.69, 0.05).unwrap();
+        assert!((low_floored.0 - expected_low).abs() < 1e-15);
+        assert!((low_floored.1 - expected_high).abs() < 1e-15);
+
+        let high_floored = corrected_tails(0.30, 0.01, 0.69, 0.05).unwrap();
+        assert!((high_floored.0 - expected_high).abs() < 1e-15);
+        assert!((high_floored.1 - expected_low).abs() < 1e-15);
+    }
+
+    #[test]
+    fn corrected_tails_reject_non_positive_denominator() {
+        assert_eq!(corrected_tails(0.25, 0.25, 0.25, 0.25), None);
+        assert_eq!(corrected_tails(0.1, 0.1, 0.1, 0.2), None);
+    }
+
+    #[test]
+    fn corrected_tails_cap_each_upper_probability() {
+        // Inconsistent input probabilities stress the helper's final cap;
+        // production inputs come from Φ and have nonnegative middle mass.
+        let (low, high) = corrected_tails(0.499, 0.499, -0.2, 0.001).unwrap();
+        let cap = 0.5 - CLIP;
+        assert!((low - cap).abs() < 1e-15);
+        assert!((high - cap).abs() < 1e-15);
+    }
+
+    #[test]
+    fn unchanged_edge_correction_preserves_both_inputs() {
+        let original = super::Corrected {
+            mean: -1.0,
+            scale: 1.0,
+        };
+        assert_eq!(correct(-1.0, 1.0, 1.0, 0.1, (0.0, 0.0)), original);
+    }
+
+    #[test]
+    fn edge_correction_uses_upper_side_when_mean_equals_threshold() {
+        let unchanged = super::Corrected {
+            mean: 0.0,
+            scale: 1.0,
+        };
+        let corrected = super::correct_edge(
+            super::EdgeCorrection {
+                mean: 0.0,
+                sd: 1.0,
+                scale: 1.0,
+                alpha: 0.1,
+                low: 0.01,
+                up: 0.5,
+                up_limit: 0.0,
+            },
+            unchanged,
+        );
+
+        assert!((corrected.mean - 1.281_551_565_544_600_4).abs() < 1e-8);
+        assert_eq!(corrected.scale.to_bits(), 1.0_f64.to_bits());
+    }
+}

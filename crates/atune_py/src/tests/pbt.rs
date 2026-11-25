@@ -316,7 +316,7 @@ for keywords in (dict(restart="shrink_perturb"),
     });
 }
 
-/// `atune.schedulers.Pb2` drives a study's exploits with and without the
+/// `atune.schedulers.Pb2` drives a study's exploits with and without the opt-in
 /// settings, replays a fixed seed, and raises on invalid keywords naming them.
 #[test]
 fn pb2_scheduler_forks_replays_and_validates() {
@@ -367,7 +367,10 @@ for keywords in (dict(start_fitness=True),
         let plain_forks: usize = module.getattr("plain_forks").unwrap().extract().unwrap();
         let fixed_forks: usize = module.getattr("fixed_forks").unwrap().extract().unwrap();
         assert!(plain_forks > 0, "the default PB2 exploits");
-        assert!(fixed_forks > 0, "PB2 with every setting exploits");
+        assert!(
+            fixed_forks > 0,
+            "PB2 with every configured setting exploits"
+        );
         let replayed: bool = module.getattr("replayed").unwrap().extract().unwrap();
         assert!(replayed, "a fixed seed replays the same trials");
         let errors: Vec<Option<String>> = module.getattr("errors").unwrap().extract().unwrap();
@@ -411,5 +414,26 @@ for kwargs in ({"horizon": 0}, {"tie_break": "random"}):
         let errors: Vec<String> = module.getattr("errors").unwrap().extract().unwrap();
         assert!(errors[0].contains("horizon"), "{errors:?}");
         assert!(errors[1].contains("tie_break"), "{errors:?}");
+    });
+}
+
+/// `shrink=1.0` and `noise=0.0` are the inclusive edges of the shrink-perturb
+/// restart settings (shrink in (0, 1], noise finite and non-negative), so the
+/// scheduler accepts them instead of raising.
+#[test]
+fn pbt_shrink_perturb_accepts_its_boundary_settings() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"pbt_restart_boundary",
+            cr#"
+import atune
+scheduler = atune.schedulers.Pbt(1, restart="shrink_perturb", shrink=1.0, noise=0.0)
+kind = type(scheduler).__name__
+"#,
+        );
+        let kind: String = module.getattr("kind").unwrap().extract().unwrap();
+        assert_eq!(kind, "Scheduler");
     });
 }

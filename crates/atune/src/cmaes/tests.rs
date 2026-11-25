@@ -222,6 +222,40 @@ fn the_smallest_population_is_finite_and_has_no_rank_mu_term() {
     }
 }
 
+/// Damping rises above its floor when the effective parent count is large
+/// enough for the path-length correction to be positive.
+#[test]
+fn damping_includes_positive_path_length_correction() {
+    let constants = Constants::new(2, MAX_POPULATION);
+    assert!(constants.mu_eff > 4.0);
+    assert!(constants.d_sigma > 1.0 + constants.c_sigma);
+}
+
+/// The full-CMA rank-mu rate cannot consume more than the covariance decay
+/// budget, even when the unconstrained rank-mu rate is larger than that budget.
+#[test]
+fn full_cma_learning_rate_preserves_covariance_decay() {
+    let constants = Constants::new(1, MAX_POPULATION);
+    let covariance_decay = 1.0 - constants.c_1 - constants.c_mu;
+    assert!(constants.c_mu > 0.0);
+    assert!(covariance_decay >= 0.0, "decay was {covariance_decay}");
+}
+
+/// Active CMA-ES reserves positive covariance decay for its negative weights.
+#[test]
+fn active_learning_rate_reserves_negative_weight_headroom() {
+    let constants = Constants::new_with_settings(
+        1,
+        MAX_POPULATION,
+        Settings {
+            active: true,
+            ..Settings::default()
+        },
+    );
+    let covariance_decay = 1.0 - constants.c_1 - constants.c_mu;
+    assert!(covariance_decay >= 1e-8, "decay was {covariance_decay}");
+}
+
 /// The separable learning-rate cap prevents negative covariance decay. A
 /// large population makes the cap bind, so omitting the subtraction changes
 /// the observable rate.

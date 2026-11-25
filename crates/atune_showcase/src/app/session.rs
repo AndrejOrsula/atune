@@ -1021,6 +1021,24 @@ mod tests {
     }
 
     #[test]
+    fn stacked_maps_reserve_the_axis_and_title_margins() {
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(270.0, 784.0));
+        let panels = super::layout(rect, true, false);
+        let model = panels.model.expect("the model map is shown");
+
+        assert_eq!(panels.function.height().to_bits(), 274.0_f32.to_bits());
+        assert_eq!(model.height().to_bits(), 274.0_f32.to_bits());
+        assert_eq!(panels.chart.height().to_bits(), 212.0_f32.to_bits());
+        assert_eq!(
+            super::map_plot(panels.function),
+            Some(Rect::from_min_max(
+                egui::pos2(32.0, 36.0),
+                egui::pos2(248.0, 252.0),
+            ))
+        );
+    }
+
+    #[test]
     fn the_heatmap_follows_a_problem_change() {
         let mut s = session(Pace::Fast);
         render(&mut s, egui::vec2(1232.0, 424.0));

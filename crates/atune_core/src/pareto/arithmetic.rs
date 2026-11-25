@@ -433,6 +433,61 @@ mod tests {
     }
 
     #[test]
+    fn risk_detection_covers_non_finite_degenerate_and_subnormal_spans() {
+        let overflowing_span = [vec![-1.7e308]];
+        let zero_span = [vec![1.0]];
+        let subnormal_span = [vec![-(f64::MIN_POSITIVE / 2.0)]];
+
+        assert!(needs_scaling_for(&overflowing_span, &[1.0e308]));
+        assert!(needs_scaling_for(&zero_span, &[1.0]));
+        assert!(needs_scaling_for(&subnormal_span, &[0.0]));
+    }
+
+    #[test]
+    fn risk_detection_covers_partial_sum_mantissa_carries() {
+        let points = [vec![0.0; 3], vec![0.0; 3], vec![0.0; 3]];
+        let reference = [2.0_f64.powi(340), 2.0_f64.powi(340), 2.0_f64.powi(339)];
+        let two_points = [vec![0.0; 3], vec![0.0; 3]];
+        let one_point = [vec![0.0; 3]];
+        let one_axis_points = [vec![0.0], vec![0.0]];
+        let near_limit_point = [vec![0.0, 0.0]];
+        let near_limit_reference = [f64::MAX, 2.0_f64.powi(-10)];
+        let exact_underflow_boundary = [vec![0.0, 0.0]];
+        let exact_underflow_reference = [2.0_f64.powi(-511); 2];
+        let moderate = [vec![0.0; 3], vec![0.0; 3], vec![0.0; 3]];
+        let moderate_reference = [2.0_f64.powi(299); 3];
+
+        assert!(needs_scaling_for(&points, &reference));
+        assert!(!needs_scaling_for(&two_points, &reference));
+        assert!(!needs_scaling_for(&one_point, &reference));
+        assert!(!needs_scaling_for(&one_axis_points, &[f64::MAX]));
+        assert!(!needs_scaling_for(&near_limit_point, &near_limit_reference));
+        assert!(!needs_scaling_for(
+            &exact_underflow_boundary,
+            &exact_underflow_reference
+        ));
+        assert!(!needs_scaling_for(&moderate, &moderate_reference));
+    }
+
+    /// A reference whose two axes multiply to exactly 2^1022 sits on the
+    /// partial-product boundary, which the risk check treats as needing scaling.
+    #[test]
+    fn risk_detection_flags_an_exact_partial_product_boundary() {
+        let points = [vec![0.0; 2]];
+        let reference = [2.0_f64.powi(511); 2];
+
+        assert!(needs_scaling_for(&points, &reference));
+        let mut minimum_coordinate_ulp_exponent = i64::MAX;
+        let mut max_partial_upper_exponent = i64::MIN;
+        assert!(super::inspect_scaling_row(
+            &points[0],
+            &reference,
+            &mut minimum_coordinate_ulp_exponent,
+            &mut max_partial_upper_exponent
+        ));
+    }
+
+    #[test]
     fn risk_detection_covers_summed_prefix_products() {
         let points = [vec![-1.0e200, -1.0e200, -1.0e-200]];
         assert!(needs_scaling_for(&points, &[0.0; 3]));

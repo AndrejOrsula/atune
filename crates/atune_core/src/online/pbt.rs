@@ -12,8 +12,7 @@
 //! Direction-aware through [`Direction::is_better`]; allocation-free on the hot
 //! path (fixed per-cluster scalars, a running period sum/count — no history
 //! buffer).
-// Design provenance:
-// the determinism contract — `docs/concepts/determinism.md`.
+// See `docs/concepts/determinism.md` for the reproducibility guarantees.
 
 use crate::direction::Direction;
 use crate::error::{Error, Result};
@@ -293,5 +292,87 @@ mod tests {
             engine.validate_restored_state().unwrap_err().to_string(),
             "storage: online snapshot: PbtLite has a reward sum without period observations"
         );
+    }
+
+    #[test]
+    fn restored_state_rejects_a_non_finite_lower_bound() {
+        let mut engine = PbtEngine::new(&[vec![1.0]], 2, 1.5, 0.5);
+        engine.clusters[0].lo = f64::NAN;
+
+        assert_eq!(
+            engine
+                .validate_restored_state()
+                .expect_err("NaN lower bound is invalid")
+                .to_string(),
+            "storage: online snapshot: PbtLite cluster 0 has a current value outside its finite bounds"
+        );
+    }
+
+    #[test]
+    fn restored_state_rejects_a_non_finite_upper_bound() {
+        let mut engine = PbtEngine::new(&[vec![1.0]], 2, 1.5, 0.5);
+        engine.clusters[0].hi = f64::INFINITY;
+
+        assert_eq!(
+            engine
+                .validate_restored_state()
+                .expect_err("infinite upper bound is invalid")
+                .to_string(),
+            "storage: online snapshot: PbtLite cluster 0 has a current value outside its finite bounds"
+        );
+    }
+
+    #[test]
+    fn restored_state_accepts_a_single_value_bound() {
+        let mut engine = PbtEngine::new(&[vec![1.0]], 2, 1.5, 0.5);
+        engine.clusters[0].lo = 1.0;
+        engine.clusters[0].hi = 1.0;
+
+        engine
+            .validate_restored_state()
+            .expect("a value equal to both finite bounds is valid");
+    }
+
+    #[test]
+    fn restored_state_rejects_reversed_bounds() {
+        let mut engine = PbtEngine::new(&[vec![1.0]], 2, 1.5, 0.5);
+        engine.clusters[0].lo = 2.0;
+        engine.clusters[0].hi = 1.0;
+
+        assert_eq!(
+            engine
+                .validate_restored_state()
+                .expect_err("reversed bounds are invalid")
+                .to_string(),
+            "storage: online snapshot: PbtLite cluster 0 has a current value outside its finite bounds"
+        );
+    }
+
+    #[test]
+    fn restored_state_rejects_a_current_value_below_its_lower_bound() {
+        let mut engine = PbtEngine::new(&[vec![1.0]], 2, 1.5, 0.5);
+        engine.clusters[0].current = 0.5;
+        engine.clusters[0].lo = 1.0;
+        engine.clusters[0].hi = 2.0;
+
+        assert_eq!(
+            engine
+                .validate_restored_state()
+                .expect_err("value below lower bound is invalid")
+                .to_string(),
+            "storage: online snapshot: PbtLite cluster 0 has a current value outside its finite bounds"
+        );
+    }
+
+    #[test]
+    fn restored_state_accepts_a_current_value_at_its_upper_bound() {
+        let mut engine = PbtEngine::new(&[vec![1.0]], 2, 1.5, 0.5);
+        engine.clusters[0].current = 2.0;
+        engine.clusters[0].lo = 1.0;
+        engine.clusters[0].hi = 2.0;
+
+        engine
+            .validate_restored_state()
+            .expect("a value equal to its finite upper bound is valid");
     }
 }

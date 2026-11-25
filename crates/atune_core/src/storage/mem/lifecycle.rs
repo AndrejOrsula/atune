@@ -1323,3 +1323,136 @@ fn create_planned_replacement(
     record.completed_effects.push(effect_key);
     Ok(ReplacementOutcome::Created(reservation))
 }
+
+#[cfg(test)]
+mod lifecycle_validation_tests {
+    use super::{
+        Inner, OutboxRecord, TrialEntry, commit_stale_failure, page_candidate,
+        validate_advance_state_access, validate_page_anchor,
+    };
+    use crate::error::Error;
+    use crate::id::{StudyId, TrialId, TrialNumber, WorkerId};
+    use crate::storage::finalization::{FINALIZATION_BLOB_KIND, FINALIZATION_BLOB_VERSION};
+    use crate::storage::{
+        FailStaleRequest, FinalizationIntent, LeaseObservation, OutboxAdvanceRequest, OutboxKey,
+        OutboxPhase, StateBlob, TerminalOutcome, finalization,
+    };
+    use crate::trial::{FrozenTrial, TrialState};
+
+    fn held_finalization_inner(study: StudyId) -> Inner {
+        let mut inner = Inner::default();
+        inner.states.insert(
+            finalization::finalization_scope(study),
+            StateBlob::new(
+                FINALIZATION_BLOB_KIND,
+                FINALIZATION_BLOB_VERSION,
+                serde_json::json!({
+                    "fence": 1,
+                    "heartbeat_seq": 1,
+                    "held": true,
+                }),
+            ),
+        );
+        inner
+    }
+
+    #[test]
+    fn page_anchor_requires_matching_terminal_position_within_horizon() {
+        let study = StudyId::new(1);
+        let trial_id = TrialId::new(2);
+        let key = OutboxKey::new(trial_id, WorkerId::new(3), 4);
+        let mut trial = FrozenTrial::new(trial_id, TrialNumber::new(0), study, 0);
+        trial.state = TrialState::Complete;
+        trial.values = Some(vec![1.0]);
+        trial.finished_at_millis = Some(1);
+        let entry = TrialEntry {
+            study,
+            seq: 5,
+            trial,
+        };
+        let record = OutboxRecord {
+            key,
+            terminal: TerminalOutcome::Complete(vec![1.0]),
+            phase: OutboxPhase::Initial,
+            intent: FinalizationIntent::new(),
+            completed_effects: Vec::new(),
+        };
+
+        validate_page_anchor(study, 5, 5, key, &record, &entry).unwrap();
+        assert!(validate_page_anchor(study, 4, 5, key, &record, &entry).is_err());
+        assert!(validate_page_anchor(study, 5, 4, key, &record, &entry).is_err());
+    }
+
+    #[test]
+    fn page_candidate_ignores_records_from_other_studies_and_after_horizon() {
+        let study = StudyId::new(1);
+        let trial_id = TrialId::new(2);
+        let key = OutboxKey::new(trial_id, WorkerId::new(3), 4);
+        let mut trial = FrozenTrial::new(trial_id, TrialNumber::new(0), StudyId::new(9), 0);
+        trial.state = TrialState::Complete;
+        trial.values = Some(vec![1.0]);
+        trial.finished_at_millis = Some(1);
+        let mut inner = Inner::default();
+        inner.trials.insert(
+            trial_id,
+            TrialEntry {
+                study: trial.study,
+                seq: 5,
+                trial,
+            },
+        );
+        let record = OutboxRecord {
+            key,
+            terminal: TerminalOutcome::Complete(vec![1.0]),
+            phase: OutboxPhase::Initial,
+            intent: FinalizationIntent::new(),
+            completed_effects: Vec::new(),
+        };
+
+        assert!(page_candidate(&inner, study, 5, None, (&key, &record)).is_none());
+        inner.trials.get_mut(&trial_id).unwrap().study = study;
+        assert!(page_candidate(&inner, study, 5, None, (&key, &record)).is_some());
+        assert!(page_candidate(&inner, study, 4, None, (&key, &record)).is_none());
+    }
+
+    #[test]
+    fn one_supplied_outbox_state_blob_still_requires_finalization_ownership() {
+        let study = StudyId::new(1);
+        let key = OutboxKey::new(TrialId::new(2), WorkerId::new(3), 4);
+        let request = OutboxAdvanceRequest::new(key, OutboxPhase::Effects)
+            .with_sampler_state(StateBlob::new("sampler", 1, serde_json::json!({"step": 1})));
+
+        assert!(matches!(
+            validate_advance_state_access(&held_finalization_inner(study), study, None, &request),
+            Err(Error::LeaseLost)
+        ));
+    }
+
+    #[test]
+    fn stale_failure_with_initial_state_requires_finalization_ownership() {
+        let study = StudyId::new(1);
+        let trial_id = TrialId::new(2);
+        let owner = WorkerId::new(3);
+        let key = OutboxKey::new(trial_id, owner, 4);
+        let observation =
+            LeaseObservation::new(trial_id, TrialState::Running, Some(owner), 4, Some(100), 1);
+        let request = FailStaleRequest::new(observation, 200, 100, "stale").with_intent(
+            FinalizationIntent::new().with_sampler_state(StateBlob::new(
+                "sampler",
+                1,
+                serde_json::json!({"step": 1}),
+            )),
+        );
+
+        assert!(matches!(
+            commit_stale_failure(
+                &mut held_finalization_inner(study),
+                study,
+                request,
+                key,
+                200
+            ),
+            Err(Error::LeaseLost)
+        ));
+    }
+}

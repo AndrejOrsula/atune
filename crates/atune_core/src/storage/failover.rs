@@ -802,14 +802,15 @@ mod tests {
     use crate::space::{Assignment, ParamValue};
     use crate::storage::{
         ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FinalizationIntent, MemStorage,
-        OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageRequest, OutboxPhase,
-        RenewRequest, ReplacementSpec, ReservationOutcome, ReserveAndCreateRequest, Storage,
-        TrialOwnerToken,
+        OutboxEffect, OutboxEffectIntent, OutboxEffectKey, OutboxKey, OutboxPage, OutboxPageItem,
+        OutboxPageRequest, OutboxPhase, RenewRequest, ReplacementSpec, ReservationOutcome,
+        ReserveAndCreateRequest, Storage, TrialOwnerToken,
     };
     use crate::study::StudyConfig;
     use crate::telemetry::tests;
     use crate::trial::{TrialDelta, TrialState, TrialTemplate};
 
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fmt::Debug;
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Record};
@@ -947,6 +948,157 @@ mod tests {
             .unwrap(),
             Some(cursor)
         );
+    }
+
+    /// A continuation fails closed when the next page's cursor repeats the
+    /// request's own resume point, or when the cursor lies beyond the page's
+    /// horizon: either would replay or skip outbox items.
+    #[test]
+    fn outbox_continuation_rejects_a_repeated_or_out_of_horizon_cursor() {
+        let study = StudyId::new(1);
+        let key = OutboxKey::new(TrialId::new(2), WorkerId::new(3), 4);
+        let cursor = super::OutboxCursor::new(study, 9, 7, key);
+        let prior = super::OutboxCursor::new(study, 9, 7, key);
+        let request = OutboxPageRequest::new_with_defaults(study).with_after(prior);
+        assert!(matches!(
+            super::next_outbox_request(
+                &OutboxPage::new(Vec::new(), Some(cursor), 9, true),
+                Some(cursor),
+                &request,
+                study,
+            ),
+            Err(error::Error::Conflict(_))
+        ));
+
+        let beyond_horizon = super::OutboxCursor::new(study, 9, 10, key);
+        assert!(matches!(
+            super::next_outbox_request(
+                &OutboxPage::new(Vec::new(), Some(beyond_horizon), 9, true),
+                Some(beyond_horizon),
+                &OutboxPageRequest::new_with_defaults(study),
+                study,
+            ),
+            Err(error::Error::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn failover_retry_attempt_saturates_at_the_limit() {
+        let storage = MemStorage::new();
+        let study = storage
+            .create_study(StudyConfig::new("retry-overflow"))
+            .unwrap();
+        let created = storage.create_trial(study, None).unwrap();
+        let mut trial = storage.get_trial(created.id).unwrap();
+        trial.retries = u32::MAX;
+
+        let intent = super::failover_intent(&trial, true);
+        let [effect] = intent.effects.as_slice() else {
+            panic!(
+                "expected one replacement effect, got {}",
+                intent.effects.len()
+            );
+        };
+        let OutboxEffect::CreateReplacement(replacement) = &effect.effect else {
+            panic!("expected a replacement effect");
+        };
+        assert_eq!(replacement.attempt, u32::MAX);
+        assert_eq!(replacement.retry_of, Some(trial.id));
+
+        let ordinary = storage.create_trial(study, None).unwrap();
+        let mut ordinary = storage.get_trial(ordinary.id).unwrap();
+        ordinary.retries = 4;
+        let intent = super::failover_intent(&ordinary, true);
+        let [effect] = intent.effects.as_slice() else {
+            panic!(
+                "expected one replacement effect, got {}",
+                intent.effects.len()
+            );
+        };
+        let OutboxEffect::CreateReplacement(replacement) = &effect.effect else {
+            panic!("expected a replacement effect");
+        };
+        assert_eq!(replacement.attempt, 5);
+        assert_eq!(replacement.retry_of, Some(ordinary.id));
+    }
+
+    #[test]
+    fn outbox_continuation_rejects_each_mismatched_cursor_component() {
+        let study = StudyId::new(1);
+        let request = OutboxPageRequest::new_with_defaults(study);
+        let key = OutboxKey::new(TrialId::new(2), WorkerId::new(3), 4);
+
+        let wrong_study = super::OutboxCursor::new(StudyId::new(5), 9, 7, key);
+        assert!(matches!(
+            super::next_outbox_request(
+                &OutboxPage::new(Vec::new(), Some(wrong_study), 9, true),
+                Some(wrong_study),
+                &request,
+                study,
+            ),
+            Err(error::Error::Conflict(_))
+        ));
+
+        let wrong_horizon = super::OutboxCursor::new(study, 8, 7, key);
+        assert!(matches!(
+            super::next_outbox_request(
+                &OutboxPage::new(Vec::new(), Some(wrong_horizon), 9, true),
+                Some(wrong_horizon),
+                &request,
+                study,
+            ),
+            Err(error::Error::Conflict(_))
+        ));
+
+        let previous = super::OutboxCursor::new(study, 9, 7, key);
+        let next = super::OutboxCursor::new(study, 9, 8, key);
+        assert!(matches!(
+            super::next_outbox_request(
+                &OutboxPage::new(Vec::new(), Some(next), 9, true),
+                Some(previous),
+                &request,
+                study,
+            ),
+            Err(error::Error::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn outbox_page_rejects_a_cursor_that_does_not_advance() {
+        let storage = MemStorage::new();
+        let study = storage
+            .create_study(StudyConfig::new("cursor-progress"))
+            .unwrap();
+        let trial = running(&storage, study, None, WorkerId::new(4), 0);
+        let lifecycle = storage.trial_lifecycle().unwrap();
+        let observation = lifecycle.observe(trial).unwrap();
+        assert!(
+            lifecycle
+                .fail_stale(FailStaleRequest::new(
+                    observation,
+                    1,
+                    0,
+                    "test terminal record"
+                ))
+                .unwrap()
+        );
+        let key = OutboxKey::new(trial, WorkerId::new(4), observation.epoch());
+        let record = lifecycle.get_outbox(key).unwrap().unwrap();
+        let cursor = super::OutboxCursor::new(study, 9, 7, key);
+        let item = OutboxPageItem::new(cursor, record);
+        let mut seen = BTreeSet::new();
+
+        assert!(matches!(
+            super::validate_page_item(
+                study,
+                9,
+                &item,
+                &BTreeMap::new(),
+                Some((cursor.position(), cursor.key())),
+                &mut seen,
+            ),
+            Err(error::Error::Conflict(_))
+        ));
     }
 
     #[test]

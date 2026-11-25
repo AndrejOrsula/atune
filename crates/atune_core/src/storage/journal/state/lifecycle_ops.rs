@@ -1135,7 +1135,41 @@ fn validate_advance_write_access(
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, JournalState, Op, WorkerId};
+    use super::super::{FrozenTrial, StudyConfig, StudyEntry, TrialEntry};
+    use super::{
+        Error, FinalizationIntent, JournalState, Op, StateBlob, StudyId, TrialId, TrialNumber,
+        TrialState, WorkerId,
+    };
+    use crate::attrs::UserAttrs;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn state_with_trial() -> (JournalState, StudyId, TrialId) {
+        let study = StudyId::new(1);
+        let trial = TrialId::new(1);
+        let mut state = JournalState::default();
+        state.studies.insert(
+            study,
+            StudyEntry {
+                cfg: StudyConfig::new("lifecycle-ops-test"),
+                user_attrs: UserAttrs::new(),
+                next_number: 1,
+                seq: 0,
+                trials: vec![trial],
+                updates: BTreeSet::new(),
+                seen: BTreeMap::new(),
+                constraint_arity: None,
+            },
+        );
+        state.trials.insert(
+            trial,
+            TrialEntry {
+                study,
+                seq: 0,
+                trial: FrozenTrial::new(trial, TrialNumber::new(0), study, 0),
+            },
+        );
+        (state, study, trial)
+    }
 
     #[test]
     fn apply_rejects_base_record_as_change() {
@@ -1151,5 +1185,63 @@ mod tests {
             Err(Error::Storage(message))
                 if message == "journal: a base record replaces the state; it cannot be applied as a change"
         ));
+    }
+
+    #[test]
+    fn transition_into_running_records_worker_without_reassigning_terminal_owner() {
+        let (mut state, _, trial) = state_with_trial();
+        let worker = WorkerId::new(7);
+
+        state
+            .apply_transition(trial, TrialState::Waiting, TrialState::Running, 11, worker)
+            .unwrap();
+        let running = &state.trials[&trial].trial;
+        assert_eq!(running.state, TrialState::Running);
+        assert_eq!(running.worker, Some(worker));
+
+        state
+            .apply_transition(
+                trial,
+                TrialState::Running,
+                TrialState::Complete,
+                12,
+                WorkerId::new(8),
+            )
+            .unwrap();
+        let complete = &state.trials[&trial].trial;
+        assert_eq!(complete.state, TrialState::Complete);
+        assert_eq!(complete.worker, Some(worker));
+        assert_eq!(complete.finished_at_millis, Some(12));
+    }
+
+    #[test]
+    fn canonical_state_replacement_requires_finalization_owner_after_activation() {
+        let (mut state, study, _) = state_with_trial();
+        state.states.insert(
+            super::finalization::reserved_finalization_scope(study),
+            StateBlob::new(
+                super::finalization::FINALIZATION_BLOB_KIND,
+                super::finalization::FINALIZATION_BLOB_VERSION,
+                serde_json::json!({"fence": 1, "heartbeat_seq": 1, "held": false}),
+            ),
+        );
+
+        for intent in [
+            FinalizationIntent::new().with_sampler_state(StateBlob::new(
+                "sampler",
+                1,
+                serde_json::json!({"n": 1}),
+            )),
+            FinalizationIntent::new().with_scheduler_state(StateBlob::new(
+                "scheduler",
+                1,
+                serde_json::json!({"n": 1}),
+            )),
+        ] {
+            assert!(matches!(
+                super::validate_terminal_access(&state, study, &intent, None),
+                Err(Error::LeaseLost)
+            ));
+        }
     }
 }

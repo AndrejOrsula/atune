@@ -230,3 +230,30 @@ pub fn train(x: f64, y: f64) -> (Learner, f64) {
     let value = learner.value();
     (learner, value)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Learner;
+
+    #[test]
+    fn checkpoint_accepts_the_maximum_epoch() {
+        let checkpoint = "ars2:100000000:4800000000:0:0:0:0:0:0";
+        let learner = Learner::from_checkpoint(checkpoint).expect("maximum epoch is valid");
+
+        assert_eq!(learner.epoch, 0x1_0000_0000);
+        assert_eq!(learner.draws, 0x48_0000_0000);
+        assert_eq!(learner.shortfall.to_bits(), 0.0_f64.to_bits());
+        assert!(
+            learner
+                .weights
+                .iter()
+                .all(|weight| weight.to_bits() == 0.0_f64.to_bits())
+        );
+    }
+
+    #[test]
+    fn checkpoint_rejects_the_epoch_after_the_maximum() {
+        let checkpoint = "ars2:100000001:4800000048:0:0:0:0:0:0";
+        assert!(Learner::from_checkpoint(checkpoint).is_none());
+    }
+}

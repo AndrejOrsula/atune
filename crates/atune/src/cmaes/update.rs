@@ -430,3 +430,42 @@ fn calculate_h_sigma(
 fn norm(v: &[f64]) -> f64 {
     v.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::calculate_h_sigma;
+
+    #[test]
+    fn h_sigma_uses_at_least_one_dimension_for_its_threshold() {
+        let c_sigma: f64 = 0.5;
+        let correction = (1.0 - (1.0 - c_sigma).powi(2)).sqrt();
+        let p_sigma_norm = 2.8 * correction;
+
+        let h_sigma = calculate_h_sigma(0, false, c_sigma, p_sigma_norm, 0, 1.0);
+        assert!(
+            h_sigma.abs() < f64::EPSILON,
+            "zero dimensions use the one-dimensional threshold, 2.4 χₙ; h_sigma={h_sigma}"
+        );
+    }
+
+    #[test]
+    fn h_sigma_threshold_is_strict_at_the_boundary() {
+        let threshold = 1.4 + 2.0 / 2.0;
+
+        let h_sigma = calculate_h_sigma(0, false, 1.0, threshold, 1, 1.0);
+        assert!(
+            h_sigma.abs() < f64::EPSILON,
+            "an exactly boundary-length path takes the zero branch; h_sigma={h_sigma}"
+        );
+    }
+
+    #[test]
+    fn h_sigma_is_zero_when_the_path_correction_is_zero() {
+        let h_sigma = calculate_h_sigma(0, false, 0.0, 0.0, 1, 1.0);
+
+        assert!(
+            h_sigma.abs() < f64::EPSILON,
+            "a zero correction cannot qualify the path; h_sigma={h_sigma}"
+        );
+    }
+}

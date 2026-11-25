@@ -156,10 +156,149 @@ fn lock_constraints(
 #[cfg(test)]
 mod tests {
     use crate::errors::AtuneError;
+    use crate::ownership::ParkedTrial;
+    use atune_facade::id::{StudyId, TrialId};
+    use atune_facade::storage::{
+        Cursor, MemStorage, ParamWrite, Scope, SnapshotRequest, StateBlob, Storage,
+        StorageSnapshot, StudyCatalog, SyncPage, TrialLifecycleStorage,
+    };
+    use atune_facade::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
+    use atune_facade::{Error, Result, Study, StudyConfig, UserAttrs};
     use pyo3::Python;
     use std::collections::BTreeMap;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread;
+
+    #[derive(Debug, Default)]
+    struct SnapshotFailingStorage {
+        inner: MemStorage,
+        fail_snapshot: Arc<AtomicBool>,
+    }
+
+    impl Storage for SnapshotFailingStorage {
+        fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+            self.inner.create_study(cfg)
+        }
+
+        fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+            self.inner.study_config(study)
+        }
+
+        fn study_user_attrs(&self, study: StudyId) -> Result<UserAttrs> {
+            self.inner.study_user_attrs(study)
+        }
+
+        fn set_study_user_attr(
+            &self,
+            study: StudyId,
+            key: &str,
+            value: serde_json::Value,
+        ) -> Result<()> {
+            self.inner.set_study_user_attr(study, key, value)
+        }
+
+        fn create_trial(
+            &self,
+            study: StudyId,
+            template: Option<TrialTemplate>,
+        ) -> Result<TrialRecord> {
+            self.inner.create_trial(study, template)
+        }
+
+        fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+            self.inner.try_transition(trial, from, to)
+        }
+
+        fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
+            self.inner.write_params(trial, batch)
+        }
+
+        fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+            self.inner.report(trial, step, values)
+        }
+
+        fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+            self.inner.set_values(trial, values)
+        }
+
+        fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+            self.inner.set_error(trial, message)
+        }
+
+        fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+            self.inner.heartbeat(trial, now_millis)
+        }
+
+        fn set_trial_user_attr(
+            &self,
+            trial: TrialId,
+            key: &str,
+            value: serde_json::Value,
+        ) -> Result<()> {
+            self.inner.set_trial_user_attr(trial, key, value)
+        }
+
+        fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+            self.inner.put_state(scope, blob)
+        }
+
+        fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
+            self.inner.get_state(scope)
+        }
+
+        fn read_snapshot(&self, request: &SnapshotRequest) -> Result<StorageSnapshot> {
+            if self.fail_snapshot.load(Ordering::SeqCst) {
+                return Err(Error::Storage("injected snapshot failure".to_owned()));
+            }
+            self.inner.read_snapshot(request)
+        }
+
+        fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+            self.inner.trial_lifecycle()
+        }
+
+        fn study_catalog(&self) -> Option<&dyn StudyCatalog> {
+            self.inner.study_catalog()
+        }
+
+        fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
+            self.inner.sync(study, cursor)
+        }
+
+        fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+            self.inner.get_trial(trial)
+        }
+    }
+
+    #[test]
+    fn empty_trial_constraints_do_not_read_a_study_snapshot() {
+        let fail_snapshot = Arc::new(AtomicBool::new(false));
+        let storage: Arc<dyn Storage> = Arc::new(SnapshotFailingStorage {
+            fail_snapshot: Arc::clone(&fail_snapshot),
+            ..SnapshotFailingStorage::default()
+        });
+        let study = Arc::new(
+            Study::builder()
+                .storage(Arc::clone(&storage))
+                .create(StudyConfig::new("empty-trial-constraints"))
+                .expect("study creation succeeds before the snapshot fault"),
+        );
+        let ctx = study
+            .ask()
+            .expect("ask succeeds before the snapshot fault")
+            .expect("the study yields a trial");
+        let owner =
+            ParkedTrial::try_new(ctx, Arc::clone(&study)).expect("the context hands off its token");
+        fail_snapshot.store(true, Ordering::SeqCst);
+
+        let result = owner.with_ctx(|ctx| super::remember_trial_constraint_keys(&study, ctx, &[]));
+
+        assert!(
+            result.is_ok(),
+            "empty constraints must bypass snapshot reads, got {result:?}"
+        );
+    }
 
     #[test]
     fn poisoned_constraint_state_returns_typed_error() {

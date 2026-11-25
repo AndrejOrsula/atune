@@ -261,6 +261,177 @@ assert s.trials[0].constraints == [-1.0, 2.5, 0.0]
     });
 }
 
+#[test]
+fn trial_constraint_replay_keeps_source_schema_and_open_int_unit_steps() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"trial_contracts",
+            cr#"
+import atune
+
+# A held-out evaluation reuses the finished source trial. Its test-only
+# constraint must not establish binding metadata on that tune study.
+source = atune.create_study(direction="minimize", n_test_seeds=1, seed=31)
+source.optimize(lambda trial: trial.suggest_float("x", 0.0, 1.0), n_trials=1)
+def held_out(trial):
+    trial.set_constraint("test_limit", -0.25)
+    return trial.suggest_float("x", 0.0, 1.0)
+source.reevaluate(held_out, top_k=1)
+replay_kept_schema_clean = "atune_py.constraint_keys" not in source.user_attrs
+replay_kept_trial_clean = "atune_py.constraint_keys" not in source.trials[0].user_attrs
+source_constraints = source.trials[0].constraints
+
+# A different finished trial is not a replay of the live constrained trial;
+# its schema must still be initialized.
+schema_study = atune.create_study(direction="minimize", seed=32)
+schema_study.optimize(lambda trial: trial.suggest_float("x", 0.0, 1.0), n_trials=1)
+def constrained(trial):
+    trial.set_constraint("live_limit", -0.5)
+    return trial.suggest_float("x", 0.0, 1.0)
+schema_study.optimize(constrained, n_trials=1)
+live_constraint_keys = schema_study.user_attrs.get("atune_py.constraint_keys")
+
+# The seed range names its spread; integer choices must retain unit spacing.
+integer_study = atune.create_study(seed=87)
+integer_values = []
+def sample_integer(trial):
+    value = trial.suggest_open_int("count", 0, 4)
+    integer_values.append(value)
+    return float(value)
+integer_study.optimize(sample_integer, n_trials=12)
+observed_odd_integer = any(value % 2 == 1 for value in integer_values)
+"#,
+        );
+        let replay_kept_schema_clean: bool = module
+            .getattr("replay_kept_schema_clean")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let replay_kept_trial_clean: bool = module
+            .getattr("replay_kept_trial_clean")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let source_constraints: Option<Vec<f64>> = module
+            .getattr("source_constraints")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let observed_odd_integer: bool = module
+            .getattr("observed_odd_integer")
+            .unwrap()
+            .extract()
+            .unwrap();
+        let live_constraint_keys: Option<Vec<String>> = module
+            .getattr("live_constraint_keys")
+            .unwrap()
+            .extract()
+            .unwrap();
+
+        assert!(
+            replay_kept_schema_clean,
+            "held-out constraints must not set source schema"
+        );
+        assert!(
+            replay_kept_trial_clean,
+            "held-out metadata must not alter source trial"
+        );
+        assert_eq!(
+            source_constraints, None,
+            "held-out values are not tune constraints"
+        );
+        assert_eq!(live_constraint_keys, Some(vec!["live_limit".to_owned()]));
+        assert!(
+            observed_odd_integer,
+            "integer open ranges retain unit-step choices"
+        );
+    });
+}
+
+#[test]
+fn objective_constraint_flush_error_overrides_a_successful_return() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"objective_constraint_flush_success",
+            c"
+import atune
+
+study = atune.create_study(seed=0)
+study.optimize(lambda trial: (trial.set_constraint('limit', 0.0), 1.0)[1], n_trials=1)
+
+try:
+    study.optimize(lambda trial: (trial.set_constraint('other', 0.0), 2.0)[1], n_trials=1)
+except atune.AtuneError as error:
+    flush_error = str(error)
+else:
+    flush_error = None
+
+last_state = study.trials[-1].state
+",
+        );
+        let flush_error: Option<String> = module.getattr("flush_error").unwrap().extract().unwrap();
+        let last_state: String = module.getattr("last_state").unwrap().extract().unwrap();
+        assert!(
+            flush_error
+                .as_deref()
+                .is_some_and(|message| message.contains("inconsistent constraint key set")),
+            "constraint schema mismatch must escape optimize: {flush_error:?}"
+        );
+        assert_eq!(last_state, "failed");
+    });
+}
+
+#[test]
+fn objective_constraint_flush_error_overrides_pruned_and_paused_results() {
+    crate::init_python();
+    Python::attach(|py| {
+        let module = support::run(
+            py,
+            c"objective_constraint_flush_stops",
+            c"
+import atune
+
+def mismatched_constraint_then_stop(stop):
+    study = atune.create_study(seed=0)
+    study.optimize(lambda trial: (trial.set_constraint('limit', 0.0), 1.0)[1], n_trials=1)
+
+    def objective(trial):
+        trial.set_constraint('other', 0.0)
+        raise stop()
+
+    try:
+        study.optimize(objective, n_trials=1)
+    except atune.AtuneError as error:
+        flush_error = str(error)
+    else:
+        flush_error = None
+    return flush_error, study.trials[-1].state
+
+pruned_error, pruned_state = mismatched_constraint_then_stop(atune.Pruned)
+paused_error, paused_state = mismatched_constraint_then_stop(atune.Paused)
+",
+        );
+        for (error_name, state_name) in [
+            ("pruned_error", "pruned_state"),
+            ("paused_error", "paused_state"),
+        ] {
+            let error: Option<String> = module.getattr(error_name).unwrap().extract().unwrap();
+            let state: String = module.getattr(state_name).unwrap().extract().unwrap();
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|message| message.contains("inconsistent constraint key set")),
+                "constraint schema mismatch must replace the stop sentinel: {error:?}"
+            );
+            assert_eq!(state, "failed", "{error_name}");
+        }
+    });
+}
+
 /// `Wilcoxon(alpha=)` is validated when the scheduler is built: a level
 /// outside the open interval `(0, 1)` — either endpoint, beyond it, or `NaN` —
 /// raises the core error as `atune.AtuneError`, while an interior level builds.
@@ -297,7 +468,7 @@ accepted = [type(atune.schedulers.Wilcoxon(alpha=a)).__name__ for a in (0.05, 0.
     });
 }
 
-/// a retryable core error and an uncertain commit each raise their own
+/// A retryable core error and an uncertain commit each raise their own
 /// subclass of `AtuneError`, split as `Error::is_retryable` splits them, so a
 /// caller can retry the first and must inspect state after the second; every
 /// other error, `Backpressure` included, stays a plain `AtuneError`.

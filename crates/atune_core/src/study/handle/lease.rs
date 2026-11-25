@@ -1366,16 +1366,108 @@ fn record_claim_latency(
 mod tests {
     use super::{Study, combine_resume_cleanup};
     use crate::clock::ManualClock;
-    use crate::error::Error;
-    use crate::id::{TrialId, WorkerId};
+    use crate::error::{Error, Result};
+    use crate::id::{StudyId, TrialId, WorkerId};
     use crate::space::Assignment;
-    use crate::storage::{ClaimRequest, ClaimTarget};
+    use crate::storage::{
+        ClaimRequest, ClaimTarget, Cursor, MemStorage, ParamWrite, ReplacementSpec,
+        ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, SyncPage,
+        TrialLifecycleStorage,
+    };
     use crate::study::{Budget, StudyConfig};
     use crate::telemetry::OperationId;
-    use crate::trial::{TrialState, TrialTemplate};
-    use std::sync::Arc;
+    use crate::trial::{FrozenTrial, TrialRecord, TrialState, TrialTemplate};
     use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
     use std::thread;
+
+    /// Claims one selected trial after returning its stored snapshot.
+    #[derive(Debug)]
+    struct ClaimAfterReadStorage {
+        inner: MemStorage,
+        claim_after_read: Mutex<Option<TrialId>>,
+    }
+
+    impl Storage for ClaimAfterReadStorage {
+        fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+            self.inner.create_study(cfg)
+        }
+
+        fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+            self.inner.study_config(study)
+        }
+
+        fn create_trial(
+            &self,
+            study: StudyId,
+            template: Option<TrialTemplate>,
+        ) -> Result<TrialRecord> {
+            self.inner.create_trial(study, template)
+        }
+
+        fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+            self.inner.try_transition(trial, from, to)
+        }
+
+        fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
+            self.inner.write_params(trial, batch)
+        }
+
+        fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+            self.inner.report(trial, step, values)
+        }
+
+        fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+            self.inner.set_values(trial, values)
+        }
+
+        fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+            self.inner.set_error(trial, message)
+        }
+
+        fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+            self.inner.heartbeat(trial, now_millis)
+        }
+
+        fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+            self.inner.put_state(scope, blob)
+        }
+
+        fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
+            self.inner.get_state(scope)
+        }
+
+        fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+            self.inner.trial_lifecycle()
+        }
+
+        fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
+            self.inner.sync(study, cursor)
+        }
+
+        fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+            let record = self.inner.get_trial(trial)?;
+            let claim_after_read = {
+                let mut target = self.claim_after_read.lock().unwrap();
+                if *target == Some(trial) {
+                    *target = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if claim_after_read {
+                self.inner
+                    .trial_lifecycle()
+                    .expect("memory storage lifecycle")
+                    .claim(
+                        ClaimRequest::new(ClaimTarget::new_with_paused(trial), WorkerId::new(9), 0)
+                            .with_operation(OperationId::next()),
+                    )?;
+            }
+            Ok(record)
+        }
+    }
 
     fn study(name: &str) -> Study {
         Study::builder()
@@ -1566,5 +1658,155 @@ mod tests {
             TrialState::Paused
         );
         assert_eq!(*study.lock_resume_queue().unwrap(), [target]);
+    }
+
+    #[test]
+    fn ask_reports_missing_resume_target_and_keeps_it_queued() {
+        let study = study("resume-read-cleanup");
+        let missing = TrialId::new(u64::MAX);
+        study.lock_resume_queue().unwrap().push_back(missing);
+
+        let Err(error) = study.ask() else {
+            panic!("a missing queued resume target must refuse startup");
+        };
+        assert!(matches!(error, Error::NotFound(message) if message == missing.to_string()));
+        assert_eq!(*study.lock_resume_queue().unwrap(), [missing]);
+    }
+
+    #[test]
+    fn ask_skips_a_stale_resume_and_resumes_the_next_queued_trial() {
+        let study = study("resume-stale-wake");
+        let completed_ctx = study.ask().unwrap().expect("first trial");
+        let completed = completed_ctx.meta().id;
+        study.tell(completed_ctx, 1.0.into()).unwrap();
+
+        let paused_ctx = study.ask().unwrap().expect("second trial");
+        let paused = paused_ctx.meta().id;
+        study.tell_paused(paused_ctx).unwrap();
+        study.resume_command(paused).unwrap();
+        study.lock_resume_queue().unwrap().push_front(completed);
+
+        let resumed = study.ask().unwrap().expect("next paused trial");
+        assert_eq!(resumed.meta().id, paused);
+        assert_eq!(
+            study.storage.get_trial(paused).unwrap().state,
+            TrialState::Running
+        );
+        assert!(study.lock_resume_queue().unwrap().is_empty());
+        study.tell(resumed, 2.0.into()).unwrap();
+    }
+
+    #[test]
+    fn ask_skips_a_resume_claimed_after_read_and_resumes_the_next_queued_trial() {
+        let storage = Arc::new(ClaimAfterReadStorage {
+            inner: MemStorage::new(),
+            claim_after_read: Mutex::new(None),
+        });
+        let study_storage: Arc<dyn Storage> = Arc::<ClaimAfterReadStorage>::clone(&storage);
+        let study = Study::builder()
+            .storage(study_storage)
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::new_with_trials(2))
+            .create(StudyConfig::new("resume-lost-wake"))
+            .unwrap();
+
+        let first_ctx = study.ask().unwrap().expect("first trial");
+        let first = first_ctx.meta().id;
+        study.tell_paused(first_ctx).unwrap();
+        let next_ctx = study.ask().unwrap().expect("second trial");
+        let next = next_ctx.meta().id;
+        study.tell_paused(next_ctx).unwrap();
+        study.resume_command(first).unwrap();
+        study.resume_command(next).unwrap();
+        *storage.claim_after_read.lock().unwrap() = Some(first);
+
+        let resumed = study.ask().unwrap().expect("next queued resume");
+        assert_eq!(resumed.meta().id, next);
+        assert_eq!(
+            study.storage.get_trial(first).unwrap().state,
+            TrialState::Running
+        );
+        assert_eq!(
+            study.storage.get_trial(next).unwrap().state,
+            TrialState::Running
+        );
+        assert!(study.lock_resume_queue().unwrap().is_empty());
+        study.tell(resumed, 1.0.into()).unwrap();
+    }
+
+    #[test]
+    fn ask_starts_durable_retry_without_rewriting_retry_state() {
+        let study = study("durable-retry-start");
+        let source_ctx = study.ask().unwrap().expect("source trial");
+        let source = source_ctx.meta().id;
+        study.tell(source_ctx, 1.0.into()).unwrap();
+
+        let lifecycle = study.lifecycle().unwrap();
+        let reservation = match lifecycle
+            .reserve_and_create_if_budget(
+                ReserveAndCreateRequest::new(study.id, Some(2)).with_operation(OperationId::next()),
+            )
+            .unwrap()
+        {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => panic!("durable retry reservation should fit"),
+        };
+        let spec = ReplacementSpec::new(
+            TrialTemplate::new_with_fixed_params(Assignment::new()),
+            1,
+            Some(source),
+        );
+        study.queue_replacement(reservation, &spec).unwrap();
+
+        let retry = study.ask().unwrap().expect("reserved retry");
+        assert_eq!(retry.meta().id, reservation.trial_id());
+        assert_eq!(study.retry_record(reservation.trial_id()).unwrap(), None);
+        study.tell(retry, 2.0.into()).unwrap();
+    }
+
+    #[test]
+    fn pre_sync_resume_still_allows_fresh_trial_start() {
+        let study = study("pre-sync-resume-admission");
+        let ctx = study.ask().unwrap().expect("fresh trial");
+        let target = ctx.meta().id;
+        study.tell_paused(ctx).unwrap();
+        study.resume_command(target).unwrap();
+
+        let (should_start_fresh, resumed) = study.try_pre_sync_work(0).unwrap();
+        assert!(should_start_fresh);
+        let resumed = resumed.expect("queued paused trial resumes");
+        assert_eq!(resumed.meta().id, target);
+        study.tell(resumed, 1.0.into()).unwrap();
+    }
+
+    #[test]
+    fn pre_sync_replacement_still_allows_fresh_trial_start() {
+        let study = study("pre-sync-replacement-admission");
+        let source_ctx = study.ask().unwrap().expect("source trial");
+        let source = source_ctx.meta().id;
+        study.tell(source_ctx, 1.0.into()).unwrap();
+
+        let lifecycle = study.lifecycle().unwrap();
+        let reservation = match lifecycle
+            .reserve_and_create_if_budget(
+                ReserveAndCreateRequest::new(study.id, Some(2)).with_operation(OperationId::next()),
+            )
+            .unwrap()
+        {
+            ReservationOutcome::Created(reservation) => reservation,
+            ReservationOutcome::Exhausted => panic!("durable retry reservation should fit"),
+        };
+        let spec = ReplacementSpec::new(
+            TrialTemplate::new_with_fixed_params(Assignment::new()),
+            1,
+            Some(source),
+        );
+        study.queue_replacement(reservation, &spec).unwrap();
+
+        let (should_start_fresh, replacement) = study.try_pre_sync_work(0).unwrap();
+        assert!(should_start_fresh);
+        let replacement = replacement.expect("reserved replacement starts");
+        assert_eq!(replacement.meta().id, reservation.trial_id());
+        study.tell(replacement, 2.0.into()).unwrap();
     }
 }

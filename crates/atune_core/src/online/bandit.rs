@@ -409,6 +409,25 @@ mod tests {
         );
     }
 
+    /// A zero-length ring has no slot to advance into; observing must remain
+    /// safe and arm means still determine the caller-visible selection.
+    #[test]
+    fn zero_window_observation_keeps_selection_defined() {
+        let mut engine = MabcEngine::new(&[vec![10.0, 20.0]], 0, 0.0);
+        let mut out = [0.0];
+
+        engine.select(&mut out);
+        assert_eq!(out[0], 10.0, "both unpulled arms tie at arm 0");
+        engine.observe(Direction::Maximize, 10.0);
+
+        engine.select(&mut out);
+        assert_eq!(out[0], 20.0, "unpulled arm 1 is explored next");
+        engine.observe(Direction::Maximize, 0.0);
+
+        engine.select(&mut out);
+        assert_eq!(out[0], 10.0, "arm 0's greater mean wins");
+    }
+
     /// A non-finite return stops affecting the bandit once its round leaves the
     /// window. Later finite returns still determine the arm ranking.
     #[test]
@@ -492,5 +511,97 @@ mod tests {
         engine.observe(Direction::Minimize, 1.0);
         engine.select(&mut out);
         assert_eq!(out[0], 1.0, "under Minimize the cheaper arm 1 wins");
+    }
+
+    #[test]
+    fn restored_state_rejects_empty_candidate_values() {
+        let mut engine = MabcEngine::new(&[vec![10.0]], 2, 1.0);
+        engine.clusters[0].values.clear();
+        engine.clusters[0].arms.clear();
+
+        assert_eq!(
+            engine
+                .validate_restored_state()
+                .expect_err("empty candidate values are invalid")
+                .to_string(),
+            "storage: online snapshot: Mabc cluster 0 has inconsistent values and arms"
+        );
+    }
+
+    #[test]
+    fn restored_state_rejects_ring_head_at_window_boundary() {
+        let mut engine = MabcEngine::new(&[vec![10.0]], 2, 1.0);
+        engine.clusters[0].ring_head = 2;
+        engine.clusters[0].ring_len = 2;
+
+        assert_eq!(
+            engine
+                .validate_restored_state()
+                .expect_err("ring head must be within the ring")
+                .to_string(),
+            "storage: online snapshot: Mabc cluster 0 ring head is outside its window"
+        );
+    }
+
+    #[test]
+    fn restored_state_rejects_partial_ring_with_misaligned_head() {
+        let mut engine = MabcEngine::new(&[vec![10.0]], 2, 1.0);
+        engine.clusters[0].ring_head = 0;
+        engine.clusters[0].ring_len = 1;
+
+        assert_eq!(
+            engine
+                .validate_restored_state()
+                .expect_err("partial ring head must equal its occupancy")
+                .to_string(),
+            "storage: online snapshot: Mabc cluster 0 has inconsistent ring occupancy"
+        );
+    }
+
+    #[test]
+    fn restored_state_rejects_active_arm_at_arm_count() {
+        let mut engine = MabcEngine::new(&[vec![10.0]], 2, 1.0);
+        engine.clusters[0].active = 1;
+
+        assert_eq!(
+            engine
+                .validate_restored_state()
+                .expect_err("active arm must refer to a candidate")
+                .to_string(),
+            "storage: online snapshot: Mabc cluster 0 active arm is out of range"
+        );
+    }
+
+    #[test]
+    fn restored_state_rejects_ring_arm_at_arm_count() {
+        let mut engine = MabcEngine::new(&[vec![10.0]], 2, 1.0);
+        engine.clusters[0].ring[0].0 = 1;
+
+        assert_eq!(
+            engine
+                .validate_restored_state()
+                .expect_err("ring arm must refer to a candidate")
+                .to_string(),
+            "storage: online snapshot: Mabc cluster 0 ring arm is out of range"
+        );
+    }
+
+    #[test]
+    fn restored_state_counts_partial_ring_from_its_oldest_entry() {
+        let mut engine = MabcEngine::new(&[vec![10.0, 20.0]], 3, 1.0);
+        let cluster = &mut engine.clusters[0];
+        cluster.ring = vec![(1, 5.0), (1, 6.0), (0, 0.0)];
+        cluster.ring_head = 2;
+        cluster.ring_len = 2;
+        cluster.arms[0].win_count = 0;
+        cluster.arms[0].win_sum = 0.0;
+        cluster.arms[1].win_count = 2;
+        cluster.arms[1].win_sum = 11.0;
+
+        // The two live entries both credit arm 1: 5 + 6 = 11. The third slot
+        // is unused, so the partial window is valid despite its default arm 0.
+        engine
+            .validate_restored_state()
+            .expect("partial ring with matching arm totals is valid");
     }
 }

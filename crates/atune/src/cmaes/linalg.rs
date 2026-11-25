@@ -273,3 +273,28 @@ fn rebuild_covariance(basis: &[f64], eigenvalues: &[f64], dim: usize) -> Vec<f64
     symmetrize(&mut out, dim);
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{eigenvector_values, rebuild_covariance};
+
+    #[test]
+    fn eigenvector_values_handles_zero_dimension_without_sampling() {
+        let mut sampled = false;
+        let values = eigenvector_values(0, |_, _| {
+            sampled = true;
+            0.0
+        });
+
+        assert!(values.is_empty());
+        assert!(!sampled);
+    }
+
+    #[test]
+    fn rebuilding_diagonal_covariance_does_not_add_an_offset() {
+        let basis = [1.0, 0.0, 0.0, 1.0];
+        let covariance = rebuild_covariance(&basis, &[2.0, 3.0], 2);
+
+        assert_eq!(covariance, [2.0, 0.0, 0.0, 3.0]);
+    }
+}
