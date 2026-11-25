@@ -744,7 +744,7 @@ mod tests {
     fn minimizer_restarts_at_zero_slope() {
         let mut history = vec![(vec![1.0], vec![1.0])];
         assert_eq!(super::minimizer_direction(&[0.0], &mut history), vec![0.0]);
-        assert!(history.is_empty());
+        assert_eq!(history.len(), 0, "stale curvature must be cleared");
     }
 
     /// Armijo accepts a stationary candidate at equality and returns the

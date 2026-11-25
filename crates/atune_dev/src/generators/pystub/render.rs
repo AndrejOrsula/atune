@@ -547,7 +547,8 @@ pub(super) fn docstring_block(doc: &str, indent: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Member, MemberKind, ModuleSurface, Param, render_module};
+    use super::{Member, MemberKind, ModuleSurface, Param, callable_parameters, render_module};
+    use crate::generators::pystub::introspection::introspect;
     use crate::generators::pystub::table::{SymbolTypes, TypeTable};
 
     #[test]
@@ -606,5 +607,53 @@ mod tests {
             }),
             "{stub}"
         );
+    }
+
+    #[test]
+    fn grid_signature_reserves_a_receiver_slot() {
+        let surfaces = introspect().expect("embedded API introspects");
+        let samplers = surfaces
+            .iter()
+            .find(|surface| surface.dotted == "atune.samplers")
+            .expect("sampler module is present");
+        let grid = samplers
+            .members
+            .iter()
+            .find(|member| member.name == "Grid")
+            .expect("Grid factory is present");
+        let MemberKind::Callable {
+            params,
+            is_method,
+            is_class_method,
+        } = &grid.kind
+        else {
+            panic!("Grid is a callable factory");
+        };
+
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].name, "search_space");
+        assert!(!is_method);
+        assert!(!is_class_method);
+
+        let table = TypeTable::load().expect("pystub type table loads");
+        let types = table
+            .symbols
+            .get("atune.samplers.Grid")
+            .expect("Grid annotations are present");
+        let rendered = callable_parameters(
+            types,
+            "atune.samplers.Grid",
+            params,
+            *is_method,
+            *is_class_method,
+        )
+        .expect("Grid signature renders");
+
+        assert_eq!(
+            rendered,
+            ["search_space: dict[str, Sequence[Any]]".to_owned()]
+        );
+        // One positional parameter plus one receiver slot gives capacity two.
+        assert_eq!(rendered.capacity(), 2);
     }
 }

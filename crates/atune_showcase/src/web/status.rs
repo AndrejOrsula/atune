@@ -1,8 +1,8 @@
 //! Embedding-page ready and startup-error protocol.
 
 use js_sys::{Object, Reflect};
-use wasm_bindgen::JsValue;
 use web_sys::console;
+use web_sys::wasm_bindgen::JsValue;
 
 /// The id the portfolio embed expects in its `wasm-demo-*` messages.
 pub(super) const DEMO_ID: &str = "atune";

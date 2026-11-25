@@ -1,6 +1,12 @@
-# Linux x86_64 / CPython 3.10 CPU examples. No CUDA dependency or GPU execution.
-torch==2.7.1+cpu
+# Linux x86_64 / CPython 3.12 CPU examples. No CUDA dependency or GPU execution.
+torch==2.14.1+cpu
 lightning==2.6.6
-stable-baselines3==2.7.0
-gymnasium==1.2.0
-numpy==2.2.6
+stable-baselines3==2.9.2
+gymnasium==1.4.0
+numpy==2.5.5
+optuna==5.1.0
+plotly==7.2.0
+pytest==9.2.0
+# 4.3.1 is the latest patched filelock release; 4.1.0 is affected by the
+# advisories for the previous CPython 3.10 callback lock.
+filelock==4.3.1

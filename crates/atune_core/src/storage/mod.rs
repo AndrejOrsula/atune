@@ -1,29 +1,24 @@
 //! The storage seam: the only thing workers coordinate through.
 //!
-//! There is no coordinator process in `atune`. Every worker — a thread, a
-//! process running `atune run`, a SLURM array task — talks to one
-//! [`Storage`] and to nothing else. Everything that makes that safe is a
-//! property of this trait — the guide's [Storage](https://andrejorsula.github.io/atune/latest/concepts/storage/)
-//! is the prose version:
+//! Workers coordinate through [`Storage`]. Backends must preserve these
+//! guarantees:
 //!
 //! - trial **numbers are contiguous and race-safe**, so seeds derived from
 //!   them are too;
 //! - state changes go through [`Storage::try_transition`], which reports a
 //!   lost race as `Ok(false)` rather than an error;
-//! - **finished trials are immutable** — which is why a failing worker records
-//!   its error text with [`Storage::set_error`] *before* it transitions the
-//!   trial to [`crate::trial::TrialState::Failed`], and why that text then survives;
+//! - finished trials are immutable; record failure details with
+//!   [`Storage::set_error`] before transitioning to
+//!   [`crate::trial::TrialState::Failed`];
 //! - reads are **incremental**: [`Storage::sync`] returns only what happened
 //!   after a [`Cursor`], which is what keeps the study loop from re-reading
 //!   the whole study on every decision;
 //! - side-channel state is **typed and versioned** ([`StateBlob`]), not a
 //!   pickled-object junk drawer.
 //!
-//! Every backend passes one shared conformance suite: the `conformance`
-//! module, exported by the crate feature of the same name, generates one test
-//! per invariant for any backend that hands it a factory. [`MemStorage`] is
-//! the reference implementation and the oracle the suite is calibrated
-//! against.
+//! The `conformance` feature exports a shared suite for backend
+//! implementations. [`MemStorage`] is the reference implementation. See the
+//! [storage guide](https://andrejorsula.github.io/atune/latest/concepts/storage/).
 
 #[cfg(any(feature = "conformance", test))]
 pub mod conformance;

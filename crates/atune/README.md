@@ -1,13 +1,11 @@
 # `atune`
 
-**Rust-native hyperparameter optimization, built for reinforcement learning.**
+**Rust-native hyperparameter optimization for reinforcement learning.**
 
-This is the facade crate, and its re-export surface is the project's public
-contract. It curates [`atune_core`](https://crates.io/crates/atune_core) into
-the shape you should program against, and wires the optional,
-heavier-dependency algorithms and storage backends behind feature flags. Depend
-on this crate rather than on `atune_core` directly, so that feature unification
-happens in exactly one place.
+This facade curates [`atune_core`](https://crates.io/crates/atune_core) and
+owns feature wiring for optional algorithms and storage backends. Depend on
+`atune` for the public API; its re-exports are the project's supported Rust
+surface.
 
 ## Quickstart
 
@@ -30,53 +28,28 @@ study.optimize(|ctx| {
 let best = study.best_trial()?.expect("256 trials were evaluated");
 ```
 
-Storage is in memory by default — call `.storage(..)` for anything durable —
-and the closure needs no type annotation, because `optimize` is bound by a
-function trait. `optimize_with(&dyn Objective)` is the general form.
+Storage is in memory by default; call `.storage(..)` for durable studies.
+`optimize_with(&dyn Objective)` accepts the general objective trait.
 
 The same study as a runnable file, with its output printed, is
 `cargo run -p atune --example rastrigin`.
 
 ## What you get
 
-- **Studies** — ask/tell, a thread-parallel `optimize` loop, budgets, bounded
-  retries, and resume from durable storage.
-- **Ten samplers** (TPE, CMA-ES, GP-EI, DEHB, NSGA-II, CARBS, and more, with
-  `auto_sampler` to pick one), **nine schedulers** that prune, pause, resume,
-  and fork, and **four storage backends** passing one conformance suite; the
-  catalog below lists each with its feature.
-- **Multi-objective studies** — `atune::pareto` (dominance, non-dominated
-  sorting, crowding distance, feasibility-first typed constraints, exact
-  2-D/3-D hypervolume) and `Study::pareto_front`, the answer `best_trial`
-  correctly refuses to give when a study has more than one direction.
-- **Search spaces three ways into one engine** — `#[derive(Space)]` on a config
-  struct, the string DSL, and define-by-run `suggest_*` on `TrialCtx`. A range
-  any of them declares `open` **grows while the study runs** when the best
-  trials crowd its edge — bounded, vetoed on failure, journaled per decision,
-  with every trial recording the range it actually saw — and
-  `atune::diagnose` (the `diagnose` feature) is the advisory half: the same
-  evidence as findings with a paste-ready fix, for bounds you would rather
-  move yourself.
-- **For reinforcement learning** — the multi-seed `SeedProtocol` (paired common
-  random numbers, a choice of aggregate, a disjoint test-seed re-evaluation
-  stage), PBT/PB2 fork lineages with opt-in restarts and recipe export,
-  checkpoint and recipe estimands with a per-trial resource ledger, and an
-  in-loop `online` tuner. Behind `pb2`, `InRunPopulation` controls members
-  sharing one run; `Ipbt` adds synchronous oversampling, stagnation-triggered
-  shrink-and-perturb restarts, doubled intervals, and restart-level BO. The host
-  applies its ordered weight actions and keeps archived winner checkpoints;
-  `snapshot`/`restore` persist the controller. See the
-  [population training guide](https://andrejorsula.github.io/atune/latest/howto/population-based-training/).
-- **Interoperability** — Optuna journal import and export plus RDB-SQLite export
-  (`optuna-compat` / `optuna-rdb`), so an atune study opens in
-  optuna-dashboard and an Optuna study imports into a backend that supports
-  atomic imports (`AtomicImportStorage`); a Python package built from the
-  `atune_py` crate; `transfer` to warm-start a study from a previous one; and
-  PED-ANOVA hyperparameter importance (`importance`), deterministic and
-  closed-form.
-- **Runs that reproduce from a fixed seed** — trial-number-indexed for the
-  stateless samplers on any number of threads, and single-worker-plus-replayable
-  for the history-dependent ones (TPE, DEHB, CMA-ES, NSGA-II, GP-EI, CARBS).
+- **Studies:** ask/tell, parallel `optimize`, budgets, retries, and durable
+  resume. Memory storage is the default.
+- **Algorithms:** ten samplers, nine schedulers, four storage backends, and
+  multi-objective studies. The catalog lists each algorithm and its feature.
+- **Search spaces:** `#[derive(Space)]`, a string DSL, or define-by-run
+  `suggest_*`; declared open bounds can grow during a study. `diagnose` reports
+  actionable findings without changing a study.
+- **Reinforcement learning:** multi-seed evaluation, PBT/PB2 lineages,
+  checkpoint and recipe evaluation, resource ledgers, and online tuning. See
+  the [population training guide](https://andrejorsula.github.io/atune/latest/howto/population-based-training/).
+- **Interoperability:** Optuna journal import/export, RDB-SQLite export,
+  warm-start transfer, PED-ANOVA importance, and Python bindings.
+- **Reproducibility:** fixed seeds produce repeatable trajectories, including
+  replayable histories for stateful samplers.
 
 Every sampler, scheduler and storage backend, with its feature and its own
 one-line summary, is on the
@@ -88,21 +61,17 @@ something the facade does not export.
 
 | Path | Contents |
 |---|---|
-| crate root and modules | explicit imports for the public facade API |
-| `atune::{attrs, checkpoint, clock, error, exec, id, objective, online, pareto, sampler, scheduler, seed, seed_protocol, space, storage, study, telemetry, trial}` | one module per `atune_core` module, complete enough to *implement* a seam |
-| `atune::{cmaes, gp, pb2, carbs, sqlite, remote, importance, optuna_compat, diagnose}` | the feature-gated algorithms and backends, one module each, present only with the feature named after it |
-| `atune::{transfer, auto_sampler}` | warm-starting a study from a previous one, and the rule-based sampler picker |
-| `atune::output` | staged, identity-checked file publication for exporters (`system`) |
-| `atune::atune_core` | the escape hatch — everything, uncurated |
+| `atune::{attrs, checkpoint, clock, error, exec, id, objective, online, pareto, sampler, scheduler, seed, seed_protocol, space, storage, study, telemetry, trial}` | Core APIs and extension seams |
+| `atune::{cmaes, gp, pb2, carbs, sqlite, remote, importance, optuna_compat, diagnose}` | Optional algorithms and backends, gated by matching features |
+| `atune::{transfer, auto_sampler, output}` | Warm starts, sampler selection, and staged file publication (`system`) |
+| `atune::atune_core` | Uncurated core escape hatch |
 
 ## Features
 
-`default = ["system"]`, and there are thirteen in all. Every one of them — what it
-turns on, what it pulls into your dependency graph, and whether it is on by
-default — is on the
-[feature reference](https://andrejorsula.github.io/atune/latest/reference/features/),
-which is generated from the manifests and so cannot drift from them. Only
-`async` is a reserved name with nothing behind it.
+`system` is the default. The complete feature list and dependency effects are
+in the generated
+[feature reference](https://andrejorsula.github.io/atune/latest/reference/features/).
+Only `async` is a reserved name with nothing behind it.
 
 Without `system` the facade is `wasm32`-compatible, and `optimize` refuses a
 `parallelism` above 1 rather than silently running sequentially.
@@ -114,5 +83,4 @@ Pre-release; APIs may change before 1.0. See the
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](https://github.com/AndrejOrsula/atune/blob/main/LICENSE-APACHE)
-or [MIT license](https://github.com/AndrejOrsula/atune/blob/main/LICENSE-MIT) at your option.
+Choose [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT](https://opensource.org/license/mit).

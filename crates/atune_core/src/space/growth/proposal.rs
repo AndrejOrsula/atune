@@ -660,7 +660,40 @@ mod tests {
         integer_reaches_zero, linear_float_delta, log_int_scale, propose_linear_int,
         propose_log_float,
     };
-    use crate::space::growth::Side;
+    use crate::direction::Direction;
+    use crate::id::{StudyId, TrialId, TrialNumber};
+    use crate::space::ParamValue;
+    use crate::space::growth::{GrowthReplay, Open, Side, SpacePolicy};
+    use crate::trial::{FrozenTrial, TrialState};
+    use crate::view::StudyView;
+
+    fn replay_with_boundary_trials(
+        open: Open,
+        pressed: ParamValue,
+        unpressed: ParamValue,
+    ) -> GrowthReplay {
+        let study = StudyId::new(1);
+        let policy = SpacePolicy::new().insert("x", open).unwrap();
+        let mut view = StudyView::new(study, vec![Direction::Minimize], None);
+        for number in 0..16_u64 {
+            let mut trial = FrozenTrial::new(
+                TrialId::new(1000 + number),
+                TrialNumber::new(number),
+                study,
+                0,
+            );
+            trial.state = TrialState::Complete;
+            trial.values = Some(vec![f64::from(u32::try_from(number).unwrap())]);
+            trial
+                .params
+                .insert("x", if number < 4 { pressed } else { unpressed });
+            view.upsert(trial);
+        }
+
+        let mut replay = GrowthReplay::new(&policy, view.directions());
+        replay.advance(&view);
+        replay
+    }
 
     #[test]
     fn linear_delta_rejects_non_positive_spans_and_accepts_valid_span() {
@@ -768,6 +801,164 @@ mod tests {
         );
         assert_eq!(integer_growth_delta(7, 2.5), Some(11));
         assert_eq!(integer_growth_delta(10, 2.0), Some(10));
+    }
+
+    #[test]
+    fn replay_rounds_an_exact_integer_grid_delta_without_an_extra_step() {
+        let seed = Distribution::try_new_with_stepped_int(-10, -4, 3).unwrap();
+        let replay = replay_with_boundary_trials(
+            Open::new(seed).down(),
+            ParamValue::I64(-10),
+            ParamValue::I64(-4),
+        );
+
+        assert_eq!(
+            replay.live("x"),
+            Some(&Distribution::try_new_with_stepped_int(-16, -4, 3).unwrap())
+        );
+    }
+
+    #[test]
+    fn replay_does_not_stop_a_positive_integer_bound_before_zero() {
+        let seed = Distribution::try_new_with_int(3, 5).unwrap();
+        let replay = replay_with_boundary_trials(
+            Open::new(seed).down(),
+            ParamValue::I64(3),
+            ParamValue::I64(5),
+        );
+
+        assert_eq!(
+            replay.live("x"),
+            Some(&Distribution::try_new_with_int(1, 5).unwrap())
+        );
+        assert_eq!(
+            replay.decisions().last().map(|decision| decision.reason),
+            Some(GrowthReason::Crowding)
+        );
+    }
+
+    #[test]
+    fn replay_uses_the_strictly_positive_integer_sign_barrier() {
+        let seed = Distribution::try_new_with_int(1, 3).unwrap();
+        let replay = replay_with_boundary_trials(
+            Open::new(seed).down(),
+            ParamValue::I64(1),
+            ParamValue::I64(3),
+        );
+
+        assert_eq!(
+            replay.live("x"),
+            Some(&Distribution::try_new_with_int(0, 3).unwrap())
+        );
+        assert_eq!(
+            replay.decisions().last().map(|decision| decision.reason),
+            Some(GrowthReason::SignBarrier)
+        );
+    }
+
+    #[test]
+    fn replay_freezes_an_integer_side_when_growth_lands_exactly_on_zero() {
+        let seed = Distribution::try_new_with_int(1, 2).unwrap();
+        let replay = replay_with_boundary_trials(
+            Open::new(seed).down(),
+            ParamValue::I64(1),
+            ParamValue::I64(2),
+        );
+
+        assert_eq!(
+            replay.live("x"),
+            Some(&Distribution::try_new_with_int(0, 2).unwrap())
+        );
+        assert_eq!(
+            replay.decisions().last().map(|decision| decision.reason),
+            Some(GrowthReason::SignBarrier)
+        );
+    }
+
+    #[test]
+    fn replay_clamps_a_stepped_float_low_to_its_limit_grid_point() {
+        let seed = Distribution::try_new_with_stepped_float(0.0, 0.2, 0.1).unwrap();
+        let replay = replay_with_boundary_trials(
+            Open::new(seed)
+                .down()
+                .factor(3.0)
+                .limit(-0.099_999_999_999_999_98..),
+            ParamValue::F64(0.0),
+            ParamValue::F64(0.2),
+        );
+
+        assert_eq!(
+            replay.live("x"),
+            Some(
+                &Distribution::try_new_with_stepped_float(-0.099_999_999_999_999_98, 0.2, 0.1)
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            clamp_float_low(-1.0, 0.0, false, Some(0.1), -0.85),
+            Some(Distribution::try_new_with_stepped_float(-0.8, 0.0, 0.1).unwrap())
+        );
+        assert_eq!(
+            replay.decisions().last().map(|decision| decision.reason),
+            Some(GrowthReason::LimitReached)
+        );
+    }
+
+    #[test]
+    fn replay_clamps_a_stepped_float_high_to_the_last_grid_point_under_its_limit() {
+        let seed = Distribution::try_new_with_stepped_float(1.0, 1.1, 0.1).unwrap();
+        let replay = replay_with_boundary_trials(
+            Open::new(seed).up().limit(..=1.2),
+            ParamValue::F64(1.1),
+            ParamValue::F64(1.0),
+        );
+
+        assert_eq!(
+            replay.live("x"),
+            Some(&Distribution::try_new_with_stepped_float(1.0, 1.2, 0.1).unwrap())
+        );
+        assert_eq!(
+            replay.decisions().last().map(|decision| decision.reason),
+            Some(GrowthReason::LimitReached)
+        );
+    }
+
+    #[test]
+    fn replay_reports_crowding_when_a_downward_integer_move_lands_on_its_limit() {
+        let seed = Distribution::try_new_with_stepped_int(0, 4, 1).unwrap();
+        let replay = replay_with_boundary_trials(
+            Open::new(seed).down().limit(-4.0..),
+            ParamValue::I64(0),
+            ParamValue::I64(4),
+        );
+
+        assert_eq!(
+            replay.live("x"),
+            Some(&Distribution::try_new_with_stepped_int(-4, 4, 1).unwrap())
+        );
+        assert_eq!(
+            replay.decisions().last().map(|decision| decision.reason),
+            Some(GrowthReason::Crowding)
+        );
+    }
+
+    #[test]
+    fn replay_reports_crowding_when_an_upward_integer_move_lands_on_its_limit() {
+        let seed = Distribution::try_new_with_stepped_int(0, 4, 1).unwrap();
+        let replay = replay_with_boundary_trials(
+            Open::new(seed).up().limit(..=8.0),
+            ParamValue::I64(4),
+            ParamValue::I64(0),
+        );
+
+        assert_eq!(
+            replay.live("x"),
+            Some(&Distribution::try_new_with_stepped_int(0, 8, 1).unwrap())
+        );
+        assert_eq!(
+            replay.decisions().last().map(|decision| decision.reason),
+            Some(GrowthReason::Crowding)
+        );
     }
 
     #[test]

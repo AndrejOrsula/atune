@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -18,6 +20,15 @@ assert _SPEC and _SPEC.loader
 lock_view = importlib.util.module_from_spec(_SPEC)
 sys.modules["atune_release_lock_view"] = lock_view
 _SPEC.loader.exec_module(lock_view)
+
+_LOCK_CHECKER = _ROOT / ".github/release/check_python_locks.py"
+_LOCK_SPEC = importlib.util.spec_from_file_location(
+    "atune_release_python_locks", _LOCK_CHECKER
+)
+assert _LOCK_SPEC and _LOCK_SPEC.loader
+lock_checker = importlib.util.module_from_spec(_LOCK_SPEC)
+sys.modules["atune_release_python_locks"] = lock_checker
+_LOCK_SPEC.loader.exec_module(lock_checker)
 
 # The CPython versions whose slice of each lock `rust.yml`'s pip-audit step
 # audits (`test_live_workflow.py` ties them to CI's interpreters).
@@ -44,7 +55,7 @@ filelock==4.2.1 ; python_full_version >= '3.11' \\
 
 def test_each_python_gets_its_own_fork_without_markers() -> None:
     old, old_count = lock_view.view(FORKED, "3.10.22")
-    new, new_count = lock_view.view(FORKED, "3.12.15")
+    new, new_count = lock_view.view(FORKED, "3.12.16")
     assert old == (
         "boolean-py==5.0 \\\n"
         "    --hash=sha256:aaaa \\\n"
@@ -63,7 +74,7 @@ def test_platform_markers_follow_the_running_platform() -> None:
         f"here==1.0 ; sys_platform == '{platform}' \\\n    --hash=sha256:aaaa\n"
         f"elsewhere==1.0 ; sys_platform != '{platform}' \\\n    --hash=sha256:bbbb\n"
     )
-    text, kept = lock_view.view(lock, "3.12.15")
+    text, kept = lock_view.view(lock, "3.12.16")
     assert kept == 1 and text.startswith("here==1.0 \\\n")
 
 
@@ -71,7 +82,7 @@ def test_platform_markers_follow_the_running_platform() -> None:
     ("lock", "version", "message"),
     [
         ("--index-url https://example.invalid\n", "3.10.22", "not a lock entry"),
-        ("only==1.0 ; python_full_version >= '3.13'\n", "3.12.15", "no entry"),
+        ("only==1.0 ; python_full_version >= '3.13'\n", "3.12.16", "no entry"),
         (FORKED, "3.12", "not a full CPython 3 version"),
     ],
 )
@@ -80,18 +91,58 @@ def test_input_it_cannot_view_is_refused(lock: str, version: str, message: str) 
         lock_view.view(lock, version)
 
 
-AUDITED = sorted(
-    lock
-    for lock in [
-        *_ROOT.glob(".github/release/*-requirements.txt"),
-        _ROOT / "docs/requirements.txt",
-    ]
-    if lock.name != "python-callback-requirements.txt"
+def test_multi_python_runtime_and_docs_locks_keep_interpreter_slices() -> None:
+    expected = {
+        "3.10.22": "2.2.6",
+        "3.11.13": "2.4.6",
+        "3.12.16": "2.5.5",
+    }
+    for lock_path in (
+        _ROOT / ".github/release/python-runtime-requirements.txt",
+        _ROOT / ".github/release/python-docs-build-requirements.txt",
+    ):
+        lock = lock_path.read_text(encoding="utf-8")
+        for python_full_version, numpy_version in expected.items():
+            rendered, _ = lock_view.view(lock, python_full_version)
+            assert f"numpy=={numpy_version}" in rendered, (
+                lock_path,
+                python_full_version,
+                rendered,
+            )
+
+
+AUDIT_LOCKS = lock_checker.pip_audit_lock_paths()
+AUDITED = sorted(_ROOT / lock for lock in AUDIT_LOCKS)
+CALLBACK_LOCK = _ROOT / lock_checker.CALLBACK_INPUT.with_suffix(".txt")
+PIP_AUDIT_PYTHON = yaml.safe_load(
+    (_ROOT / ".github/workflows/rust.yml").read_text(encoding="utf-8")
+)["env"]["PIP_AUDIT_PYTHON"]
+AUDIT_CASES = tuple(
+    (lock, version)
+    for lock in AUDITED
+    for version in ((PIP_AUDIT_PYTHON,) if lock == CALLBACK_LOCK else VIEWS)
 )
+EXPECTED_AUDIT_VIEWS = (len(AUDITED) - 1) * len(VIEWS) + 1
 
 
-@pytest.mark.parametrize("lock", AUDITED, ids=lambda lock: lock.name)
-@pytest.mark.parametrize("version", VIEWS)
+@pytest.fixture
+def pip_audit_run() -> str:
+    workflow = yaml.safe_load(
+        (_ROOT / ".github/workflows/rust.yml").read_text(encoding="utf-8")
+    )
+    [step] = [
+        step
+        for step in workflow["jobs"]["deny"]["steps"]
+        if step.get("name") == "pip-audit (committed Python locks)"
+    ]
+    return step["run"]
+
+
+@pytest.mark.parametrize(
+    ("lock", "version"),
+    AUDIT_CASES,
+    ids=[f"{lock.relative_to(_ROOT)}-{version}" for lock, version in AUDIT_CASES],
+)
 def test_every_audited_lock_has_one_pin_per_package_in_each_view(
     lock: Path, version: str
 ) -> None:
@@ -105,6 +156,184 @@ def test_every_audited_lock_has_one_pin_per_package_in_each_view(
     assert len(set(names)) == kept, f"{lock.name} pins a package twice for {version}"
 
 
-def test_the_audited_set_is_the_one_ci_counts() -> None:
-    # `rust.yml` refuses to pass with fewer than 12 audited locks.
-    assert len(AUDITED) >= 12
+def test_ci_uses_the_canonical_release_lock_inventory(pip_audit_run: str) -> None:
+    assert "check_python_locks.py --list-locks" in pip_audit_run
+    assert pip_audit_run.splitlines()[-2:] == [
+        'test "$audited" -eq "$expected_locks"',
+        'test "$audited_views" -eq "$expected_views"',
+    ]
+    assert 'expected_locks=$(wc -l < "$lock_list")' in pip_audit_run
+    assert 'python_view_count=$(wc -w <<< "$PIP_AUDIT_VIEWS")' in pip_audit_run
+    assert (
+        "expected_views=$(( (expected_locks - 1) * python_view_count + 1 ))"
+        in pip_audit_run
+    )
+    assert (
+        'audit_cache="$(mktemp -d "$RUNNER_TEMP/atune-pip-audit-cache.XXXXXXXX")"'
+        in pip_audit_run
+    )
+    assert (
+        'trap \'rm -rf -- "$audit_cache"; test ! -e "$audit_cache"\' EXIT'
+        in pip_audit_run
+    )
+    assert 'pip-audit" --cache-dir "$audit_cache"' in pip_audit_run
+    assert pip_audit_run.count('pip-audit" --cache-dir "$audit_cache"') == 1
+    assert (
+        '--strict --no-deps --disable-pip --progress-spinner off -r "$view"'
+        in pip_audit_run
+    )
+    assert "view_args=()" in pip_audit_run
+    assert "view_args+=(--torch-cpu-advisory)" in pip_audit_run
+    assert "audit_runs" not in pip_audit_run
+    canonical = tuple(lock for _, lock in lock_checker.LOCK_SPECS) + (
+        Path("docs/requirements.txt"),
+    )
+    assert AUDIT_LOCKS == canonical
+    assert PIP_AUDIT_PYTHON in VIEWS
+    result = subprocess.run(
+        [sys.executable, str(_LOCK_CHECKER), "--list-locks"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert result.stdout.splitlines() == [lock.as_posix() for lock in AUDIT_LOCKS]
+    assert len(AUDIT_LOCKS) == len(set(AUDIT_LOCKS))
+    assert all((_ROOT / lock).is_file() for lock in AUDIT_LOCKS)
+
+
+@pytest.mark.parametrize(
+    ("lock_count", "view_count"),
+    [
+        (0, 0),
+        (len(AUDITED) - 1, EXPECTED_AUDIT_VIEWS),
+        (len(AUDITED), EXPECTED_AUDIT_VIEWS - 1),
+        (len(AUDITED), EXPECTED_AUDIT_VIEWS),
+    ],
+)
+def test_ci_audit_count_gate_rejects_empty_or_partial_work(
+    lock_count: int, view_count: int, pip_audit_run: str
+) -> None:
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            "set -e\n" + "\n".join(pip_audit_run.splitlines()[-2:]),
+        ],
+        env={
+            **os.environ,
+            "audited": str(lock_count),
+            "audited_views": str(view_count),
+            "expected_locks": str(len(AUDITED)),
+            "expected_views": str(EXPECTED_AUDIT_VIEWS),
+        },
+        check=False,
+    )
+    assert (result.returncode == 0) is (
+        lock_count == len(AUDITED) and view_count == EXPECTED_AUDIT_VIEWS
+    )
+
+
+def test_each_python_view_has_a_unique_path_and_nonempty_inventory(
+    pip_audit_run: str,
+) -> None:
+    assert 'view="$views/$python-${lock//\\//_}"' in pip_audit_run
+    assert "--torch-cpu-advisory" in pip_audit_run
+    source_names = [lock.name for lock in AUDITED]
+    assert len(source_names) > len(set(source_names))
+    view_names = [
+        f"{version}-{lock.relative_to(_ROOT).as_posix().replace('/', '_')}"
+        + ("-callback-advisory" if lock == CALLBACK_LOCK else "")
+        for lock, version in AUDIT_CASES
+    ]
+    assert len(view_names) == len(set(view_names))
+    for lock in AUDITED:
+        for version in VIEWS:
+            text, kept = lock_view.view(lock.read_text(encoding="utf-8"), version)
+            assert kept > 0
+            assert text
+
+
+def test_callback_lock_has_one_public_torch_advisory_mapping(tmp_path: Path) -> None:
+    source = CALLBACK_LOCK.read_text(encoding="utf-8")
+    rendered, _ = lock_view.view(source, PIP_AUDIT_PYTHON)
+    expected = lock_view.torch_cpu_advisory_view(rendered)
+    output = tmp_path / "callback-advisory.txt"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(_SCRIPT),
+            str(CALLBACK_LOCK),
+            PIP_AUDIT_PYTHON,
+            str(output),
+            "--torch-cpu-advisory",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert result.stderr == ""
+    assert result.stdout.splitlines()[-1] == "torch CPU advisory mappings: 1"
+    assert output.read_text(encoding="utf-8") == expected
+    assert "--hash=" not in expected
+    assert [line for line in expected.splitlines() if line.startswith("torch==")] == [
+        "torch==2.14.1"
+    ]
+
+
+def test_plain_cli_writes_only_the_targeted_hashes(tmp_path: Path) -> None:
+    lock = tmp_path / "requirements.txt"
+    output = tmp_path / "view.txt"
+    lock.write_text(FORKED, encoding="utf-8")
+    assert lock_view.main(["lock_view.py", str(lock), "3.10.22", str(output)]) == 0
+    assert output.read_text(encoding="utf-8") == lock_view.view(FORKED, "3.10.22")[0]
+
+
+@pytest.mark.parametrize(
+    ("option", "expected_status", "diagnostic"),
+    [
+        ("--unknown", 2, "Usage:"),
+        ("--torch-cpu-advisory", 1, "expected one torch CPU pin"),
+    ],
+)
+def test_cli_refuses_invalid_audit_requests_without_output(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    option: str,
+    expected_status: int,
+    diagnostic: str,
+) -> None:
+    lock = tmp_path / "requirements.txt"
+    output = tmp_path / "view.txt"
+    lock.write_text("filelock==4.3.1\n", encoding="utf-8")
+    args = ["lock_view.py", str(lock), "3.12.16", str(output), option]
+    assert lock_view.main(args) == expected_status
+    assert diagnostic in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_torch_cpu_advisory_view_maps_only_torch_and_drops_its_cpu_hashes() -> None:
+    cpu_view = """\
+numpy==2.5.5
+    --hash=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+torch==2.14.1+cpu
+    --hash=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+filelock==4.3.1
+    --hash=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+"""
+    mapped = lock_view.torch_cpu_advisory_view(cpu_view)
+    assert mapped == "numpy==2.5.5\n" "torch==2.14.1\n" "filelock==4.3.1\n"
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        "torch==2.14.1+cu128\n",
+        "torch==2.14.1\n",
+        "torch==2.14.1+cpu\ntorch==2.14.1+cpu\n",
+        "torch==2.14.1+cpu\nnumpy==2.5.5+local\n",
+    ],
+    ids=["wrong-local", "missing-local", "duplicate-torch", "other-local"],
+)
+def test_torch_cpu_advisory_view_rejects_unexpected_mappings(view: str) -> None:
+    with pytest.raises(ValueError):
+        lock_view.torch_cpu_advisory_view(view)

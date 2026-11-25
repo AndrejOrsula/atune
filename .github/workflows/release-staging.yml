@@ -19,20 +19,20 @@ concurrency:
 env:
   LC_ALL: C
   MSRV: "1.92.0"
-  CURRENT_RUST: "1.98.0"
+  CURRENT_RUST: "1.100.0"
   PYTHON_VERSION: "3.10.22"
-  MATURIN_VERSION: "1.15.0"
-  PIP_VERSION: "26.2"
-  TRUNK_VERSION: "0.21.14"
-  UV_VERSION: "0.8.24"
-  CARGO_DENY: "0.20.2"
-  CARGO_CYCLONEDX_VERSION: "0.5.9"
-  CARGO_CYCLONEDX_CRATE_SHA256: "5d162f67705f0f5038759d73bf546a083bf30e8677c2e944b416bca48d9d69a8"
-  PY_CYCLONEDX_VERSION: "7.3.1"
-  PY_CYCLONEDX_WHEEL_SHA256: "8c5adccefd593e89c0500463649c232625cee8e38dae1a433e057dfa495eff08"
+  MATURIN_VERSION: "1.16.0"
+  PIP_VERSION: "26.3"
+  TRUNK_VERSION: "0.22.2"
+  UV_VERSION: "0.13.10"
+  CARGO_DENY: "0.22.1"
+  CARGO_CYCLONEDX_VERSION: "0.5.10"
+  CARGO_CYCLONEDX_CRATE_SHA256: "705522d9b1837be5dfdd3829791140a85cbba18f64b9af577c932bbbe5dbdba7"
+  PY_CYCLONEDX_VERSION: "9.0.0"
+  PY_CYCLONEDX_WHEEL_SHA256: "15ccb78616831688cab1d1ddd5e0ba2e7886cd83462f63d11d1b922f43a294c0"
   CYCLONEDX_SCHEMA_URL: "https://cyclonedx.org/schema/bom-1.5.schema.json"
   CYCLONEDX_SCHEMA_SHA256: "a00fcba23a44b72179ac1f288be4c3529b59f6e1b3719709a40685f177516b46"
-  SBOM_VALIDATOR_VERSION: "4.25.1"
+  SBOM_VALIDATOR_VERSION: "4.26.0"
   TRANSPORT_RETENTION_DAYS: "7"
   EVIDENCE_RETENTION_DAYS: "90"
   CARGO_TERM_COLOR: always
@@ -57,15 +57,15 @@ jobs:
       matrix:
         include:
           - { runner: [self-hosted, Linux, X64], os: linux-x86_64, rust: "1.92.0" }
-          - { runner: [self-hosted, Linux, X64], os: linux-x86_64, rust: "1.98.0" }
+          - { runner: [self-hosted, Linux, X64], os: linux-x86_64, rust: "1.100.0" }
           - { runner: [self-hosted, Linux, ARM64], os: linux-aarch64, rust: "1.92.0" }
-          - { runner: [self-hosted, Linux, ARM64], os: linux-aarch64, rust: "1.98.0" }
+          - { runner: [self-hosted, Linux, ARM64], os: linux-aarch64, rust: "1.100.0" }
           - { runner: [self-hosted, macOS, X64], os: macos-x86_64, rust: "1.92.0" }
-          - { runner: [self-hosted, macOS, X64], os: macos-x86_64, rust: "1.98.0" }
+          - { runner: [self-hosted, macOS, X64], os: macos-x86_64, rust: "1.100.0" }
           - { runner: [self-hosted, macOS, ARM64], os: macos-aarch64, rust: "1.92.0" }
-          - { runner: [self-hosted, macOS, ARM64], os: macos-aarch64, rust: "1.98.0" }
+          - { runner: [self-hosted, macOS, ARM64], os: macos-aarch64, rust: "1.100.0" }
           - { runner: [self-hosted, Windows, X64], os: windows-x86_64, rust: "1.92.0" }
-          - { runner: [self-hosted, Windows, X64], os: windows-x86_64, rust: "1.98.0" }
+          - { runner: [self-hosted, Windows, X64], os: windows-x86_64, rust: "1.100.0" }
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -75,7 +75,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ matrix.rust }}
 
@@ -214,7 +214,7 @@ jobs:
       # storage.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "22"
+          node-version: "26.13.1"
           package-manager-cache: false
 
       - name: type-check the installed wheel
@@ -353,7 +353,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -489,7 +489,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.CURRENT_RUST }}
           targets: wasm32-unknown-unknown
@@ -499,7 +499,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
 
@@ -824,7 +824,7 @@ jobs:
       # storage.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "22"
+          node-version: "26.13.1"
           package-manager-cache: false
 
       - name: install a tested native wheel and the sdist in isolated environments
@@ -986,8 +986,9 @@ jobs:
                           f"pip {os.environ['PIP_VERSION']} applied maturin exact to isolated PEP 517 build"
                       ),
                       "constraints": [
-                          f"maturin=={os.environ['MATURIN_VERSION']}",
-                          "numpy==2.2.6",
+                          line
+                          for line in Path(compat_constraints).read_text().splitlines()
+                          if line and not line.startswith("#")
                       ],
                       "import_smoke": True,
                       "typing_smoke": True,

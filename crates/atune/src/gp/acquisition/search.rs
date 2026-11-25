@@ -893,7 +893,7 @@ mod tests {
         let axes = Axes::new(&space, /* mixed */ true);
         let eval = |x: &[f64]| -(x[0] - 0.731).powi(2) - (x[1] - 0.371).powi(2);
         let gradient = |x: &[f64]| Some(vec![-2.0 * (x[0] - 0.731), -2.0 * (x[1] - 0.371)]);
-        // 731 is a legal integer choice, and .371 is the continuous maximum.
+        // 731 is a legal integer choice, and 0.371 is the continuous maximum.
         let (point, value) =
             super::bounded_local_search_with_gradient(&eval, &gradient, &axes, vec![0.0, 0.9]);
         assert!((point[0] - 0.731).abs() < 1e-10);
@@ -1196,7 +1196,11 @@ mod tests {
             history: vec![(vec![1.0], vec![1.0], 1.0)],
         };
         assert!(super::lbfgs_search_direction(&mut state, &[1.0]).is_none());
-        assert!(state.history.is_empty());
+        assert_eq!(
+            state.history.len(),
+            0,
+            "non-descent history must be cleared"
+        );
 
         state.gradient[0] = 0.0;
         assert!(super::lbfgs_search_direction(&mut state, &[1.0]).is_none());
@@ -1240,7 +1244,11 @@ mod tests {
             -1.0,
             vec![1e-12],
         ));
-        assert!(curvature_floor.history.is_empty());
+        assert_eq!(
+            curvature_floor.history.len(),
+            0,
+            "curvature-floor step must not add history"
+        );
 
         state.best_x = vec![0.5];
         state.best_value = 1.0;
@@ -1845,11 +1853,74 @@ mod tests {
         );
 
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(3);
-        assert!(super::roulette_batch(&[1.0], &[0.0], 1, &mut rng).is_empty());
+        assert_eq!(
+            super::roulette_batch(&[1.0], &[0.0], 1, &mut rng).len(),
+            0,
+            "zero-weight candidates must not be selected"
+        );
         let mut rng = Xoshiro256PlusPlus::seed_from_u64(13);
         assert_eq!(
             super::roulette_batch(&[1.0, 1.0], &[1.0, 0.0], 2, &mut rng),
             vec![0]
         );
+    }
+
+    #[test]
+    fn local_search_handles_a_zero_derivative_at_a_cauchy_breakpoint() {
+        let axes = Axes::new(&continuous_space(&["x", "y"]), /* mixed */ false);
+        let tiny = 2.0_f64.powi(-540);
+        let eval = |point: &[f64]| point[0] + point[1].powi(2) + tiny * point[1];
+        let gradient = |point: &[f64]| Some(vec![1.0, 2.0 * point[1] + tiny]);
+
+        let (point, value) =
+            super::bounded_local_search_with_gradient(&eval, &gradient, &axes, vec![0.5, 0.0]);
+
+        // At the accepted point (1, tiny), both y terms underflow to zero,
+        // so the returned acquisition is exactly 1.
+        assert_eq!(point[0].to_bits(), 1.0_f64.to_bits());
+        assert_eq!(point[1].to_bits(), tiny.to_bits());
+        assert_eq!(value.to_bits(), 1.0_f64.to_bits());
+    }
+
+    #[test]
+    fn local_search_accepts_the_curvature_equality_candidate() {
+        let axes = Axes::new(&continuous_space(&["x", "y"]), /* mixed */ false);
+        let start = 2.0_f64.powi(-100);
+        let eval = |point: &[f64]| {
+            1.25 * point[1] - point[1].powi(2) - 2.0_f64.powi(30) * (point[0] - start) * point[1]
+        };
+        let gradient = |point: &[f64]| {
+            Some(vec![
+                -2.0_f64.powi(30) * point[1],
+                1.25 - 2.0 * point[1] - 2.0_f64.powi(30) * (point[0] - start),
+            ])
+        };
+
+        let (point, value) =
+            super::bounded_local_search_with_gradient(&eval, &gradient, &axes, vec![start, 0.0]);
+
+        // At y=1/2, 5y/4-y² is 3/8; the tiny x offset contributes a
+        // nonnegative correction. The quarter-step candidate is only 1/4.
+        assert!(value >= 0.375, "{value}");
+        assert!(point[1] > 0.5, "{point:?}");
+    }
+
+    #[test]
+    fn projected_gradient_preserves_negative_zero_at_both_bounds() {
+        let axes = Axes::new(&continuous_space(&["x", "y"]), /* mixed */ false);
+        let eval = |point: &[f64]| point[1];
+        let analytic = |_: &[f64]| Some(vec![0.0, 1.0]);
+        let negative_zero = (-0.0_f64).to_bits();
+
+        for x in [[0.0, 0.5], [1.0, 0.5]] {
+            let (_, gradient) =
+                super::acquisition_loss_gradient(&eval, &analytic, &axes, &[1.0, 1.0], &x);
+            let projected = super::projected_gradient(&x, &gradient, &[1.0, 1.0]);
+            assert_eq!(
+                projected[0].to_bits(),
+                negative_zero,
+                "x={x:?}, gradient={gradient:?}"
+            );
+        }
     }
 }

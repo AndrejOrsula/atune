@@ -353,7 +353,7 @@ fn pruned_terminal_values_are_arity_checked_before_mutation() {
             Err(Error::Conflict(_))
         ));
         assert_eq!(storage.get_trial(token.trial_id()).unwrap(), before);
-        assert!(storage.list_outbox().unwrap().is_empty());
+        assert_eq!(storage.list_outbox().unwrap().len(), 0);
     }
     storage
         .terminal(TerminalRequest::new(

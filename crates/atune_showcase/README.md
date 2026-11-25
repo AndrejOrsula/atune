@@ -1,54 +1,34 @@
 # atune_showcase — the live browser demo
 
-Internal (`publish = false`) crate behind the documentation site's live demo at
-`/<version>/demo/`. A seeded atune study tunes a real reinforcement learner, or
-minimizes a two-dimensional test function, one trial at a time in the browser:
+Unpublished crate behind the docs site's `/<version>/demo/`. A seeded study
+tunes CartPole or minimizes a two-dimensional test function in the browser:
 
 | Problem | Box | Best value |
 |---|---|---|
-| CartPole (the default) | log10 step size × log10 noise in \[−2.5, 0\]² | lower bound 0 (balancing for all 500 steps from the first epoch on); no location is claimed |
-| Rastrigin | \[−5.12, 5.12\]² | 0 at the origin |
-| Ackley | \[−5, 5\]² | 0 at the origin |
-| Rosenbrock | \[−2, 2\] × \[−1, 3\] | 0 at (1, 1) |
-| Himmelblau | \[−5, 5\]² | 0 at four points |
-| Custom | \[−5, 5\]² | not known; the page reports the lowest point of a 129 × 129 grid |
+| CartPole (the default) | log10 step size × log10 noise in [−2.5, 0]² | lower bound 0 (balancing for all 500 steps from the first epoch on); no location is claimed |
+| Rastrigin | [−5.12, 5.12]² | 0 at the origin |
+| Ackley | [−5, 5]² | 0 at the origin |
+| Rosenbrock | [−2, 2] × [−1, 3] | 0 at (1, 1) |
+| Himmelblau | [−5, 5]² | 0 at four points |
+| Custom | [−5, 5]² | not known; the page reports the lowest point of a 129 × 129 grid |
 
-The custom function is a formula in `x` and `y` that the visitor types, or
-draws on the heatmap: with a brush selected, a click or drag appends Gaussian
-valleys or hills to the formula, so the drawing stays an editable, shareable
-expression. The page's link carries the formula in its `f` query key.
+The custom `x`, `y` formula can be typed or drawn as Gaussian valleys and hills;
+the share link carries it in the `f` query key.
 
-Nine of the ten catalog samplers (all but NSGA-III: Random, Grid, QMC, TPE, CMA-ES, GP-EI,
-NSGA-II, DEHB, CARBS) runs under any of the schedulers (none, Median, ASHA,
-Hyperband, Wilcoxon, Patient, PBT, PB2, Freeze-thaw), from a seed and a budget
-of at least 4 trials the visitor sets, with no upper limit, at one of six
-speeds; it opens at seed 42, 100 trials and the fastest speed. GP-EI,
-CARBS and the model map fit their Gaussian processes to the most recent 512
-completed trials, so a trial's cost stops growing there, and Grid's lattice
-stops at atune's 1024 × 1024 points. The page shows the problem's heatmap with the sampled points; a
-model map of what a Gaussian process fitted to the completed trials predicts
-(its mean, standard deviation, or expected improvement; for GP-EI, the model
-GP-EI itself fits); TPE's good set and CMA-ES's search distribution on the
-heatmap; a chart of the values (CARBS: value against cost with its Pareto
-front), each trial's gap to the minimum, or x and y per trial; for CartPole,
-the best policy balancing the pole; and a table of every trial's parameters,
-value, outcome and per-trial seed. Every setting has
-a query key, and the page's share link carries them all. It states facts about
-each run and never ranks the samplers.
+Nine samplers (all but NSGA-III) support the listed schedulers. Visitors set
+seed, budget (at least 4), and speed; defaults are seed 42 and 100 trials.
+GP-EI and CARBS cap fitted history at 512 completed trials; Grid caps its
+lattice at 1024 × 1024. The page shows sampled points, model predictions,
+sampler-specific views, trial values and parameters, and the CartPole policy.
+Settings are shareable by query string. The page describes runs; it does not
+rank samplers.
 
-The model map's GP fit, raster sampling and exact hover predictions run in a
-dedicated Web Worker. The canvas posts GP-EI's training pairs and shades the
-returned samples with the same colors, contours and marker as the inline
-path. Only one map and one hover query can be in flight; replies carry the
-generation, completed trial count and map, so outdated results are discarded.
-Hover readings show `model: …` until the exact pointer position's answer
-arrives. The map uses 64 × 64 cells through 128 fitted points and 48 × 48
-thereafter. Native sessions, tests and browsers where the worker fails keep
-the synchronous fit and row-sliced sampling path. The page exposes the active
-path as `data-model-source` (`worker` or `inline`) beside `data-model-points`,
-and the reading the hover tooltip last drew as `data-model-hover` (mean and
-standard deviation in Rust's round-trip `{:?}` form, empty while none or
-pending).
+The model map's GP fit, raster sampling, and exact hover predictions run in a
+Web Worker. Generation-tagged replies discard stale work; only one map and one
+hover query run at a time. `data-model-source` and `data-model-points` expose
+the active path and history size; `data-model-hover` exposes the tooltip's last
+drawn reading (Rust `{:?}` form, empty while absent or pending). Native runs,
+tests, and worker failures use the synchronous inline fallback.
 
 The page shares the portfolio's look through its demo kit v1
 (<https://andrejorsula.github.io/demo-kit/v1/>): `demo-kit/` holds

@@ -286,7 +286,7 @@ mod tests {
             0.0
         });
 
-        assert!(values.is_empty());
+        assert_eq!(values, Vec::<f64>::new());
         assert!(!sampled);
     }
 

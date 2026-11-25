@@ -1,12 +1,11 @@
 # `atune_derive`
 
-Procedural macros for [`atune`](https://crates.io/crates/atune).
+Procedural macros re-exported by [`atune`](https://crates.io/crates/atune).
 
 ## `#[derive(Space)]`
 
-Turns a flat configuration struct into a typed search space — the static,
-well-lit half of atune's two-layer space model (the string DSL is the dynamic
-half; both lower to the same `SpaceSchema`/`Distribution` engine).
+Turns a flat configuration struct into a typed search space. The string DSL
+and derive macro both use the same `SpaceSchema` and `Distribution` engine.
 
 ```rust
 use atune::Space;
@@ -21,28 +20,20 @@ struct Ppo {
 }
 ```
 
-A field's range may also be declared **open** — `#[space(range = 0.0..=10.0, open = up, limit = ..=200.0)]`, or `#[space(around = 0.01, times = 100.0)]` for
-a centre with no hard bounds — and the bound then grows while the study runs;
-the same `open`/`limit`/`around`/`times`/`plus` keywords as the string DSL.
+Ranges can grow during a study, for example
+`#[space(range = 0.0..=10.0, open = up, limit = ..=200.0)]`; `around`, `times`,
+`plus`, and `sides` also declare growth policies. The generated `Space`
+implementation provides `schema()`, `decode(&Assignment)`, `encode(&self)`,
+and `policy()`.
 
-The generated `impl Space` provides `schema()` (name → `Distribution`, in
-declaration order), `decode(&Assignment)`, `encode(&self)` and `policy()` —
-the growth policy the struct declares, empty unless a field opts in with
-`open` or `around`.
-
-On the struct, `#[space(crate = path)]` overrides the generated code's default
-`::atune` path, for renamed dependencies or code inside the facade itself.
-
-The full `#[space(...)]` grammar, the field-type mapping and the list of things
-that are a *compile* error rather than a runtime one are on the
-[search-space reference](https://andrejorsula.github.io/atune/latest/reference/space-dsl/),
-alongside the string DSL they lower to.
+Use `#[space(crate = path)]` to override generated code's default `::atune`
+path. The full grammar, field mapping, and compile-time errors are in the
+[search-space reference](https://andrejorsula.github.io/atune/latest/reference/space-dsl/).
 
 ## Don't depend on this crate directly
 
-The facade re-exports the derive (and the `Space` trait); the generated code
-names `::atune::…`, so a `#[derive(Space)]` user depends on `atune`, not on
-`atune_derive`.
+Generated code refers to `::atune`. Depend on the facade, which re-exports
+`#[derive(Space)]` and the `Space` trait.
 
 ## Compatibility
 
@@ -51,5 +42,4 @@ Pre-release; APIs may change before 1.0. See the
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](https://github.com/AndrejOrsula/atune/blob/main/LICENSE-APACHE)
-or [MIT license](https://github.com/AndrejOrsula/atune/blob/main/LICENSE-MIT) at your option.
+Choose [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT](https://opensource.org/license/mit).

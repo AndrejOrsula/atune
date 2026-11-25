@@ -23,9 +23,9 @@ hand-written and is never touched.
 
 ## The string DSL
 
-One line of text per parameter, parsed by `atune_core::space::dsl`. This is what `atune run --param` and a TOML overlay accept, so a program becomes tunable with no Rust type at all. The parse is total: every input yields either a validated distribution or a message saying what was expected and where.
+Declare one parameter per line with `atune_core::space::dsl`. `atune run --param` and TOML overlays accept this syntax.
 
-Generated from the `//!` documentation of `crates/atune_core/src/space/dsl.rs`, which is the specification the implementation is reviewed against.
+Source: the module documentation in `crates/atune_core/src/space/dsl.rs`.
 
 ### Grammar
 
@@ -161,65 +161,42 @@ open.
 
 ## The `#[derive(Space)]` attributes
 
-The same engine reached from a Rust struct instead of a string: one `#[space(...)]` attribute per field, checked at compile time. Import the re-exported derive with `use atune::Space;`.
+Declare distributions on Rust struct fields with `#[space(...)]`; the derive checks the attributes at compile time. Import it with `use atune::Space;`.
 
-Generated from the `//!` documentation of `crates/atune_derive/src/lib.rs`, which is the specification the implementation is reviewed against.
+Source: the module documentation in `crates/atune_derive/src/lib.rs`.
 
 ### The attribute grammar
 
-Every field carries at least one `#[space(...)]` attribute (a field with no
-attribute is a compile error, so nothing is silently dropped). Its options
-may be split across several attributes, but an option given twice is an
-error. The forms:
+Every field needs at least one `#[space(...)]` attribute. Options may be
+split across attributes, but duplicates are errors.
 
 | Attribute | Field types | Lowers to |
 |---|---|---|
-| `#[space(range = LOW..=HIGH)]` | `f32`/`f64`, any integer | `Float` / `Int` |
-| `#[space(log, range = LOW..=HIGH)]` | ditto | logarithmic `Float`/`Int` |
-| `#[space(range = LOW..=HIGH, step = S)]` | ditto | stepped `Float`/`Int` |
+| `#[space(range = LOW..=HIGH)]` | `f32`/`f64`, integers | `Float` / `Int` |
+| `#[space(log, range = LOW..=HIGH)]` | numeric | logarithmic `Float` / `Int` |
+| `#[space(range = LOW..=HIGH, step = S)]` | numeric | stepped `Float` / `Int` |
 | `#[space(range = LOW..=HIGH, open)]` | numeric | open on both sides |
-| `#[space(range = LOW..=HIGH, open = up)]` | numeric | open above the seed |
-| `#[space(range = LOW..=HIGH, open = down)]` | numeric | open below the seed |
-| `#[space(range = LOW..=HIGH, open, limit = LOW..=HIGH)]` | numeric | open with inclusive growth limits |
+| `#[space(range = LOW..=HIGH, open = up/down)]` | numeric | open on one side |
+| `#[space(range = LOW..=HIGH, open, limit = LOW..=HIGH)]` | numeric | inclusive growth limits |
 | `#[space(around = CENTRE, times = FACTOR)]` | `f32`/`f64` | multiplicative open seed |
 | `#[space(around = CENTRE, plus = DELTA)]` | `f32`/`f64` | additive open seed |
-| `#[space(choices = [A, B, C])]` | any integer, an enum, … | `Cat` (value ↔ index) |
-| `#[space]` | `bool` only | `Bool` |
-| `#[space(fixed)]` | any | *excluded from the schema* |
-| `#[space(fixed = EXPR)]` | any | *excluded from the schema* |
+| `#[space(choices = [A, B, C])]` | integers, enums, other supported types | `Cat` |
+| `#[space]` | `bool` | `Bool` |
+| `#[space(fixed)]` or `#[space(fixed = EXPR)]` | any | excluded from schema |
 
-- **`range`** is always **inclusive** (`low..=high`). Float ranges take
-  float literals (`1e-5..=1e-2`), integer ranges take integer literals
-  (`1..=16`); a mismatched literal is a plain type error from the generated
-  constructor call.
-- **`log` and `step` cannot be combined** (a logarithmic *and* uniformly
-  stepped grid is ill-defined — Optuna rejects it too).
-- **`choices`** maps the listed values to categorical indices in order: the
-  labels stored in the schema are the source text of each choice
-  (`64`, `Optimizer::Adam`, …), so an enum is expressed as
-  `#[space(choices = [Enum::A, Enum::B])]`. `encode` finds a value's index
-  with `==`, so a choice field's type must be `PartialEq`. If the field
-  contains a value outside the listed choices, `encode` uses choice index
-  `0`; `decode` rejects an index outside the list. Automatic
-  enumeration of a bare enum field's variants (the companion
-  `#[derive(Categorical)]`) is not implemented.
-- **`fixed`** is a field that is present on the decoded value but **not
-  tuned**: it is excluded from the schema and never appears in an encoded
-  point. On `decode` a bare `#[space(fixed)]` takes the field from the
-  struct's `Default` (so the struct must implement `Default`), and
-  `#[space(fixed = EXPR)]` takes the given expression.
-- **`open`** opts a numeric `range` into growth. Bare `open` grows both
-  sides; `open = up` or `open = down` grows only that side. It may accompany
-  `step`. `limit` optionally caps either growing side and accepts `low..`,
-  `..=high`, or `low..=high`; any upper bound must be inclusive. A limit on a
-  side closed by `open = up`/`down` is rejected, as is `limit` without
-  `open`.
-- **`around`** declares a floating-point seed by centre and exactly one
-  spread: `times = FACTOR` for multiplicative growth or `plus = DELTA` for
-  additive growth. Bare `open` is implied; `open = up`/`down` and `limit`
-  refine it. `times` implies a logarithmic seed, while `plus` implies a
-  linear seed. `around` cannot be combined with `range`, `log`, or `step`.
-  `times` and `plus` are only valid with `around`, and cannot both be given.
+Ranges are inclusive. Float fields require float literals and integer fields
+integer literals. `log` and `step` cannot be combined. `open` may accompany
+`step`; a `limit` requires `open`, applies only to a growing side, and any
+upper bound must be inclusive. `around` requires exactly one of `times` or
+`plus`; it implies `open`, with `times` logarithmic and `plus` linear, and
+cannot be combined with `range`, `log`, or `step`.
+
+`choices` maps values to categorical indices in declaration order and stores
+each label from its source expression. The type must support equality;
+encoding a value outside the choices uses index zero, while decoding an
+invalid index is an error. Bare enum variant enumeration is not supported.
+A bare `fixed` field decodes from `Default`; `fixed = EXPR` supplies the
+value directly.
 
 ### Type mapping
 
@@ -228,42 +205,30 @@ error. The forms:
 | `f32`, `f64` | `Float` |
 | `i8`…`i64`, `u8`…`u64`, `isize`, `usize` | `Int` |
 | `bool` | `Bool` |
-| a `choices = [...]` list (integers, enum variants) | `Cat` |
+| a `choices = [...]` list | `Cat` |
 
-An integer that does not fit its field type on `decode` (for example a
-stored `-1` for a `u32` field) is a clean `Err`, never a panic. `encode`
-is total: an integer field wider than `i64` (only `u64`/`usize`) saturates
-rather than wrapping — a value HPO ranges never reach.
-
-An `f32` field narrows the stored `f64` on `decode`. For a `range` field,
-a stored value inside `LOW..=HIGH` that would round past a bound becomes
-the adjacent `f32` inside it, so the decoded value stays inside the
-declared range; a value an `open` range reached by growing past a declared
-bound narrows unchanged.
+Decoding an integer outside its field type returns an error. `u64` and
+`usize` encode with saturation rather than wrapping. An `f32` field narrows
+the stored `f64`; for a closed range, the result is adjusted to stay inside
+its bounds after rounding. Open-range values beyond the original bounds
+narrow unchanged.
 
 ### What is a compile error
 
-Malformed *attributes* are rejected at compile time with a spanned
-`compile_error!`, never a panic in the macro:
+Malformed attributes produce a spanned `compile_error!`:
 
-- an unknown key (`#[space(foo = 1)]`);
-- a non-inclusive range (`#[space(range = 0..1)]`);
-- `choices` on a floating-point field, or `range` on a `bool` field;
-- `range` on a non-numeric field, or a bare non-`bool` field with no
-  `range`/`choices`/`fixed`;
-- `log` and `step` together, or `fixed` combined with any of
-  `range`/`choices`/`log`/`step`;
-- `open` on a `bool`, choices, or fixed field; `limit` without `open`, or a
-  limit on a closed side; an upper `limit` bound written exclusively;
-- `around` on a non-float field, without exactly one of `times`/`plus`, or
-  combined with `range`/`log`/`step`; `times`/`plus` without `around`;
-- any option repeated, including across multiple field attributes;
-- a field with no `#[space(...)]` attribute at all;
-- a tuple struct, unit struct, enum or union (only named-field structs).
+- unknown keys, non-inclusive ranges, repeated options, or a missing field
+  attribute;
+- `choices` on a floating-point field; `range` on a boolean or non-numeric
+  field; or a bare non-boolean field with no `range`, `choices`, or `fixed`;
+- `log` with `step`, or `fixed` with `range`, `choices`, `log`, or `step`;
+- `open` on a boolean, choices, or fixed field; `limit` without `open`, on a
+  closed side, or with an exclusive upper bound;
+- `around` on a non-float field, with zero or two spreads, or combined with
+  `range`, `log`, or `step`; `times`/`plus` without `around`;
+- tuple, unit, or unsupported item types (only named-field structs work).
 
-Malformed *values* (`low > high`, a logarithmic range with a non-positive
-lower bound, a non-positive step, …) are surfaced at run time as an `Err`
-from [`Space::schema`](https://docs.rs/atune/latest/atune/trait.Space.html#tymethod.schema), because they flow through the fallible
-`Distribution` constructors and a library path must not panic.
+Invalid values such as `low > high`, non-positive log bounds, or non-positive
+steps return an error from [`Space::schema`](https://docs.rs/atune/latest/atune/trait.Space.html#tymethod.schema), not a panic.
 
 <!-- End auto-generated space-dsl -->

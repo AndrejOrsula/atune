@@ -2269,7 +2269,7 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(population.params(1), Some(&initial));
-        assert!(population.decide().unwrap().is_empty());
+        assert_eq!(population.decide().unwrap().len(), 0);
         assert_eq!(population.round(), 1);
         assert_eq!(population.params(1), Some(&initial));
     }

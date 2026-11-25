@@ -181,14 +181,14 @@ impl RunConfig {
     fn policy_trial_note(&self) -> String {
         let episodes = 2 * cartpole::DIRECTIONS;
         let mut note = format!(
-            "Each trial is a full training run in your browser: Augmented Random Search trains a fresh linear policy for {STEPS} epochs of {} iterations, each iteration {episodes} episodes at the trial's step size and noise in {} random directions, and after every epoch evaluates it on {} fixed episodes. The trial's value is the mean shortfall from 500 steps over its epochs: the area above its learning curve.",
+            "Each trial is a full training run: Augmented Random Search trains a fresh linear policy for {STEPS} epochs. Each of its {} iterations runs {episodes} episodes across {} random directions at the trial's step size and noise; each epoch evaluates the policy on {} fixed episodes. Its value is the mean shortfall from 500 steps over epochs: the area above its learning curve.",
             cartpole::ITERATIONS,
             cartpole::DIRECTIONS,
             cartpole::EVAL_EPISODES,
         );
         if self.trains() {
             note.push_str(
-                " The trial reports that mean so far after every epoch and checkpoints the policy's weights with it, so the scheduler decides on real learning curves: a pruned trial stops training, a PBT or PB2 fork trains on from its parent's weights and running mean with its own step size and noise, and Freeze-thaw resumes paused weights. A trial stopped early keeps its last reported value; the heatmap draws it hollow.",
+                " Each epoch reports the running mean and checkpoints the policy weights for scheduler decisions. Pruned trials stop; PBT/PB2 forks continue from a parent's weights and mean with new parameters; Freeze-thaw resumes saved weights. Early stops keep their last reported value and appear hollow on the heatmap.",
             );
         } else {
             note.push_str(" It reports once, after the last epoch.");

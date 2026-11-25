@@ -106,14 +106,17 @@ impl TrialLifecycleStorage for FaultCreate {
         &self,
         request: ReserveAndCreateRequest,
     ) -> Result<ReservationOutcome> {
-        if self
-            .exhausted
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
-        {
-            return Ok(ReservationOutcome::Exhausted);
+        let mut remaining = self.exhausted.load(Ordering::SeqCst);
+        while remaining != 0 {
+            match self.exhausted.compare_exchange_weak(
+                remaining,
+                remaining - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Ok(ReservationOutcome::Exhausted),
+                Err(actual) => remaining = actual,
+            }
         }
         if self.seen.fetch_add(1, Ordering::SeqCst) < self.faults {
             return Err(Error::Storage(

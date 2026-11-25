@@ -34,6 +34,9 @@ HERE = pathlib.Path(__file__).parent
 EXAMPLES = sorted(
     path.name for path in HERE.glob("*.py") if path.name != pathlib.Path(__file__).name
 )
+CPU_TRAINING_EXAMPLES = frozenset(
+    {"cleanrl_loop.py", "lightning_callback.py", "sb3_callback.py"}
+)
 
 
 def test_examples_were_discovered() -> None:
@@ -43,13 +46,20 @@ def test_examples_were_discovered() -> None:
     exactly a gate that cannot go red.
     """
     assert EXAMPLES, f"no examples found under {HERE}"
+    assert CPU_TRAINING_EXAMPLES <= set(EXAMPLES), "a CPU training example is missing"
 
 
-@pytest.mark.parametrize("name", EXAMPLES)
+@pytest.mark.parametrize(
+    "name",
+    EXAMPLES,
+    ids=lambda name: (
+        f"cpu_training_example-{name}" if name in CPU_TRAINING_EXAMPLES else name
+    ),
+)
 def test_example_runs(
     name: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Runs one example, capturing its output, and requires it to clean up.
+    """Runs each example, capturing its output, and requires it to clean up.
 
     Output is captured rather than printed so a failure's traceback is not buried
     under a few hundred lines of trial summaries; on failure the captured text is

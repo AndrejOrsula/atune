@@ -1,49 +1,27 @@
-"""Tune the 2-D Rastrigin function with atune.
+"""Tune the 2-D Rastrigin function, a multimodal benchmark with many local minima.
 
-Rastrigin is the standard multimodal benchmark: a quadratic bowl with a cosine
-ripple laid over it, minimised at the origin with ``f(0, 0) = 0`` and littered
-with local minima that a hill climber falls into. Random search does not solve
-it; it does get close enough to show that the loop works.
+From the checkout, with a virtual environment active, run::
 
-Build and install the wheel first, e.g. from ``crates/atune_py``::
-
-    maturin develop --release
-
-then run::
-
+    maturin develop --release -m crates/atune_py/Cargo.toml
     python examples/python/rastrigin.py
 
-The seed is fixed, so the printed best trial is the same on every run and on any
-number of workers: for the stateless samplers the parameters of trial number *n*
-are a pure function of ``(study seed, n, space)``.
+Stateless samplers derive trial ``n`` from ``(seed, n, space)``, independent of
+worker count. Run ``cargo dev check-parity`` to compare ``best.number``,
+``best.value``, and ``best.param.*`` across Rust and Python, bit for bit.
 
 The parity block
 ----------------
 
-``examples/rust/rastrigin.rs`` is this same program in Rust, and both versions
-end by printing the same ``atune-parity/1`` block — the trial number, the
-objective value and every parameter, at full precision. ``cargo dev
-check-parity`` runs both and compares the two blocks field by field, floats
-**bit for bit**. "The same seed gives the same answer in both languages" is
-therefore a test, not a claim in a README.
+The arithmetic must match across languages:
 
-Two things about the arithmetic follow from that, and neither is obvious from
-reading the objective:
+* **No fused multiply-add.** ``x.mul_add(x, c)`` rounds once; ``x * x + c``
+  rounds after multiplication and again after addition. Python before 3.13 has no
+  ``math.fma``, so both arms use the unfused expression.
+* **Add in the same order.** Floating-point addition is not associative. Both
+  arms group the sum left to right, so the loop assigns instead of using ``+=``.
 
-* **No fused multiply-add.** ``x.mul_add(x, c)`` is the spelling a Rust author
-  reaches for, and it is a *different computation* from ``x * x + c``: the fused
-  instruction rounds once where the separate multiply and add round twice.
-  Python has no ``math.fma`` before 3.13, so this arm could not spell the fused
-  form at all — the Rust arm therefore spells the unfused one. The two happen to
-  agree at these inputs, but that is a property of these numbers rather than of
-  the expression, so neither arm leans on it.
-* **The sum is grouped left to right in both arms**, ``(total + 10.0) + …``.
-  Floating-point addition is not associative, so the grouping is part of the
-  answer and not a matter of taste. That is why the loop below assigns instead
-  of using ``+=``, which would group the other way.
-
-``cos`` is still the platform's libm, which is not required to be correctly
-rounded, so the two arms are compared **on one machine**.
+``cos`` uses platform ``libm``, which need not be correctly rounded; compare the
+arms on one machine.
 """
 
 import math
@@ -51,37 +29,19 @@ from collections.abc import Sequence
 
 import atune
 
-#: The study's name, which is also the parity block's ``study`` field.
 STUDY = "rastrigin"
-
-#: How many configurations to evaluate.
 TRIALS = 256
-
-#: How many of them to evaluate at a time.
 JOBS = 4
-
-#: The seed that makes this run reproducible.
 SEED = 42
-
-#: The sampler this study runs under, for the parity block.
-#:
-#: Written out rather than queried: creating the study *without* a ``sampler``
-#: argument is what selects the default ``Random``, and a sampler handle exposes
-#: no name for a printer to ask for.
+#: The study uses the default Random sampler.
 SAMPLER = "Random"
-
-#: 2π — the same ``float`` the Rust arm gets from ``std::f64::consts::TAU``.
+#: Match Rust's ``std::f64::consts::TAU``.
 TAU = math.tau
 
 
 # --8<-- [start:objective]
 def rastrigin(xs: Sequence[float]) -> float:
-    """The Rastrigin function, ``f(x) = 10n + Σ xᵢ² − 10·cos(2π·xᵢ)``.
-
-    The ``10n`` term is folded in per dimension, and the accumulation is spelled
-    out rather than written ``total += …`` so that it groups exactly as the Rust
-    arm's ``fold`` does (see the module docstring).
-    """
+    """Rastrigin objective: ``f(x) = 10n + Σ xᵢ² − 10·cos(2π·xᵢ)``."""
     total = 0.0
     for x in xs:
         total = total + 10.0 + (x * x - 10.0 * math.cos(TAU * x))
@@ -92,7 +52,6 @@ def rastrigin(xs: Sequence[float]) -> float:
 
 
 def objective(trial: atune.Trial) -> float:
-    """Evaluates one configuration."""
     x = trial.suggest_float("x", -5.12, 5.12)
     y = trial.suggest_float("y", -5.12, 5.12)
     return rastrigin([x, y])
@@ -100,19 +59,6 @@ def objective(trial: atune.Trial) -> float:
 
 # --8<-- [start:parity]
 def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
-    """Prints the ``atune-parity/1`` block.
-
-    The last thing this program writes, and the only part ``cargo dev
-    check-parity`` reads. One ``key: value`` per line, one space after the colon,
-    the fixed keys first and the ``best.param.*`` lines last — **sorted here, by
-    name**, rather than left to the iteration order of whatever map holds the
-    parameters. The block's contract is the printer's job.
-
-    Floats print with ``repr``, which is shortest-round-trip: the text parses
-    back to the same bits on the other side. A precision-limited format like
-    ``:.6f`` would throw the comparison away, which is why the human-readable
-    summary above the block is *not* what the gate reads.
-    """
     print("atune-parity/1")
     print(f"study: {STUDY}")
     print(f"seed: {SEED}")
@@ -130,7 +76,6 @@ def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
 
 
 def main() -> None:
-    """Runs the study and prints its result."""
     # --8<-- [start:study]
     study = atune.create_study(
         direction="minimize",
@@ -150,8 +95,7 @@ def main() -> None:
     for name, param in sorted(best.params.items()):
         print(f"  {name} = {param}")
 
-    # Last, always: the comparator starts at the header line and ignores
-    # everything a reader-friendly example prints above it.
+    # The parity checker reads from this header to end of output.
     print_parity_block(best, value)
 
 

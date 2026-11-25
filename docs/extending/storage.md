@@ -1,24 +1,15 @@
 # Write a storage backend
 
-Storage is the only thing workers coordinate through — there is no coordinator
-process — so its invariants are the ones a bug in your backend would corrupt a
-study through. They are subtle, mostly concurrent, and easy to *almost* get right.
-
-Which is why the strongest thing this page has to tell you is not a walkthrough:
-**the same conformance suite that validates the in-memory, journal, SQLite and
-TCP backends will validate yours, unchanged.** The contract is not left as prose
-for you to interpret. It is a battery of executable checks, written once against
-a factory, and you can run it before you have written a single test of your own.
+Workers coordinate through storage, so backend errors can corrupt study state.
+The same conformance suites used by the in-memory, journal, SQLite, and TCP
+backends are available for yours.
 
 ## What you are signing up to
 
-The base CRUD/read-model methods and a contract with four load-bearing promises:
-trial numbers are contiguous and race-safe; a study's configuration comes back
-exactly as it went in; every state change has exactly one winner; a finished
-trial is immutable. Reads are incremental through a cursor, and side-channel
-state is a typed, versioned blob rather than a junk drawer. Atomic lifecycle and
-study-catalog behavior are opt-in capabilities, so a backend can implement the
-base seam without pretending it can safely provide either.
+The base CRUD/read-model contract requires contiguous, race-safe trial numbers,
+exact configuration round-trips, single-winner state changes, immutable terminal
+trials, cursor-based incremental reads, and typed, versioned side-channel state.
+Atomic lifecycle and study-catalog behavior are separate capabilities.
 
 Two read methods are provided with correct but unbounded defaults:
 `sync_limited` (one bounded page of changed trials) and `sync_head` (the cursor
@@ -46,12 +37,9 @@ tuple. The base `Storage::write_params` method remains tuple-based. Match
 `FencedMutation` with a wildcard arm: if an adapter cannot represent a future
 operation, return `Error::Unsupported` before changing state.
 
-[Storage](../concepts/storage.md) explains all of that from the user's side, and
-it is worth reading first — this page assumes it. One property is worth repeating
-here because it is a requirement on *your code* rather than a feature of the
-system: **storage never reads the operating-system clock implicitly.** Caller
-timestamps are handed in, and storage-owned timestamps come from an injected
-`Clock`, which is what lets a test drive a time-bounded study deterministically.
+**Storage never reads the operating-system clock implicitly.** Use caller
+timestamps or the injected `Clock` for storage-owned timestamps. See
+[Storage](../concepts/storage.md) for the user-facing model.
 
 ### Snapshot compatibility
 
@@ -88,11 +76,8 @@ recovery grace, so later guarded writes from that owner are rejected.
 
 ## The suite is the guide
 
-The suite's own module documentation is the step-by-step walkthrough, its code
-examples are compiled and run by the repository's gate, and it lives at
+The suite module documents its checks and is compiled by the repository gate:
 [`crates/atune_core/src/storage/conformance.rs`](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_core/src/storage/conformance.rs).
-Rather than restate it, here is what it costs you and what it gives back.
-
 Add `atune_core` with the `conformance` feature under `[dev-dependencies]`, so
 the suite is not included in release builds. Use a path or git dependency until
 the first release, as [Install](../tutorial/install.md) explains:
@@ -129,16 +114,10 @@ Every lifecycle check panics at its first call if `trial_lifecycle` returns
 | Pause that atomically replaces both seam states (`FencedMutation::PauseWithState`) | `atune_core::lifecycle_state_conformance_tests!` | 1 |
 | The terminal-finalization outbox: `terminal_with_intent`, `advance_outbox`, outbox reads, `create_replacement`, `put_finalized_state`, and `fail_stale` outbox atomicity | `atune_core::outbox_conformance_tests!` | 4 |
 
-Every built-in backend runs all four. A `Study` reaches each row: it reserves,
-claims, and fences every trial, replaces both seam states atomically when a
-scheduler pauses one, and finalizes every trial through the outbox. The
-lifecycle macros are separate so an adapter can land ownership first and opt
-into the outbox once it is durable, but such an adapter cannot yet run a
-`Study` to completion. The four macros' test names do not collide, so they can
-share one module, kept apart from your own tests.
-`atune_core::storage::lifecycle_conformance::run_all` runs all sixteen
-lifecycle checks (twelve ownership and state checks plus the four outbox
-checks) as one smoke test.
+Every built-in backend runs all four suites. A backend without outbox support
+cannot run a `Study` to completion. The lifecycle macros can share a module and
+`atune_core::storage::lifecycle_conformance::run_all` runs all sixteen lifecycle
+checks as one smoke test.
 
 The four suites are not the whole contract. They do not call the finalization
 claim operations (`observe_finalization`, `acquire_finalization`,
@@ -179,10 +158,8 @@ base suite's concurrent checks they are never no-ops.
 | SQLite | The suite unchanged, through the exported macro, *exactly the way an out-of-tree backend would run it* |
 | Remote | The suite unchanged, over a real loopback TCP connection, against a fresh embedded server per check |
 
-The remote row is the strongest evidence that the suite is genuinely
-backend-agnostic: every invariant is asserted across a socket, including the typed
-error cases and the non-finite float round trips, which are precisely what a
-subtly lossy translation layer would break.
+The remote backend exercises the same invariants across a socket, including typed
+errors and non-finite float round trips.
 
 ## The concurrent checks, and how to know they ran
 

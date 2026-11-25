@@ -1,34 +1,16 @@
-"""Run Optuna code on atune by changing one import.
+"""Optuna 5 compatibility facade over atune.
 
-Replace ``import optuna`` with::
+Replace ``import optuna`` with ``import atune.optuna as optuna``. Supported
+studies, trials, samplers, pruners and distributions run natively; importing
+this package does not import Optuna. A configuration atune cannot run (for
+example, a custom sampler or Optuna database) falls back to installed Optuna
+and emits :class:`~atune.optuna.exceptions.OptunaFallbackWarning`. Use
+:func:`set_fallback` to forbid fallback. Undefined modules resolve from
+installed Optuna when available.
 
-    import atune.optuna as optuna
-
-and a script written for Optuna 5 runs on atune's Rust optimizer: the same
-``create_study``/``optimize``/``ask``/``tell`` calls, the same ``Trial``
-methods, the sampler and pruner classes, distributions, ``TrialState``,
-``TrialPruned``, ``logging`` and ``exceptions``. ``from optuna.x import y``
-becomes ``from atune.optuna.x import y``. Importing this package does not
-import Optuna.
-
-The aim is that *any* Optuna code runs, so nothing is refused outright:
-
-* What atune does, it does natively, with Optuna's defaults and semantics.
-* A study whose configuration needs a feature atune lacks (a custom sampler,
-  an option such as ``TPESampler(gamma=...)``, an Optuna database or journal)
-  runs on a real Optuna installation behind the same interface, and the
-  facade warns once with :class:`~atune.optuna.exceptions.OptunaFallbackWarning`
-  saying why and how to stay on atune. :func:`set_fallback` turns this off.
-* Names the facade does not define (``optuna.integration``,
-  ``optuna.visualization``, ``optuna.artifacts``, ...) come from real Optuna;
-  their functions accept facade studies, trials and distributions.
-
-The deliberate differences are listed in the migration guide
-(``docs/howto/migrate-from-optuna.md``). Everything atune adds stays
-reachable: facade objects forward unknown attributes to the wrapped atune
-objects, ``create_study`` passes extra keywords to :func:`atune.create_study`,
-and ``atune.samplers``/``atune.schedulers`` handles are accepted as
-``sampler=``/``pruner=``.
+Facade objects expose atune-only attributes, and ``create_study`` accepts
+atune keywords and sampler/scheduler handles. See the migration guide for
+behavioral differences: ``docs/howto/migrate-from-optuna.md``.
 """
 
 from __future__ import annotations

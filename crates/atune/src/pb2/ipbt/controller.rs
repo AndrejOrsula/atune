@@ -1644,7 +1644,7 @@ mod restore_and_builder_tests {
             .iter()
             .filter(|row| row.time.total_cmp(&controller.state.spans[0].0).is_eq())
             .collect();
-        assert!(!initial_start_rows.is_empty());
+        assert_ne!(initial_start_rows.len(), 0);
         assert!(initial_start_rows.iter().all(|row| !row.bo));
         for _ in 0..4 {
             complete_round(&mut controller, 1.0);
@@ -1660,7 +1660,7 @@ mod restore_and_builder_tests {
             .iter()
             .filter(|row| row.time.total_cmp(&controller.state.spans[1].0).is_eq())
             .collect();
-        assert!(!restarted_start_rows.is_empty());
+        assert_ne!(restarted_start_rows.len(), 0);
         assert!(restarted_start_rows.iter().all(|row| row.bo));
         for row in &controller.state.rows {
             let restart = controller.state.sources[row.source].restart;
@@ -1813,6 +1813,24 @@ mod restore_and_builder_tests {
         restored
             .restore(&snapshot)
             .expect("live restart snapshot is valid");
+    }
+
+    #[test]
+    fn restore_accepts_prior_source_during_restart_start_evaluation() {
+        let mut controller = controller();
+        complete_round(&mut controller, 1.0);
+        complete_round(&mut controller, 1.0);
+        assert_eq!(controller.restarts(), 1);
+        assert!(controller.state.evaluate_start);
+
+        let original = controller.snapshot().unwrap();
+        let mut snapshot: Snapshot = original.decode().unwrap();
+        snapshot.state.members[0].source = Some(0);
+        let blob = StateBlob::encode("atune.ipbt", 1, &snapshot).unwrap();
+
+        controller
+            .restore(&blob)
+            .expect("prior source is valid during restart start evaluation");
     }
 
     #[test]

@@ -262,7 +262,7 @@ impl Problem {
     pub fn description(&self) -> Cow<'static, str> {
         Cow::Borrowed(match self {
             Self::Cartpole => {
-                "CartPole-v1: every trial trains a linear policy with Augmented Random Search in your browser, at a step size α and an exploration noise ν with log10 α and log10 ν in [−2.5, 0]. After each epoch, 3 fixed evaluation episodes measure the policy's shortfall from 500 steps; the trial's value is the mean shortfall over its epochs, the area above its learning curve, so learning fast scores lower than learning late. 0 is a lower bound: the policy would have to balance the pole for all 500 steps from the first epoch on. The page claims no location for it."
+                "CartPole-v1 trains a linear policy with Augmented Random Search. Tune log10 step size α and log10 exploration noise ν in [−2.5, 0]². Each trial's value is the mean shortfall from 500 steps over 9 epochs (the area above its learning curve). Zero is a lower bound: reaching it requires 500 steps from the first epoch on. The page claims no location."
             }
             Self::Rastrigin => {
                 "Rastrigin on [−5.12, 5.12]²: the global minimum is 0 at the origin, surrounded by a regular grid of local minima."

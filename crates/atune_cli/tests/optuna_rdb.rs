@@ -11,7 +11,7 @@
 //!   the assertion needs neither `rusqlite` nor Python);
 //! - `--optuna` and `--optuna-rdb` compose (each names its own output), and
 //!   `--optuna-rdb` alone writes nothing to stdout;
-//! - an explicit ignored real-Optuna 5.0.0 load opens the database and
+//! - an explicit ignored real-Optuna 5.1.0 load opens the database and
 //!   reads the study back — missing/wrong Optuna fails when the pinned gate
 //!   runs.
 
@@ -75,7 +75,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-/// Asserts `bytes` are an sqlite file stamped as an Optuna 5.0.0 RDB store.
+/// Asserts `bytes` are an sqlite file stamped as the compatible Optuna 5.0.0 RDB baseline.
 fn assert_optuna_sqlite(bytes: &[u8]) {
     assert!(
         bytes.starts_with(b"SQLite format 3\0"),
@@ -171,7 +171,7 @@ fn cli_export_of_missing_study_is_a_usage_error() {
 }
 
 #[test]
-#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+#[ignore = "requires Optuna 5.1.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
 fn real_optuna_loads_the_cli_export() {
     let dir = tempfile::tempdir().unwrap();
     let atj = dir.path().join("s.atj");

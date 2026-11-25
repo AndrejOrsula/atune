@@ -192,7 +192,7 @@ mod native {
             assert!(!options.trials);
             assert_eq!(options.seed, DEFAULT_SEED);
             assert_eq!(options.budget, DEFAULT_BUDGET);
-            assert!(options.only.is_empty());
+            assert_eq!(options.only, Vec::<String>::new());
         }
 
         #[test]

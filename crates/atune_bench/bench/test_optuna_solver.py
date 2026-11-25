@@ -5,7 +5,9 @@ Only the argument handling is exercised; no kurobako study runs. The Python
 because the bridge imports it at module load but these paths never call it.
 """
 
+import builtins
 import importlib
+import importlib.metadata
 import importlib.util
 import sys
 import types
@@ -42,6 +44,62 @@ def test_kwargs_must_be_a_json_object_without_seed(bridge):
     ]:
         with pytest.raises(SystemExit, match=message):
             bridge._parse_kwargs(text)
+
+
+def test_factory_spec_uses_real_optuna_and_kurobako_versions(bridge):
+    try:
+        kurobako_version = importlib.metadata.version("kurobako")
+    except importlib.metadata.PackageNotFoundError:
+        pytest.skip("kurobako not installed; version provenance unavailable")
+    spec = bridge._build_factory("RandomSampler", {}).specification()
+    assert spec.attrs["version"] == (
+        f"optuna={importlib.metadata.version('optuna')}, "
+        f"kurobako-py={kurobako_version}"
+    )
+
+
+def test_factory_import_preserves_existing_pkg_resources_module(bridge, monkeypatch):
+    try:
+        importlib.metadata.version("kurobako")
+    except importlib.metadata.PackageNotFoundError:
+        pytest.skip("kurobako not installed; import identity unavailable")
+
+    import kurobako.solver
+
+    original_module = importlib.import_module("kurobako.solver.optuna")
+    pkg_resources = types.ModuleType("pkg_resources")
+    pkg_resources.DistributionNotFound = importlib.metadata.PackageNotFoundError
+    pkg_resources.get_distribution = importlib.metadata.distribution
+    monkeypatch.setitem(sys.modules, "pkg_resources", pkg_resources)
+    monkeypatch.delitem(sys.modules, "kurobako.solver.optuna")
+    monkeypatch.delattr(kurobako.solver, "optuna", raising=False)
+
+    factory_class = bridge._load_kurobako_factory()
+    factory = factory_class(lambda seed: bridge.optuna.create_study())
+    spec = factory.specification()
+
+    assert sys.modules["pkg_resources"] is pkg_resources
+    assert sys.modules["kurobako.solver.optuna"].OptunaSolverFactory is factory_class
+    assert spec.attrs["version"] == (
+        f"optuna={importlib.metadata.version('optuna')}, "
+        f"kurobako-py={importlib.metadata.version('kurobako')}"
+    )
+    assert original_module is not sys.modules["kurobako.solver.optuna"]
+
+
+def test_factory_import_cleans_temporary_module_after_import_error(bridge, monkeypatch):
+    monkeypatch.delitem(sys.modules, "pkg_resources", raising=False)
+    real_import = builtins.__import__
+
+    def fail_kurobako_adapter(name, *args, **kwargs):
+        if name == "kurobako.solver.optuna":
+            raise RuntimeError("synthetic kurobako import failure")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fail_kurobako_adapter)
+    with pytest.raises(RuntimeError, match="synthetic kurobako import failure"):
+        bridge._load_kurobako_factory()
+    assert "pkg_resources" not in sys.modules
 
 
 @pytest.mark.parametrize(
@@ -90,6 +148,8 @@ def test_a_missing_run_time_package_fails_the_probe(bridge, monkeypatch, sampler
     def without_scipy(name, *args, **kwargs):
         if name == "scipy":
             raise ImportError("no scipy here")
+        if name == "torch" and sampler == "GPSampler":
+            return types.ModuleType("torch")
         return real(name, *args, **kwargs)
 
     monkeypatch.setattr(bridge.importlib, "import_module", without_scipy)

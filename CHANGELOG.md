@@ -7,16 +7,15 @@ before 1.0 means that a **minor** bump may break any API.
 
 <!-- --8<-- [start:body] -->
 
-## \[Unreleased\]
+## [Unreleased]
 
-The first release; nothing has been published yet, so every item is new. The
-[documentation](https://andrejorsula.github.io/atune/latest/) describes each in
-full.
+First release; nothing has been published. See the
+[documentation](https://andrejorsula.github.io/atune/latest/) for details.
 
 ### Added
 
-- **Python adoption**: optional `atune[optuna]` reading snapshots through
-  `atune.optuna.to_optuna_study`, verified with Optuna 5.0.0's history,
+- **Python adoption**: optional `atune[optuna]` snapshots through
+  `atune.optuna.to_optuna_study`, verified with Optuna 5.0.0 history,
   importance and Pareto plots; CPU Lightning, Stable-Baselines3 and
   CleanRL-style callback examples.
 - **Optuna facade**: `import atune.optuna as optuna` runs Optuna 5 scripts on

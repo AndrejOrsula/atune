@@ -1,12 +1,14 @@
 //! Wiring the page's semantic controls to the session: the run, view,
 //! share, and custom-function controls and their event listeners.
 
+use crate::page::query;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use js_sys::futures::{self, JsFuture};
 use js_sys::{Math, Reflect};
-use wasm_bindgen::JsCast;
-use wasm_bindgen::closure::Closure;
+use web_sys::wasm_bindgen::JsCast;
+use web_sys::wasm_bindgen::closure::Closure;
 use web_sys::{Document, console};
 
 use super::{Dom, RANDOM_SEED_LIMIT, Shared};
@@ -18,7 +20,6 @@ use crate::controller::{
 };
 use crate::landscape::{BrushKind, BrushSize, Landscape};
 use crate::problem::Problem;
-use wasm_bindgen_futures::JsFuture;
 use web_sys::{EventTarget, HtmlAnchorElement, KeyboardEvent, VisibilityState};
 
 pub(super) fn wire_controls(
@@ -162,10 +163,7 @@ fn wire_budget(
                     )
                 })
             }
-            Err(_) => Some(format!(
-                "{text:?} was not used: {}",
-                super::query::budget_rule()
-            )),
+            Err(_) => Some(format!("{text:?} was not used: {}", query::budget_rule())),
         };
         budget_input.set_value(&session.controller.config().budget.to_string());
         budget_notice.replace(message);
@@ -184,17 +182,14 @@ fn wire_seed(
     let seed = act(Box::new(move |session| {
         let current = session.controller.config().clone();
         let text = seed_input.value();
-        let message = match super::query::parse_seed(&text) {
+        let message = match query::parse_seed(&text) {
             Some(seed) => {
                 if seed != current.seed {
                     restart(session, current.with_seed(seed));
                 }
                 None
             }
-            None => Some(format!(
-                "{text:?} was not used: {}",
-                super::query::seed_rule()
-            )),
+            None => Some(format!("{text:?} was not used: {}", query::seed_rule())),
         };
         seed_input.set_value(&session.controller.config().seed.to_string());
         seed_notice.replace(message);
@@ -303,7 +298,7 @@ fn wire_share(dom: &Shared<Dom>) -> Result<(), String> {
             return;
         }
         let promise = navigator.clipboard().write_text(&url);
-        wasm_bindgen_futures::spawn_local(async move {
+        futures::spawn_local(async move {
             let text = match JsFuture::from(promise).await {
                 Ok(_) => "Link copied.",
                 Err(_) => "The browser refused the clipboard; copy the link instead.",

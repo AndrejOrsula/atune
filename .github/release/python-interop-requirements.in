@@ -1,2 +1,2 @@
 # Real journal and RDB round trips; benchmark baseline has its own lock.
-optuna==5.0.0
+optuna==5.1.0

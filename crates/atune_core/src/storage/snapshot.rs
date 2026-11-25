@@ -639,6 +639,6 @@ mod outbox_snapshot_tests {
             study,
         )
         .expect("empty traversal");
-        assert!(records.is_empty());
+        assert_eq!(records.len(), 0);
     }
 }

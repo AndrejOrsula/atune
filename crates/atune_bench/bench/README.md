@@ -1,10 +1,9 @@
 # The kurobako benchmark suite
 
-This internal harness drives `atune-solver` and an Optuna reference solver
-through kurobako on matched synthetic problems, budgets, and seeds. It is off
-the shipped crate path. Workflow outputs are candidate artifacts until
-reviewed; the committed `summary.json` is the reviewed source for
-`benchmark.html` and the generated tables on
+This harness runs `atune-solver` and an Optuna reference through kurobako on
+matched synthetic problems, budgets, and seeds. It is not shipped. Workflow
+outputs are candidates until reviewed; committed `summary.json` is the source
+for `benchmark.html` and the generated tables on
 [Benchmarks](../../../docs/explanation/benchmarks.md#the-kurobako-suite).
 
 | File | Role |
@@ -16,22 +15,22 @@ reviewed; the committed `summary.json` is the reviewed source for
 | `oracle.json` | In-repository oracle data used by guide tables |
 | `overhead.py` | Pinned Python references for the separate storage-overhead protocol |
 
-Raw `result.json` is not committed; it is large and regenerable. The summary
-contains the curves and per-repeat finals needed to redraw the page.
+Raw `result.json` is regenerable and not committed. The summary has the curves
+and per-repeat results used to redraw the page.
 
 ## Running it
 
-The workspace reproduction recipe and committed-run provenance live on the
-[Benchmarks page](../../../docs/explanation/benchmarks.md#the-kurobako-suite).
-Run `run_suite.sh` as one operation so artifact labels use the versions and
-metadata collected for that run. The Python reference environment uses the
-hash lock `.github/release/python-benchmark-requirements.txt`:
+The [Benchmarks page](../../../docs/explanation/benchmarks.md#the-kurobako-suite)
+records the reproduction recipe and committed-run provenance. Run
+`run_suite.sh` as one operation so labels use that run's versions and
+metadata. Python references use the hash lock
+`.github/release/python-benchmark-requirements.txt`:
 
 ```sh
 python -m pip install --require-hashes --only-binary=:all: -r .github/release/python-benchmark-requirements.txt
 ```
 
-Native kurobako is a separate executable and is not pinned by that Python lock.
+Native kurobako is separate and is not pinned by this lock.
 
 The generated documentation blocks derive from `summary.json`:
 
@@ -42,23 +41,22 @@ python3 crates/atune_bench/bench/summarize.py \
   --summary crates/atune_bench/bench/summary.json --write
 ```
 
-`--check` is read-only and verifies the summary, HTML, and marked page blocks.
-`--write` regenerates them while preserving surrounding narrative. `PYTHON` is
-optional; without it the run includes atune and kurobako-random, but no Optuna
-comparison. `KUROBAKO_PIN` optionally asks the script to warn on a native
-harness version mismatch. `ARMS_ONLY` filters arm names by shell glob, while
-retaining `kurobako-random`.
+`--check` verifies the summary, HTML, and marked page blocks without writing;
+`--write` regenerates them while preserving narrative. `PYTHON` enables the
+optional Optuna comparison. `KUROBAKO_PIN` enables a native-version warning;
+`ARMS_ONLY` filters arms by shell glob but retains `kurobako-random`.
 
 ### Opt-in arms (`OPTIN_ARMS=1`)
 
-Off by default. This adds selected atune sampler configurations and Optuna
-counterparts; adapter details and supported flags are in the
+Off by default. This adds selected atune configurations and Optuna
+counterparts. Adapter details and flags are in the
 [crate README](../README.md#the-kurobako-solver-adapter-atune-solver). The
-default arms run each sampler's defaults: multivariate TPE with discrete
-kernels, log scoring, the linear split, Optuna bandwidths, and sharpening;
-declaration-order Sobol; GP-EI with Optuna startup and acquisition search; and
-CMA-ES with Optuna initialization. Arms that predate those defaults keep their
-meaning through `--opt-out`, and the `-legacy` arms run the earlier defaults.
+atune defaults include multivariate TPE with discrete kernels, log scoring,
+the linear split, Optuna bandwidths, and sharpening; declaration-order Sobol;
+GP-EI with Optuna startup and acquisition search; and CMA-ES with Optuna
+initialization. `optuna-tpe` explicitly keeps independent TPE across Optuna
+versions. Arms that predate atune's defaults keep their meaning through
+`--opt-out`, and the `-legacy` arms run the earlier defaults.
 
 | atune arm | Setting | Optuna counterpart |
 |---|---|---|
@@ -80,16 +78,18 @@ meaning through `--opt-out`, and the `-legacy` arms run the earlier defaults.
 | `atune-cmaes-margin` | CMA-ES margin | `optuna-cmaes-margin` |
 | `atune-auto-cost` | auto GP cost budget | — (compare with `atune-auto`) |
 
-Optuna solvers are probed and skipped with a note if their required APIs or
-packages are unavailable. The lock pins Optuna 4.9.0, whose default TPE is
-independent; explicit TPE arms keep comparisons meaningful with Optuna 5 too.
-The GP cost budget binds only after about 256 completed trials by default.
+Optuna solvers are skipped with a note if required APIs or packages are absent.
+The lock pins Optuna 5.1.0. Since Optuna 5 defaults TPE to multivariate, the
+base `optuna-tpe` arm sets `multivariate=False` to preserve the independent-TPE
+reference in the reviewed historical run. Constant-liar has no effect in this
+sequential suite. The multivariate arm remains opt-in; GP cost budget binds
+after about 256 completed trials by default.
 
 ## Scope and interpretation
 
-The suite measures samplers on kurobako's built-in synthetic single-objective
-evalset problems. It includes varied continuous landscapes, all-integer and
-log-uniform cases. It does not measure schedulers or multi-fidelity behavior;
+The suite measures samplers on kurobako's synthetic single-objective evalset:
+continuous landscapes, all-integer, and log-uniform cases. It does not measure
+schedulers or multi-fidelity behavior;
 the per-algorithm oracles are listed in the
 [crate README](../README.md#in-repository-oracles). Multi-objective studies
 are refused by kurobako for this solver.
@@ -105,7 +105,7 @@ Beside the paired win rates, `summarize.py` runs a two-sided seed-paired
 Wilcoxon signed-rank test per problem against the baseline and `optuna-tpe`
 (a port of `atune-mo-suite`'s test) and reports the promotion verdict
 verdict in `benchmark.html`: an arm is promoted over an opponent only if it
-loses no problem (worse at p \< 0.05) and wins at least half of them (paired
+loses no problem (worse at p < 0.05) and wins at least half of them (paired
 win rate above one half). The opponents are the page's fixed arms, not each
 setting's current default, so the page is evidence for a benchmark promotion decision rather
 than the decision itself.
@@ -128,7 +128,7 @@ built-in bridge in `optuna_solver.py`.
 ## Storage overhead references
 
 `overhead.py` implements the native `atune-overhead` JSON protocol for Optuna
-5.0.0 and rustuna 0.1.1. Both references run `RandomSampler`, one float
+5.1.0 and rustuna 0.3.1. Both references run `RandomSampler`, one float
 suggestion, and a constant objective against memory, journal, and SQLite
 storage. Select references with `--arms optuna` or `--arms rustuna`; selected
 package versions must match the lock. rustuna requires CPython 3.11 or newer.

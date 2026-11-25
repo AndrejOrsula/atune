@@ -3,9 +3,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use wasm_bindgen::JsCast;
-use wasm_bindgen::closure::Closure;
-use web_sys::{Document, HtmlCanvasElement};
+use js_sys::futures;
+use web_sys::wasm_bindgen::JsCast;
+use web_sys::wasm_bindgen::closure::Closure;
+use web_sys::{Document, HtmlCanvasElement, Window};
 
 use super::model::WorkerService;
 use super::{Dom, Shared, ShowcaseApp, events, query};
@@ -14,14 +15,13 @@ use crate::controller::Controller;
 use eframe::{App, WebLogger, WebOptions, WebRunner};
 use egui::Theme;
 use log::LevelFilter;
-use web_sys::Window;
 
 /// Starts the browser showcase and reports asynchronous startup errors on the page.
 pub fn start() {
     console_error_panic_hook::set_once();
     // An existing logger is kept; a repeated start's SetLoggerError is ignored.
     let _ = WebLogger::init(LevelFilter::Warn);
-    wasm_bindgen_futures::spawn_local(async {
+    futures::spawn_local(async {
         if let Err(message) = run().await {
             super::status::report_startup_error(&message);
         }

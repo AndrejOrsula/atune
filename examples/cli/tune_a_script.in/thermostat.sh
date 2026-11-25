@@ -1,11 +1,4 @@
 #!/bin/sh
-# A thermostat, with nothing in it that knows about atune.
-#
-# Simulates four hours of a heated room, one minute per step, and prints one
-# number on its last line of stdout: the mean squared error against the 21 degree
-# setpoint, in degrees squared. Lower is better. The two gains of the controller
-# are its only settings, and it exits 2 on an argument it does not recognise.
-#
 #   ./thermostat.sh --kp=0.18 --ki=0.0064
 
 set -eu

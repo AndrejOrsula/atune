@@ -148,7 +148,7 @@ Names the `spacedeck` executable `crate::exec::SpacedeckExecutor` invokes, when 
 
 Set by atune in `crates/atune_cli/src/run.rs`; read by atune in `crates/atune_cli/src/common.rs`.
 
-The study `atune ask` and `atune tell` act on when given no `--study`. `atune run` sets it on every trial's child process, so a scripted worker that calls `atune ask` or `atune tell` inherits the right journal without being passed a path. The read commands (`atune best`, `atune trials`, …) do not consult it and always need `--study`. No constant declares it: it is the CLI's own default, resolved in `crates/atune_cli/src/common.rs`.
+Implicit study path for `atune ask` and `atune tell` when `--study` is omitted. `atune run` passes it to each trial child; read commands still require `--study`. The CLI defines this default in `crates/atune_cli/src/common.rs`.
 
 ### `ATUNE_SAMPLER`
 

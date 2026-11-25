@@ -1,50 +1,40 @@
 # Why atune
 
-Hyperparameter optimisation is a solved problem when a trial is a
-`model.fit()` call: the search costs seconds, the trial costs hours, and the
-tuner's own overhead is noise. atune exists for the cases where that stops being
-true — where the training loop is native code, where a trial takes a
-millisecond, where the tuner has to live *inside* the loop, or where the whole
-thing has to ship as one binary.
+When a `model.fit()` trial takes hours, tuner overhead is noise. atune targets
+the cases where that changes: native or millisecond-scale training loops,
+in-loop tuning, or deployment as one binary.
 
-This page states what atune does that is unusual, as **capability rather than
-comparison**. It makes no claim that atune is better than anything; where a
-comparison exists it is a measurement or a citation, and it lives on
-[Benchmarks](benchmarks.md) and [Prior art](prior-art.md) instead.
+This page describes capabilities, not superiority. Comparisons and citations
+live on [Benchmarks](benchmarks.md) and [Prior art](prior-art.md).
 
-Every capability below is in the tree and gated by a test; nothing is released
-yet ([Install](../tutorial/install.md)).
+Every capability below is implemented and test-gated; atune is not yet released
+([Install](../tutorial/install.md)).
 
 ## The unusual things
 
 ### The core is compiled, and it runs where Python cannot
 
-The model layer — studies, trials, spaces, the four plugin seams, the stateless
-samplers — is a Rust crate with a small dependency set that compiles to
-`wasm32-unknown-unknown`. That is not an aspiration: CI's `wasm` job runs
+Studies, trials, spaces, four plugin seams and stateless samplers live in a
+small-dependency Rust crate that compiles to `wasm32-unknown-unknown`. CI's
+`wasm` job runs
 `cargo check -p atune_core --target wasm32-unknown-unknown --no-default-features`
 on every change, so anything that reaches for a clock, a file or a thread inside
 the core fails the build. Everything that needs an operating system lives behind
 a cargo feature.
 
-The consequence a user notices is that the objective is a function in their own
-process. No subprocess, no interpreter in the hot path, and trials that run on
-real threads rather than under a global lock.
+The objective runs as a function in the user's process, without a subprocess or
+hot-path interpreter; trials use real threads, not a global lock.
 
 ### Determinism is a contract, not a best effort
 
-With a stateless sampler over a fixed search space, an empty template queue, and
-no retries, the parameters of trial *n* are a pure function of the study seed
-and *n*, so the thread count changes only the wall clock. [Determinism](../concepts/determinism.md) states the
-contract exactly, including where it stops holding.
+With a stateless sampler, fixed space, empty template queue and no retries,
+trial *n*'s parameters depend only on the study seed and *n*. Thread count then
+changes only elapsed time. [Determinism](../concepts/determinism.md) states the
+contract and its limits.
 
-What makes it more than a promise is how it is checked. The library's own tests
-assert the same parameter sequence on 1 and 4 threads; on top of that, a
-**cross-language parity gate** runs the Rust and Python versions of seven
-examples and requires their results to be equal *to the bit* — same trial
-number, same parameters, same objective value compared as raw `f64` bits. A
-sampler change that alters the answer in one language and not the other cannot
-land.
+Tests assert equal parameter sequences on 1 and 4 threads. A **cross-language
+parity gate** also runs seven Rust/Python examples and compares trial numbers,
+parameters and objective values as raw `f64` bits.
 
 ### Search spaces come from a type, or from a file
 

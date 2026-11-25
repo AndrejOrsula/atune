@@ -1,90 +1,56 @@
 # atune
 
-**Rust-native hyperparameter optimization, built for reinforcement learning.**
-
-atune searches for the configuration that makes a program do better. You
-describe the knobs — a learning rate, a batch size, a network width — and atune
-proposes values, watches the results, and spends the remaining budget where the
-results are best. It runs as a Rust library, as a Python package, and as a
-command-line tool that can tune a program it knows nothing about.
+Tune hyperparameters in Rust or Python, or run any program that prints a score.
+<a href="demo/">Try the live demo</a> to tune a CartPole agent or a test function
+in your browser.
 
 ## What it is
 
-- **A library first.** The objective is a function in your own process — no
-  subprocess, no interpreter in the loop. Trials run on real threads, and the
-  core compiles to `wasm32`.
-- **Reproducible by construction.** With a stateless sampler over a fixed
-  search space, the parameters of trial *n* are a pure function of the study
-  seed and *n*, so the thread count changes only the wall clock. That is a
-  [contract](concepts/determinism.md), asserted by tests, not a hope.
-- **Built around the methods RL needs.** Multi-fidelity search (DEHB) and
-  population-based training (PBT), the pruners that stop a losing run early
-  (median, ASHA, Hyperband, Wilcoxon), and multi-seed evaluation protocols —
-  because a single seed does not settle whether one configuration beats
-  another.
-- **A search space that can admit it was wrong.** A range declared
-  [open](concepts/search-spaces.md#open-search-spaces) grows while the study
-  runs when the best trials crowd its edge — bounded, journaled, and printed
-  as it happens — and [`atune doctor`](howto/read-a-doctor-report.md) reports
-  the same evidence as advice when you would rather move the bound yourself.
-- **Interoperable.** A Python package via PyO3, Optuna journal import and
-  export so existing dashboards keep working, and a CLI that tunes any program
-  that reads environment variables and prints a number.
+A study runs trials against an objective and records their results. With a
+stateless sampler and fixed search space, the seed and trial number determine
+the parameters across thread counts. See [Determinism](concepts/determinism.md).
+
+For reinforcement learning, atune supports early stopping, population-based
+training, and [multi-seed evaluation](howto/multi-seed-rl-protocol.md).
+[Open ranges](concepts/search-spaces.md#open-search-spaces) can expand within
+limits. [`atune doctor`](howto/read-a-doctor-report.md) can suggest bounds
+when you prefer to adjust them yourself.
 
 ## A 60-second quickstart
 
 ### 1. Install
 
-For Rust, Python, and CLI setup, see [Install](tutorial/install.md).
+[Set up Rust, Python, or the CLI](tutorial/install.md) from a source checkout.
+Registry packages are pending.
 
 ### 2. Minimise the Rastrigin function
 
-Rastrigin is the standard multimodal test problem: a bowl with a cosine ripple
-laid over it, minimised at the origin, and littered with local minima that a
-hill climber falls into. Below is the same problem in each language. Neither
-listing was typed into this page: both are included, whole and unedited, from
-[`examples/`](https://github.com/AndrejOrsula/atune/tree/main/examples) in the
-repository, so what you read here is the file you would run.
+These examples search two parameters for 256 trials. The minimum is at the origin.
 
 {{ code_block("rastrigin") }}
 
-The two arms are each idiomatic rather than line-for-line identical, but they
-run the same study: 256 trials with the default sampler, in both languages —
-and a parity gate compares their results float for float.
-
 ### 3. Run it
 
-From a clone, `cargo run -p atune --example rastrigin` for the Rust arm, and
-`python examples/python/rastrigin.py` for the Python one after
-`maturin develop --release -m crates/atune_py/Cargo.toml`. Each prints the best
-trial it found, its objective value, and the parameters that produced it. The
-Rust arm prints the same trial number every time, on any number of threads.
+| From the checkout | Command |
+|---|---|
+| Rust | `cargo run -p atune --example rastrigin` |
+| Python, after installation | `python examples/python/rastrigin.py` |
+
+Both print the best trial, objective value, and parameters.
 
 ## Where to go next
 
-The site is organised by what you are trying to do, not by module.
-
-| If you want to… | Go to |
+| Task | Guide |
 |---|---|
-| Learn atune from nothing, in order | **[Tutorial](tutorial/install.md)** — install, a first study, then a real RL agent |
-| Get one specific job done | **[How-to](howto/tune-any-program.md)** — self-contained recipes, in any order |
-| Understand what a study, a sampler or a seed *is* | **[Concepts](concepts/study-and-trial.md)** — the shared vocabulary, language-neutral |
-| Plug in your own sampler, scheduler or storage | **[Extending](extending/sampler.md)** — the traits, and how to publish one as a crate |
-| Look up a flag, a feature or an error | **[Reference](reference/cli.md)** — generated from the code, so it cannot describe something that no longer exists |
-| Know why atune is built the way it is | **[Explanation](explanation/why-atune.md)** — the reasoning, the evidence and the measurements |
-| Read the API, symbol by symbol | **[Python API](api/python.md)** and **[Rust API](api/rust.md)** |
-| Watch a study run without installing anything | **<a href="demo/">the live demo</a>** — atune tuning an Augmented Random Search learner on CartPole-v1 in your browser, each trial a full training run that schedulers can stop or fork, or any sampler and scheduler on a test function or your own |
-| Look at a study without installing anything | **<a href="demo/gallery/">the study viewer</a>** — the `atune_gui` views compiled to WebAssembly, over bundled deterministic fixture studies |
-| See how the samplers measure up | **<a href="bench/">the benchmark page</a>** — the kurobako suite's own interactive output, and [what it does and does not measure](explanation/benchmarks.md) |
+| Run a study | [First study](tutorial/first-study.md) · [Tune a command](howto/tune-any-program.md) |
+| Understand or extend atune | [Studies and trials](concepts/study-and-trial.md) · [Write a sampler](extending/sampler.md) · [Design choices](explanation/why-atune.md) |
+| Look up an interface | [CLI](reference/cli.md) · [Python API](api/python.md) · [Rust API](api/rust.md) |
+| Explore results | <a href="demo/gallery/">Study viewer</a> · <a href="bench/">Benchmarks</a> · [Benchmark methods](explanation/benchmarks.md) |
 
-The live demo runs its studies in memory in the page. The browser viewer
-renders bundled deterministic fixture studies; neither can open a caller's
-storage. The native viewer accepts an explicit storage
-spec, reports an explicit load failure instead of silently switching to demo
-data, and remains read-only.
+The demo runs in memory. The browser viewer shows bundled studies. To open
+your own storage, use the read-only native viewer. It reports a load error if
+the study cannot be opened.
 
 ## Licence
 
-Dual-licensed under [Apache-2.0](https://github.com/AndrejOrsula/atune/blob/main/LICENSE-APACHE)
-or [MIT](https://github.com/AndrejOrsula/atune/blob/main/LICENSE-MIT), at your
-option.
+Choose [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT](https://opensource.org/license/mit).

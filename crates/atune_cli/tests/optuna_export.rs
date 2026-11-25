@@ -6,7 +6,7 @@
 //!   study, export it, and re-parse the op log with `serde_json` — so the format
 //!   is guarded on every `cargo test` without needing Python.
 //! - **A gated real round-trip**: export the same study to a file and shell out
-//!   to `python3 -c "import optuna; ..."` (pinned Optuna 5.0.0), load it with
+//!   to `python3 -c "import optuna; ..."` (pinned Optuna 5.1.0), load it with
 //!   `optuna.load_study(JournalStorage(JournalFileBackend(path)))`, dump the
 //!   trials as JSON, and assert they match what atune exported. Explicitly ignored
 //!   outside the pinned environment; missing/wrong Optuna fails when invoked.
@@ -332,8 +332,8 @@ fn state_name(state: TrialState) -> &'static str {
 }
 
 #[test]
-#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
-fn optuna_5_0_loads_and_matches_single_objective() {
+#[ignore = "requires Optuna 5.1.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+fn optuna_5_1_loads_and_matches_single_objective() {
     let dir = tempfile::tempdir().unwrap();
     let atj = dir.path().join("s.atj");
     let optuna_log = dir.path().join("s.optuna.log");
@@ -419,8 +419,8 @@ fn optuna_5_0_loads_and_matches_single_objective() {
 }
 
 #[test]
-#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
-fn optuna_5_0_loads_and_matches_multi_objective() {
+#[ignore = "requires Optuna 5.1.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+fn optuna_5_1_loads_and_matches_multi_objective() {
     let dir = tempfile::tempdir().unwrap();
     let atj = dir.path().join("m.atj");
     let optuna_log = dir.path().join("m.optuna.log");
@@ -459,8 +459,8 @@ fn optuna_5_0_loads_and_matches_multi_objective() {
 
 /// Load both formats under a non-UTC local zone and resume each with both samplers.
 #[test]
-#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
-fn optuna_5_0_constrained_journal_and_rdb_resume_without_warnings() {
+#[ignore = "requires Optuna 5.1.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+fn optuna_5_1_constrained_journal_and_rdb_resume_without_warnings() {
     use atune::clock::ManualClock;
     use atune::storage::MemStorage;
 
@@ -526,7 +526,7 @@ const CONSTRAINED_ROUNDTRIP_SCRIPT: &str = r#"
 import json, os, shutil, sqlite3, sys, time, warnings
 from datetime import datetime, timezone
 import optuna
-assert optuna.__version__ == "5.0.0", optuna.__version__
+assert optuna.__version__ == "5.1.0", optuna.__version__
 warnings.simplefilter("error")
 optuna.logging.set_verbosity(optuna.logging.CRITICAL)
 forced_timezone = hasattr(time, "tzset")
@@ -593,7 +593,7 @@ for kind, path in zip(("journal", "rdb"), sys.argv[1:3]):
 print(json.dumps({"version": optuna.__version__, "checks": checks, "timezone": time.tzname[0], "forced_timezone": forced_timezone}))
 "#;
 
-/// Writes an Optuna 5.0.0 journal (path `argv[1]`) whose multi-objective study
+/// Writes an Optuna 5.1.0 journal (path `argv[1]`) whose multi-objective study
 /// holds pruned trials with and without objective vectors.
 const PRUNED_VECTORS_SCRIPT: &str = r#"
 import sys
@@ -629,12 +629,12 @@ print(json.dumps({"trials": [
 "#;
 
 /// /: a multi-objective pruned trial's objective vector survives a
-/// real Optuna 5.0.0 journal, atune's import into a durable journal, and
-/// atune's journal and RDB exports read back by Optuna 5.0.0. A pruned trial
+/// real Optuna 5.1.0 journal, atune's import into a durable journal, and
+/// atune's journal and RDB exports read back by Optuna 5.1.0. A pruned trial
 /// without values keeps none in atune and exports as Optuna's own `tell` would.
 #[test]
-#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
-fn optuna_5_0_pruned_objective_vectors_round_trip() {
+#[ignore = "requires Optuna 5.1.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+fn optuna_5_1_pruned_objective_vectors_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.optuna.log");
     let status = Command::new(interop_support::pinned_python())
@@ -670,7 +670,7 @@ fn optuna_5_0_pruned_objective_vectors_round_trip() {
     );
 
     // A pruned trial without values exports its last intermediate as its
-    // value, exactly as Optuna 5.0.0's own `tell` registers one
+    // value, exactly as Optuna 5.1.0's own `tell` registers one
     // (`optuna/study/_tell.py`), whatever the objective count.
     let expected = serde_json::json!([
         {"state": "PRUNED", "values": [0.7, 3.0], "intermediate_values": {"2": 0.55}},

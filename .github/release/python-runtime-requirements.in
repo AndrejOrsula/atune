@@ -1,3 +1,5 @@
 # Direct pins for release runtime and installed-artifact smoke environments.
-pip==26.2.1
-numpy==2.2.6
+pip==26.3
+numpy==2.2.6 ; python_version < '3.11'
+numpy==2.4.6 ; python_version == '3.11'
+numpy==2.5.5 ; python_version >= '3.12'

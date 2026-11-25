@@ -10,10 +10,7 @@ publish = false
 description = "Python bindings for the atune hyperparameter-optimization framework"
 
 [lib]
-# Maturin's mixed-package layout places the extension at
-# `atune/atune` with the platform's native-extension suffix;
-# `python/atune/__init__.py` is the shim that users import as `atune`. Keep an
-# `rlib` so the crate's embedded-Python tests (and any doctests) can link it.
+# Keep an `rlib` for the crate's embedded-Python tests and doctests.
 name = "atune"
 crate-type = ["cdylib", "rlib"]
 # `doc = false`: the lib name `atune` collides with the facade crate `atune`
@@ -23,17 +20,9 @@ crate-type = ["cdylib", "rlib"]
 doc = false
 
 [dependencies]
-# The facade is *also* named `atune`, which would clash with this crate's `[lib]
-# name = "atune"`. Rename it so Rust code refers to it as `atune_facade::…`.
-# `system`+`sqlite` give `open_storage` its `.atj`/`.db` arms; `cmaes` supplies
-# the exported `CmaEs` sampler; `importance` powers `Study.param_importance`
-# (in-house PED-ANOVA); `gp` and `carbs` supply their Python sampler factories; `pb2` supplies
-# the storage-free in-run population controllers; `diagnose` powers
-# `Study.diagnose` (the `atune doctor` engine); `optuna-rdb` (which implies
-# `optuna-compat`) powers the Optuna journal import and the journal and
-# RDB-sqlite exports; `remote` lets `open_storage` reach an `atune serve`
-# server named `atune://host:port` (client side only; the binding starts no
-# server).
+# Rename the facade dependency to avoid its `atune` lib-name collision. These
+# features provide Python storage backends, samplers, analysis, and Optuna/remote
+# interop; the binding is a client and does not start a server.
 atune_facade = { package = "atune", path = "../atune", version = "0.1.0", features = [
     "system",
     "cmaes",
@@ -46,33 +35,22 @@ atune_facade = { package = "atune", path = "../atune", version = "0.1.0", featur
     "optuna-rdb",
     "remote",
 ] }
-# abi3-py310: one wheel for GIL-enabled CPython ≥ 3.10; free-threaded
-# builds such as `cp314t` are not shipped. Maturin sets
-# `PYO3_BUILD_EXTENSION_MODULE` for wheel builds; the environment switch does
-# not leak into Cargo feature unification, so embedded-Python tests keep linking
-# libpython. `auto-initialize` stays off; tests initialize the interpreter by
-# hand with `pyo3::Python::initialize` instead.
+# abi3-py310 ships one wheel for GIL-enabled CPython ≥ 3.10. Maturin sets
+# `PYO3_BUILD_EXTENSION_MODULE` only for wheel builds; embedded tests link
+# libpython and initialize explicitly.
 pyo3 = { version = "0.30", features = ["abi3-py310"] }
 # Paired with pyo3 0.30; `Study::trials_dataframe` exports `numpy.ndarray`
 # columns. Only dataframe export loads Python NumPy (the optional dataframe extra).
 numpy = "0.30"
 serde_json = { workspace = true }
-# The evidence channel for drop-time finalization failures. A Python `Trial`
-# can be released on any thread, at any time, by the interpreter — so the last
-# thing that happens to an abandoned ask/tell trial is a Rust `Drop`. `Drop` has no error return channel
-# and must not panic, so a finalization that fails there (a remote backend that
-# disconnected, say) is invisible to the caller and to the operator unless it is
-# written somewhere. `tracing` is that somewhere, and it is the same channel
-# `atune_core::telemetry` already uses, so one subscriber sees both. Like every
-# other library in this workspace, this crate installs no subscriber and no
-# global state: without one, the emit site is a disabled-callsite check and a
-# return.
+# Drop-time trial-finalization failures have no error return channel. Emit them
+# through the shared tracing subscriber; this crate installs no subscriber.
 tracing = { workspace = true }
 
 [features]
 default = []
 
-# This crate uses `deny` instead of `forbid` for pyo3 macros and its safety-documented ownership bridge.
+# This crate uses `deny` instead of `forbid` for PyO3 macros and its safety-documented ownership bridge.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
@@ -89,13 +67,8 @@ panic = "warn"
 todo = "warn"
 unimplemented = "warn"
 unreachable = "warn"
-# Nursery and restriction lints the workspace is clean of, enforced so it stays
-# that way. Each is an idiom rather than a judgement call: no needless clones
-# or collects, `Self` inside impls, `Arc::clone(&x)` for reference-count bumps,
-# trait-matching parameter names, short first doc paragraphs, and no
-# format-looking literals outside format macros, and assertions that show the
-# error they reject. A site that needs the other spelling says why in an
-# `#[expect]`.
+# Workspace nursery and restriction lints; exceptions use `#[expect]` with a
+# reason.
 assertions_on_result_states = "warn"
 branches_sharing_code = "warn"
 clone_on_ref_ptr = "warn"

@@ -13,7 +13,7 @@
 //!   storage, and assert the reconstruction matches — including a pruned trial,
 //!   an intermediate curve, a categorical, a bool, and non-finite (`+inf`, `NaN`,
 //!   `-inf`) objective values.
-//! - **Real-Optuna round-trip** (explicit ignored gate, pinned Optuna 5.0.0):
+//! - **Real-Optuna round-trip** (explicit ignored gate, pinned Optuna 5.1.0):
 //!   generate a journal with `optuna.optimize`, import and spot-check its trials.
 //!   Missing/wrong Optuna fails when invoked through `ATUNE_OPTUNA_PYTHON`.
 
@@ -529,8 +529,8 @@ fn cli_import_of_missing_journal_is_a_usage_error() {
 // ------------------------------------------------------------ real optuna 5.0
 
 #[test]
-#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
-fn optuna_5_0_optimize_journal_imports() {
+#[ignore = "requires Optuna 5.1.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+fn optuna_5_1_optimize_journal_imports() {
     let dir = tempfile::tempdir().unwrap();
     let journal = dir.path().join("opt.journal");
 
@@ -584,7 +584,7 @@ study.optimize(objective, n_trials=6)
     assert_eq!(t0.intermediates.first().map(|i| i.step), Some(0));
 }
 
-/// Writes a journal (path `argv[1]`) holding operations Optuna 5.0.0 appends
+/// Writes a journal (path `argv[1]`) holding operations Optuna 5.1.0 appends
 /// but its own replay rejects, then prints Optuna's read-back of it as JSON.
 const REJECTED_OPERATIONS_SCRIPT: &str = r#"
 import json, sys
@@ -649,13 +649,13 @@ print(json.dumps([
 ]))
 "#;
 
-/// A journal holding the operations Optuna 5.0.0 appends but its
+/// A journal holding the operations Optuna 5.1.0 appends but its
 /// own replay rejects — a `load_if_exists` resume, a trial of a deleted study,
 /// updates after a finish, an incompatible parameter — imports as Optuna itself
 /// reads it back.
 #[test]
-#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
-fn optuna_5_0_rejected_operations_import_as_optuna_replays_them() {
+#[ignore = "requires Optuna 5.1.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+fn optuna_5_1_rejected_operations_import_as_optuna_replays_them() {
     let dir = tempfile::tempdir().unwrap();
     let journal = dir.path().join("replay.journal");
     let output = Command::new(interop_support::pinned_python())

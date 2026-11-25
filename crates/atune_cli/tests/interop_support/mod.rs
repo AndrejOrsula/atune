@@ -12,15 +12,15 @@ fn python() -> OsString {
 pub(super) fn pinned_python() -> OsString {
     let interpreter = python();
     let output = Command::new(&interpreter)
-        .args(["-c", "import optuna; assert optuna.__version__ == '5.0.0', 'expected Optuna 5.0.0, got ' + optuna.__version__; print(optuna.__version__)"])
+        .args(["-c", "import optuna; assert optuna.__version__ == '5.1.0', 'expected Optuna 5.1.0, got ' + optuna.__version__; print(optuna.__version__)"])
         .output()
         .expect("run ATUNE_OPTUNA_PYTHON from .github/release/python-interop-requirements.txt");
     assert!(
         output.status.success(),
-        "pinned Optuna 5.0.0 environment required ({}): {}",
+        "pinned Optuna 5.1.0 environment required ({}): {}",
         Path::new(&interpreter).display(),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "5.0.0");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "5.1.0");
     interpreter
 }

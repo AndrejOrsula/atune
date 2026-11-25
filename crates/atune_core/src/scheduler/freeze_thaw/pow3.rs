@@ -310,7 +310,28 @@ fn det3(m: [[f64; 3]; 3]) -> f64 {
 
 #[cfg(test)]
 mod regression_tests {
-    use super::{finish_fit, fit_pow3, optimize_fit, validate_fit_points};
+    use super::{
+        FitState, finish_fit, fit_pow3, lm_iteration, optimize_fit, sum_of_squares,
+        validate_fit_points,
+    };
+
+    /// Builds the optimizer's reachable starting state so a test can exercise
+    /// exactly its first LM iteration without running the whole fit loop.
+    fn initial_fit_state(points: &[(f64, f64)]) -> FitState {
+        let (max_y, span) = validate_fit_points(points).expect("test points are valid");
+        let c = max_y + 0.1 * span + 1e-3;
+        let (t0, y0) = points[0];
+        let a = ((c - y0) * t0).max(1e-6);
+        let sse = sum_of_squares(points, a, 1.0, c);
+        FitState {
+            a,
+            alpha: 1.0,
+            c,
+            sse,
+            best: (a, 1.0, c, sse),
+            lambda: 1e-3,
+        }
+    }
 
     #[test]
     fn point_validation_rejects_each_unsupported_coordinate() {
@@ -376,5 +397,106 @@ mod regression_tests {
         let points = [(1.0, 0.0), (1e300, 2e155), (1e308, 1.9e155)];
         let fit = fit_pow3(&points).expect("the curve fits");
         assert!((fit.c - 1.95e155).abs() < 1e151, "c = {:e}", fit.c);
+    }
+
+    #[test]
+    fn repeated_time_values_keep_the_initial_asymptote_above_the_curve() {
+        let fit = fit_pow3(&[(1.0, 0.0), (1.0, 1.0), (1.0, -1.0)])
+            .expect("the repeated-time curve has a supported fit");
+
+        // The zero-gradient initialization leaves c at 1 + 0.2 + 0.001.
+        assert!(fit.c > 1.2, "asymptote c = {}", fit.c);
+        assert!(fit.c < 1.202, "asymptote c = {}", fit.c);
+    }
+
+    #[test]
+    fn repeated_maximum_values_do_not_overflow_the_initial_asymptote() {
+        let fit = fit_pow3(&[(1.0, 1e308), (2.0, 1e308), (3.0, 1e308)])
+            .expect("a constant finite curve at this scale fits");
+
+        assert_eq!(fit.c.to_bits(), 1e308_f64.to_bits());
+    }
+
+    #[test]
+    fn enormous_equal_times_reject_an_infinite_initial_scale() {
+        let time = f64::from_bits(0x7fe0_0000_0000_0000);
+        let ordinary_fit = fit_pow3(&[(1.0, -1.0), (4.0, 0.0), (9.0, 1.0 / 3.0), (16.0, 0.5)])
+            .expect("a finite supported curve still fits");
+
+        assert!(
+            (ordinary_fit.c - 1.0).abs() < 1e-3,
+            "c = {}",
+            ordinary_fit.c
+        );
+        assert!(fit_pow3(&[(time, 0.0), (time, 2.0), (time, -2.0)]).is_none());
+    }
+
+    #[test]
+    fn weakly_identified_large_scale_fit_keeps_its_initial_parameters() {
+        let fit = fit_pow3(&[(1.0, 0.0), (7e41, 1e20), (7e41, 1e20)])
+            .expect("the initial large-scale estimate remains supported");
+        let expected_sigma = 1.414_213_56e19;
+
+        assert!(
+            (fit.sigma / expected_sigma - 1.0).abs() < 1e-5,
+            "sigma = {}",
+            fit.sigma
+        );
+        let initial_c: f64 = 1e20 + 0.1 * 1e20 + 1e-3;
+        assert_eq!(fit.c.to_bits(), initial_c.to_bits());
+    }
+
+    #[test]
+    fn overflowing_asymptote_proposals_retry_until_a_finite_fit_is_found() {
+        let maximum = f64::MAX;
+        let decrement = 2.0_f64.powi(971);
+        let time = 10.0 / 9.0;
+        let fit = fit_pow3(&[(time, maximum), (1.0, maximum - decrement), (time, maximum)])
+            .expect("a later damped proposal fits the finite observations");
+
+        assert_eq!(fit.c.to_bits(), maximum.to_bits());
+        assert!(fit.a.is_finite() && fit.alpha.is_finite() && fit.sigma.is_finite());
+    }
+
+    #[test]
+    fn first_damped_iteration_uses_all_parameter_diagonals() {
+        let fit = fit_pow3(&[(1.0, 0.0), (1.0, 1.0), (1.0, -1.0 + 2.0_f64.powi(-20))])
+            .expect("the repeated-time curve has a supported fit");
+
+        // The hand-derived first damped step moves c by about 1.59e-7.
+        assert!(fit.c > 1.201, "asymptote c = {}", fit.c);
+    }
+
+    #[test]
+    fn first_damped_iteration_stops_after_a_small_improvement() {
+        let points = [(1.0, 0.0), (1.0, -1.0), (1.0, 1.0), (1.0, 1e-6)];
+        let mut state = initial_fit_state(&points);
+
+        let keep_iterating = lm_iteration(&points, &mut state);
+
+        assert!(!keep_iterating, "the first accepted step meets convergence");
+        let fit = fit_pow3(&points).expect("the repeated-time observations fit");
+        assert!(fit.c > 1.201_000_1, "asymptote c = {}", fit.c);
+    }
+
+    #[test]
+    fn exact_fit_tie_increases_damping_and_keeps_the_loop_running() {
+        let points = [(1.0, 0.0), (1.0, 0.0), (1.0, 0.0)];
+        let mut state = initial_fit_state(&points);
+
+        assert!(lm_iteration(&points, &mut state));
+    }
+
+    #[test]
+    fn improvement_at_the_convergence_boundary_keeps_iterating() {
+        let base = 2.0_f64.powi(40);
+        let offsets = [
+            0.0, 4.0, 0.0, 0.0, 707_106.0, -707_106.0, 1_051.0, -1_051.0, 12.0, -12.0, 3.0, -3.0,
+            1.0, -1.0, 1.0, -1.0,
+        ];
+        let points: Vec<_> = offsets.iter().map(|offset| (1.0, base + offset)).collect();
+        let mut state = initial_fit_state(&points);
+
+        assert!(lm_iteration(&points, &mut state));
     }
 }

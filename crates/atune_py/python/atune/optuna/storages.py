@@ -1,22 +1,11 @@
-"""Optuna's storage names, resolved to atune storage specs.
+"""Optuna storage names mapped to atune specs or real Optuna.
 
-atune storage is one study per spec: ``":memory:"``, a ``*.atj`` journal, a
-``*.db`` SQLite file or ``atune://host:port``. The facade resolves Optuna's
-spellings as follows:
-
-* ``None`` is a new in-memory study. An :class:`InMemoryStorage` object holds
-  any number of named in-memory studies, as Optuna's does, so ``load_study``,
-  ``get_all_study_names`` and ``delete_study`` work on it.
-* ``"sqlite:///path.db"`` and ``RDBStorage("sqlite:///path.db")`` are the atune
-  SQLite file ``path.db`` (atune's own schema). An existing file that Optuna
-  wrote is opened by real Optuna instead, unchanged; ``copy_study`` copies its
-  history into an atune file. An ``RDBStorage`` option only SQLAlchemy honors
-  (``engine_kwargs``, heartbeats and their callbacks, ``skip_*``) also runs the
-  study on real Optuna, so no option is dropped.
-* Server URLs (``postgresql://``, ``mysql://``), Optuna's
-  :class:`JournalStorage` and Optuna's own storage objects run on real Optuna
-  (see :func:`atune.optuna.set_fallback`).
-* Any other string is passed through as an atune spec.
+Atune specs hold one study and include ``":memory:"``, ``*.atj`` journals,
+``*.db`` SQLite files, and ``atune://host:port``. ``None`` creates an in-memory
+study; :class:`InMemoryStorage` can hold multiple named studies. SQLite URLs
+select atune's schema unless the file is an Optuna database or an unsupported
+SQLAlchemy option requires fallback. Optuna journals, storage objects and
+server URLs use installed Optuna. See :func:`atune.optuna.set_fallback`.
 """
 
 from __future__ import annotations

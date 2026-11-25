@@ -1,12 +1,13 @@
 //! Building [`Dom`] from the page and copying the session's state into it
 //! between frames.
 
+use crate::page::text;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr;
 use std::rc::Rc;
 
-use wasm_bindgen::JsValue;
+use web_sys::wasm_bindgen::JsValue;
 use web_sys::{
     Document, Element, HtmlButtonElement, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement,
 };
@@ -296,13 +297,13 @@ impl Dom {
         // The running sentence has no trial count, so the live region speaks
         // on state changes and manual steps, not on every trial.
         if !self.root.has_attribute("data-atune-startup-failed") {
-            let text = super::text::status_sentence(controller);
+            let text = text::status_sentence(controller);
             if self.status.text_content().as_deref() != Some(text.as_str()) {
                 self.status.set_text_content(Some(&text));
             }
         }
         self.summary
-            .set_text_content(Some(&super::text::summary_sentence(controller)));
+            .set_text_content(Some(&text::summary_sentence(controller)));
     }
 
     fn sync_run_attributes(&mut self, controller: &Controller, status: &Status, done: usize) {
@@ -414,8 +415,8 @@ impl Dom {
             self.chart.set_value(view.chart.slug());
             self.contours.set_checked(view.contours);
             self.model_note
-                .set_text_content(Some(&super::text::model_note(config, view.map)));
-            let label = super::text::canvas_label(session);
+                .set_text_content(Some(&text::model_note(config, view.map)));
+            let label = text::canvas_label(session);
             self.attribute("canvas", "aria-label", label);
             self.attribute("root", "data-pace", session.pace.slug().to_owned());
             self.attribute("root", "data-map", view.map.slug().to_owned());
@@ -527,7 +528,7 @@ impl Dom {
             let Ok(row) = self.document.create_element("tr") else {
                 return;
             };
-            for text in super::text::row_cells(record) {
+            for text in text::row_cells(record) {
                 if let Ok(cell) = self.document.create_element("td") {
                     cell.set_text_content(Some(&text));
                     let _ = row.append_child(&cell);

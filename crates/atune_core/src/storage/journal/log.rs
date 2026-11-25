@@ -3072,4 +3072,195 @@ mod tests {
             "golden"
         );
     }
+
+    #[test]
+    fn a_stale_snapshot_does_not_skip_a_corrupted_extent() {
+        use super::super::record::{Op, OpRecord};
+        use crate::id::{TrialId, TrialNumber, WorkerId};
+
+        let scratch = Scratch::new();
+        let source = scratch.copy_legacy("one-record.jsonl");
+        let original = fs::read(&source).expect("read legacy fixture");
+        let header_end = original.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let first_op_end = original[header_end..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|offset| header_end + offset + 1)
+            .expect("first operation boundary");
+        let mut one_record = original[..first_op_end].to_vec();
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&one_record[..header_end]).expect("decode legacy header");
+        header["format"] = serde_json::json!(7);
+        let mut encoded_header = serde_json::to_vec(&header).expect("encode v6 header");
+        encoded_header.push(b'\n');
+        encoded_header.extend_from_slice(&one_record[header_end..]);
+        one_record = encoded_header;
+        test_support::write_v6(&source, &one_record);
+
+        let mut reader = legacy_log(&source);
+        let hash = stream_hash(&one_record);
+        let first_head = test_support::head(&source);
+        let first_tip = first_head["tip"].clone();
+        assert!(
+            reader
+                .resume_at(1, first_head["bytes"].as_u64().unwrap(), hash)
+                .unwrap()
+        );
+
+        let second_worker = WorkerId::new(32);
+        let second_record = OpRecord {
+            seq: 2,
+            worker: second_worker,
+            at_millis: 11,
+            op: Op::CreateTrial {
+                study: StudyId::new(0),
+                trial: TrialId::new(0),
+                number: TrialNumber::new(0),
+                template: None,
+            },
+        };
+        let second_payload = reader.encode(&second_record).expect("encode second record");
+        test_support::append_committed_records(&source, &second_payload, 1);
+
+        let old_data_path =
+            test_support::data_dir(&source).join(first_tip["file"].as_str().unwrap());
+        let first_pointer = first_tip;
+        let mut old_data = fs::read(&old_data_path).expect("read first extent file");
+        let first_offset = usize::try_from(first_pointer["offset"].as_u64().unwrap()).unwrap();
+        let first_len = usize::try_from(first_pointer["len"].as_u64().unwrap()).unwrap();
+        let first_extent = &mut old_data[first_offset..first_offset + first_len];
+        let metadata_end = first_extent.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&first_extent[..metadata_end]).expect("decode first extent");
+        let payload_len = first_extent.len() - metadata_end;
+        let mut payload = vec![b' '; payload_len];
+        if let Some(last) = payload.last_mut() {
+            *last = b'\n';
+        }
+        metadata["payload_len"] = serde_json::json!(payload.len());
+        metadata["checksum"] = serde_json::json!(test_support::checksum(&payload));
+        let mut encoded_metadata =
+            serde_json::to_vec(&metadata).expect("encode corrupted first extent");
+        // Keep the extent's physical width so the following link stays valid.
+        assert!(encoded_metadata.len() < metadata_end);
+        encoded_metadata.resize(metadata_end - 1, b' ');
+        encoded_metadata.push(b'\n');
+        let mut rewritten_extent = encoded_metadata;
+        rewritten_extent.extend_from_slice(&payload);
+        assert_eq!(rewritten_extent.len(), first_extent.len());
+        first_extent.copy_from_slice(&rewritten_extent);
+        fs::write(&old_data_path, old_data).expect("rewrite first extent payload");
+
+        assert!(matches!(
+            reader.catch_up(&mut super::JournalState::default()),
+            Err(Error::Storage(detail)) if detail.contains("extent record totals disagree")
+        ));
+    }
+
+    #[test]
+    fn catch_up_replays_the_compacted_base_after_its_old_extent_is_collected() {
+        use crate::storage::Cursor;
+        use crate::study_data::StudyConfig;
+        use std::rc::Rc;
+
+        let scratch = Scratch::new();
+        let path = scratch.0.join("compaction-race.atj");
+        let options = super::super::JournalOptions::new().snapshot_every(None);
+        let writer = Rc::new(
+            JournalStorage::try_new_with_options(&path, options.clone())
+                .expect("create race journal"),
+        );
+        let study = writer
+            .create_study(StudyConfig::new("catch-up-race"))
+            .expect("create study");
+        let reader = JournalStorage::try_new_read_only_with_options(&path, options)
+            .expect("open read-only reader");
+        writer
+            .create_trial(study, None)
+            .expect("append record before reader refresh");
+        let collected = test_support::tip_path(&path);
+
+        let compactor = Rc::clone(&writer);
+        super::after_next_refresh(move || {
+            compactor.compact().expect("compact after reader refresh");
+        });
+        let page = reader
+            .sync(study, Cursor::BEGIN)
+            .expect("reader retries against the compacted base");
+
+        assert!(
+            !collected.exists(),
+            "the old committed extent was collected"
+        );
+        assert_eq!(page.deltas.len(), 1);
+        assert_eq!(reader.ops().expect("read replayed op count"), 1);
+    }
+
+    #[test]
+    fn image_publication_rejects_a_shadow_shortened_during_open() {
+        use crate::clock::Clock;
+        use crate::storage::{AtomicImportStorage, ImportBatch, StudyCatalog};
+        use crate::study_data::StudyConfig;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug)]
+        struct RenameShadowClock {
+            source: PathBuf,
+            renamed: AtomicBool,
+        }
+
+        impl Clock for RenameShadowClock {
+            fn now_millis(&self) -> u64 {
+                if !self.renamed.load(Ordering::SeqCst)
+                    && let Some(parent) = self.source.parent()
+                    && let Ok(entries) = fs::read_dir(parent)
+                {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if !name.to_string_lossy().contains(".import-") {
+                            continue;
+                        }
+                        let shadow = entry.path().join("journal.jsonl");
+                        let Ok(contents) = fs::read_to_string(&shadow) else {
+                            continue;
+                        };
+                        let shortened = contents.replace("\"long-source-name\"", "\"x\"");
+                        if shortened != contents && fs::write(&shadow, shortened).is_ok() {
+                            self.renamed.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                10
+            }
+        }
+
+        let scratch = Scratch::new();
+        let path = scratch.0.join("study.jsonl");
+        let clock = Arc::new(RenameShadowClock {
+            source: path.clone(),
+            renamed: AtomicBool::new(false),
+        });
+        let options =
+            super::super::JournalOptions::new().clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        let storage =
+            JournalStorage::try_new_with_options(&path, options).expect("create source journal");
+        storage
+            .create_study(StudyConfig::new("long-source-name"))
+            .expect("create long-name study");
+
+        assert!(matches!(
+            storage.import_batch(&ImportBatch {
+                studies: Vec::new(),
+                trials: Vec::new(),
+            }),
+            Err(Error::Conflict(detail)) if detail.contains("does not extend the source")
+        ));
+        assert!(clock.renamed.load(Ordering::SeqCst));
+        assert_eq!(storage.list_studies().unwrap().len(), 1);
+        assert_eq!(
+            storage.study_config(StudyId::new(0)).unwrap().name(),
+            "long-source-name"
+        );
+    }
 }

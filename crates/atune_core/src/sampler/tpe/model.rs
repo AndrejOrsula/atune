@@ -1034,6 +1034,37 @@ fn intersection_space(study: &StudyView) -> Result<SpaceSchema> {
 }
 
 #[cfg(test)]
+mod behavior_tests {
+    use super::*;
+    use crate::id::{StudyId, TrialId, TrialNumber};
+    use crate::space::ParamSpec;
+
+    #[test]
+    fn one_choice_relative_space_returns_its_only_category() {
+        let space = SpaceSchema::try_new([ParamSpec::try_new(
+            "x",
+            Distribution::try_new_with_categorical_labels(["only"]).unwrap(),
+        )
+        .unwrap()])
+        .unwrap();
+        let study = StudyView::new(
+            StudyId::new(1),
+            vec![Direction::Minimize],
+            Some(space.clone()),
+        );
+        let trial = TrialMeta::new_with_study_seed(TrialId::new(1), TrialNumber::new(0), 7);
+        let sampler = Tpe::new()
+            .with_startup_trials(0)
+            .with_ei_candidates(1)
+            .with_sharpening(false);
+
+        let assignment = sampler.sample_relative(&study, &trial, &space).unwrap();
+
+        assert_eq!(assignment.get("x"), Some(&ParamValue::Cat(0)));
+    }
+}
+
+#[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
 

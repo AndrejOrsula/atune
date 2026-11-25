@@ -145,7 +145,7 @@ fn collect<T>(
 
 /// Writers queued behind one another publish once between them, and each
 /// gets the answer it would get alone: of two writers racing for one trial,
-/// the one queued first wins. Before each winner published on its own.
+/// the one queued first wins. Each winner previously published on its own.
 #[test]
 fn concurrent_writers_of_one_handle_share_one_publication() {
     let dir = tests::temp_dir("leader-share");
@@ -346,7 +346,7 @@ fn a_leader_that_panics_fails_its_followers_instead_of_hanging_them() {
         matches!(&next, Err(Error::Storage(detail)) if detail.contains("poisoned")),
         "{next:?}"
     );
-    assert!(keys(&reopened(&dir), study).is_empty());
+    assert_eq!(keys(&reopened(&dir), study).len(), 0);
 }
 
 /// A round that cannot take the append lock fails every queued writer with

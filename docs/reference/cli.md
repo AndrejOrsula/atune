@@ -101,11 +101,11 @@ Usage: atune run [OPTIONS] --study <PATH> --trials <N> -- <PROGRAM [ARG]...>...
 - `--target-value <VALUE>` — Start no further trials once the study's best value is at least this good (single-objective studies only).
 
     A best trial that declares constraints must also be feasible. Running children finish. The target is not stored with the study: pass it again on resume, where a study that already meets it starts no trial.
-- `--seeds <K>` — Evaluate each trial under this many tune seeds (a multi-seed fan).
+- `--seeds <K>` — Evaluate each trial with this many tune seeds.
 
-    `1` (the default) is single-seed: no fan, one evaluation per trial. `>=2` turns a trial into `K` replicates of the same configuration, aggregated (see `--aggregate`) into the objective the sampler ranks.
+    `1` (default) evaluates once. `K >= 2` repeats the same configuration and aggregates its values (see `--aggregate`) for sampler ranking.
 
-    The seed protocol — `--seeds`, `--test-seeds`, `--aggregate`, `--pairing` and `--std-lambda` — is **fixed when the study is created** and persisted with it. On resume it is read back from the study: pass none of these flags to reuse the stored protocol, and note that passing one that *disagrees* with the stored protocol is a usage error (the study would otherwise mix aggregate and raw objectives). Start a new study to change the protocol.
+    The seed protocol (`--seeds`, `--test-seeds`, `--aggregate`, `--pairing`, `--std-lambda`) is fixed and stored when the study is created. On resume, omit these flags to reuse it; a supplied value that disagrees with the stored protocol is an error. Start a new study to change the protocol.
 - `--test-seeds <M>` — After tuning, re-evaluate the top configurations on this many disjoint held-out test seeds and report the tune-vs-test gap.
 
     `0` (the default) disables the final re-evaluation stage. Part of the persisted seed protocol — see `--seeds` for the create-vs-resume rules.
@@ -137,7 +137,7 @@ Usage: atune run [OPTIONS] --study <PATH> --trials <N> -- <PROGRAM [ARG]...>...
 
     Without it a child runs as long as it takes: there is no default deadline, so a child that hangs holds its slot until it is killed.
 
-    On Unix, timeout cleanup kills the child's process group and bounds pipe draining. On other platforms, it kills only the direct child; a surviving descendant holding stdout or stderr open can keep the run waiting indefinitely while its pipe reader is joined.
+    On Unix, cleanup kills the child's process group and bounds pipe draining. Elsewhere, only the direct child is killed; a descendant that keeps stdout or stderr open can leave the run waiting indefinitely.
 - `--prune-exit-code <CODE>` — The child exit code that means "prune this trial" (1..=255; default 42)
 - `--export-params` — Also export each sampled parameter to the child as `ATUNE_PARAM_<name>`
 - `--name <NAME>` — A name for the study — only used when the study is first created
@@ -441,7 +441,7 @@ Usage: atune serve [OPTIONS] --storage <SPEC>
     A non-loopback address (`0.0.0.0:PORT`, a VPN IP) exposes the store with no authentication and no TLS: anyone who can reach the address can read and modify every study in it. Use loopback, or a private VPN with host firewall and cloud/network ACL controls; put an mTLS proxy in front when client identity is required. A private LAN alone is not an identity boundary. See [resuming and scaling a study](../howto/resume-and-scale.md).
 - `--max-connections <N>` — How many workers may be connected at the same time.
 
-    Each connection costs one thread on the server, so this is the bound on what a crowd of workers — or a stuck one that never disconnects — can make the process hold. A worker that arrives when the limit is already reached is refused immediately with an error naming the limit, rather than queued or left waiting, and may retry once another disconnects.
+    Each connection uses one server thread. Workers beyond the limit are refused immediately with an error naming the limit; they may retry after another worker disconnects.
 
     Default: `128`.
 - `--journal-max-records <N>` — The most records a `*.atj` journal holds between compactions [default: 1048576]
@@ -475,7 +475,7 @@ Usage: atune doctor [OPTIONS] --study <PATH>
     - `json` — Machine-readable JSON
 - `--sampler <SAMPLER>` — The sampler the study is actually configured with, if known.
 
-    A study's journal never records which sampler produced it — a sampler is a runtime object a caller injects, not study-recorded data — so this cannot be inferred from `--study` alone. Passing it enables the two findings that compare against it (a sampler that no longer fits the study, and too few trials for the configured sampler's model); without it — or for a study created with a sampler this flag cannot name (`Dehb`, `Carbs`, or a third-party one) — those two findings are silently skipped rather than guessed.
+    The journal does not record its sampler, so this cannot be inferred from `--study`. Set it to enable sampler-fit and minimum-trial findings. Both are skipped if omitted or if the study uses an unnamed sampler such as `Dehb`, `Carbs`, or a third-party sampler.
 
     One of:
 

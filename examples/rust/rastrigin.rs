@@ -1,9 +1,7 @@
 //! Tunes the 2-D Rastrigin function, as a program.
 //!
-//! Rastrigin is the standard multimodal benchmark: a quadratic bowl with a
-//! cosine ripple laid over it, minimised at the origin with `f(0, 0) = 0` and
-//! littered with local minima that a hill climber falls into. Random search
-//! does not solve it; it does get close enough to show that the loop works.
+//! The Rastrigin function has a cosine-rippled quadratic bowl, with minimum
+//! `f(0, 0) = 0`. Random search approaches the minimum despite local minima.
 //!
 //! Run it with:
 //!
@@ -17,32 +15,22 @@
 //!
 //! # The parity block
 //!
-//! `examples/python/rastrigin.py` is this same program in Python, and both
-//! versions end by printing the same `atune-parity/1` block — the trial number,
-//! the objective value and every parameter, at full precision.
-//! `cargo dev check-parity` runs both and compares the two blocks field by
-//! field, floats **bit for bit**. "The same seed gives the same answer in both
-//! languages" is therefore a test, not a claim in a README.
+//! The Python and Rust versions print the same `atune-parity/1` block: trial
+//! number, objective, and parameters at full precision.
+//! `cargo dev check-parity` compares each field, including floats **bit for
+//! bit**.
 //!
-//! Two things about the arithmetic follow from that, and neither is obvious
-//! from reading the objective:
+//! Bitwise parity depends on two arithmetic details:
 //!
-//! - **No fused multiply-add.** `x.mul_add(x, c)` is the spelling a Rust author
-//!   reaches for, and it is a *different computation* from `x * x + c`: the
-//!   fused instruction rounds once where the separate multiply and add round
-//!   twice. Python has no `math.fma` before 3.13, so the Python arm cannot
-//!   spell the fused form at all. The two spellings happen to agree at these
-//!   inputs — that is a property of these numbers, not of the expression, so
-//!   this example does not lean on it.
-//! - **The sum is grouped left to right in both arms**, `(acc + 10.0) + …`.
-//!   Floating-point addition is not associative, so the grouping is part of the
-//!   answer and not a matter of taste. In Rust that is what `fold` does; the
-//!   Python arm spells the same accumulation out rather than using `+=`, which
-//!   would group the other way.
+//! - **No fused multiply-add:** `x.mul_add(x, c)` rounds once, unlike `x * x + c`;
+//!   Python before 3.13 has no `math.fma`. The forms happen to agree here, but
+//!   the example does not rely on that.
+//! - **Left-to-right summation:** both arms use `(acc + 10.0) + …`. Floating-
+//!   point addition is not associative; Rust `fold` and the explicit Python
+//!   accumulation preserve the same grouping.
 //!
-//! `cos` is still the platform's libm, which is not required to be correctly
-//! rounded, so the two arms are compared **on one machine**, and the committed
-//! Rust golden names the platform it was blessed on.
+//! `cos` uses platform libm, which need not be correctly rounded. Compare the
+//! arms **on one machine**; the committed Rust golden names its platform.
 
 use atune::{Budget, Error, FrozenTrial, ParamValue, Result, Scale, Study, StudyConfig};
 use std::f64::consts;
@@ -50,20 +38,12 @@ use std::f64::consts;
 /// The study's name, which is also the parity block's `study` field.
 const STUDY: &str = "rastrigin";
 
-/// How many configurations to evaluate.
 const TRIALS: u64 = 256;
 
-/// How many of them to evaluate at a time.
 const THREADS: usize = 4;
 
-/// The seed that makes this run reproducible.
 const SEED: u64 = 42;
 
-/// The sampler this study runs under, for the parity block.
-///
-/// Written out rather than queried: building the study *without* `.sampler(…)`
-/// is what selects the default `Random`, and the `Sampler` trait exposes no name
-/// for a printer to ask for.
 const SAMPLER: &str = "Random";
 
 /// 2π — the same `f64` the Python arm gets from `math.tau`.
@@ -83,18 +63,7 @@ fn rastrigin(xs: &[f64]) -> f64 {
 // --8<-- [end:objective]
 
 // --8<-- [start:parity]
-/// Prints the `atune-parity/1` block: the last thing this program writes, and
-/// the only part `cargo dev check-parity` reads.
-///
-/// One `key: value` per line, one space after the colon, the fixed keys first
-/// and the `best.param.*` lines last — **sorted here, by name**, rather than
-/// left to the iteration order of whatever map holds the parameters. The
-/// block's contract is the printer's job.
-///
-/// Floats print with `{:?}`, which is shortest-round-trip: the text parses back
-/// to the same bits on the other side. A precision-limited format like `{:.6}`
-/// would throw the comparison away, which is why the human-readable summary
-/// above the block is *not* what the gate reads.
+/// Prints the `atune-parity/1` block.
 fn print_parity_block(best: &FrozenTrial, value: f64) {
     println!("atune-parity/1");
     println!("study: {STUDY}");
@@ -111,8 +80,6 @@ fn print_parity_block(best: &FrozenTrial, value: f64) {
     }
 }
 
-/// One parameter value, spelled so that Python's `repr` of the same value is
-/// byte-identical.
 fn parity_value(value: ParamValue) -> String {
     match value {
         // `{}` on an `f64` prints `1` where Python's `repr` prints `1.0`, and
@@ -152,8 +119,7 @@ fn main() -> Result<()> {
         println!("  {name} = {param}");
     }
 
-    // Last, always: the comparator starts at the header line and ignores
-    // everything a reader-friendly example prints above it.
+    // Keep the parity block last; the comparator starts at its header.
     print_parity_block(&best, value);
     Ok(())
 }

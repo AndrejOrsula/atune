@@ -219,14 +219,14 @@ def _unusable_shared_proxy(tmp_path: Path) -> Path:
 def test_rustup_init_pins_cover_both_linux_runner_architectures() -> None:
     assert RUSTUP_PINS == {
         "x86_64": (
-            "https://static.rust-lang.org/rustup/archive/1.29.2/"
+            "https://static.rust-lang.org/rustup/archive/1.29.3/"
             "x86_64-unknown-linux-gnu/rustup-init",
-            "5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4",
+            "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55",
         ),
         "aarch64": (
-            "https://static.rust-lang.org/rustup/archive/1.29.2/"
+            "https://static.rust-lang.org/rustup/archive/1.29.3/"
             "aarch64-unknown-linux-gnu/rustup-init",
-            "a9c168dbea81a84671c6b7a5c1795cb0eb699020110d107ddfca427bd797e697",
+            "9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282",
         ),
     }
     assert "sh.rustup.rs" not in HELPER.read_text(encoding="utf-8")

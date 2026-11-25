@@ -633,135 +633,55 @@ impl Study {
         Ok(())
     }
 
-    /// Optimizes `objective` for `n_trials` trials across `n_jobs` workers, or
-    /// until `timeout` seconds pass or [`stop`](Study::stop) is called.
-    ///
-    /// Delegates to core's
-    /// [`optimize_with`](atune_facade::Study::optimize_with): it builds a
-    /// bounded (`base + n_trials`), `parallelism(n_jobs)` handle that **resumes**
-    /// this study — restoring sampler/scheduler state from storage — and runs the
-    /// Python callable through a [`PyObjective`] adapter. Everything core's loop
-    /// does then happens for free: the multi-seed **tune fan** (`n_seeds > 1`),
-    /// PBT [`Fork`](atune_facade::Decision::Fork) children and their lineage,
-    /// pruning, the is-pruned/is-paused consult, worker threading, and
-    /// stop-on-hard-error.
-    ///
-    /// A fanned trial counts as **one** trial, so `base + n_trials` yields
-    /// exactly `n_trials` new trials whatever the fan width; the fan runs the
-    /// objective `k` times *within* that one trial.
-    ///
-    /// The GIL is released around the whole run (`py.detach`) so core's worker
-    /// threads can attach; each objective call re-takes it (single-evaluation
-    /// bookkeeping is parallel, the objectives serialize on the GIL). With
-    /// `n_jobs == 1` core spawns no thread and the objective runs on this thread,
-    /// so a `Trial` the objective stashed is later touched on the same thread and
-    /// raises `AtuneError` through its liveness guard rather than a cross-thread
-    /// error.
-    ///
-    /// An exception the objective raises (other than `atune.Pruned`/`Paused`,
-    /// which record the trial pruned/paused) does **not** fail-fast: core's
-    /// contract is that one bad configuration cannot poison a study, so the run
-    /// completes all `n_trials` (each raising trial recorded `failed`) and the
-    /// **first** captured exception is re-raised verbatim after the run unwinds —
-    /// ahead of any core error it produced. This is Optuna-familiar but not
-    /// identical to Optuna's default fail-fast (familiar, not a drop-in).
+    /// Optimizes by running `objective(trial)` for up to `n_trials` new trials
+    /// with `n_jobs` workers (at least one). Resumed studies retain sampler and
+    /// scheduler state. A multi-seed fan counts as one trial but calls the
+    /// objective once per replicate. Objectives serialize on Python's GIL.
+    /// Trial handles are live only during evaluation; using one after it ends
+    /// or from another thread raises `AtuneError`.
     ///
     /// # `n_trials=None`
     ///
-    /// Optional, as Optuna's is: `None` means "run until something else stops
-    /// the study" — `timeout`, [`stop`](Study::stop), or a sampler that exhausts
-    /// itself (`atune.samplers.Grid` ends when it has handed out every point).
-    /// With `n_trials=None`, no `timeout`, no `stop()` and a sampler that never
-    /// ends, the call **runs forever**; that is allowed, exactly as it is in
-    /// Optuna, because the alternative is an invented bound that silently ends a
-    /// study the caller meant to keep running. Given an `n_trials`, the bound is
-    /// unchanged: `base + n_trials` trials, so a resumed study runs exactly
-    /// `n_trials` new ones.
+    /// Runs until `timeout`, [`stop`](Study::stop), or sampler exhaustion. With
+    /// no stopping condition it can run forever.
     ///
     /// # `timeout=`
     ///
-    /// A wall-clock budget in **seconds** (a float, as Optuna's is), or `None`
-    /// for none. It means **"start no new trial after the deadline"**, not "kill
-    /// a running objective": a trial in flight always finishes and is recorded,
-    /// which is atune's contract everywhere and is what makes the *records* of a
-    /// timed-out run deterministic — every trial in the study is a whole trial.
-    /// So an objective that takes a minute can overrun a one-second timeout by
-    /// most of that minute. The deadline is checked by core's loop before it
-    /// creates each trial, so it is honoured by every worker under `n_jobs > 1`
-    /// too. A non-positive or non-finite `timeout` raises rather than being read
-    /// as "stop immediately".
+    /// Positive, finite wall-clock seconds. It prevents new trials after the
+    /// deadline; in-flight trials finish. Non-positive or non-finite values
+    /// raise `AtuneError`.
     ///
     /// # `max_resource=`
     ///
-    /// A keyword-only budget in the study's
-    /// [`resource_unit`](Study::resource_unit) — environment steps by default —
-    /// or `None` for none: this call starts no new trial once the trials it ran
-    /// have been charged `max_resource` units. Like `n_trials` it counts per
-    /// call, on top of what the study had already spent when the call began.
-    /// Each trial is charged its highest
-    /// [`Trial.report`](crate::trial::Trial) step less the step of the
-    /// checkpoint it was forked from, so a population-based fork pays only for
-    /// the steps it trains itself, and the
-    /// [`resource_ledger`](Study::resource_ledger) total is the same sum.
-    ///
-    /// It is a cooperative stop, checked before each trial starts, like
-    /// `timeout`: the trial that crosses the line finishes, so a single worker
-    /// overshoots by at most one trial's charge and `n_jobs` workers by at most
-    /// that many. An objective that never calls `report` is charged nothing and
-    /// never exhausts it, so pair it with `n_trials` or `timeout` for such
-    /// objectives. A non-positive amount raises.
+    /// A positive, keyword-only budget in the study's `resource_unit`
+    /// (environment steps by default), counted per call. Each trial is charged
+    /// its highest reported step minus any inherited fork prefix. A trial that
+    /// crosses the limit finishes; parallel workers can overshoot by one
+    /// charge per worker. Objectives that never call `report` are not charged,
+    /// so also set `n_trials` or `timeout`. Non-positive values raise
+    /// `AtuneError`.
     ///
     /// # `callbacks=`
     ///
-    /// A sequence of callables, invoked as `callback(study, frozen_trial)` after
-    /// each trial reaches a terminal state (`complete`, `pruned` **or**
-    /// `failed`), in the order given, once per trial — Optuna's shape and
-    /// arguments, so a migrated callback needs no edit. The trial is already
-    /// recorded when the callback sees it, and the callback is called before the
-    /// next trial starts, which is what lets a callback call
-    /// [`stop`](Study::stop).
-    ///
-    /// An exception a callback raises is treated exactly as one the objective
-    /// raises: the remaining callbacks for that trial are skipped, the run
-    /// continues, and the **first** exception of the run (from an objective or a
-    /// callback) is re-raised verbatim after it unwinds. It never changes what
-    /// the finished trial recorded. Optuna instead propagates it immediately and
-    /// stops the study; this binding's answer is the one its failure contract
-    /// already gives for the objective, and `catch=` does *not* apply to it.
-    /// A `KeyboardInterrupt` or `SystemExit` is the exception to both rules:
-    /// from a callback or an objective, it ends the run after the trial in
-    /// flight, as [`stop`](Study::stop) does, and then re-raises.
-    ///
-    /// `callbacks` requires `n_jobs == 1` and raises otherwise. A callback runs
-    /// on the worker thread that finished the trial, and this `Study` handle is
-    /// not thread-safe, so `study.stop()` or `study.best_value` inside a
-    /// callback of a multi-worker run fails through the explicit owner-thread
-    /// guard rather than from inside the callback's core path.
+    /// Calls each `callback(study, frozen_trial)` once per recorded terminal
+    /// trial (`complete`, `pruned`, or `failed`), in order and before the next
+    /// trial. Requires `n_jobs=1`. A callback exception skips later callbacks
+    /// for that trial; the run continues and re-raises the first exception
+    /// afterward. `catch` does not apply. Callback `KeyboardInterrupt` and
+    /// `SystemExit` stop the run after the in-flight trial.
     ///
     /// # `catch=`
     ///
-    /// A tuple of exception **types** whose instances are swallowed: a trial
-    /// whose objective raises one is recorded `failed`, the run continues, and
-    /// the exception is **not** re-raised when the run ends. Anything not in
-    /// `catch` keeps the behaviour above. A `catch` element that is not an
-    /// exception type raises rather than being ignored.
-    ///
-    /// Two things follow, and both differ from Optuna. atune's *default* is
-    /// already stronger than Optuna's: `catch=()` there fails fast on the first
-    /// exception, while here the run always completes and re-raises afterwards,
-    /// so `catch=(RuntimeError,)` is a request atune already grants
-    /// unconditionally as far as *finishing the study* goes — all it adds is the
-    /// silence at the end. And because the loop keeps going either way, `catch`
-    /// cannot make a study end sooner or later than it otherwise would.
+    /// A tuple or sequence of exception classes. Matching objective exceptions,
+    /// including subclasses, mark trials failed and are suppressed; other
+    /// exceptions mark trials failed and the first is re-raised after the run.
+    /// An empty sequence is the same as `None`. Invalid entries raise
+    /// `AtuneError`. `KeyboardInterrupt` and `SystemExit` are never caught and
+    /// stop the run after the in-flight trial.
     ///
     /// # What is deliberately absent
     ///
-    /// `gc_after_trial=` has nothing to schedule: the loop is Rust and there is
-    /// no per-trial Python garbage to collect between trials, so the keyword
-    /// could only be accepted and ignored. `show_progress_bar=` belongs to a
-    /// program, not to a library call — `atune_cli` renders progress for the
-    /// study it runs, and a library that writes to your terminal by default is a
-    /// side effect a callback can implement in three lines if you want it.
+    /// `gc_after_trial` and `show_progress_bar` are not provided.
     #[pyo3(signature = (objective, n_trials=None, timeout=None, n_jobs=1, catch=None, callbacks=None, *, max_resource=None))]
     #[expect(
         clippy::too_many_arguments,
@@ -1759,5 +1679,79 @@ impl Study {
             }
         })?;
         Ok(trials.into_iter().map(FrozenTrial::new).collect())
+    }
+}
+
+#[cfg(test)]
+mod dataframe_tests {
+    use pyo3::prelude::{PyAnyMethods, Python};
+    use pyo3::types::PyModule;
+    use std::ffi::{CStr, CString};
+
+    /// Returns an embedded Python module for a user-facing dataframe scenario.
+    fn run<'py>(py: Python<'py>, name: &CStr, code: &CStr) -> pyo3::Bound<'py, PyModule> {
+        PyModule::from_code(py, code, c"test.py", name)
+            .unwrap_or_else(|error| panic!("python raised:\n{error}"))
+    }
+
+    /// Returns the column names of an empty study's dataframe for `direction`,
+    /// a Python expression passed to `atune.create_study(direction=...)`.
+    fn empty_dataframe_columns(direction: &str) -> Vec<String> {
+        crate::init_python();
+        let code = format!(
+            "import atune\nstudy = atune.create_study(direction={direction})\ncolumns = list(study.trials_dataframe().keys())\n"
+        );
+        let code = CString::new(code).expect("scenario code has no NUL byte");
+        Python::attach(|py| {
+            run(py, c"empty_dataframe", &code)
+                .getattr("columns")
+                .and_then(|columns| columns.extract())
+                .expect("dataframe columns are strings")
+        })
+    }
+
+    #[test]
+    fn an_empty_dataframe_names_one_value_column_per_objective() {
+        // (direction, columns present, column absent)
+        let cases = [
+            ("'minimize'", &["value"][..], "values_0"),
+            (
+                "['minimize', 'maximize']",
+                &["values_0", "values_1"][..],
+                "value",
+            ),
+        ];
+        for (direction, present, absent) in cases {
+            let columns = empty_dataframe_columns(direction);
+            for column in present {
+                assert!(
+                    columns.iter().any(|name| name == column),
+                    "{direction}: {columns:?}"
+                );
+            }
+            assert!(
+                !columns.iter().any(|name| name == absent),
+                "{direction}: {columns:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn complete_multi_objective_dataframe_keeps_each_value() {
+        crate::init_python();
+        Python::attach(|py| {
+            let module = run(
+                py,
+                c"complete_multi_dataframe",
+                c"import atune\nstudy = atune.create_study(direction=['minimize', 'maximize'])\nstudy.tell(study.ask(), [1.0, 2.0])\ndf = study.trials_dataframe()\nvalues_0 = df['values_0'].tolist()\nvalues_1 = df['values_1'].tolist()\n",
+            );
+            let values_0: Vec<f64> = module.getattr("values_0").unwrap().extract().unwrap();
+            let values_1: Vec<f64> = module.getattr("values_1").unwrap().extract().unwrap();
+            assert_eq!(values_0.len(), 1);
+            assert_eq!(values_1.len(), 1);
+            // These are the exact objective values passed to tell().
+            assert_eq!(values_0[0].to_bits(), 1.0_f64.to_bits());
+            assert_eq!(values_1[0].to_bits(), 2.0_f64.to_bits());
+        });
     }
 }

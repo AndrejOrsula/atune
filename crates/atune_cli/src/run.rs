@@ -811,13 +811,13 @@ mod tests {
         conflicts.clear();
         super::append_aggregate_conflict(&args, stored, &mut conflicts)
             .expect("matching aggregate");
-        assert!(conflicts.is_empty());
+        assert_eq!(conflicts, Vec::<String>::new());
 
         let args = run_args(&["--std-lambda", "2"]);
         conflicts.clear();
         super::append_aggregate_conflict(&args, stored, &mut conflicts)
             .expect("lambda ignored by mean aggregate");
-        assert!(conflicts.is_empty());
+        assert_eq!(conflicts, Vec::<String>::new());
 
         let stored = SeedProtocol::new().with_aggregate(Aggregate::MeanMinusStd(1.0));
         super::append_aggregate_conflict(&args, stored, &mut conflicts).expect("finite lambda");
@@ -830,12 +830,12 @@ mod tests {
         conflicts.clear();
         super::append_aggregate_conflict(&args, stored, &mut conflicts)
             .expect("matching stored lambda");
-        assert!(conflicts.is_empty());
+        assert_eq!(conflicts, Vec::<String>::new());
 
         let args = run_args(&[]);
         super::append_aggregate_conflict(&args, stored, &mut conflicts)
             .expect("omitted aggregate setting");
-        assert!(conflicts.is_empty());
+        assert_eq!(conflicts, Vec::<String>::new());
 
         let args = run_args(&["--aggregate", "mean-minus-std", "--std-lambda", "NaN"]);
         assert_eq!(

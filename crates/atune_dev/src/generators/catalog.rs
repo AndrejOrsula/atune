@@ -60,23 +60,20 @@ const SECTIONS: &[Section] = &[
         module: "sampler",
         trait_name: "Sampler",
         heading: "Samplers",
-        lead: "Every type that implements `Sampler`, from `atune::sampler`. Pass one to \
-               `StudyBuilder::sampler`; the default is `Random`.",
+        lead: "A sampler chooses the next point. The default is `Random`.",
     },
     Section {
         module: "scheduler",
         trait_name: "Scheduler",
         heading: "Schedulers",
-        lead: "Every type that implements `Scheduler`, from `atune::scheduler`. A scheduler \
-               decides whether a reporting trial continues, is pruned, is paused or forks; the \
-               default is `NopScheduler`, which never stops anything.",
+        lead: "A scheduler decides whether a trial continues, is pruned or paused, or forks. The \
+               default is `NopScheduler`, which never stops a trial.",
     },
     Section {
         module: "storage",
         trait_name: "Storage",
         heading: "Storage backends",
-        lead: "Every type that implements `Storage`, from `atune::storage`. They all pass the same \
-               conformance suite, so the choice between them is operational rather than semantic.",
+        lead: "Choose a backend for its deployment needs. All pass the same conformance suite.",
     },
 ];
 
@@ -378,15 +375,7 @@ fn render_section(
     entries.sort_by(|left, right| left.name.cmp(&right.name));
 
     let _ = writeln!(out, "## {}\n", section.heading);
-    let _ = writeln!(
-        out,
-        "{}\n",
-        markdown::one_line(&format!(
-            "{} There are {} today, and each row's description is that type's own rustdoc summary.",
-            section.lead,
-            entries.len()
-        ))
-    );
+    let _ = writeln!(out, "{}\n", markdown::one_line(section.lead));
     let _ = writeln!(out, "| Type | Path | Feature | What it does |");
     let _ = writeln!(out, "|---|---|---|---|");
     for entry in entries {

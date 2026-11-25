@@ -1,17 +1,8 @@
 # Run population-based training
 
-**Goal: let good configurations copy themselves mid-run, instead of running every
-configuration to completion in isolation.**
-
-Ordinary tuning treats a trial as atomic: pick a configuration, run it, score it,
-pick the next. Population-based training breaks that. Trials run concurrently as a
-*population*; periodically each is ranked against the others, and an
-underperformer **exploits** a winner — copying its hyperparameters *and its
-checkpoint* — then **explores** by perturbing what it copied.
-
-The consequence worth understanding before you use it: the answer PBT gives you is
-usually a fork of a fork, and the hyperparameters that produced it were never a
-single fixed configuration. They are a *schedule*, discovered while training.
+PBT periodically ranks trials. An underperformer **exploits** a winner by
+copying its parameters and checkpoint, then **explores** by perturbing them.
+The result is a training schedule, not one fixed configuration.
 
 ## Attach the scheduler
 
@@ -28,21 +19,12 @@ whose parameters and checkpoint come from another one.
 
 ## The objective has to be resumable
 
-This is the requirement that makes PBT different to configure. The scheduler
-forks with or without a checkpoint, so nothing enforces it. Exploit copies a trial's **state**, not just its numbers. If your
-objective cannot start from another trial's checkpoint, exploiting a winner gives
-you its learning rate and none of its progress: the child starts cold and spends
-its budget relearning what the winner already knew.
-
-So an objective under PBT does three things a plain objective does not:
+The scheduler can fork without a checkpoint, so the objective must support
+resuming if exploitation should inherit progress:
 
 {{ code_block("pbt", section="objective") }}
 
-It looks for an inherited checkpoint and warm-starts from it; it reports at
-intervals, so the scheduler has something to rank; and it writes a checkpoint the
-next generation can inherit. In a real trainer that reference is a path to model
-weights. In the example it is deliberately small enough to read, so the mechanism
-is visible rather than buried in a framework.
+Read an inherited checkpoint, report at intervals, and write the next checkpoint.
 
 ## Read the genealogy
 

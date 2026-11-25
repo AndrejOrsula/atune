@@ -55,10 +55,8 @@ const SOURCES: &[Source] = &[
     Source {
         path: "crates/atune_core/src/space/dsl.rs",
         heading: "The string DSL",
-        lead: "One line of text per parameter, parsed by `atune_core::space::dsl`. This is what \
-               `atune run --param` and a TOML overlay accept, so a program becomes tunable with no \
-               Rust type at all. The parse is total: every input yields either a validated \
-               distribution or a message saying what was expected and where.",
+        lead: "Declare one parameter per line with `atune_core::space::dsl`. `atune run --param` \
+              and TOML overlays accept this syntax.",
         // `Grammar` carries the numeric-literal, step-syntax and fixed-value
         // rules as `##` subsections, which come with it.
         publish: &["Grammar", "Round trip", "Whole spaces"],
@@ -67,9 +65,8 @@ const SOURCES: &[Source] = &[
     Source {
         path: "crates/atune_derive/src/lib.rs",
         heading: "The `#[derive(Space)]` attributes",
-        lead: "The same engine reached from a Rust struct instead of a string: one \
-               `#[space(...)]` attribute per field, checked at compile time. Import the re-exported \
-               derive with `use atune::Space;`.",
+        lead: "Declare distributions on Rust struct fields with `#[space(...)]`; the derive checks \
+              the attributes at compile time. Import it with `use atune::Space;`.",
         publish: &[
             "The attribute grammar",
             "Type mapping",
@@ -157,8 +154,7 @@ fn render_source_intro(out: &mut String, source: &Source) {
     let _ = writeln!(out, "{}\n", markdown::one_line(source.lead));
     let _ = writeln!(
         out,
-        "Generated from the `//!` documentation of `{}`, which is the specification the \
-         implementation is reviewed against.\n",
+        "Source: the module documentation in `{}`.\n",
         source.path
     );
 }

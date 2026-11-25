@@ -635,19 +635,19 @@ mod tests {
     fn pinned_python() -> OsString {
         let python = env::var_os("ATUNE_OPTUNA_PYTHON").unwrap_or_else(|| "python3".into());
         let output = Command::new(&python)
-            .args(["-c", "import optuna; assert optuna.__version__ == '5.0.0', optuna.__version__; print(optuna.__version__)"])
+            .args(["-c", "import optuna; assert optuna.__version__ == '5.1.0', optuna.__version__; print(optuna.__version__)"])
             .output().expect("run pinned Optuna interpreter");
         assert!(
             output.status.success(),
-            "Optuna 5.0.0 required: {}",
+            "Optuna 5.1.0 required: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "5.0.0");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "5.1.0");
         python
     }
 
     #[test]
-    #[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+    #[ignore = "requires Optuna 5.1.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
     fn real_optuna_loads_the_export() {
         let (_dir, path) = temp_db("optuna");
         let study = single_objective();
@@ -777,7 +777,7 @@ print(json.dumps({
     }
 
     #[test]
-    #[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+    #[ignore = "requires Optuna 5.1.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
     fn real_optuna_loads_the_nan_exports() {
         // The true oracle for FIX A + FIX B: before the fix, `get_trials()` on
         // either NaN export raised `AssertionError` and the whole study was

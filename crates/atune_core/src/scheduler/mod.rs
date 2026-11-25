@@ -1,19 +1,10 @@
 //! The scheduler seam: how a running trial's fate is decided.
 //!
-//! A scheduler is a **superset of a pruner**. Conflating the two — as Optuna
-//! does — makes pause, resume and fork inexpressible, which rules out the
-//! entire PBT/PASHA family ([the
-//! scheduler](https://andrejorsula.github.io/atune/latest/concepts/samplers-and-schedulers/)). Here a pruner is
-//! simply a scheduler that only ever answers [`Decision::Continue`] or
-//! [`Decision::Prune`].
-//!
-//! Two shapes are load-bearing:
-//!
-//! - [`Scheduler::on_report`] takes a **slice** of values, because pruning is
-//!   multi-objective-aware from day one (an acknowledged gap in prior art);
-//! - `step` is counted in the study's declared
-//!   [`ResourceUnit`](crate::study::ResourceUnit), so multi-fidelity
-//!   arithmetic is explicit rather than "whatever `step` meant to the caller".
+//! A scheduler decides whether a trial continues, ends, pauses, or produces a
+//! child. A pruner is a scheduler that only returns
+//! [`Decision::Continue`] or [`Decision::Prune`]. Reports carry all objective
+//! values and a `step` in the study's declared
+//! [`ResourceUnit`](crate::study::ResourceUnit).
 //!
 //! # The built-in schedulers
 //!
@@ -28,27 +19,16 @@
 //! | [`WilcoxonPruner`] | pruner | significantly worse than the incumbent under a paired signed-rank test |
 //! | [`Pbt`] | scheduler | forks an underperformer from a top performer at each interval (exploit + explore) |
 //!
-//! [`Pbt`] is the first scheduler that uses [`Decision::Fork`] rights — a
-//! population of trials in which an underperformer copies and perturbs a top
-//! performer's checkpoint (the guide's [population-based
-//! training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/) walks it end to end).
-//!
-//! ASHA and Hyperband share a reusable rung core — the [`RungLadder`] of
-//! resource levels, the [`is_promotable`] promotion rule, and the storage-free
-//! [`bracket_of`] bracket assignment — which DEHB reuses unchanged.
+//! [`Pbt`] can fork a trial from another trial's checkpoint and mutate its
+//! parameters. See the [population-based training
+//! guide](https://andrejorsula.github.io/atune/latest/howto/population-based-training/).
 //!
 //! # Determinism honesty
 //!
-//! Every real scheduler here decides from the ask-time
-//! [`crate::study::StudyView`] — median/percentile against the trials
-//! completed by then, ASHA/Hyperband against whichever trials had filled a rung.
-//! That set is **completion-order dependent under parallelism**, so a scheduled
-//! study is *replayable* (its recorded history explains every prune) rather than
-//! *pre-determined* (computable from the seed before it runs) — exactly the
-//! standing of a history-dependent sampler ([determinism,
-//! honestly](https://andrejorsula.github.io/atune/latest/concepts/samplers-and-schedulers/)).
-//! Under a single worker with a fixed seed the completion order is fixed, so the
-//! pruning is fully reproducible. Each scheduler restates this in its own docs.
+//! History-based scheduler decisions can depend on completion order under
+//! parallelism. Such studies are replayable from their recorded history; with
+//! one worker and a fixed seed, decisions are reproducible. See the
+//! [determinism contract](https://andrejorsula.github.io/atune/latest/concepts/samplers-and-schedulers/).
 
 mod api;
 mod asha;

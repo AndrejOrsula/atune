@@ -1,5 +1,5 @@
 # Direct pins for the installed-wheel typing fixture.
-pip==26.2.2
-mypy==2.4.0
+pip==26.3
+mypy==2.4.1
 numpy==2.2.6
 pyright==1.1.414

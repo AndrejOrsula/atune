@@ -1,129 +1,78 @@
 # Samplers and schedulers
 
-Two plugin seams decide how a study spends its budget, and they act at different
-moments:
-
-- A **sampler** answers *what should the next trial try?* It runs before a trial
-  starts, and it sees the trials that have finished.
-- A **scheduler** answers *what should happen to this trial, now?* It runs while
-  a trial is running, each time that trial reports an intermediate result.
-
-Neither knows about the other. A study always has one of each; if you name
-neither, you get random search and a scheduler that never intervenes.
+A **sampler** proposes parameters before a trial starts. A **scheduler** acts
+while it runs, after intermediate reports. A study uses one of each; defaults
+are `Random` and `NopScheduler`.
 
 ## The sampler
 
-A sampler is asked for the parameters of trial *n* and returns them. What it may
-consult in doing so divides the catalogue into three grades, and the grade is
-the thing to know about a sampler before you use it:
+Samplers differ in what they use to choose the next parameters:
 
-| Grade | Meaning | Samplers |
+| Type | What it uses | Samplers |
 |---|---|---|
-| **Stateless** | The draw is a pure function of the study seed, the trial number and the space. Nothing else. | `Random`, `Grid`, `Qmc` |
-| **History-dependent, no stored state** | Recomputes a model from the finished trials on every ask; keeps nothing between calls. | `Tpe`, `GpEi`, `Carbs` |
-| **Stateful** | Carries a population or a bracket across asks, persisted so a resumed study continues rather than restarts. | `Dehb`, `Nsga2`, `Nsga3`, `Cmaes` |
+| Stateless | Study seed, trial number and space | `Random`, `Grid`, `Qmc` |
+| History-dependent | Completed and pruned trials on each ask | `Tpe`, `GpEi`, `Carbs` |
+| Stateful | Persisted population or bracket state | `Dehb`, `Nsga2`, `Nsga3`, `Cmaes` |
 
-What each one *is* — its own one-line description, and the cargo feature it needs
-if it needs one — is the
-[sampler catalogue](../reference/catalog.md#samplers), which is generated from the
-facade's re-export list, so a sampler that ships is a sampler that appears there.
-Three things it cannot tell you, because they are judgements rather than facts
-about a type:
+Use `Random` as the simple baseline. `Grid` visits each point of a finite
+space once, then stops with a
+[space-exhausted error](../reference/errors.md#errorspaceexhausted). `Qmc`
+chooses its *n*th Sobol point deterministically from *n* and its scramble seed;
+the sequence is designed for low-discrepancy coverage. Find descriptions and
+feature requirements in the [sampler catalogue](../reference/catalog.md#samplers).
 
-- **`Random` is the default, and it is the baseline you have to beat.** A
-  model-based sampler that does not beat uniform search on your problem is not
-  earning its keep, and running the comparison is the only way to find out.
-- **`Grid` is exhaustive, so it ends.** It hands out each point of a finite space
-  once, and when there are none left the study stops with
-  [a space-exhausted error](../reference/errors.md#errorspaceexhausted). That is a
-  normal end rather than a failure: the search is over.
-- **`Qmc` is stateless without being memoryless.** The *n*-th Sobol point is a
-  pure function of *n* (and of the scramble seed, fixed at construction), so it belongs in the first grade — but it is *placed*
-  with the previous *n* − 1 in mind, and that is where its lower-discrepancy
-  coverage comes from. Statelessness is a property of what a sampler reads, not
-  of how much it knows.
-
-One constraint cuts across the grades: a study that declares an
-[open search space](search-spaces.md#open-search-spaces) refuses `Grid`,
-`Cmaes`, `Dehb`, `Nsga2` and `Nsga3` at `create` — `Grid` enumerates a snapshot of the
-space, the other four keep their model in coordinates relative to a fixed
-box, and neither can follow a bound that grows mid-study. The samplers that
-recompute from history each ask (`Random`, `Qmc`, `Tpe`, `GpEi`, `Carbs`)
-work unchanged.
-
-Growth itself is single-objective: its replay orders candidate trials by one
-scalar objective. A multi-objective study therefore refuses an open space,
-even though `Tpe`'s HSSP mode and `GpEi`'s LogEHVI acquisition rank fronts, and
-even though multi-objective diagnosis can inspect the study.
-
-There is also a helper that picks one for you from the space, the budget and the
-directions — multi-objective goes to `Nsga2`, a small finite space to `Grid`, a
-tiny budget to `Qmc`, a categorical-heavy space to `Tpe`, and so on. It is a
-pure function with no ambient state and no randomness, and it is **opt-in**: the
-default sampler stays `Random` whether or not you know the helper exists.
+Open spaces reject `Grid`, `Cmaes`, `Dehb`, `Nsga2` and `Nsga3`: they enumerate
+a fixed space or model a fixed box. `Random`, `Qmc`, `Tpe`, `GpEi` and `Carbs`
+can sample the changing bounds. Open growth is single-objective, so every
+multi-objective study rejects it. An opt-in helper can recommend a sampler from
+the space, budget and objective directions; it does not change the `Random`
+default.
 
 ## The scheduler
 
-A scheduler is handed each intermediate report and answers with one of five
-decisions:
+On each eligible report, a scheduler returns one of these decisions:
 
 | Decision | Effect |
 |---|---|
-| `Continue` | Nothing happens; the trial runs on. |
-| `Prune` | The trial stops now and is recorded as pruned. |
-| `Pause` | The trial suspends, holding a checkpoint reference, and may be resumed later. |
-| `Fork` | A *new* trial is created from this one's parameters and checkpoint. The reporting trial is not stopped. |
-| `Restart` | Like `Fork`, but the child restarts: `Fresh` (no parent checkpoint; any parameter may change) or `ShrinkPerturb` (from the parent's checkpoint; scalar perturbations only). The reporting trial is not stopped. |
+| `Continue` | Keep evaluating the trial. |
+| `Prune` | Stop it and record a pruned trial. |
+| `Pause` | Suspend it with a checkpoint reference for possible resumption. |
+| `Fork` | Start a new trial from its parameters and checkpoint; the original continues. |
+| `Restart` | Start a child from scratch (`Fresh`, parameters may change) or from its checkpoint (`ShrinkPerturb`, scalar perturbations only); the original continues. |
 
-Which of those five a scheduler is capable of answering is the fastest way to sort
-the catalogue, because it decides what the scheduler can do to your budget. The
-[scheduler catalogue](../reference/catalog.md#schedulers) carries each one's
-description and, for the ones that need it, the cargo feature; the choice between
-them is this:
+Choose by how progress should be used:
 
-| Family | Answers with | Reach for it when |
+| Family | Schedulers | Use when |
 |---|---|---|
-| **Comparative stopping** — `MedianPruner`, `AshaPruner`, `HyperbandPruner` | `Prune` | A trial can be judged against its peers at the same step. `MedianPruner` needs no ladder and starts working as soon as a few trials have passed the step in question; the two halving pruners want a **rung ladder** and pay for it with a prune rate you can predict from the reduction factor instead of from the shape of your metric. Hyperband is Asha hedged — several ladders at once, so a badly chosen first rung costs a fraction of the budget rather than all of it. |
-| **Statistical stopping** — `WilcoxonPruner` | `Prune` | The reports are *paired independent* observations of the same quantity — several seeds, several folds, several evaluation episodes — and not successive points on one learning curve. Handing it a learning curve is the one way to misuse it. |
-| **Population** — `Pbt`, `Pb2` | `Fork` (or `Restart`) | Budget should be redirected rather than reclaimed. An underperformer's report copies a *top* performer's parameters and checkpoint, with the scalar ones perturbed, and nothing is pruned — so the population has to be large enough for "top" to mean something. |
-| **Curve extrapolation** — `FreezeThaw` | `Pause` | A trial that looks bad early might still win. It fits each curve, suspends the ones whose *asymptote* is not competitive, and wakes the most promising later — reversible, where a prune is not. |
-| **Neither** — `NopScheduler`, `Patient` | — | `NopScheduler` is the default and never intervenes. `Patient` is a **decorator**: it wraps another scheduler and swallows its prunes until a trial has gone *n* reports without improving on itself, which is the retrofit for a metric noisy enough to dip. |
+| Comparative stopping | `MedianPruner`, `AshaPruner`, `HyperbandPruner` | Trials can be compared at the same step. Median pruning needs no rung ladder; ASHA and Hyperband use rungs and a reduction factor. |
+| Paired statistical stopping | `WilcoxonPruner` | Reports are independent paired results, such as seeds or folds. Do not use it on successive points of one learning curve. |
+| Population search | `Pbt`, `Pb2` | Reallocate budget by forking better trials' parameters and checkpoint; use enough trials to form a meaningful population. |
+| Curve extrapolation | `FreezeThaw` | Pause curves with weak predicted asymptotes and resume promising ones later. |
+| No intervention or decorator | `NopScheduler`, `Patient` | `NopScheduler` never intervenes. `Patient` wraps another scheduler and delays pruning until a trial has gone *n* reports without improving. |
+
+See the [scheduler catalogue](../reference/catalog.md#schedulers) and
+[feature reference](../reference/features.md) for descriptions and feature
+requirements.
 
 ## What a scheduler can and cannot see
 
-Two limits are worth knowing, because they explain behaviour that otherwise
-looks like a bug.
+The scheduler's snapshot was taken when the trial started, so it does not
+include that trial's own later reports. Schedulers that need those reports
+maintain their own bookkeeping.
 
-**The snapshot a scheduler is handed does not contain the trial that is
-reporting.** It was taken when that trial was created. So a scheduler that needs
-the reporting trial's own history — a patience counter, a paired test, a curve
-fit — keeps that bookkeeping itself rather than reading it back.
-
-**During a multi-seed fan, reports are captured rather than streamed.** A trial
-that evaluates its configuration under several seeds does not consult the
-scheduler in the middle of the fan, so there is no per-replicate pruning. Once
-every required replicate has reported the same step, atune deterministically
-aggregates that step and applies one scheduler decision to the whole logical
-trial. The finished trial's per-seed results are also visible when it ends. See
+In a multi-seed fan, reports are captured until every required replicate reaches
+the same step. Atune aggregates that step and makes one decision for the whole
+trial; it does not prune individual replicates. See
 [Multi-seed RL protocol](../howto/multi-seed-rl-protocol.md).
 
 ## Determinism, honestly
 
-The two seams have different standings, and every implementation states its own:
-
-- **A stateless sampler is pre-determined.** Over a fixed space with no
-  enqueued trials, the parameters of trial *n* depend on the study seed, *n*
-  and the space, and on nothing else — not on the worker count, not on
-  completion order.
-- **Everything else is replayable, not pre-determined.** A history-dependent
-  sampler and every real scheduler decide from the set of trials that have
-  finished, and under parallelism that set depends on thread scheduling. Under a
-  single worker with a fixed seed they are fully reproducible; under many
-  workers the recorded history still explains the run exactly, but a rerun may
-  differ.
-
-This is why the examples on this site that use a pruner or a population run one
-worker. [Determinism](determinism.md) is the whole story.
+Stateless samplers over a fixed space produce trial parameters from the seed,
+trial number and space alone. History-dependent samplers and real schedulers
+depend on completed work: one worker with a fixed seed is reproducible, while
+multiple workers are replayable because completion order can change what each
+decision sees. Examples using pruning, populations or model-based samplers use
+one worker for this reason. See [Determinism](determinism.md).
 
 ## Where to go next
 

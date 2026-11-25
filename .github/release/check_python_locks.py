@@ -7,6 +7,7 @@ the workflow never turns a newly downloaded wheel into its own trust anchor.
 
 from __future__ import annotations
 
+import argparse
 import difflib
 import re
 import subprocess
@@ -86,7 +87,7 @@ DEFAULT_PYTHON_FLOOR = "3.10"
 # Inputs whose packages need a newer Python than CI's: universal resolution
 # starts at this floor instead.
 PYTHON_FLOORS = {
-    # rustuna 0.1.1 requires Python 3.11 or newer.
+    # The rustuna reference wheel requires Python 3.11 or newer.
     Path(".github/release/python-overhead-requirements.in"): "3.11",
     # filelock 4.2.1 requires Python 3.11 or newer; `rust.yml` runs the scan on
     # CPython 3.12.
@@ -94,11 +95,11 @@ PYTHON_FLOORS = {
 }
 
 # CPU torch has platform-specific wheels, so this lock describes the actual
-# self-hosted Linux/X64 CPython 3.10 example gate rather than all wheel targets.
+# self-hosted Linux/X64 CPython 3.12 example gate rather than all wheel targets.
 CALLBACK_INPUT = Path(".github/release/python-callback-requirements.in")
 CALLBACK_ARGS = [
     "--python-version",
-    "3.10",
+    "3.12",
     "--python-platform",
     "x86_64-manylinux_2_28",
     "--index",
@@ -114,7 +115,7 @@ COMPAT_BUILD_CONSTRAINTS = Path(".github/release/python-build-constraints-compat
 EXCLUDE_NEWER = Path(".github/release/python-lock-exclude-newer")
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 
-DIRECT_LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)==([^\s#]+)$")
+DIRECT_LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)==([^\s;#]+)(?:\s*;\s*(.+))?$")
 LOCK_LINE = re.compile(
     r"^([A-Za-z0-9][A-Za-z0-9_.-]*)==([^\s#]+)(?:\s*;[^#]+)?(?:\s*\\)?$"
 )
@@ -125,8 +126,8 @@ def normalize(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def parse_direct(path: Path) -> dict[str, str]:
-    result: dict[str, str] = {}
+def parse_direct(path: Path) -> dict[tuple[str, str | None], str]:
+    result: dict[tuple[str, str | None], str] = {}
     for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -134,10 +135,13 @@ def parse_direct(path: Path) -> dict[str, str]:
         match = DIRECT_LINE.fullmatch(line)
         if match is None:
             raise ValueError(f"{path}: line {number} is not an exact pin: {raw!r}")
-        name = normalize(match.group(1))
-        if name in result:
-            raise ValueError(f"{path}: duplicate package {name!r}")
-        result[name] = match.group(2)
+        raw_name, version, raw_marker = match.groups()
+        name = normalize(raw_name)
+        marker = None if raw_marker is None else raw_marker.strip()
+        key = (name, marker)
+        if key in result:
+            raise ValueError(f"{path}: duplicate package pin {key!r}")
+        result[key] = version
     return result
 
 
@@ -205,12 +209,12 @@ def check_shape(input_path: Path, lock_path: Path) -> list[str]:
         locked = parse_lock(lock_path)
     except ValueError as error:
         return [str(error)]
-    for name, version in direct.items():
-        versions = locked.get(name, set())
-        if version not in versions:
+    for (name, _marker), version in direct.items():
+        locked_versions = locked.get(name, set())
+        if version not in locked_versions:
             failures.append(
                 f"{lock_path}: {name} direct pin {version!r} is not locked "
-                f"({sorted(versions)!r})"
+                f"({sorted(locked_versions)!r})"
             )
     return failures
 
@@ -304,14 +308,36 @@ def check_freshness(input_path: Path, lock_path: Path) -> list[str]:
     ]
 
 
-def main() -> int:
-    failures: list[str] = []
-    failures.extend(check_compatibility_constraints())
+def pip_audit_lock_paths() -> tuple[Path, ...]:
+    """Canonical lock paths scanned by CI's pip-audit step."""
+    return tuple(lock_path for _, lock_path in LOCK_SPECS) + (
+        Path("docs/requirements.txt"),
+    )
+
+
+def check_all_locks() -> list[str]:
+    failures = check_compatibility_constraints()
     for input_path, lock_path in LOCK_SPECS:
         failures.extend(check_shape(input_path, lock_path))
     if not failures:
         for input_path, lock_path in LOCK_SPECS:
             failures.extend(check_freshness(input_path, lock_path))
+    return failures
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="check_python_locks.py", description=__doc__)
+    parser.add_argument(
+        "--list-locks",
+        action="store_true",
+        help="list canonical lock paths for the CI advisory scan",
+    )
+    arguments = parser.parse_args(argv)
+    if arguments.list_locks:
+        for lock_path in pip_audit_lock_paths():
+            print(lock_path.as_posix())
+        return 0
+    failures = check_all_locks()
     if failures:
         for failure in failures:
             print(f"error: {failure}", file=sys.stderr)

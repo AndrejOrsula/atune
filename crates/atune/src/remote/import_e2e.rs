@@ -990,13 +990,15 @@ fn value_bearing_pruned_import_refuses_v1_and_missing_capabilities_atomically() 
             matches!(error, Error::Unsupported(ref message) if message.contains("atomic-import V2")),
             "{error:?}"
         );
-        assert!(
+        assert_eq!(
             backend
                 .study_catalog()
                 .unwrap()
                 .list_studies()
                 .unwrap()
-                .is_empty()
+                .len(),
+            0,
+            "unsupported import leaves the study catalog empty"
         );
         drop(remote);
         assert_eq!(
@@ -1083,13 +1085,15 @@ fn pruned_values_count_toward_remote_staging_budget() {
         matches!(error, Error::ResourceLimit { ref resource, .. } if resource == "atomic import staging bytes"),
         "{error:?}"
     );
-    assert!(
+    assert_eq!(
         backend
             .study_catalog()
             .unwrap()
             .list_studies()
             .unwrap()
-            .is_empty()
+            .len(),
+        0,
+        "an oversized import leaves the study catalog empty"
     );
 }
 
@@ -1149,13 +1153,15 @@ fn v1_connection_refuses_unnegotiated_v2_frames() {
     assert!(
         matches!(response.result, WireResult::Err(WireError::Unsupported(ref message)) if message.contains("atomic-import V2"))
     );
-    assert!(
+    assert_eq!(
         backend
             .study_catalog()
             .unwrap()
             .list_studies()
             .unwrap()
-            .is_empty()
+            .len(),
+        0,
+        "an unnegotiated v2 frame does not import studies"
     );
 }
 

@@ -1,11 +1,9 @@
-//! Population-based training: a scheduler that forks the winners.
+//! Population-based training: a scheduler that forks promising trials.
 //!
-//! [`Pbt`] is the first scheduler with **fork rights**. Every [`INTERVAL`]
-//! resource units each reporting trial is ranked against the population; an
-//! underperformer *exploits* a top performer — copying its parameters **and its
-//! checkpoint** — and *explores* by perturbing the copied scalar
-//! hyperparameters up or down. The result is a genealogy rather than a flat list
-//! of trials, and the study's best answer is usually a fork of a fork.
+//! Every [`INTERVAL`] resource units, [`Pbt`] ranks reporting trials. An
+//! underperformer exploits a top performer by copying its parameters and
+//! checkpoint, then explores by perturbing scalar hyperparameters. The result
+//! is a trial genealogy; the best trial can be a fork of a fork.
 //!
 //! Run it with:
 //!
@@ -15,44 +13,28 @@
 //!
 //! # The parity block
 //!
-//! `examples/python/pbt.py` is this same program in Python, and both versions
-//! end by printing the same `atune-parity/1` block. `cargo dev check-parity` runs
-//! both and compares the two blocks field by field, floats **bit for bit**.
+//! The Python twin prints the same `atune-parity/1` block. `cargo dev
+//! check-parity` compares every field, including float bits.
 //!
-//! The block cannot carry the genealogy — its key set is fixed — but it does not
-//! have to: the best trial of this study *is* a second-generation fork, so
-//! `best.number`, `best.value` and `best.param.lr` only exist because the
-//! population mechanism ran. They are downstream of the ranking, of the
-//! perturbation draw, of the checkpoint round trip and of the warm restart.
-//! Change any of those and the block moves. The tree itself is printed above the
-//! block, where a reader can see it and the comparator ignores it.
+//! The fixed block omits genealogy, but reports the best trial, which is a
+//! second-generation fork. Its fields depend on ranking, perturbation,
+//! checkpoint transfer, and warm restart. The tree prints above the block and
+//! is ignored by the comparator.
 //!
 //! # What this example had to get right
 //!
-//! - **One worker.** PBT ranks the population it can see at ask time, so under
-//!   four workers *which* trials are finished when a decision is taken is up to
-//!   the thread scheduler. Like every history-dependent seam, PBT is
-//!   single-worker deterministic and replayable, not pre-determined — and a
-//!   parity example must therefore run one worker.
-//! - **The checkpoint is a reference, and this example uses a real one.** atune
-//!   stores the *string* an objective hands to [`record_checkpoint`] and never
-//!   the bytes behind it — a run directory, an artifact id, an S3 key. Here the
-//!   training state is one number (the loss), so the reference *is* that number,
-//!   written with `{:?}` and read back with `str::parse`: shortest-round-trip, so
-//!   the child resumes from exactly the parent's bits. A child that finds no
-//!   reference starts cold from [`INITIAL_LOSS`]. Both paths are exercised in one
-//!   run — the roots start cold, the forks warm.
-//! - **The curve falls with the resource.** A loss that rose would make the
-//!   scheduler's job meaningless and would invert every ranking it takes. Here
-//!   the loss converges geometrically toward a floor set by the learning rate,
-//!   which is the shape a real training curve has: the floor is what a
-//!   configuration is *capable* of, and the decay is how fast it gets there.
-//! - **Exploit only pays because the warm start is real.** The segment is short
-//!   enough (8 steps at `DECAY = 0.6`, so 1.7% of the initial gap survives it)
-//!   that a child inheriting a parent's loss ends measurably below a cold trial
-//!   with the same learning rate. If the segment were long, every trial would
-//!   reach its floor regardless of where it started, and the example would show
-//!   forking without showing why forking helps.
+//! - **One worker.** PBT ranks the population visible at each decision. With
+//!   multiple workers, thread scheduling changes which trials have reported;
+//!   one worker makes this history-dependent example deterministic and replayable.
+//! - **Checkpoint references.** atune stores the string passed to
+//!   [`record_checkpoint`], not the referenced bytes. Here the loss itself is
+//!   serialized with `{:?}` and parsed back to preserve its exact bits. Roots
+//!   start cold at [`INITIAL_LOSS`]; forks resume warm from the parent's loss.
+//! - **A falling learning curve.** Loss decays geometrically toward a floor set
+//!   by the learning rate, so later reports rank better and expose each
+//!   configuration's attainable floor and convergence rate.
+//! - **Warm starts matter.** Eight steps at `DECAY = 0.6` leave 1.7% of the
+//!   initial gap, letting a fork finish below a cold trial with the same rate.
 //!
 //! [`record_checkpoint`]: atune::objective::TrialCtx::record_checkpoint
 
@@ -67,21 +49,14 @@ use std::collections::BTreeMap;
 /// The study's name, which is also the parity block's `study` field.
 const STUDY: &str = "pbt";
 
-/// How many configurations to evaluate — fork children included, since a fork is
-/// an ordinary trial that happens to have a parent.
+/// Total configurations, including fork children.
 const TRIALS: u64 = 24;
 
-/// How many of them to evaluate at a time — see the module header.
+/// Concurrent workers; one keeps history-dependent decisions deterministic.
 const THREADS: usize = 1;
 
-/// The seed that makes this run reproducible.
 const SEED: u64 = 42;
 
-/// The sampler this study runs under, for the parity block.
-///
-/// Written out rather than queried: building the study *without* `.sampler(…)`
-/// is what selects the default `Random`, and the `Sampler` trait exposes no name
-/// for a printer to ask for.
 const SAMPLER: &str = "Random";
 
 /// The learning rate's lower bound. A fork's perturbation is clamped back into
@@ -127,11 +102,7 @@ fn floor_for(lr: f64) -> f64 {
 fn train(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
     let lr = ctx.suggest_f64("lr", LR_LOW..=LR_HIGH, Scale::Linear)?;
 
-    // The exploit half of PBT: a fork child inherits its parent's checkpoint
-    // reference. atune stored the string, not the state — here the state is one
-    // number, so the string is `{loss:?}` and `parse` recovers its exact bits.
-    // Parsed into an owned `f64` immediately: the borrow of the context ends
-    // here, before the loop needs it mutably again.
+    // Forks inherit the parent's checkpoint string; parsing preserves the loss bits.
     let mut loss = match ctx.parent_checkpoint() {
         None => INITIAL_LOSS,
         Some(reference) => reference.parse::<f64>().map_err(|error| {
@@ -145,8 +116,7 @@ fn train(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
     for step in 1..=STEPS {
         loss = floor + (loss - floor) * DECAY;
         if step % INTERVAL == 0 {
-            // Checkpoint *before* reporting: `report` is the scheduler's decision
-            // point, and a fork decided there copies the reference recorded here.
+            // Record the checkpoint before `report`, where the scheduler may fork.
             ctx.record_checkpoint(u64::from(step), format!("{loss:?}"))?;
             ctx.report(u64::from(step), &[loss])?;
         }
@@ -156,15 +126,7 @@ fn train(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
 // --8<-- [end:objective]
 
 // --8<-- [start:parity]
-/// Prints the `atune-parity/1` block: the last thing this program writes, and
-/// the only part `cargo dev check-parity` reads.
-///
-/// One `key: value` per line, one space after the colon, the fixed keys first
-/// and the `best.param.*` lines last — **sorted here, by name**, rather than
-/// left to the iteration order of whatever map holds the parameters.
-///
-/// Floats print with `{:?}`, which is shortest-round-trip: the text parses back
-/// to the same bits on the other side.
+/// Prints the `atune-parity/1` block.
 fn print_parity_block(best: &FrozenTrial, value: f64) {
     println!("atune-parity/1");
     println!("study: {STUDY}");
@@ -181,8 +143,6 @@ fn print_parity_block(best: &FrozenTrial, value: f64) {
     }
 }
 
-/// One parameter value, spelled so that Python's `repr` of the same value is
-/// byte-identical.
 fn parity_value(value: ParamValue) -> String {
     match value {
         // `{}` on an `f64` prints `1` where Python's `repr` prints `1.0`; `{:?}`
@@ -198,20 +158,17 @@ fn main() -> Result<()> {
     let study = Study::builder()
         .parallelism(THREADS)
         .budget(Budget::new_with_trials(TRIALS))
-        // Rank every INTERVAL units; Jaderberg defaults for the rest (the bottom
-        // 20% exploit a random member of the top 20%, perturbing by 0.8 / 1.2).
+        // Rank every INTERVAL units; the bottom 20% fork the top 20%, with 0.8/1.2 perturbations.
         .scheduler(Arc::new(Pbt::try_new(u64::from(INTERVAL))?))
         .create(StudyConfig::new(STUDY).with_seed(SEED))?;
 
     study.optimize(train)?;
 
-    // The genealogy, rebuilt from storage: who forked from whom, and with what
-    // perturbation. PBT persists no scheduler state — the tree *is* the record.
+    // Rebuild genealogy from storage; PBT persists no scheduler state.
     let lineage = study.lineage()?;
     // --8<-- [end:study]
 
-    // `LineageEntry::parent` is a storage-global id; a reader thinks in per-study
-    // numbers, so resolve one to the other through the view.
+    // Resolve storage-global parent ids to per-study trial numbers.
     let view = study.view()?;
     let number_of: BTreeMap<_, _> = view.all().map(|trial| (trial.id, trial.number)).collect();
 
@@ -245,8 +202,7 @@ fn main() -> Result<()> {
         println!("  {name} = {param}");
     }
 
-    // Last, always: the comparator starts at the header line and ignores
-    // everything a reader-friendly example prints above it.
+    // The comparator reads from the header and ignores the preceding output.
     print_parity_block(&best, value);
     Ok(())
 }

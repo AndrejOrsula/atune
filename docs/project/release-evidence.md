@@ -1,8 +1,6 @@
 # Release evidence
 
-Evidence a release candidate needs beyond the
-[local gates](contributing.md#the-gates). None of it is part of the ordinary
-change loop.
+Release-candidate evidence beyond the [local gates](contributing.md#the-gates).
 
 ## Evidence outside local gates
 
@@ -17,33 +15,32 @@ Local green output does not prove these surfaces:
 | Crate/wheel/sdist artifacts | Locally buildable artifacts | Isolated consumer installs/imports and a deterministic manifest |
 | Publication/signing/rollback | Explicit maintainer authorization | Registry receipts, signatures or provenance, and a staging rollback rehearsal |
 
-All CI runs on explicitly routed self-hosted runners: a missing runner is
-unavailable evidence, never permission to fall back to GitHub-hosted or
-Linux-only checks, and cross-compilation does not prove native imports. Fork
-pull requests never execute on the self-hosted runners. Canonical Pages
-deployment needs a runner and workflow in the canonical repository.
+CI uses explicitly routed self-hosted runners. A missing runner means evidence
+is unavailable; it never permits GitHub-hosted or Linux-only substitutes, and
+cross-compilation cannot prove native imports. Fork PRs never run on them.
+Canonical Pages deployment requires a runner and workflow in the canonical
+repository.
 
-The NFS row comes from the Rust workflow's `live` job, dispatched manually onto
-a runner with the prerequisites (a scheduled run would fail for the wrong
-reason), or locally with `ATUNE_NFS_DIR=/path/to/nfs/scratch cargo test
---locked -p atune_core --test journal_nfs -- --ignored --nocapture`. The `live`
-job refuses to start without a Linux `nfs`/`nfs4` mount, and keeps manifests,
-exit codes, logs, and run roots on the runner, not in Actions storage
-(`.github/release/retain_outputs.sh`), with no automatic expiry. A failure is a regression or a
-changed external contract; read the logs to tell which. Local substitutes do
-not close this evidence row.
+The NFS row requires Rust workflow `live`, manually dispatched to a qualified
+runner, or this local command:
+`ATUNE_NFS_DIR=/path/to/nfs/scratch cargo test --locked -p atune_core --test journal_nfs -- --ignored --nocapture`.
+`live` refuses to start without a Linux `nfs`/`nfs4` mount. It retains mount
+manifests, exit codes, logs and run roots on the runner, not Actions storage
+(`.github/release/retain_outputs.sh`), without expiry. Inspect failures
+for regressions or changed external contracts; local substitutes do not close
+the evidence row.
 
 ## Python ownership safety runtimes
 
-Release evidence only: these runs complement the installed-wheel gate and add
-no supported wheel. Record the source identity, interpreter and toolchain
-versions, exact command, test count, and diagnostics; keep evidence outside the
-checkout. A successful `--no-run` build is preparation, not evidence. Never set
-`LSAN_OPTIONS=exitcode=0` (with this runtime it also makes an address error exit
-zero), never suppress a whole library, and never subtract aggregate leak totals.
+These release-only runs complement the installed-wheel gate; they add no
+supported wheel. Record source identity, interpreter/toolchain versions, exact
+command, test count and diagnostics outside the checkout. `--no-run` is
+preparation, not evidence. Never set `LSAN_OPTIONS=exitcode=0` (it can make an
+address error exit zero), suppress a whole library or subtract leak totals.
 
 **Embedded Rust tests under AddressSanitizer** (Linux x86_64; pinned
-`nightly-2026-07-26` with `rust-src`; a CPython with its development library and
+`nightly-2026-11-24` with `rust-src` (rustc 1.102.0-nightly, LLVM 23.1.6);
+Clang 23.1.6; a CPython with its development library and
 NumPy for the dataframe tests). This instruments Rust only, not CPython or NumPy, so it is
 complementary evidence, not whole-process proof; keep `extension-module` off.
 `PYTHONMALLOC=malloc` is required: pymalloc keeps objects in `mmap` arenas
@@ -57,7 +54,7 @@ env -u LD_PRELOAD -u LSAN_OPTIONS \
   PYO3_PYTHON=/absolute/path/to/python RUSTFLAGS=-Zsanitizer=address \
   PYTHONMALLOC=malloc \
   ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=0:fast_unwind_on_malloc=0 \
-  cargo +nightly-2026-07-26 test --locked -Zbuild-std \
+  cargo +nightly-2026-11-24 test --locked -Zbuild-std \
   --target x86_64-unknown-linux-gnu -p atune_py --lib -- --test-threads=1
 ```
 

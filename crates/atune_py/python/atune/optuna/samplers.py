@@ -1,24 +1,11 @@
-"""Optuna's sampler classes, built as atune samplers.
+"""Optuna samplers adapted to atune.
 
-Each class records Optuna's keywords and builds the matching
-:mod:`atune.samplers` handle when a study is created. Rules:
-
-* A keyword that means the same thing in both libraries is forwarded. A
-  keyword you omit keeps atune's default, which for TPE matches Optuna 5's
-  (multivariate, constant liar).
-* ``seed=`` becomes the study seed (atune derives every sampler, pruner and
-  objective seed from one study seed). Without one, the study draws a seed
-  from the operating system, as an unseeded Optuna study is nondeterministic.
-* A keyword atune cannot honor (``TPESampler(gamma=...)``, a custom
-  crossover, ...) is never ignored: the study runs on real Optuna instead and
-  warns once (see :func:`atune.optuna.set_fallback`). So do
-  ``BruteForceSampler``, ``PartialFixedSampler`` and a custom subclass of
-  :class:`BaseSampler`.
-* Joint samplers (CMA-ES, GP, NSGA-II/III) model a fixed search space. As in
-  Optuna, an in-memory study infers it from the first finished trial; pass
-  ``create_study(search_space=...)`` to fix it up front.
-
-An :mod:`atune.samplers` handle is also accepted wherever these classes are.
+Supported options map to :mod:`atune.samplers`; unsupported options and
+samplers select installed Optuna fallback instead of being ignored. ``seed``
+sets the study seed, from which atune derives sampler, pruner and objective
+seeds. Joint samplers infer their search space from the first completed trial
+in an in-memory study, or use ``create_study(search_space=...)`` when supplied.
+Atune sampler handles are accepted anywhere these classes are.
 """
 
 from __future__ import annotations

@@ -10,11 +10,6 @@
 //! `atune_core` never gains a `rusqlite` edge *in any feature combination*, so
 //! the wasm gate stays green by construction rather than by inspection.
 //!
-//! `bundled` is not a convenience: it means a build needs a C compiler but
-//! **no system libsqlite3**, so every machine in a cluster runs the identical
-//! `SQLite` and a study file cannot become unreadable because a node shipped an
-//! older library.
-//!
 //! # Which backend to reach for
 //!
 //! | | [`MemStorage`](atune_core::storage::MemStorage) | [`JournalStorage`](atune_core::storage::JournalStorage) | [`SqliteStorage`] |
@@ -102,10 +97,6 @@
 //! | anything finite, `±inf` | the number | `NULL` | `REAL` is exact |
 //! | `NaN` | `NULL` | `'NaN'` | `SQLite` stores a bound `NaN` as `NULL` |
 //! | `-0.0` | `NULL` | `'-0'` | `SQLite`'s store-a-whole-float-as-an-integer optimization drops the sign |
-//!
-//! This matters because a diverged RL trial reporting `NaN` is a real
-//! observation the model must keep (`Storage::report` stores values verbatim),
-//! and because the journal once shipped a bug where floats came back 1 ULP off.
 //!
 //! **What that costs a query.** A `NULL` in a `value`/`num` column is never
 //! "no value" — it always means the tag column beside it holds the real one.

@@ -5,29 +5,20 @@
 //! Core model, traits and reference implementations for `atune`, a Rust-native
 //! hyperparameter optimization framework built for reinforcement learning.
 //!
-//! This crate is the mandatory, dependency-light layer: the domain model
-//! (studies, trials, search spaces), the four plugin seams
-//! ([`Storage`](storage::Storage), [`Sampler`](sampler::Sampler),
-//! [`Scheduler`](scheduler::Scheduler), [`Objective`](objective::Objective)),
-//! the in-memory storage backend and the built-in stateless samplers. Most
-//! users should depend on the `atune` facade instead, which re-exports
-//! everything here and adds the optional, heavier-dependency algorithms behind
-//! feature flags.
+//! This dependency-light crate contains the domain model, the
+//! [`Storage`](storage::Storage), [`Sampler`](sampler::Sampler),
+//! [`Scheduler`](scheduler::Scheduler), and
+//! [`Objective`](objective::Objective) extension points, plus built-in
+//! reference implementations. Most users should depend on the `atune` facade,
+//! which re-exports this API and adds optional algorithms.
 //!
 //! # Orientation
 //!
-//! A **study** ([`study`]) owns a search space ([`space`]), a seed, a budget
-//! and a growing set of **trials** ([`trial`]). Everything is ask/tell
-//! underneath: a worker asks storage for a trial, a
-//! [`Sampler`](sampler::Sampler) fills in its parameters, the user's
-//! [`Objective`](objective::Objective) evaluates it while a
-//! [`Scheduler`](scheduler::Scheduler) decides whether it may continue, and
-//! the result is told back to [`Storage`](storage::Storage). Workers
-//! coordinate through storage alone — there is no coordinator process.
-//!
-//! The four seams are the extension points; each is object-safe,
-//! `Send + Sync`, and documented with the invariants an implementation must
-//! uphold.
+//! A **study** ([`study`]) owns a search space ([`space`]), a seed, a budget,
+//! and its **trials** ([`trial`]). Workers use ask/tell: the sampler chooses
+//! parameters, the objective evaluates them, and the scheduler may direct the
+//! study loop to continue, prune, pause, or fork. Workers coordinate through
+//! storage.
 //!
 //! | Module | What it holds |
 //! |---|---|
@@ -52,11 +43,10 @@
 //!
 //! # Determinism
 //!
-//! Three promises, kept by construction (the [determinism
-//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)):
-//! seed derivation is a stable, golden-tested pure function ([`seed::seed_for`]);
-//! the parameters of trial *n* under a stateless sampler depend only on
-//! `(study seed, n, space)`; and the RNG algorithm is pinned to `ChaCha8Rng`.
+//! Seed derivation is stable ([`seed::seed_for`]); a stateless sampler's
+//! parameters for trial *n* depend only on `(study seed, n, space)`; and the
+//! RNG algorithm is pinned to `ChaCha8Rng`. See the [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
 //! Iteration orders are stable everywhere — [`Assignment`](space::Assignment)
 //! is sorted by name, [`SpaceSchema`](space::SpaceSchema) keeps declaration
 //! order, and nothing reaches a decision through a hash map's order.

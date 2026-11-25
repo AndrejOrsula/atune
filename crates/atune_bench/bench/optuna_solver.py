@@ -39,13 +39,36 @@ environment does not carry `torch`; `OPTIN_ARMS=1` adds it where it imports.
 
 import argparse
 import importlib
+import importlib.metadata
 import json
 import signal
 import sys
+import types
 
 import optuna
 from kurobako import solver
-from kurobako.solver.optuna import OptunaSolverFactory
+
+
+def _load_kurobako_factory():
+    """Import kurobako's adapter with its removed pkg_resources metadata API.
+
+    kurobako-py 0.2.1 imports only `DistributionNotFound` and `get_distribution`
+    from pkg_resources. Supply those two names from the standard library for
+    this import only; don't add setuptools just to read package versions.
+    """
+    pkg_resources = types.ModuleType("pkg_resources")
+    pkg_resources.DistributionNotFound = importlib.metadata.PackageNotFoundError
+    pkg_resources.get_distribution = importlib.metadata.distribution
+    previous_pkg_resources = sys.modules.setdefault("pkg_resources", pkg_resources)
+    try:
+        from kurobako.solver.optuna import OptunaSolverFactory
+    finally:
+        if previous_pkg_resources is pkg_resources:
+            del sys.modules["pkg_resources"]
+    return OptunaSolverFactory
+
+
+OptunaSolverFactory = _load_kurobako_factory()
 
 
 def _silence_stale_logging_hook() -> None:

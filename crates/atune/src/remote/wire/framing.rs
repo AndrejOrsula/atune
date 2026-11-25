@@ -422,4 +422,40 @@ mod tests {
         );
         assert_eq!(frame, b"aaabc");
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_frame_with_deadline_returns_peer_reset() {
+        use super::fill_before_deadline;
+        use std::io::{BufReader, ErrorKind, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut trigger = [0; 1];
+            stream.read_exact(&mut trigger).unwrap();
+            stream.write_all(b"r").unwrap();
+            let mut unread = [0; 1];
+            assert_eq!(stream.peek(&mut unread).unwrap(), 1);
+            // Dropping with confirmed unread client data resets this TCP
+            // connection; the client must return that socket error promptly.
+        });
+
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.write_all(b"t").unwrap();
+        let mut ready = [0; 1];
+        stream.read_exact(&mut ready).unwrap();
+        stream.write_all(b"unread bytes trigger reset").unwrap();
+        server.join().unwrap();
+
+        let mut reader = BufReader::new(stream);
+        let error =
+            fill_before_deadline(&mut reader, Instant::now() + Duration::from_secs(5)).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+    }
 }

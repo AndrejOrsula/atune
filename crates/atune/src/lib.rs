@@ -2,20 +2,14 @@
 // Google Rust Style Guide: library assertions carry a context string that
 // names the broken contract. Clippy exempts test code from this lint.
 #![warn(clippy::missing_assert_message)]
-//! `atune` — Rust-native hyperparameter optimization, built for reinforcement
-//! learning.
-//!
-//! This crate is the facade, and its re-export surface **is** the project's
-//! public contract. It curates [`atune_core`] into the
-//! shape a caller should program against and wires the optional,
-//! heavier-dependency algorithms and storage backends behind feature flags.
-//! Depend on this crate rather than on `atune_core` directly, so that feature
-//! unification happens in exactly one place.
+//! `atune` is the Rust facade for hyperparameter optimization, especially
+//! reinforcement learning. Its re-exports are the public entry point; optional
+//! algorithms and backends are enabled with crate features. Depend on this crate
+//! rather than `atune_core` so feature unification stays centralized.
 //!
 //! # Quickstart
 //!
-//! Three statements — create, optimize, read the best trial — tune the 2-D
-//! Rastrigin function on four threads, reproducibly:
+//! This tunes the two-dimensional Rastrigin function with four workers:
 //!
 //! ```
 //! use atune::space::Scale;
@@ -39,140 +33,46 @@
 //! # Ok::<(), atune::Error>(())
 //! ```
 //!
-//! Three *statements*, not three lines: the objective is user code and takes as
-//! many lines as the problem does. Note what is **not** there — no storage
-//! backend (in memory by default; call
-//! [`storage`](study::StudyBuilder::storage) for anything durable), no sampler
-//! (uniform [`Random`]), no clock, and no type annotation on the closure
-//! ([`optimize`](study::Study::optimize) is bound by a function trait so that
-//! inference works; [`optimize_with`](study::Study::optimize_with) takes a
-//! `&dyn Objective` for everything else). The same program, runnable and
-//! slightly more talkative, is `cargo run -p atune --example rastrigin`.
+//! Storage defaults to memory and sampling to [`Random`]. Use
+//! [`StudyBuilder::storage`](study::StudyBuilder::storage) for durable storage,
+//! or [`optimize_with`](study::Study::optimize_with) to pass an
+//! [`Objective`] trait object. The runnable example is
+//! `cargo run -p atune --example rastrigin`.
 //!
-//! The seed is the whole reproducibility story: the parameters of trial number
-//! *n* are a pure function of `(study seed, n, space)` for the stateless
-//! samplers ([`Random`], [`Grid`]), so the run above evaluates the same 256
-//! configurations whether it runs on four threads or one (the [determinism
-//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
-//! `tests/determinism.rs` asserts exactly that, through this facade.
+//! Stateless samplers derive trial *n* from `(study seed, n, space)`, so their
+//! configurations do not depend on worker count when the template queue is
+//! empty. Enqueued templates and retries can make that mapping order-dependent;
+//! such runs remain replayable from their history. See the
+//! [determinism contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
 //!
-//! That promise has one precondition, and it is worth stating next to the
-//! claim: it holds for a stateless sampler **with an empty template queue**.
-//! [`enqueue`](study::Study::enqueue) and a non-zero
-//! [`RetryPolicy`](study::RetryPolicy) both make the number-to-template mapping
-//! order-dependent — *when* a template is queued is itself thread-scheduling
-//! dependent — so such a study is **replayable** (its recorded history explains
-//! itself) rather than **pre-determined** (computable from the seed before it
-//! runs). Under `parallelism(1)` the mapping is fixed in every case.
+//! ## Facade surface
 //!
-//! # What this crate exports
+//! <a id="what-this-crate-exports"></a>
 //!
-//! | Layer | Contents |
-//! |---|---|
-//! | crate root | common types lifted for ergonomic access |
-//! | [`attrs`], [`checkpoint`], [`clock`], [`error`], [`exec`], [`id`], [`objective`], [`online`], [`pareto`], [`sampler`], [`scheduler`], [`seed`], [`seed_protocol`], [`space`], [`storage`], [`study`], [`telemetry`], [`trial`] | one module per `atune_core` module, complete enough to *implement* a seam |
-//! | [`atune_core`] | the escape hatch — everything, uncurated |
+//! Core modules mirror `atune_core` and expose the seams for implementing
+//! samplers, schedulers, storage, and objectives. The [`atune_core`] re-export
+//! remains available when you need an item outside the curated facade.
 //!
-//! A few `atune_core` items are deliberately **not** re-exported, because they
-//! serve one narrow purpose each and would only make the surface above harder
-//! to read. They stay one path segment away:
-//! `atune_core::space::MAX_GRID_POINTS` (the `Grid` allocation bound),
-//! `atune_core::seed::seed_for_name` (the per-name mixing a custom sampler
-//! reproduces draws with) and `atune_core::trial::require_objective_value`.
+//! <a id="features"></a>
 //!
-//! # Features
+//! - `system` (default) enables OS facilities and parallel `optimize`; without
+//!   it the facade supports `wasm32` and rejects parallelism above one.
+//! - `cmaes`, `gp`, `pb2`, and `carbs` add model-based algorithms; `pb2` and
+//!   `carbs` imply `gp`.
+//! - `sqlite` adds bundled `SQLite` storage and implies `system`.
+//! - `remote` adds TCP storage and `atune serve`. It is host-functional; on
+//!   `wasm32-unknown-unknown` it is compile-only because TCP calls fail.
+//! - `optuna-compat` adds journal import/export; `optuna-rdb` adds RDB-SQLite
+//!   export and implies `sqlite`.
+//! - `importance` adds deterministic PED-ANOVA; `diagnose` adds the advisory
+//!   engine and implies `importance`.
+//! - `conformance` re-exports the storage conformance suite.
+//! - `async` is reserved and currently has no implementation.
 //!
-//! - **`system`** *(default)* — forwards `atune_core/system`: OS facilities
-//!   (system clock, thread-parallel `optimize`). Without it the facade is
-//!   `wasm32`-compatible and [`Study::optimize`](study::Study::optimize)
-//!   refuses a `parallelism` above 1.
-//! - **`conformance`** — forwards `atune_core/conformance` and re-exports the
-//!   storage conformance suite as `atune::storage::conformance`, so an
-//!   out-of-tree
-//!   backend can run it without naming `atune_core`.
-//! - **`cmaes`** — the in-house CMA-ES sampler, in the `atune::cmaes`
-//!   module (only present with the feature, which is why this is not a link).
-//!   The first
-//!   algorithm that lives *in the facade* rather than in `atune_core`, because
-//!   it is the first that needs a heavy numerical dependency: `faer` does its
-//!   covariance eigendecomposition (the pure-Rust linalg floor,
-//!   no BLAS, no GPU ever). Keeping it here is what lets `atune_core` stay tiny
-//!   and `wasm32`-green in **every** feature combination.
-//! - **`sqlite`** — the `SQLite` storage backend, in the `atune::sqlite`
-//!   module (only present with the feature, which is why this is not a link),
-//!   re-exported as [`storage::SqliteStorage`](storage). Here rather than in
-//!   `atune_core` for the same reason `cmaes` is: bundled `rusqlite` compiles
-//!   `SQLite` from C and is the heaviest edge in the graph, so `atune_core` never
-//!   gains it and the wasm gate stays green by construction. Implies `system` —
-//!   a file-backed database is OS code. The many-worker-single-host, long-study,
-//!   `SELECT`-it-yourself counterpart to the shared-filesystem journal.
-//! - **`optuna-compat`** — the Optuna interoperability facade
-//!   ([`optuna_compat`]). Ships both journal-file directions: the **export** half
-//!   (`atune export --optuna`) so an atune study opens in optuna-dashboard and the
-//!   whole Optuna viz stack with zero atune GUI code, and the **import** half
-//!   (`atune import`, an Optuna-journal reader) so an Optuna study is read,
-//!   resumed and tuned by atune ([interoperate with
-//!   Optuna](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/)). The
-//!   RDB-sqlite writer is the separate **`optuna-rdb`** feature (`= ["optuna-compat",
-//!   "sqlite"]`): `atune export --optuna-rdb` writes Optuna's relational
-//!   `sqlite:///…` `RDBStorage` database, its schema mirrored from Optuna 5.0.0's
-//!   own output.
-//! - **`remote`** — the network storage backend, in the [`remote`]
-//!   module, re-exported as [`storage::RemoteStorage`](storage). A thin
-//!   newline-delimited-JSON wire protocol over `std::net` TCP: `atune serve`
-//!   wraps any storage and [`RemoteStorage`](storage) is a fourth backend that
-//!   passes the same conformance suite. It is host-functional and **off by
-//!   default**, so an ordinary wasm / `--no-default-features` build excludes it.
-//!   An explicit `wasm32-unknown-unknown` plus `remote` build is compile-only:
-//!   that target supplies `std::net` stubs whose TCP calls fail, not a browser
-//!   transport. Needs no new dependency (only `serde_json`, already in the graph).
+//! <a id="status"></a>
 //!
-//! - **`importance`** — in-house **PED-ANOVA** hyperparameter importance,
-//!   in the [`importance`] module: a closed-form, fully deterministic
-//!   [`param_importances`] over completed trials,
-//!   matching Optuna's `PedAnovaImportanceEvaluator` to floating-point
-//!   precision, through `atune_core`'s shared FDLIBM-based `Φ`. Needs no
-//!   dependency of its own; a default or `--no-default-features` build omits the
-//!   module.
-//! - **`gp`** — the in-house **GP-EI** sampler, in the `atune::gp` module
-//!   (only present with the feature, which is why this is not a link),
-//!   re-exported as [`sampler::GpEi`](sampler). A Matérn-5/2 Gaussian process over
-//!   the `[0, 1]^d` unit hypercube with a `faer` Cholesky and the numerically
-//!   stable analytic **logEI** acquisition (Ament et al. 2023). Here rather than in
-//!   `atune_core` for the same reason `cmaes` is: it pulls `faer`, so keeping it in
-//!   the facade is what lets `atune_core` stay tiny and `wasm32`-green in every
-//!   feature combination.
-//! - **`pb2`** — the Population-Based Bandit scheduler; implies `gp`.
-//! - **`carbs`** — the CARBS cost-aware Bayesian-optimization sampler; implies `gp`.
-//! - **`diagnose`** — the advisory `atune doctor` engine; implies `importance`.
-//! - **`optuna-rdb`** — Optuna RDB-SQLite export; implies `optuna-compat` and `sqlite`.
-//!
-//! The following name is reserved and currently a no-op until an adapter exists
-//! `async`.
-//!
-//! # Status
-//!
-//! atune is RL-first. What exists is what is exported: the domain model;
-//! [`MemStorage`], the flagship [`JournalStorage`](storage::JournalStorage)
-//! (resume-by-replay, shared-fs safe), the `SqliteStorage` backend and
-//! the network [`RemoteStorage`](storage) + `atune serve`; the
-//! [`Random`], [`Grid`], [`Tpe`], [`Qmc`], the stateful
-//! differential-evolution-Hyperband [`Dehb`], the in-house `Cmaes` and
-//! the multi-objective [`Nsga2`] samplers with the [`pareto`] comparison layer; the
-//! [`scheduler::MedianPruner`]/[`scheduler::AshaPruner`]/
-//! [`scheduler::HyperbandPruner`] schedulers and the
-//! [`scheduler::Patient`]/[`scheduler::WilcoxonPruner`] wrappers; the multi-seed
-//! [`seed_protocol::SeedProtocol`] (CRN fans, aggregation, tune/test split);
-//! `#[derive(Space)]` and the string DSL; the ask/tell study loop and subprocess
-//! executor; Optuna journal import + journal and
-//! RDB-sqlite export; in-house PED-ANOVA [`param_importances`]; the
-//! in-loop real-time [`OnlineTuner`]; the [`open_storage`] spec front door
-//! (`:memory:`/`*.atj`/`*.db`/`atune://`); the `run`/`ask`/`tell`/`best`/`trials`/
-//! `export`/`import`/`serve`/`importance`/`doctor`/`top`/`report` CLI; and a Python
-//! package (`atune_py`). No API is stable yet, except the cross-repository
-//! subset the [stability
-//! page](https://andrejorsula.github.io/atune/latest/project/versioning-and-stability/)
-//! declares and `tests/facade_contract.rs` pins.
+//! Public stability is described by the
+//! [versioning guide](https://andrejorsula.github.io/atune/latest/project/versioning-and-stability/).
 
 pub use atune_core;
 
@@ -334,14 +234,7 @@ pub mod objective {
     pub use atune_core::objective::{Objective, Outcome, TrialCtx};
 }
 
-/// In-loop online tuning: a real-time tuner that runs *inside* one training
-/// run.
-///
-/// [`OnlineTuner`] adapts hyperparameters mid-run from the per-round return — the
-/// clustered sliding-window UCB [`Mabc`] bandit or the [`PbtLite`]
-/// scalar-perturbation policy — on an `O(clusters)`, allocation-free,
-/// deadline-safe hot path. The honest ablation (online vs static vs PBT-lite over
-/// a seed sweep) lives in `atune_bench`'s `online_oracle`.
+/// Online hyperparameter tuning within one training run.
 pub mod online {
     pub use atune_core::online::{
         Choice, DEFAULT_EXPLORATION, DEFAULT_PERTURB_DOWN, DEFAULT_PERTURB_UP, DEFAULT_WINDOW,

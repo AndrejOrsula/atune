@@ -35,8 +35,9 @@
 //! Two version stamps are what make Optuna load the file without trying to
 //! migrate it: `version_info.schema_version = 12` / `library_version = '5.0.0'`,
 //! and `alembic_version.version_num = 'v3.2.0.a'` — again copied from Optuna
-//! 5.0.0's own output. Bump these only against a freshly
-//! dumped newer Optuna.
+//! 5.0.0's own output. Optuna 5.1.0's loader accepts this schema and baseline
+//! stamp; the real-Optuna interop gate verifies that read path. Bump these only
+//! against a freshly dumped newer Optuna and a deliberate compatibility change.
 //!
 //! # The exact mapping
 //!

@@ -263,6 +263,7 @@ pub fn start_gallery() {
     use eframe::wasm_bindgen::closure::Closure;
     use eframe::web;
     use web_sys::console;
+    use web_sys::js_sys::futures;
 
     console_error_panic_hook::set_once();
     // eframe emits renderer failures through `log`. Install its browser
@@ -271,7 +272,7 @@ pub fn start_gallery() {
     // SetLoggerError, which is deliberately consumed rather than panicking.
     let _ = eframe::WebLogger::init(log::LevelFilter::Debug);
 
-    wasm_bindgen_futures::spawn_local(async {
+    futures::spawn_local(async {
         let canvas = web_sys::window()
             .expect("no window")
             .document()

@@ -59,32 +59,33 @@ env:
   GUI_RUST: "1.95.0"
   CARGO_TERM_COLOR: always
   # Written down so an advisory verdict is reproducible; see the `deny` job.
-  CARGO_DENY: "0.20.2"
+  CARGO_DENY: "0.22.1"
   # The whole-lockfile advisory scan beside `cargo deny` (see the `deny` job).
-  CARGO_AUDIT: "0.22.2"
-  PIP_AUDIT: "2.9.0"
+  CARGO_AUDIT: "0.23.0"
+  PIP_AUDIT: "2.10.1"
   # The interpreter pip-audit runs on, and the CPython versions whose slice of
   # each universal lock it audits: `docs.yml`'s `PYTHON_VERSION` and
   # `OPTIONAL_PYTHON_VERSION`.
-  PIP_AUDIT_PYTHON: "3.12.15"
-  PIP_AUDIT_VIEWS: "3.10.22 3.12.15"
-  CARGO_MACHETE: "0.9.2"
+  PIP_AUDIT_PYTHON: "3.12.16"
+  PIP_AUDIT_VIEWS: "3.10.22 3.12.16"
+  CARGO_MACHETE: "0.10.1"
   # The `coverage` job's tool.
-  CARGO_LLVM_COV: "0.9.1"
+  CARGO_LLVM_COV: "0.9.2"
   GITLEAKS_VERSION: "8.30.1"
   GITLEAKS_LINUX_X64_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
   GITLEAKS_LINUX_ARM64_SHA256: "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
 
 jobs:
-  rust_1_98:
+  rust_current:
+    name: current stable Rust 1.100.0
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Linux]
     timeout-minutes: 60
     env:
-      EXPECTED_TOOLCHAIN: "1.98.0"
+      EXPECTED_TOOLCHAIN: "1.100.0"
       # Same pin as `RUST_NIGHTLY` in docs.yml and the pre-commit hooks.
-      RUSTFMT_NIGHTLY: "nightly-2026-07-26"
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-1.98
+      RUSTFMT_NIGHTLY: "nightly-2026-11-24"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-rust-current
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -92,9 +93,9 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
-          toolchain: "1.98.0"
+          toolchain: ${{ env.EXPECTED_TOOLCHAIN }}
           components: clippy, rustfmt
 
       - name: enforce the selected Rust toolchain
@@ -133,7 +134,8 @@ jobs:
 
       # The Google Rust Style Guide's import, hex-literal and macro-matcher
       # rules exist only as unstable rustfmt options, so this check runs the
-      # pinned nightly rustfmt. The PATH above puts 1.98's binaries first, so
+      # pinned nightly rustfmt. The PATH above puts the current stable
+      # compiler's binaries first, so
       # name the nightly binaries exactly instead of relying on `+toolchain`.
       - name: cargo fmt (style-guide options)
         shell: bash
@@ -155,12 +157,12 @@ jobs:
 
   release_gate:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # Keep the existing check name. Broad release suites run in parallel in
-    # release_portable; no needs edge serializes the two jobs.
+    # Keep the existing check name. The general release suites run in parallel
+    # in release_portable; no needs edge serializes the two jobs.
     # X64 is required by the Linux libm parity goldens and the cfg-gated TPE,
     # CMA-ES and GP bit pins (including CMA-ES's assertion inside a shared test).
     runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "8"
       RUST_TEST_THREADS: "8"
@@ -177,7 +179,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -288,11 +290,124 @@ jobs:
       - name: gate 13 — parity, Rust arms against their goldens
         run: cargo dev check-parity --rust-golden
 
+      # Keep the installed-wheel adoption suite on the CPython 3.10 floor and
+      # build one abi3 wheel for the adjacent 3.12 CPU training examples.
+      - name: Optuna adapter and facade adoption (CPython 3.10)
+        id: adoption-wheel
+        timeout-minutes: 15
+        shell: bash
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          MPLBACKEND: Agg
+        run: |
+          set -euo pipefail
+          adoption_dir="$(mktemp -d "$RUNNER_TEMP/atune-adoption.XXXXXX")"
+          wheel_dir=""
+          keep_wheel_dir=0
+          cleanup() {
+            rm -rf -- "$adoption_dir"
+            test ! -e "$adoption_dir"
+            if [ "$keep_wheel_dir" -eq 0 ] && [ -n "$wheel_dir" ]; then
+              rm -rf -- "$wheel_dir"
+              test ! -e "$wheel_dir"
+            fi
+          }
+          trap cleanup EXIT
+          wheel_dir="$(mktemp -d "$RUNNER_TEMP/atune-x64-adoption-wheel.XXXXXX")"
+          export PIP_CACHE_DIR="$adoption_dir/pip-cache"
+          export MPLCONFIGDIR="$adoption_dir/matplotlib"
+          python -m venv "$adoption_dir/venv"
+          adoption_python="$adoption_dir/venv/bin/python"
+          "$adoption_python" -m pip install --disable-pip-version-check --require-hashes \
+            --only-binary=:all: -r .github/release/python-adoption-requirements.txt
+          "$adoption_python" -c 'import sys, optuna; assert sys.version_info[:2] == (3, 10); assert optuna.__version__ == "5.1.0"; print(sys.version, optuna.__version__)'
+          "$adoption_python" -m maturin build --locked -m crates/atune_py/Cargo.toml \
+            --interpreter "$adoption_python" --out "$wheel_dir"
+          wheels=("$wheel_dir"/*.whl)
+          test "${#wheels[@]}" -eq 1
+          case "$(basename "${wheels[0]}")" in
+            *-cp310-abi3-*.whl) ;;
+            *) echo "unexpected adoption wheel tag: ${wheels[0]}" >&2; exit 1 ;;
+          esac
+          "$adoption_python" -m pip install --no-deps "${wheels[0]}"
+          export PYTHONPATH=""
+          export TMPDIR="$adoption_dir"
+          "$adoption_python" -m pytest crates/atune_py/tests/test_optuna_adapter.py \
+            crates/atune_py/tests/test_optuna_dropin.py crates/atune_py/tests/test_optuna_corpus.py -q
+          printf 'wheel_dir=%s\n' "$wheel_dir" >> "$GITHUB_OUTPUT"
+          keep_wheel_dir=1
+
+      # This runner is Linux/X64. Keep the 3.12 interpreter outside the job's
+      # default 3.10 PATH; the dedicated venv below installs only the CPU
+      # training lock plus the compatible wheel produced above.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: training-python
+        with:
+          python-version: "3.12.16"
+          update-environment: false
+
+      - name: CPU training examples (CPython 3.12.16)
+        timeout-minutes: 30
+        shell: bash
+        env:
+          TRAINING_PYTHON: ${{ steps.training-python.outputs.python-path }}
+          ADOPTION_WHEEL_DIR: ${{ steps.adoption-wheel.outputs.wheel_dir }}
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          MPLBACKEND: Agg
+        run: |
+          set -euo pipefail
+          test "$(uname -s)-$(uname -m)" = Linux-x86_64
+          training_dir="$(mktemp -d "$RUNNER_TEMP/atune-cpu-training.XXXXXX")"
+          trap 'rm -rf -- "$training_dir"; test ! -e "$training_dir"' EXIT
+          case "$ADOPTION_WHEEL_DIR" in
+            "$RUNNER_TEMP"/atune-x64-adoption-wheel.*) ;;
+            *) echo "unexpected adoption wheel directory: $ADOPTION_WHEEL_DIR" >&2; exit 1 ;;
+          esac
+          export LD_LIBRARY_PATH="${TRAINING_PYTHON%/bin/*}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          wheel_dir="$ADOPTION_WHEEL_DIR"
+          wheels=("$wheel_dir"/*.whl)
+          test "${#wheels[@]}" -eq 1
+          case "$(basename "${wheels[0]}")" in
+            *-cp310-abi3-*.whl) ;;
+            *) echo "training wheel is not cp310-abi3: ${wheels[0]}" >&2; exit 1 ;;
+          esac
+          export PIP_CACHE_DIR="$training_dir/pip-cache"
+          export MPLCONFIGDIR="$training_dir/matplotlib"
+          "$TRAINING_PYTHON" -m venv "$training_dir/venv"
+          training_python="$training_dir/venv/bin/python"
+          "$training_python" -m pip install --disable-pip-version-check --require-hashes \
+            --only-binary=:all: --extra-index-url https://download.pytorch.org/whl/cpu \
+            -r .github/release/python-callback-requirements.txt
+          "$training_python" -m pip install --disable-pip-version-check --force-reinstall --no-deps "${wheels[0]}"
+          "$training_python" -c 'import sys, atune, optuna, torch, filelock; assert sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 12); assert optuna.__version__ == "5.1.0"; assert torch.__version__ == "2.14.1+cpu" and torch.version.cuda is None; assert filelock.__version__ == "4.3.1"; print(sys.version, optuna.__version__, torch.__version__, filelock.__version__, atune.__file__)'
+          export PYTHONPATH=""
+          export TMPDIR="$training_dir"
+          "$training_python" -m pytest examples/python -k cpu_training_example -q
+
+      - name: Remove temporary X64 abi3 wheel
+        if: always()
+        shell: bash
+        env:
+          ADOPTION_WHEEL_DIR: ${{ steps.adoption-wheel.outputs.wheel_dir }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ADOPTION_WHEEL_DIR:-}" ]; then
+            exit 0
+          fi
+          case "$ADOPTION_WHEEL_DIR" in
+            "$RUNNER_TEMP"/atune-x64-adoption-wheel.*) ;;
+            *) echo "unexpected adoption wheel directory: $ADOPTION_WHEEL_DIR" >&2; exit 1 ;;
+          esac
+          rm -rf -- "$ADOPTION_WHEEL_DIR"
+          test ! -e "$ADOPTION_WHEEL_DIR"
+
   release_portable:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # All architecture-independent release gates. Windows/macOS targets below
+    # Remaining architecture-independent release gates. Windows/macOS targets below
     # are check-only: rustup supplies their stdlibs on either Linux host CPU.
-    # The seven Linux x86_64 bit pins and parity goldens run in release_gate.
+    # X64 bit pins, parity goldens, Python adoption, and CPU training run in release_gate.
     runs-on: [self-hosted, Linux]
     # Fresh ARM64 runner containers have eight CPUs and no warm target tree.
     timeout-minutes: 90
@@ -343,7 +458,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
           components: clippy, rustfmt
@@ -491,48 +606,13 @@ jobs:
           interop_python="${interop_dir}/venv/bin/python"
           "${interop_python}" -m pip install --disable-pip-version-check --require-hashes \
             --only-binary=:all: -r .github/release/python-interop-requirements.txt
-          "${interop_python}" -c 'import sys, optuna; assert sys.version_info[:2] == (3, 10); assert optuna.__version__ == "5.0.0"; print(sys.version, optuna.__version__)'
+          "${interop_python}" -c 'import sys, optuna; assert sys.version_info[:2] == (3, 10); assert optuna.__version__ == "5.1.0"; print(sys.version, optuna.__version__)'
           ATUNE_OPTUNA_PYTHON="${interop_python}" cargo test --locked -p atune_cli \
             --test optuna_export --test optuna_import --test optuna_rdb -- --ignored
           ATUNE_OPTUNA_PYTHON="${interop_python}" cargo test --locked -p atune \
             --features optuna-compat,optuna-rdb --lib optuna_compat -- --ignored
           ATUNE_OPTUNA_PYTHON="${interop_python}" cargo test --locked -p atune \
             --features importance --lib importance::tests::cross_check_against_live_optuna -- --ignored
-
-      # Installed-wheel adoption gate: dependencies and the CPU torch build
-      # are hash-pinned. All owned outputs disappear with the venv; needs
-      # no Actions cache or artifact upload for these local assertions.
-      - name: Optuna adapter, facade and CPU training callbacks
-        timeout-minutes: 15
-        shell: bash
-        env:
-          OMP_NUM_THREADS: "1"
-          MKL_NUM_THREADS: "1"
-          MPLBACKEND: Agg
-        run: |
-          set -euo pipefail
-          adoption_dir="$(mktemp -d "${RUNNER_TEMP}/atune-adoption.XXXXXX")"
-          trap 'rm -rf -- "${adoption_dir}"; test ! -e "${adoption_dir}"' EXIT
-          export PIP_CACHE_DIR="${adoption_dir}/pip-cache"
-          export MPLCONFIGDIR="${adoption_dir}/matplotlib"
-          python -m venv "${adoption_dir}/venv"
-          adoption_python="${adoption_dir}/venv/bin/python"
-          "${adoption_python}" -m pip install --disable-pip-version-check --require-hashes \
-            --only-binary=:all: --extra-index-url https://download.pytorch.org/whl/cpu \
-            -r .github/release/python-adoption-requirements.txt -r .github/release/python-callback-requirements.txt
-          "${adoption_python}" -c 'import sys, optuna, torch; assert sys.version_info[:2] == (3, 10); assert optuna.__version__ == "5.0.0"; assert torch.__version__ == "2.7.1+cpu"; assert torch.version.cuda is None; print(sys.version, optuna.__version__, torch.__version__)'
-          "${adoption_python}" -m maturin build --locked -m crates/atune_py/Cargo.toml \
-            --interpreter "${adoption_python}" --out "${adoption_dir}/wheels"
-          wheels=("${adoption_dir}"/wheels/*.whl)
-          test "${#wheels[@]}" -eq 1
-          "${adoption_python}" -m pip install --no-deps "${wheels[0]}"
-          export PYTHONPATH=""
-          export TMPDIR="${adoption_dir}"
-          "${adoption_python}" -m pytest crates/atune_py/tests/test_optuna_adapter.py \
-            crates/atune_py/tests/test_optuna_dropin.py crates/atune_py/tests/test_optuna_corpus.py -q
-          "${adoption_python}" examples/python/lightning_callback.py
-          "${adoption_python}" examples/python/sb3_callback.py
-          "${adoption_python}" examples/python/cleanrl_loop.py
 
       # `--all-targets` deliberately EXCLUDES doctests, so this step is not
       # redundant: without it the doc examples — which are the executable
@@ -797,7 +877,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
           targets: wasm32-unknown-unknown
@@ -843,8 +923,8 @@ jobs:
   # `rust-version = 1.95` for egui/eframe 0.37, so the MSRV jobs exclude them
   # and this job runs their gates on `GUI_RUST`: Clippy, tests and doctests,
   # rustdoc in both feature sets, and both crates' wasm builds. Neither crate
-  # links `atune_py`, so no Python is needed. `rust_1_98` still lints and
-  # documents the whole workspace, these two included, on 1.98.
+  # links `atune_py`, so no Python is needed. `rust_current` lints and
+  # documents the whole workspace, these two included, on current stable.
   gui:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # The self-hosted runners; see the `wasm` job.
@@ -860,7 +940,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.GUI_RUST }}
           targets: wasm32-unknown-unknown
@@ -957,7 +1037,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.GUI_RUST }}
           components: llvm-tools-preview
@@ -1077,7 +1157,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -1140,7 +1220,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -1240,7 +1320,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -1312,8 +1392,11 @@ jobs:
 
       # Every committed Python lock, audited against PyPI's advisory feed with
       # a pinned pip-audit. `--no-deps` audits exactly the locked versions.
-      # The callback lock is skipped: it is the CPython 3.10 example
-      # environment, and pillow 13.0.0, which fixes its pillow advisories,
+      # The callback training lock uses CPython 3.12.16 and patched
+      # filelock 4.3.1. PyPI has no torch +cpu local build, so the callback's
+      # advisory-only view maps exactly torch==N+cpu to public torch==N and
+      # omits hashes from the scanner-only view. The committed callback lock
+      # keeps its hashes for installation; the audit view keeps every pin.
       #
       # pip-audit skips each lock line whose marker is false for its own
       # interpreter, so it audits one Python's slice of a universal lock;
@@ -1342,20 +1425,36 @@ jobs:
             -r .github/release/pip-audit-requirements.txt
           "$venv/bin/pip-audit" --version | grep -qx "pip-audit ${PIP_AUDIT}"
           rm -rf "$views" && mkdir -p "$views"
+          lock_list="$RUNNER_TEMP/atune-pip-audit-locks.txt"
+          "$AUDIT_PYTHON" -I .github/release/check_python_locks.py --list-locks > "$lock_list"
+          expected_locks=$(wc -l < "$lock_list")
+          test "$expected_locks" -gt 0
+          python_view_count=$(wc -w <<< "$PIP_AUDIT_VIEWS")
+          case " $PIP_AUDIT_VIEWS " in *" $PIP_AUDIT_PYTHON "*) ;; *) echo "callback audit Python is absent from PIP_AUDIT_VIEWS" >&2; exit 1 ;; esac
+          expected_views=$(( (expected_locks - 1) * python_view_count + 1 ))
           audited=0
-          for lock in .github/release/*-requirements.txt docs/requirements.txt; do
-            case "$lock" in
-              .github/release/python-callback-requirements.txt) continue ;;
-            esac
+          audited_views=0
+          audit_cache="$(mktemp -d "$RUNNER_TEMP/atune-pip-audit-cache.XXXXXXXX")"
+          trap 'rm -rf -- "$audit_cache"; test ! -e "$audit_cache"' EXIT
+          while IFS= read -r lock; do
+            test -n "$lock"
             for python in $PIP_AUDIT_VIEWS; do
-              view="$views/$python-$(basename "$lock")"
-              "$venv/bin/python" -I .github/release/lock_view.py "$lock" "$python" "$view"
-              "$venv/bin/pip-audit" --no-deps --disable-pip --progress-spinner off -r "$view"
+              view="$views/$python-${lock//\//_}"
+              view_args=()
+              if [ "$lock" = .github/release/python-callback-requirements.txt ]; then
+                test "$python" = "$PIP_AUDIT_PYTHON" || continue
+                view_args+=(--torch-cpu-advisory)
+              fi
+              "$venv/bin/python" -I .github/release/lock_view.py "$lock" "$python" "$view" "${view_args[@]}"
+              "$venv/bin/pip-audit" --cache-dir "$audit_cache" \
+                --strict --no-deps --disable-pip --progress-spinner off -r "$view"
+              audited_views=$((audited_views + 1))
             done
             audited=$((audited + 1))
-          done
-          echo "audited Python locks: $audited, each for CPython $PIP_AUDIT_VIEWS"
-          test "$audited" -ge 12
+          done < "$lock_list"
+          echo "audited Python locks: $audited, Python lock views: $audited_views"
+          test "$audited" -eq "$expected_locks"
+          test "$audited_views" -eq "$expected_views"
 
       # The report is a gate, never deletion authority. The contributor policy
       # names the target/feature/build-script false-positive review required

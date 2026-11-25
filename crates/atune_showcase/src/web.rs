@@ -18,7 +18,6 @@ mod model;
 mod query;
 mod startup;
 mod status;
-mod text;
 
 use self::dom::Dom;
 use self::frame::ShowcaseApp;

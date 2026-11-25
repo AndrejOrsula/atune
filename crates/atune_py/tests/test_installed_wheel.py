@@ -859,9 +859,7 @@ except atune.AtuneError:
 else:
     raise AssertionError("expired constraint write accepted")
 print(json.dumps({"constraints": s.trials[0].constraints, "states": [t.state for t in s.trials]}))
-""".replace(
-            "STORAGE", repr(storage)
-        ),
+""".replace("STORAGE", repr(storage)),
         tmp_path,
     )
     assert result["constraints"] == [1.0, -1.0, 2.5, 0.0, -3.0]
@@ -1000,7 +998,7 @@ print(json.dumps({"states": [t.state for t in s.trials]}))
 """.replace(
             "OPTUNA_SETUP",
             (
-                "import optuna; assert optuna.__version__ == '5.0.0'"
+                "import optuna; assert optuna.__version__ == '5.1.0'"
                 if real_optuna
                 else "import types; optuna = types.ModuleType('optuna'); optuna.TrialPruned = type('TrialPruned', (Exception,), {}); sys.modules['optuna'] = optuna"
             ),
@@ -1159,9 +1157,7 @@ def guarded(t):
 batch.optimize(guarded, n_trials=1)
 assert len(batch.trials) == 3
 print(json.dumps({"states": [t.state for t in s.trials], "copied": len(copy.trials)}))
-""".replace(
-            "STORAGE", repr(storage)
-        ),
+""".replace("STORAGE", repr(storage)),
         tmp_path,
     )
     assert result == {"states": ["complete", "pruned", "failed"], "copied": 4}

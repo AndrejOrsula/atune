@@ -124,8 +124,8 @@ mod tests {
         assert!(!loaded.importances.is_empty() && !loaded.findings.is_empty());
 
         let observation = StudyObservation::new("s".to_owned(), "f".to_owned(), snapshot);
-        assert!(observation.data.importances.is_empty());
-        assert!(observation.data.findings.is_empty());
+        assert_eq!(observation.data.importances.len(), 0);
+        assert_eq!(observation.data.findings.len(), 0);
         assert_eq!(observation.view(), &loaded.view);
         assert_eq!(observation.data.consistency, loaded.consistency);
         assert_eq!(observation.data.policies, loaded.policies);

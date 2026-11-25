@@ -1,17 +1,14 @@
 # `atune_cli`
 
-The `atune` binary — the zero-code path for tuning any program that takes its
-knobs as command-line flags or environment variables and prints a number.
+The `atune` command-line tool tunes programs that accept flags or environment
+variables and print an objective value.
 
 ## What this crate is
 
-A thin shell over the [`atune`](https://crates.io/crates/atune) library.
-`run`, `ask` and `tell` coordinate through a journal head (the `--study`
-path) and immutable records in its `.d` directory. Workers share those paths
-with no daemon in the middle. The read commands (`best`, `trials`, `top`,
-`report`, `importance`, `doctor`, `export`, `recipe`) open that path read-only and also
-accept a SQLite file or an `atune://host:port` server. `import` and `serve` take
-a `--storage` spec instead — `:memory:`, a journal, or a SQLite database.
+The [`atune`](https://crates.io/crates/atune) facade CLI. Local workers share a
+journal head and its immutable `.d` records. Read commands open studies
+read-only; they accept journal, SQLite, and `atune://host:port` storage.
+`import` and `serve` accept `:memory:`, journal, or SQLite storage specs.
 
 ```console
 # Tune any program through its flags: 30 subprocess trials, 2 at a time, TPE.
@@ -27,23 +24,19 @@ $ lr=$(atune ask --study s.atj lr 'loguniform(1e-4,1e-1)')
 $ atune tell --study s.atj "$score"
 ```
 
-A trial’s exit status maps to its state (0 → complete with the objective parsed
-from the last non-empty stdout line, either a bare number or a JSON object with
-a `value` or `values` field; the sentinel `42`, changeable with
-`--prune-exit-code`, → pruned; other nonzero → failed). `--seed`,
-`--sampler {random|tpe|qmc|grid|gp|cmaes}`, `--retry`, `--timeout` and `--maximize` wire
-the core policies through, and `--seeds`/`--test-seeds`/`--aggregate`/`--pairing`
-wire the multi-seed protocol. A `--param` range may end in the growth grammar —
-`uniform(0, 10, open=up, limit=..=200)` — declaring a bound that grows while
-the run goes, one printed line per decision. On Unix, `--timeout` kills the
-child's whole process group, so a wrapper script's grandchildren die with it.
-On other platforms, timeout cleanup kills only the direct child. If a surviving
-descendant inherited stdout or stderr, joining its pipe reader can keep the run
-waiting indefinitely after the timeout.
+Exit code 0 completes a trial using its last non-empty stdout line (a number or
+JSON `value`/`values`); the configured prune code (default `42`) prunes it, and
+other nonzero codes fail it. `--seed`, `--sampler`, `--retry`, `--timeout`,
+`--maximize`, and multi-seed flags configure core policies. Open ranges such as
+`uniform(0, 10, open=up, limit=..=200)` can grow during a run.
+
+On Unix, `--timeout` kills the child's process group. Elsewhere it kills only
+the direct child; a surviving descendant that inherited stdout or stderr can
+keep the run waiting while the CLI joins its pipe reader.
 
 ## Subcommands
 
-Thirteen, paired below where they are two halves of one job:
+Thirteen subcommands:
 
 | Subcommand | Purpose |
 |---|---|
@@ -70,5 +63,4 @@ Pre-release; the CLI may change before 1.0. See the
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](https://github.com/AndrejOrsula/atune/blob/main/LICENSE-APACHE)
-or [MIT license](https://github.com/AndrejOrsula/atune/blob/main/LICENSE-MIT) at your option.
+Choose [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) or [MIT](https://opensource.org/license/mit).

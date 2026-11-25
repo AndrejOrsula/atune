@@ -47,7 +47,7 @@ atune_python = { package = "atune_py", path = "../atune_py" }
 # other crate, so a mismatched major would be a type error. Maturin uses the
 # build environment variable for extension linking; this embedded interpreter
 # intentionally keeps linking libpython.
-pyo3 = { version = "0.30", features = ["abi3-py310"] }
+pyo3 = "0.30"
 # This crate's own command line (`generate-all --mode …`). The version
 # requirement is `atune_cli`'s verbatim, deliberately: `CommandFactory` hands
 # back a `clap::Command`, so the two crates must resolve to the SAME `clap`, and
@@ -67,7 +67,7 @@ clap = { version = "4.6", features = ["derive"] }
 # `atune_derive`'s copy of syn; it costs compile time in the dev graph and nothing
 # in a published crate, since this crate is `publish = false` and no released
 # manifest asks for the feature.
-syn = { workspace = true, features = ["visit"] }
+syn = { workspace = true, features = ["extra-traits", "visit"] }
 # The token stream a `macro_rules!` item carries: `syn::Macro::tokens` is a
 # `proc_macro2::TokenStream`, and the `api-links` generator has to look inside one.
 # `crates/atune_core/src/id.rs` declares four `pub struct`s — all four re-exported

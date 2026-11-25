@@ -563,7 +563,7 @@ mod tests {
         let absent =
             parse_pair("[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\n")
                 .unwrap();
-        assert!(absent.args.is_empty());
+        assert_eq!(absent.args, Vec::<String>::new());
 
         let specified = parse_pair(
             "[[pair]]\nname = \"test\"\nrust = \"test\"\npython = \"test.py\"\nargs = [\"--seed\", \"7\", \"--quiet\"]\n",

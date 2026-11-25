@@ -88,30 +88,28 @@ impl SchedulerChoice {
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
-            Self::None => "No scheduler: no trial is stopped early, forked, or paused.",
+            Self::None => "No scheduler; trials run to completion.",
             Self::Median => {
-                "Median prunes a trial whose loss at a step is above the median of the losses that completed trials reported at that step, once 5 trials have completed."
+                "Median prunes a trial when its loss exceeds the step median after 5 trials complete."
             }
-            Self::Asha => {
-                "ASHA keeps the best third of the trials that reach step 1 or 3 and prunes the rest (rungs 1, 3 and 9)."
-            }
+            Self::Asha => "At rungs 1, 3 and 9, ASHA keeps the top third and prunes the rest.",
             Self::Hyperband => {
-                "Hyperband spreads trials over ASHA brackets that start at different rungs of the same 1, 3, 9 ladder, so some trials are never stopped early."
+                "Hyperband uses ASHA brackets starting at different rungs (1, 3, 9); some trials run to completion."
             }
             Self::Wilcoxon => {
-                "Wilcoxon pairs a trial's reports step by step with the best completed trial's and prunes it when a signed-rank test finds it significantly worse."
+                "Wilcoxon prunes when a signed-rank test on matching steps shows a significant shortfall against the best completed trial."
             }
             Self::Patient => {
-                "Patient wraps Median and honors a prune only after a report that did not improve the trial's own best."
+                "Patient delays Median pruning until a report fails to improve a trial's best."
             }
             Self::Pbt => {
-                "PBT ranks trials every 3 steps; one in the bottom fifth forks a top-fifth trial, scaling its x and y by 0.8 or 1.2, and trains on from that trial's checkpoint."
+                "PBT forks a bottom-fifth trial from a top-fifth checkpoint every 3 steps, scaling its x and y by 0.8 or 1.2."
             }
             Self::Pb2 => {
-                "PB2 forks like PBT, but chooses the new x and y with a time-varying Gaussian-process bandit instead of a random scaling."
+                "PB2 forks like PBT, choosing the new x and y with a time-varying Gaussian-process bandit instead of random scaling."
             }
             Self::FreezeThaw => {
-                "Freeze-thaw pauses trials every 3 steps, extrapolates their curves, and resumes the most promising when a slot frees up; trials still paused when the budget runs out stay paused."
+                "Freeze-thaw pauses trials every 3 steps, forecasts their curves, then resumes the most promising when a slot opens. Others may remain paused at budget end."
             }
         }
     }

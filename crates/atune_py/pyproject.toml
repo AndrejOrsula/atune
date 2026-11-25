@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.13,<2"]
+requires = ["maturin>=1.16,<2"]
 build-backend = "maturin"
 
 [project]
@@ -17,12 +17,8 @@ dataframe = ["numpy>=1.21"]
 optuna = ["optuna>=5,<6"]
 
 [tool.maturin]
-# Maturin sets PyO3's `PYO3_BUILD_EXTENSION_MODULE` for wheel builds; keeping
-# this out of Cargo features lets embedded-Python Rust tests link libpython.
-# Mixed Rust/Python layout: the package shim and generated sibling stubs live
-# under `python/atune`, while the native extension is `atune/atune` with the
-# platform's native-extension suffix.
-# Keeping the extension one level below the package avoids the import shadowing
-# pitfall documented by maturin and lets all four generated stubs ship.
+# Mixed layout keeps the shim and stubs in `python/atune` and places the native
+# extension at `atune/atune` to avoid import shadowing. Maturin sets
+# `PYO3_BUILD_EXTENSION_MODULE` for wheels; Rust tests keep linking libpython.
 python-source = "python"
 module-name = "atune.atune"

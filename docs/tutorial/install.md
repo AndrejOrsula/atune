@@ -1,110 +1,92 @@
 # Install atune
 
-atune ships in three forms and they install differently: a Rust library you add
-to a `Cargo.toml`, a Python package you import, and a command-line binary called
-`atune`. Pick the one you will actually use — none of them needs the others.
-
-!!! warning "Nothing is published yet"
-    No version of atune has been released. `cargo add atune` and
-    `pip install atune` are the commands that *will* work; today neither index
-    has anything to serve. Every route below therefore has two halves: the
-    one-line install for after the first release, and the build-from-a-clone
-    that works right now. Where a command cannot work yet, this page says so
-    rather than letting you find out.
+atune provides a Rust library, Python package and `atune` command-line tool.
+None requires the others. Version 0.1.0 is not published yet, so index installs
+are future routes; build from a clone to use atune now.
 
 ## What you need
 
-| To use | You need |
+| Form | Requirements |
 |---|---|
-| The Rust library | Rust **1.92** or newer. That is the workspace's `rust-version`, and the crates are edition 2024; an older toolchain refuses the build outright rather than failing halfway through it. |
-| The Python package | GIL-enabled (non-free-threaded) CPython **3.10** or newer, with no required Python dependencies; `trials_dataframe()` needs `numpy` 1.21 or newer, from the `atune[dataframe]` extra. Until there is a wheel to download you also need a Rust toolchain, [maturin](https://www.maturin.rs/), and a C compiler (bundled SQLite). |
-| The `atune` binary | Rust 1.92 or newer, **and a C compiler**. The CLI bundles SQLite and compiles the amalgamation from source, so it needs no system `libsqlite3` and every machine ends up with the same SQLite — at the price of a C toolchain at build time. |
+| Rust library or CLI | Rust 1.92 or newer. The CLI also needs a C compiler to build bundled SQLite. |
+| Python | GIL-enabled CPython 3.10 or newer. Building from source needs Rust, maturin and a C compiler. `trials_dataframe()` additionally needs `numpy` 1.21 or newer from `atune[dataframe]`. |
 
-A release will shorten the Python row. The published wheels target
-GIL-enabled CPython and use `abi3-py310`, so one wheel per platform covers every
-GIL-enabled CPython from 3.10 upward and no Rust toolchain is involved in
-installing one. Free-threaded builds, including `cp314t`, are not shipped.
+Published Python wheels use `abi3-py310`; installing one will not need Rust.
+Free-threaded CPython builds, including `cp314t`, are not shipped.
 
 ## Get the source
 
-Every route below starts here while there is nothing on an index to install
-from:
-
-`git clone https://github.com/AndrejOrsula/atune && cd atune`
+Run the commands below from an existing source checkout. Until the first
+release, readers without a checkout can [try the browser demo](https://andrejorsula.github.io/atune/latest/demo/).
 
 ## The Rust library
 
-After the first release: `cargo add atune`.
+After release: `cargo add atune`.
 
-From the clone, add a path dependency to your own crate — the directory is
-`crates/atune`, and cargo accepts `atune = { path = "…/crates/atune" }` wherever
-it would accept a version.
+Now, add the clone's `crates/atune` as a path dependency:
 
-`atune` is the crate you depend on. Underneath it sits `atune_core`, which is
-deliberately small and compiles to `wasm32`; the facade is where the heavier
-algorithms live behind cargo features. The default `system` feature enables OS
-facilities; other features are opt-in. See the generated
-[feature reference](../reference/features.md) for the complete list and its
-dependency effects.
+```toml
+atune = { path = "/path/to/atune/crates/atune" }
+```
+
+Replace `/path/to/atune` with the clone's path. The default `system` feature
+enables OS facilities; other features are opt-in. See the
+[feature reference](../reference/features.md).
 
 ## The Python package
 
-After the first release: `pip install atune`.
+After release: `pip install atune`.
 
-From the clone, build the extension module into your active environment with
-maturin — `pip install maturin`, then
-`maturin develop --release -m crates/atune_py/Cargo.toml`.
+Now, from an authorized source checkout, create and activate a virtual
+environment, then build into it:
 
-Use `--release` for a normal package build. `-m` points maturin at the binding
-crate, which is not at the repository root.
+```sh
+python -m venv .venv
+# Activate .venv for your shell before continuing.
+pip install maturin
+maturin develop --release -m crates/atune_py/Cargo.toml
+```
 
-- The [Python API reference](../api/python.md) documents sampler seed behavior
-  and the package's compiled modules and generated typing files.
-- **Remote storage is client-only in the Python wheel.** Python storage
-  accepts `:memory:`, journal paths, SQLite paths and an `atune://host:port`
-  endpoint; the server itself is the CLI's `atune serve`.
+Python remote storage is client-only; run its server with the CLI's
+`atune serve`. See the [Python API](../api/python.md).
 
 ## The command-line tool
 
-After the first release: `cargo install atune_cli`. Note the mismatch — the
-*crate* is `atune_cli` and the *binary* it installs is called `atune`.
+After release: `cargo install atune_cli` (the crate is `atune_cli`; its binary
+is `atune`).
 
-From the clone: `cargo install --path crates/atune_cli`.
+Now, from the clone:
 
-This is the route that needs no integration at all. It tunes a program that
-reads its settings from its command line or its environment and prints a
-number, in any language. [Tune any program](../howto/tune-any-program.md) is
-that story end to end, and every flag is on the
-[CLI reference](../reference/cli.md).
+```sh
+cargo install --path crates/atune_cli
+```
+
+Use the CLI to tune another program from its arguments or environment. Follow
+[Tune any program](../howto/tune-any-program.md); see the [CLI reference](../reference/cli.md).
 
 ## Check that it works
 
-Three checks, one per form, all run from the clone.
+Run these from the clone:
 
-| Form | Command | What you should see |
+| Form | Command | Expected result |
 |---|---|---|
-| Rust | `cargo run -p atune --example rastrigin` | `best trial #151: f = 1.865055`, then a block headed `atune-parity/1` |
-| Python | `python examples/python/rastrigin.py` | the same trial number, `151`, and the same value |
+| Rust | `cargo run -p atune --example rastrigin` | Best trial `#151`, `f = 1.865055`, then an `atune-parity/1` block |
+| Python | `python examples/python/rastrigin.py` | Same trial and value; first build the wheel above |
 | CLI | `atune --version` | `atune 0.1.0` |
 
-The Rust example is the one to reach for first: it needs nothing beyond `cargo`
-and exercises the deterministic Rastrigin path used by the parity checks.
-
-The Rust and Python lines are not "roughly the same run" — they print the same
-numbers to the last bit, and that is asserted by a test rather than hoped for.
-If your two runs disagree, something is wrong, and
-[Determinism](../concepts/determinism.md) is the page that says what.
+The Rust example needs only Cargo. Rust and Python print bit-identical results
+on the same machine; [Determinism](../concepts/determinism.md) explains the
+limit.
 
 ## Building this documentation
 
-For the site build command and its wheel prerequisite, see the
-[documentation gate](../project/contributing.md#the-gates).
+See the [documentation gate](../project/contributing.md#the-gates).
 
 ## Where to go next
 
 | If you want to | Go to |
 |---|---|
-| Run and understand one study, in order | **[Your first study](first-study.md)** — the next page |
+| Run one study | **[Your first study](first-study.md)** |
 | Tune a program you did not write | [Tune any program](../howto/tune-any-program.md) |
-| Know what a study, a trial or a sampler *is* | [Studies and trials](../concepts/study-and-trial.md) |
-| Find the feature flag a given algorithm needs | [Feature reference](../reference/features.md) |
+| Learn study and trial basics | [Studies and trials](../concepts/study-and-trial.md) |
+| Choose an algorithm feature | [Feature reference](../reference/features.md) |

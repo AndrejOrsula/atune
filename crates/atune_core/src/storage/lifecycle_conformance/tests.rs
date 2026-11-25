@@ -86,7 +86,7 @@ mod journal_durability {
                     .expect("journal path is under its test directory")
                     .to_path_buf();
                 if entry.file_type().expect("journal test entry type").is_dir() {
-                    entries.push((relative.clone(), None));
+                    entries.push((relative, None));
                     visit(root, &path, entries);
                 } else {
                     entries.push((relative, Some(fs::read(path).expect("read journal"))));

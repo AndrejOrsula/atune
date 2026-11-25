@@ -167,7 +167,7 @@ mod tests {
                     assert_eq!(cached.points, points.len());
                     assert_eq!(cached.geometry, history::history_geometry(&points));
                 }
-                None => assert!(points.is_empty()),
+                None => assert_eq!(points.len(), 0),
             }
             let front = derived.pareto(&data);
             assert!(ptr::eq(front, derived.pareto(&data)));

@@ -5,8 +5,8 @@ use std::fmt::{Debug, Formatter};
 use std::rc::Rc;
 use std::{fmt, mem};
 
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen::{JsCast, JsValue};
+use web_sys::wasm_bindgen::closure::Closure;
+use web_sys::wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Event, MessageEvent, Worker, WorkerOptions, WorkerType};
 
 use super::Shared;
@@ -42,8 +42,8 @@ fn wake(context: &Shared<Option<egui::Context>>) {
 
 impl WorkerService {
     pub(super) fn new(context: Shared<Option<egui::Context>>) -> Option<Self> {
-        // Trunk 0.21 workers use the binary name, without a content hash.
-        // A relative URL also works under a versioned /demo/ public URL.
+        // Trunk workers keep the binary name, without a content hash. A
+        // relative URL also works under a versioned /demo/ public URL.
         let options = WorkerOptions::new();
         options.set_type(WorkerType::Module);
         let worker = Worker::new_with_options("./atune_showcase_model_loader.js", &options).ok()?;

@@ -1,81 +1,34 @@
-//! Transfer / warm-start: seed a fresh study from a prior study's history.
+//! Warm-start a study by copying completed trial history from another study.
 //!
-//! A new study starts cold — its history is empty, so a history-reading sampler
-//! ([`Tpe`](crate::sampler::Tpe), the feature-gated `GpEi`/`Cmaes`/`Carbs`, …)
-//! spends its first trials exploring blind. **Warm-start** carries a related
-//! prior study's *already-evaluated* configurations across so the new study's
-//! sampler models them from trial zero.
+//! [`seed_study`] writes completed trials into the destination as completed
+//! history; unlike [`Study::enqueue`](crate::study::Study::enqueue), it does
+//! not evaluate their objectives again. This lets samplers that fit from
+//! [`StudyView::completed`](crate::study::StudyView) start with prior evidence.
 //!
-//! # No new sampler seam is needed
-//!
-//! Every view-reading sampler recomputes its model from
-//! [`StudyView::completed`](crate::study::StudyView) on each `ask`, so
-//! warm-start is just **writing the prior's completed trials into the new
-//! study's storage as completed trials**. This is deliberately *not*
-//! [`Study::enqueue`](crate::study::Study::enqueue): an enqueued config is one
-//! the loop **re-evaluates**, spending budget and recomputing the objective;
-//! warm-start injects the already-known value as finished history and runs
-//! nothing.
-//!
-//! # The write-path
-//!
-//! [`seed_study`] never re-samples a source configuration. It stages and
-//! validates one complete source trial, then reconstructs it through the
-//! destination's atomic lifecycle capability: reserve → claim → fenced
-//! parameter/report writes → terminal completion with its initial outbox
-//! intent. A failed reconstruction is durably terminalized as `Failed` before
-//! its backend error is returned, so a retry cannot mistake an in-flight
-//! destination record for committed history.
+//! Trials are transferred in trial-number order with their parameters,
+//! distributions, reports, and objective vectors. Running, failed, waiting,
+//! and pruned trials are skipped. Incompatible trials are counted and skipped;
+//! other errors stop the transfer. Reconstruction uses the destination's
+//! atomic lifecycle interface, so a failed write is terminalized rather than
+//! left as committed history. A process interrupted during reconstruction can
+//! leave a running trial for the backend's stale-lease recovery to handle.
 //!
 //! # The transfer lease
 //!
-//! A transfer claims each reconstructed trial as worker `0`
-//! (`WorkerId::new(0)`) with a zero heartbeat and never renews the lease: the
-//! claim lives only for the few lifecycle calls that rebuild one trial, and no
-//! objective runs under it. Worker `0` is also the default worker identity of
-//! the study builder and the journal and `SQLite` options. Sharing the number
-//! grants nothing: every fenced write must present the claim's owner token
-//! (trial, worker *and* epoch), which only the transfer holds.
+//! Reconstruction claims each destination trial briefly as worker 0; no
+//! objective runs under that lease. If the process stops before terminalizing a
+//! trial, it remains `Running` with an unchanged heartbeat for stale-lease
+//! recovery. A failover grace shorter than a live reconstruction can also
+//! interrupt it. Keep requeue disabled when the destination should contain only
+//! imported history.
 //!
-//! A process that dies between the claim and the terminal write therefore
-//! leaves one `Running` destination trial owned by worker `0` whose heartbeat
-//! never advances. Only stale fail-over repairs it:
-//! [`fail_over_stale`](atune_core::storage::fail_over_stale) recovers it like
-//! any abandoned lease. A [`FailoverPolicy`](atune_core::storage::FailoverPolicy)
-//! sees the same unchanged lease on two sweeps at least its grace apart (or on
-//! the first sweep under
-//! [exclusive ownership](atune_core::storage::FailoverPolicy::with_exclusive_owner))
-//! and moves the trial to `Failed`, so it never becomes warm history. With
-//! [requeue](atune_core::storage::FailoverPolicy::with_requeue) on, its
-//! configuration comes back as a `Waiting` trial that the study **evaluates**,
-//! like any requeued configuration; leave requeue off where the destination
-//! should hold only history. Conversely, a sweeper whose grace is
-//! shorter than one trial's reconstruction can fail a live transfer claim; the
-//! transfer's next fenced write is then rejected and the transfer aborts with
-//! an error rather than committing the trial.
+//! <a id="no-new-sampler-seam-is-needed"></a>
+//! <a id="the-write-path"></a>
+//! <a id="what-is-carried-and-what-is-skipped"></a>
 //!
-//! # What is carried, and what is skipped
-//!
-//! - **Only `Complete` trials.** The source is
-//!   [`StudyView::completed`](crate::study::StudyView), which excludes
-//!   `Running`/`Failed`/`Waiting` **and `Pruned`**. A pruned trial's
-//!   "objective" is a partial-curve proxy, not a value the configuration ever
-//!   actually achieved, so injecting it as *completed* history would teach the
-//!   new sampler a number that never happened; pruned trials are therefore not
-//!   seeded.
-//! - **Stable order.** Trials are seeded in prior-trial-**number** order
-//!   (`completed()` iterates the view's number-keyed `BTreeMap`), so the seeded
-//!   study is replayable and seeding twice yields identical storage state.
-//! - **Faithful values.** Each trial's parameters, the distribution each was
-//!   drawn from, its intermediate curve and its final objective vector are
-//!   carried verbatim; nothing is re-derived.
-//! - **Graceful on a space mismatch.** The destination's declared space is not
-//!   re-imposed here — a prior trial's own recorded distributions are written,
-//!   and the study-wide compatibility gate accepts numeric bound drift. A
-//!   prior trial whose objective **arity**, recorded parameter data, or
-//!   destination compatibility is rejected with [`Error::Incompatible`], is
-//!   counted as incompatible, and is not counted as committed. Every other
-//!   error aborts the transfer.
+//! The destination's declared space is not imposed on the source trials;
+//! backend compatibility checks still apply. See [`TransferReport`] and
+//! [`TransferError`] for counts and failure details.
 
 use atune_core::error::{Error, Result};
 use atune_core::id::{StudyId, WorkerId};

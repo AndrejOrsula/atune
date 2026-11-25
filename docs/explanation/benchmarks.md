@@ -1,43 +1,41 @@
 # Benchmarks
 
-This page gives context for the committed benchmark artifacts and their limits.
-It does not claim that these measurements establish a general ranking.
+Committed benchmark artifacts, their limits, and how to read them. They do not
+establish a general ranking.
 
-The suite also writes a self-contained interactive page — every chart inline, no
-external asset — and a site deployment publishes it alongside these tables:
-[the interactive benchmark page](https://andrejorsula.github.io/atune/latest/bench/). It is the same
-`crates/atune_bench/bench/benchmark.html` that is committed in the repository, so
-a clone opens it without a browser ever touching this site.
+The suite also writes a self-contained interactive page with inline charts and
+no external assets. The deployed [interactive benchmark page](https://andrejorsula.github.io/atune/latest/bench/)
+is the committed `crates/atune_bench/bench/benchmark.html`; a clone can open it
+offline.
 
 ## What is measured, and what is not
 
-The kurobako suite compares samplers on synthetic single-objective problems.
-It does not measure multi-fidelity methods, reinforcement-learning workloads,
-or the Python and CLI surfaces. The benchmark harness and reproduction details
-live in the [crate benchmark README](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/bench/README.md);
-Python/Rust parity has its own [gate](../project/contributing.md#the-parity-gate).
+The kurobako suite compares samplers on synthetic single-objective problems,
+not multi-fidelity methods, RL workloads, or Python/CLI surfaces. See the
+[benchmark README](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/bench/README.md)
+for harness and reproduction details, and the [parity gate](../project/contributing.md#the-parity-gate)
+for Python/Rust agreement.
 
 Open-space growth and calibration are separate test-gated measurements, not
 published results; their tests print the current numbers.
 
 ## The kurobako suite
 
-The tables below reflect committed artifacts, not a fresh run. Their source
-and run provenance appear in the generated table headers; the historical run
-does not record a complete environment. The run predates the current sampler
-defaults: its `atune-tpe`, `atune-sobol`, `atune-gp`, and `atune-cmaes` arms ran
-the earlier defaults (univariate TPE, sorted-name Sobol, GP-EI's random-candidate
-search, CMA-ES without Optuna initialization), which the suite now runs as the
-`-legacy` arms. The [benchmark README](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/bench/README.md#running-it)
-owns the reproduction recipe and candidate-review process.
+These tables show committed artifacts, not a fresh run. Generated headers give
+source and run provenance, but the historical run lacks a complete environment
+record. It predates current defaults: `atune-tpe`, `atune-sobol`, `atune-gp`,
+and `atune-cmaes` used univariate TPE, sorted-name Sobol, GP-EI random-candidate
+search, and CMA-ES without Optuna initialization; the suite now runs these as
+`-legacy` arms. The [crate benchmark README](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/bench/README.md#running-it)
+documents reproduction and candidate review.
 
 ### Cross-problem aggregate
 
 The aggregate uses normalized scores, tied mean ranks and seed-paired win
-rates; see the benchmark README for the calculation rules. The interactive
-page adds a per-problem seed-paired Wilcoxon signed-rank test and a promotion
-verdict (no problem lost at p < 0.05, at least half won) against
-`kurobako-random` and `optuna-tpe`.
+rates (calculation rules in the benchmark README). The interactive page also
+reports per-problem seed-paired Wilcoxon signed-rank tests and promotes against
+`kurobako-random` and `optuna-tpe` only if no problem loses at p < 0.05 and at
+least half win.
 
 <!-- BEGIN GENERATED BENCHMARK TABLE: cross-problem-aggregate -->
 <!-- Source artifact: `crates/atune_bench/bench/summary.json` -->
@@ -64,18 +62,18 @@ verdict (no problem lost at p < 0.05, at least half won) against
 Two problems are excluded from that aggregate, and both exclusions are
 structural rather than chosen after seeing the result:
 
-- `ln(sigopt/evalset/Ackley(dim=2))` — kurobako's `ln` wrapper evaluates the
-  same objective at `ln x`, so it is protocol coverage rather than a second
+- `ln(sigopt/evalset/Ackley(dim=2))` — kurobako's `ln` wrapper evaluates the same
+  objective at `ln x`, making this protocol coverage rather than a second
   landscape. Measured agreement: 214 of 220 (arm, seed) cells reached an
   identical final value.
 - `sigopt/evalset/Sphere(dim=6, int=[0, 1, 2, 3, 4, 5])` — `atune-cmaes`
-  declines a space with no continuous axis, so scoring the problem would average
-  the other ten arms over a subset one arm never ran.
+  declines spaces without a continuous axis; including this would average the
+  other ten arms over a subset that one arm never ran.
 
 ### One problem in full
 
-`sigopt/evalset/Ackley(dim=6)`, final best value, lower is better. It illustrates
-a case where atune's TPE, CMA-ES and random arms lose to their Optuna counterparts.
+`sigopt/evalset/Ackley(dim=6)`, final best value, lower is better. Here
+atune's TPE, CMA-ES and random arms lose to their Optuna counterparts.
 
 <!-- BEGIN GENERATED BENCHMARK TABLE: ackley-dim-6 -->
 <!-- Source artifact: `crates/atune_bench/bench/summary.json` -->
@@ -99,8 +97,7 @@ a case where atune's TPE, CMA-ES and random arms lose to their Optuna counterpar
 | `optuna-qmc` | 15.6586 ± 0 | 20 | 89.6 ms |
 <!-- END GENERATED BENCHMARK TABLE: ackley-dim-6 -->
 
-The other twelve per-problem tables are in the same artifact. Four readings the
-table does not make for you:
+The other twelve per-problem tables are in the same artifact. Read these limits:
 
 - **A `± 0` means unseeded, not reliable.** An unscrambled Sobol sequence
   ignores the seed, so those 20 repeats are one sample shown 20 times.
@@ -118,8 +115,9 @@ A separate self-contained oracle runs in the ordinary test gate on standard
 problems and three samplers. Its recorded values are also available in
 [`oracle.json`](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/bench/oracle.json).
 
-The command is documented in the [crate README](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/README.md#the-self-contained-oracle-runs-in-the-normal-test-gate).
-Cells are means over eight seeds; the tool reports no dispersion.
+The [crate README](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/README.md#the-self-contained-oracle-runs-in-the-normal-test-gate)
+documents the command. Cells are means over eight seeds; dispersion is not
+reported.
 Final gap to the known optimum, lower is better:
 
 | Problem | `random` | `sobol` | `tpe` |
@@ -132,13 +130,11 @@ Final gap to the known optimum, lower is better:
 | Ackley, 2-D | 9.0886e0 | 0.0000e0 | 9.9977e-1 |
 | Branin | 3.4350e-1 | 3.0654e-1 | 5.6728e-2 |
 
-Sobol's `0.0000e0` cells are a property of the fixture rather than a result:
-those four problems are centred on the origin, and an unscrambled Sobol sequence
-evaluates the domain centre early, so the sampler lands on the optimum exactly
-before any search has happened. The shifted variants exist to move the optimum
-off that grid — and there Sobol **loses to random search in 5-D** (bold above),
-while on Branin its margin is 3.6962e-2. That is why the crate's own quality
-gate asserts the Sobol ordering only where it holds.
+Sobol's `0.0000e0` cells reflect the fixture: four problems are centred at the
+origin, and unscrambled Sobol evaluates the domain centre early, reaching the
+optimum before search. Shifted variants move the optimum off that grid; Sobol
+**loses to random search in 5-D** (bold above) and leads by 3.6962e-2 on Branin.
+The crate's quality gate asserts Sobol ordering only where it holds.
 
 The same command ends with a multi-fidelity block: budget 1440 fidelity units,
 mean of 8 seeds, quality measured as the true value of the best configuration
@@ -150,10 +146,9 @@ re-evaluated at the full budget.
 | Rastrigin 3-D, ladder \[1, 3, 9\] | 3.7679e0 (400) | 1.4250e1 (160) | 2.2134e0 (160) |
 | sphere 4-D, ladder \[1, 3, 9, 27\] | 1.1144e0 (252) | 6.5478e0 (54) | 7.5370e-1 (54) |
 
-DEHB loses to full-budget TPE on all three of these surfaces. The other number
-in the same cells is a count rather than a quality: at a matched fidelity budget
-DEHB evaluated two to five times as many configurations as the other two arms.
-Both are stated; neither is a verdict.
+DEHB loses to full-budget TPE on all three surfaces, but evaluates two to five
+times as many configurations at matched fidelity budget. These quality and
+count results are descriptive, not a verdict.
 
 ## Where to go next
 

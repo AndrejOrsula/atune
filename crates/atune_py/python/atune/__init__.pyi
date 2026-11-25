@@ -726,135 +726,55 @@ class Study:
         """
 
     def optimize(self, objective: Callable[[Trial], float | Sequence[float]], n_trials: int | None = None, timeout: float | None = None, n_jobs: int = 1, catch: Sequence[type[BaseException]] | None = None, callbacks: Sequence[Callable[[Study, FrozenTrial], None]] | None = None, *, max_resource: int | None = None) -> None:
-        """Optimizes `objective` for `n_trials` trials across `n_jobs` workers, or
-        until `timeout` seconds pass or `stop` is called.
-
-        Delegates to core's
-        `optimize_with`: it builds a
-        bounded (`base + n_trials`), `parallelism(n_jobs)` handle that **resumes**
-        this study — restoring sampler/scheduler state from storage — and runs the
-        Python callable through a `PyObjective` adapter. Everything core's loop
-        does then happens for free: the multi-seed **tune fan** (`n_seeds > 1`),
-        PBT `Fork` children and their lineage,
-        pruning, the is-pruned/is-paused consult, worker threading, and
-        stop-on-hard-error.
-
-        A fanned trial counts as **one** trial, so `base + n_trials` yields
-        exactly `n_trials` new trials whatever the fan width; the fan runs the
-        objective `k` times *within* that one trial.
-
-        The GIL is released around the whole run (`py.detach`) so core's worker
-        threads can attach; each objective call re-takes it (single-evaluation
-        bookkeeping is parallel, the objectives serialize on the GIL). With
-        `n_jobs == 1` core spawns no thread and the objective runs on this thread,
-        so a `Trial` the objective stashed is later touched on the same thread and
-        raises `AtuneError` through its liveness guard rather than a cross-thread
-        error.
-
-        An exception the objective raises (other than `atune.Pruned`/`Paused`,
-        which record the trial pruned/paused) does **not** fail-fast: core's
-        contract is that one bad configuration cannot poison a study, so the run
-        completes all `n_trials` (each raising trial recorded `failed`) and the
-        **first** captured exception is re-raised verbatim after the run unwinds —
-        ahead of any core error it produced. This is Optuna-familiar but not
-        identical to Optuna's default fail-fast (familiar, not a drop-in).
+        """Optimizes by running `objective(trial)` for up to `n_trials` new trials
+        with `n_jobs` workers (at least one). Resumed studies retain sampler and
+        scheduler state. A multi-seed fan counts as one trial but calls the
+        objective once per replicate. Objectives serialize on Python's GIL.
+        Trial handles are live only during evaluation; using one after it ends
+        or from another thread raises `AtuneError`.
 
         # `n_trials=None`
 
-        Optional, as Optuna's is: `None` means "run until something else stops
-        the study" — `timeout`, `stop`, or a sampler that exhausts
-        itself (`atune.samplers.Grid` ends when it has handed out every point).
-        With `n_trials=None`, no `timeout`, no `stop()` and a sampler that never
-        ends, the call **runs forever**; that is allowed, exactly as it is in
-        Optuna, because the alternative is an invented bound that silently ends a
-        study the caller meant to keep running. Given an `n_trials`, the bound is
-        unchanged: `base + n_trials` trials, so a resumed study runs exactly
-        `n_trials` new ones.
+        Runs until `timeout`, `stop`, or sampler exhaustion. With
+        no stopping condition it can run forever.
 
         # `timeout=`
 
-        A wall-clock budget in **seconds** (a float, as Optuna's is), or `None`
-        for none. It means **"start no new trial after the deadline"**, not "kill
-        a running objective": a trial in flight always finishes and is recorded,
-        which is atune's contract everywhere and is what makes the *records* of a
-        timed-out run deterministic — every trial in the study is a whole trial.
-        So an objective that takes a minute can overrun a one-second timeout by
-        most of that minute. The deadline is checked by core's loop before it
-        creates each trial, so it is honoured by every worker under `n_jobs > 1`
-        too. A non-positive or non-finite `timeout` raises rather than being read
-        as "stop immediately".
+        Positive, finite wall-clock seconds. It prevents new trials after the
+        deadline; in-flight trials finish. Non-positive or non-finite values
+        raise `AtuneError`.
 
         # `max_resource=`
 
-        A keyword-only budget in the study's
-        `resource_unit` — environment steps by default —
-        or `None` for none: this call starts no new trial once the trials it ran
-        have been charged `max_resource` units. Like `n_trials` it counts per
-        call, on top of what the study had already spent when the call began.
-        Each trial is charged its highest
-        `Trial.report` step less the step of the
-        checkpoint it was forked from, so a population-based fork pays only for
-        the steps it trains itself, and the
-        `resource_ledger` total is the same sum.
-
-        It is a cooperative stop, checked before each trial starts, like
-        `timeout`: the trial that crosses the line finishes, so a single worker
-        overshoots by at most one trial's charge and `n_jobs` workers by at most
-        that many. An objective that never calls `report` is charged nothing and
-        never exhausts it, so pair it with `n_trials` or `timeout` for such
-        objectives. A non-positive amount raises.
+        A positive, keyword-only budget in the study's `resource_unit`
+        (environment steps by default), counted per call. Each trial is charged
+        its highest reported step minus any inherited fork prefix. A trial that
+        crosses the limit finishes; parallel workers can overshoot by one
+        charge per worker. Objectives that never call `report` are not charged,
+        so also set `n_trials` or `timeout`. Non-positive values raise
+        `AtuneError`.
 
         # `callbacks=`
 
-        A sequence of callables, invoked as `callback(study, frozen_trial)` after
-        each trial reaches a terminal state (`complete`, `pruned` **or**
-        `failed`), in the order given, once per trial — Optuna's shape and
-        arguments, so a migrated callback needs no edit. The trial is already
-        recorded when the callback sees it, and the callback is called before the
-        next trial starts, which is what lets a callback call
-        `stop`.
-
-        An exception a callback raises is treated exactly as one the objective
-        raises: the remaining callbacks for that trial are skipped, the run
-        continues, and the **first** exception of the run (from an objective or a
-        callback) is re-raised verbatim after it unwinds. It never changes what
-        the finished trial recorded. Optuna instead propagates it immediately and
-        stops the study; this binding's answer is the one its failure contract
-        already gives for the objective, and `catch=` does *not* apply to it.
-        A `KeyboardInterrupt` or `SystemExit` is the exception to both rules:
-        from a callback or an objective, it ends the run after the trial in
-        flight, as `stop` does, and then re-raises.
-
-        `callbacks` requires `n_jobs == 1` and raises otherwise. A callback runs
-        on the worker thread that finished the trial, and this `Study` handle is
-        not thread-safe, so `study.stop()` or `study.best_value` inside a
-        callback of a multi-worker run fails through the explicit owner-thread
-        guard rather than from inside the callback's core path.
+        Calls each `callback(study, frozen_trial)` once per recorded terminal
+        trial (`complete`, `pruned`, or `failed`), in order and before the next
+        trial. Requires `n_jobs=1`. A callback exception skips later callbacks
+        for that trial; the run continues and re-raises the first exception
+        afterward. `catch` does not apply. Callback `KeyboardInterrupt` and
+        `SystemExit` stop the run after the in-flight trial.
 
         # `catch=`
 
-        A tuple of exception **types** whose instances are swallowed: a trial
-        whose objective raises one is recorded `failed`, the run continues, and
-        the exception is **not** re-raised when the run ends. Anything not in
-        `catch` keeps the behaviour above. A `catch` element that is not an
-        exception type raises rather than being ignored.
-
-        Two things follow, and both differ from Optuna. atune's *default* is
-        already stronger than Optuna's: `catch=()` there fails fast on the first
-        exception, while here the run always completes and re-raises afterwards,
-        so `catch=(RuntimeError,)` is a request atune already grants
-        unconditionally as far as *finishing the study* goes — all it adds is the
-        silence at the end. And because the loop keeps going either way, `catch`
-        cannot make a study end sooner or later than it otherwise would.
+        A tuple or sequence of exception classes. Matching objective exceptions,
+        including subclasses, mark trials failed and are suppressed; other
+        exceptions mark trials failed and the first is re-raised after the run.
+        An empty sequence is the same as `None`. Invalid entries raise
+        `AtuneError`. `KeyboardInterrupt` and `SystemExit` are never caught and
+        stop the run after the in-flight trial.
 
         # What is deliberately absent
 
-        `gc_after_trial=` has nothing to schedule: the loop is Rust and there is
-        no per-trial Python garbage to collect between trials, so the keyword
-        could only be accepted and ignored. `show_progress_bar=` belongs to a
-        program, not to a library call — `atune_cli` renders progress for the
-        study it runs, and a library that writes to your terminal by default is a
-        side effect a callback can implement in three lines if you want it.
+        `gc_after_trial` and `show_progress_bar` are not provided.
         """
 
     def param_importance(self, objective: int = 0, *, normalize: bool = True, conditional: bool = False) -> dict[str, float]:
@@ -1330,71 +1250,53 @@ def MaxTrialsCallback(n_trials: int, states: Sequence[str | TrialState] | None =
     """
 
 def create_study(direction: str | Sequence[str] | None = None, *, directions: str | Sequence[str] | None = None, search_space: dict[str, dict[str, Any]] | None = None, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, storage: str | None = None, seed: int = 0, name: str | None = None, study_name: str | None = None, metric_names: Sequence[str] | None = None, load_if_exists: bool = False, n_seeds: int = 1, n_test_seeds: int = 0, aggregate: str = "mean", pairing: str = "paired", risk_lambda: float = 1.0, fan_sync_steps: Sequence[int] | None = None, target_value: float | None = None, resource_unit: str | None = None, journal_max_records: int | None = None, journal_max_bytes: int | None = None) -> Study:
-    """Creates a study.
+    """Creates a study. Defaults: minimize, in-memory storage, seed `0`, uniform
+    random sampling, no pruning, and one tuning seed.
 
-    `direction` is `"minimize"` (default) or `"maximize"`, **or a list of them**
-    for a multi-objective study; `metric_names` optionally names the objectives.
-    `search_space` optionally declares fixed atune distribution descriptions
-    (the dict shape `FrozenTrial.distributions` returns). Population and GP
-    models require a declared space; omission preserves their independent
-    fallback. `Auto` carries its explicit space into the study automatically.
+    `direction` accepts `"minimize"`, `"maximize"`, or a list for multiple
+    objectives; `metric_names` optionally names them. `search_space` is a dict
+    of atune distribution descriptions (the shape returned by
+    `FrozenTrial.distributions`). Population and GP samplers need it to sample
+    jointly; otherwise they use their independent fallback. `Auto` carries its
+    declared space into the study.
 
-    `sampler` is an opaque handle from `atune.samplers` (default: uniform
-    `Random`); `scheduler` an opaque handle from `atune.schedulers` (default:
-    prune nothing). `storage` is a spec string opened through the facade's
-    `open_storage` (`":memory:"` by default, a `*.atj` journal, a `*.db`
-    `SQLite` file, or `atune://host:port` for a study served by `atune serve`
-    over plaintext TCP with no authentication or TLS). `journal_max_records` and `journal_max_bytes` set
-    a `*.atj` journal's caps between compactions (positive integers; `None` keeps
-    the defaults, 1,048,576 records and 128 MiB), raise for any other spec, and
-    are not recorded, so a reopen of a journal grown past the defaults passes
-    them again. `seed` is the root of every derived seed and is the
-    whole reproducibility story (see
-    [Determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
+    Pass sampler and scheduler handles from `atune.samplers` and
+    `atune.schedulers`. `storage` accepts `":memory:"`, a `*.atj` journal, a
+    `SQLite` file (`*.db`), or `atune://host:port` (plaintext TCP, without
+    authentication or TLS). Journal caps `journal_max_records` and
+    `journal_max_bytes` are positive integers, defaulting to 1,048,576 records
+    and 128 MiB. They apply only to journals, are not stored, and must be passed
+    again when reopening a journal that has grown beyond the defaults. Caps
+    apply between compactions.
+    Passing either cap for another storage spec raises.
+    `seed` roots all derived sampler seeds; see the
+    [determinism guide](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
 
-    The [multi-seed
-    protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/) is configured
-    inline: `n_seeds` tune replicates per trial, `n_test_seeds` disjoint held-out
-    seeds for `reevaluate`, `aggregate` (`"mean"` /
-    `"median"` / `"iqm"` / `"mean_minus_std"`, the last using `risk_lambda`) and
-    `pairing` (`"paired"` common-random-numbers / `"independent"`). All-default
-    leaves the study single-seed, byte-for-byte as before.
+    The [multi-seed protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)
+    uses `n_seeds` tuning replicates, `n_test_seeds` held-out seeds for
+    `Study.reevaluate`, `aggregate` (`"mean"`,
+    `"median"`, `"iqm"`, or `"mean_minus_std"` with `risk_lambda`), and
+    `pairing` (`"paired"` or `"independent"`). Defaults are one tuning seed, no
+    held-out seeds, mean aggregation, paired seeds, and `risk_lambda=1.0`.
+    `resource_unit` labels `Trial.report` steps: `"steps"` (default),
+    `"episodes"`, `"walltime"` (milliseconds, exposed as `"walltime_ms"`), or
+    any non-empty custom name. It is stored with the study; reopening with a
+    different unit raises. `Study.optimize(max_resource=...)` uses this unit.
 
-    `resource_unit` names what `Trial.report` steps count and is stored with the
-    study: `"steps"` (environment steps, the default), `"episodes"`,
-    `"walltime"` (milliseconds, labelled `"walltime_ms"`), or any other
-    non-empty name as a custom unit. The resource ledger and
-    `optimize(max_resource=...)` count in it. A reopen
-    keeps the stored unit, and an explicit different one raises.
+    `fan_sync_steps` and `target_value` belong to the handle, not stored study
+    state; pass them again to `load_study`. Positive `fan_sync_steps` require
+    `n_seeds >= 2` and make a fan wait at each listed step before scheduler
+    decisions. Objectives must save a
+    checkpoint before reporting and propagate `atune.Paused`, then resume from
+    `trial.parent_checkpoint` and `trial.parent_step`. A target ends `optimize`
+    and prevents `ask` once a feasible best result meets or passes it in the
+    study direction; it requires one objective.
 
-    Two settings belong to the handle rather than to the stored study, so
-    `load_study` accepts them too and a reopened study needs them again.
-    `fan_sync_steps` makes a multi-seed fan rung-synchronous: every replicate
-    runs to each listed step before the scheduler decides on the aggregate, so
-    a pruner can cut the fan there (pass the pruner's rung steps). The objective
-    must then be resumable: record a checkpoint before `report`, let the
-    `atune.Paused` it raises at a sync step propagate, and continue from
-    `trial.parent_checkpoint` at `trial.parent_step`. `target_value` ends
-    `optimize` (and makes `ask` refuse) once a feasible best trial is at least
-    as good as it; it needs a single-objective study.
-
-    **One storage spec holds exactly one study.** Creating a study in a storage
-    that already holds one is an error, because a second study would renumber its
-    trials from zero and look like a resume until they were counted.
-    `load_if_exists=True` reopens the study that is there instead — the Optuna
-    idiom of rerunning the same script against the same file — and verifies that
-    its stored name is the `name` given here. `load_study` is the same reopen
-    without the create.
-
-    **Three arguments accept Optuna's spelling as well as atune's.**
-    `directions=` is accepted for `direction=`, `pruner=` for `scheduler=`,
-    and `study_name=` for `name=`, so
-    that the two most common mechanical edits in a migrated script do not have to
-    be made. The **canonical** names are atune's — `scheduler` (a scheduler
-    is the superset of a pruner: it can also pause and fork) and `name` — and
-    they are what the documentation, the stub and the error messages use.
-    Passing both spellings of the same argument raises rather than one of them
-    silently winning; passing neither keeps the default.
+    Each storage spec holds one study. An occupied storage raises unless
+    `load_if_exists=True`, which reopens it and verifies `name`; `load_study`
+    reopens without creating. The aliases `directions`, `pruner`, and
+    `study_name` correspond to `direction`, `scheduler`, and `name`. Supplying
+    both names for one setting raises; use the atune names in new code.
     """
 
 def create_trial(*, state: str | TrialState = "complete", value: float | None = None, values: Sequence[float] | None = None, params: dict[str, float | int | bool | str] | None = None, distributions: dict[str, dict[str, Any]] | None = None, user_attrs: dict[str, JSONValue] | None = None, intermediate_values: dict[int, float] | None = None, constraints: dict[str, Any] | None = None) -> FrozenTrial:

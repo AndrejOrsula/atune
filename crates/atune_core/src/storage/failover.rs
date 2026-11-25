@@ -890,7 +890,11 @@ mod tests {
         let candidates = super::preflight_failover_candidates(&storage, lifecycle, vec![snapshot])
             .expect("a trial already finished during preflight is skipped");
 
-        assert!(candidates.is_empty());
+        assert_eq!(
+            candidates.len(),
+            0,
+            "finished trial is skipped in preflight"
+        );
         assert_eq!(storage.get_trial(trial).unwrap().state, TrialState::Failed);
     }
 

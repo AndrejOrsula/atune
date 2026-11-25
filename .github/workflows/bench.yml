@@ -33,7 +33,7 @@ permissions:
 
 env:
   MSRV: "1.92.0"
-  CURRENT_RUST: "1.98.0"
+  CURRENT_RUST: "1.100.0"
   CARGO_TERM_COLOR: always
   # The Python half of the measurement uses the universal hash lock at
   # `.github/release/python-benchmark-requirements.txt`. Its direct pins match
@@ -66,7 +66,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -126,7 +126,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.CURRENT_RUST }}
 
@@ -254,7 +254,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.CURRENT_RUST }}
 

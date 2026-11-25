@@ -1310,7 +1310,7 @@ fn a_stepped_range_of_two_pow_64_cells_scores_like_any_wide_range() {
 /// runs the interpreter `ATUNE_OPTUNA_PYTHON` names, and a missing Optuna
 /// fails it rather than letting it pass without running.
 #[test]
-#[ignore = "requires Optuna 5.0.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+#[ignore = "requires Optuna 5.1.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
 fn cross_check_against_live_optuna() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
@@ -1348,7 +1348,7 @@ fn cross_check_against_live_optuna() {
 
     const SCRIPT: &str = r#"
 import optuna, json, sys
-assert optuna.__version__ == "5.0.0", optuna.__version__
+assert optuna.__version__ == "5.1.0", optuna.__version__
 optuna.logging.set_verbosity(optuna.logging.CRITICAL)
 from optuna.distributions import FloatDistribution, IntDistribution, CategoricalDistribution
 from optuna.trial import create_trial

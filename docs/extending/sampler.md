@@ -1,25 +1,18 @@
 # Write a sampler
 
-A sampler answers one question — *what should the next trial try?* — and it is a
-**public trait**, not an internal detail: everything a built-in sampler is given,
-an out-of-tree sampler is given too. This page goes from nothing to a working,
-registered sampler.
+A sampler chooses parameter values for each trial through the same public trait
+used by built-ins. This page shows how to implement and register one.
 
-The worked example is a real one.
+The runnable example
 [`examples/rust/custom_sampler.rs`](https://github.com/AndrejOrsula/atune/blob/main/examples/rust/custom_sampler.rs)
-implements stratified uniform search, registers it on a study, runs 64 trials
-under it, and then *asserts* the property it was written for. It is executed on
-every commit by `cargo dev run-examples`, so nothing on this page is a sketch. Run
-it yourself with `cargo run -p atune --example custom_sampler`.
+implements stratified uniform search, registers it, and checks its property over
+64 trials. CI runs it with `cargo dev run-examples`; run it with
+`cargo run -p atune --example custom_sampler`.
 
 !!! note "One tab, not two — implementing the trait is a Rust exercise"
-    The Python bindings hand out sampler **handles**: `atune.samplers.Tpe()`
-    returns an opaque, frozen object wrapping an `Arc<dyn Sampler>` that was
-    built in Rust, and there is no route from a Python class back to the trait.
-    So a custom sampler is written in Rust and then *used* from either language.
-    That is why this page's blocks have a single tab, and why
-    `examples/parity.toml` records this example as unpaired rather than
-    pretending a Python arm is coming.
+    The Python bindings expose sampler handles built in Rust, not a route from
+    Python classes to the trait. Implement the sampler in Rust, then use it from
+    either language; this example has no Python implementation.
 
 ## What the trait asks for
 
@@ -38,9 +31,8 @@ already correct for a stateless sampler:
 | `reads_constraints` | no | Answers whether the sampler reads `FrozenTrial::constraints` on the views it is asked with. Constraint values live in typed per-trial state rather than on the trial record, so a synced view carries none; returning `true` makes the study attach them to every completed and pruned trial, one state read per newly synced trial. The default `false` keeps the view raw. `after_trial` receives the finishing trial's constraints either way, which is how `Nsga2` gets them. |
 | `restore_state` | no | Called **once**, before any sampling, when a study is created or resumed. |
 
-The trait is object-safe and `Send + Sync`: a study holds one `Arc<dyn Sampler>`
-and calls it from every worker thread. Any interior mutability therefore goes
-behind a lock — and a sampler that needs none is a better sampler.
+The trait is object-safe and `Send + Sync`; a study calls one `Arc<dyn Sampler>`
+from every worker. Protect interior mutability with a lock.
 
 **What to import**, since the excerpts below begin after the example's own `use`
 block. A plugin that implements the core seam imports its trait and signature
@@ -58,51 +50,34 @@ easily leave a third of a range unvisited; sixteen draws in eight strata cannot.
 
 {{ code_block("custom_sampler", section="sampler") }}
 
-Three things in there are the trait's real requirements rather than this
-sampler's taste, and getting any of them wrong produces a sampler that works and
-is not reproducible:
+Keep these three rules for reproducible sampling:
 
-1. **Derive determinism, never store it.** Each trial arrives with a
-   `sampler_seed` that is already a pure function of `(study seed, trial number)`. Mixing it with the parameter *name* through `seed_for_name` — the
-   derivation `Random` uses — makes a value depend on `(study seed, trial number, parameter name)` and on nothing else: not on the worker that ran the trial,
-   not on the order the space is iterated in, not on which *other* parameters
-   exist. **Those are the only two randomness inputs you get**: the trial's own
-   seed and the parameter's name, plus the trial *number* as an index. The study
-   view carries the directions, the declared space and the trials — not the study
-   seed — so a draw that has to be correlated with *another* trial's draw can only
-   get there by reading that trial's recorded value back out of the view, which
-   costs you the stateless row of the table below. Know which you are building
-   before you write it.
-1. **Do not draw sequentially.** A sampler that pulls its values from one
-   per-trial stream changes every parameter's value when the search space gains,
-   loses or reorders a parameter, silently invalidating a study's history.
-   Per-name derivation is what buys stability under a space edit.
-1. **Sample the unit interval, not the parameter.** All the awkwardness — log
-   scaling, step snapping, integer rounding, categorical labels — lives in
-   `Distribution::from_unit`, so a sampler produces an `f64` in `[0, 1)` and lets
-   the distribution do the rest. It is also why this sampler works unchanged for
-   an int, a bool or a categorical parameter, without a single branch on kind.
+1. **Derive determinism, never store it.** `sampler_seed` derives from the study
+   seed and trial number. Mix it with the parameter name via `seed_for_name` so a
+   draw is independent of worker, iteration order, and other parameters. To
+   correlate across trials, read recorded values from the study view; that makes
+   the sampler history-dependent.
+1. **Do not draw sequentially.** A shared per-trial stream makes values change
+   when parameters are added, removed, or reordered. Per-name derivation avoids
+   that drift.
+1. **Sample the unit interval, not the parameter.** Return an `f64` in `[0, 1)`;
+   `Distribution::from_unit` handles scaling, snapping, rounding, and categories.
 
 ## Registering it
 
-One line. The builder takes an `Arc<dyn Sampler>`, and your type goes exactly
-where `Tpe` or `Random` would — there is no registry to add to, no attribute to
-apply, and nothing to rebuild inside atune:
+Pass your implementation as `Arc<dyn Sampler>` to the study builder:
 
 {{ code_block("custom_sampler", section="register") }}
 
 ## Proving it
 
-A sampler that runs is not a sampler that works. This one reads the stratum back
-out of the **stored** parameters — `to_unit` is `from_unit`'s inverse — so the
-check tests what the study recorded rather than what the sampler believes:
+The example reads the stratum back from stored parameters (`to_unit` inverts
+`from_unit`), checking the study's recorded result:
 
 {{ code_block("custom_sampler", section="check") }}
 
-That is the shape worth copying: state the property your sampler exists for, then
-assert it from storage. Coverage, spacing, population invariants and "every
-configuration exactly once" are all reachable this way, and none of them needs
-access to atune's internals.
+Test the property your sampler promises using stored results; this needs no
+access to atune internals.
 
 ## Say which determinism grade you are
 
@@ -115,9 +90,8 @@ because a user cannot infer it from the outside:
 | **History-dependent** | Single worker, fixed seed: reproducible. Several workers: *replayable* — the recorded history explains every draw, but a rerun may differ because which trials had finished when you were asked is thread scheduling. | You read the study view. `Tpe`, `GpEi` and `Carbs` are here. |
 | **Stateful** | The same as history-dependent, plus: a study torn down and resumed must reproduce, bit for bit, what a never-closed study would have sampled next. | You carry something that cannot be recomputed from history. `Dehb`, `Nsga2`, `Nsga3` and `Cmaes` are here. |
 
-The boundary is not a formality — [Determinism](../concepts/determinism.md) is
-the contract, and the difference between the first row and the other two is
-whether a user may parallelise your sampler and still expect the same study.
+See [Determinism](../concepts/determinism.md) for the full contract and how each
+grade behaves under parallelism.
 
 ## If you keep state
 
@@ -131,9 +105,8 @@ sampler, or at a version you do not migrate, as
 [`Error::Incompatible`](../reference/errors.md#errorincompatible), the variant
 every built-in restore uses for persisted state it cannot read.
 
-That is the whole reason state is data here rather than object innards: a pickled
-sampler cannot cross a process boundary, and a study that resumes with a
-half-restored population is worse than one that refuses to resume.
+Persisted state is data so it can cross process boundaries; refuse incompatible
+state rather than resuming with a partial model.
 
 ## Where your sampler is allowed to live
 

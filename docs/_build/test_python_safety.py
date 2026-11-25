@@ -29,7 +29,7 @@ IDENTITY: dict[str, Any] = {
     },
     "compiler": {
         "name": "clang",
-        "version": "22.1.8",
+        "version": "23.1.6",
         "sha256": "b" * 64,
     },
     "runtime": {

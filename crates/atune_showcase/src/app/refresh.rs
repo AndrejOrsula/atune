@@ -556,6 +556,23 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_model_job_reserves_the_full_raster() {
+        let mut session = session(3);
+        let ctx = egui::Context::default();
+
+        assert!(session.refresh_model(&ctx, &one_row_clock()));
+
+        assert_eq!(
+            session
+                .model
+                .job
+                .as_ref()
+                .map(|(_, job)| job.values.capacity()),
+            Some(4096)
+        );
+    }
+
+    #[test]
     fn an_old_map_is_hidden_while_the_selected_map_is_fitting() {
         let mut session = session(3);
         let ctx = egui::Context::default();

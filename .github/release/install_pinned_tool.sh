@@ -47,45 +47,45 @@ esac
 # One row per tool, version and runner architecture. `member` is the binary's
 # path inside the archive.
 case "$tool $version $RUNNER_ARCH" in
-    "cargo-deny 0.20.2 X64")
-        url=https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
-        sha256=9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
-        member=cargo-deny-0.20.2-x86_64-unknown-linux-musl/cargo-deny ;;
-    "cargo-deny 0.20.2 ARM64")
-        url=https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-aarch64-unknown-linux-musl.tar.gz
-        sha256=995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d
-        member=cargo-deny-0.20.2-aarch64-unknown-linux-musl/cargo-deny ;;
-    "cargo-audit 0.22.2 X64")
-        url=https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.22.2/cargo-audit-x86_64-unknown-linux-musl-v0.22.2.tgz
-        sha256=7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428
-        member=cargo-audit-x86_64-unknown-linux-musl-v0.22.2/cargo-audit ;;
-    "cargo-audit 0.22.2 ARM64")
-        url=https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.22.2/cargo-audit-aarch64-unknown-linux-gnu-v0.22.2.tgz
-        sha256=c6603814ddaa45e51263dafd31c0ac98808f688d26f7395804f9670b0fd599dd
-        member=cargo-audit-aarch64-unknown-linux-gnu-v0.22.2/cargo-audit ;;
-    "cargo-machete 0.9.2 X64")
-        url=https://github.com/bnjbvr/cargo-machete/releases/download/v0.9.2/cargo-machete-v0.9.2-x86_64-unknown-linux-musl.tar.gz
-        sha256=48200087f54c55aabcd4db4af1e25742b49846c02a1b1bfa134711945b35b2e9
-        member=cargo-machete-v0.9.2-x86_64-unknown-linux-musl/cargo-machete ;;
-    "cargo-machete 0.9.2 ARM64")
-        url=https://github.com/bnjbvr/cargo-machete/releases/download/v0.9.2/cargo-machete-v0.9.2-aarch64-unknown-linux-gnu.tar.gz
-        sha256=6f96c3e6026a5bdd241b6ae600c6fb86c9197c6e189a894f91371baa01fd10f5
-        member=cargo-machete-v0.9.2-aarch64-unknown-linux-gnu/cargo-machete ;;
-    "cargo-llvm-cov 0.9.1 X64")
-        url=https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz
-        sha256=3fca950394a3c49457657c158b1619cec8dfd2647ae5b48746734c0ab969a522
+    "cargo-deny 0.22.1 X64")
+        url=https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.1/cargo-deny-0.22.1-x86_64-unknown-linux-musl.tar.gz
+        sha256=13f7e825e9cb811c2f8de63f29b0f45851dfb53004029f0f2501af524728364d
+        member=cargo-deny-0.22.1-x86_64-unknown-linux-musl/cargo-deny ;;
+    "cargo-deny 0.22.1 ARM64")
+        url=https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.1/cargo-deny-0.22.1-aarch64-unknown-linux-musl.tar.gz
+        sha256=0bac0838a1653ce693e4602b8634d15ca179edd2198e438af9c35ab1c551d509
+        member=cargo-deny-0.22.1-aarch64-unknown-linux-musl/cargo-deny ;;
+    "cargo-audit 0.23.0 X64")
+        url=https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
+        sha256=4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+        member=cargo-audit-x86_64-unknown-linux-musl-v0.23.0/cargo-audit ;;
+    "cargo-audit 0.23.0 ARM64")
+        url=https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.23.0/cargo-audit-aarch64-unknown-linux-gnu-v0.23.0.tgz
+        sha256=00eff3158429b9629abe8748e971f29f99ee53d4cff54a25072cbb15167bdda8
+        member=cargo-audit-aarch64-unknown-linux-gnu-v0.23.0/cargo-audit ;;
+    "cargo-machete 0.10.1 X64")
+        url=https://github.com/bnjbvr/cargo-machete/releases/download/v0.10.1/cargo-machete-v0.10.1-x86_64-unknown-linux-musl.tar.gz
+        sha256=785d381985140ffa172246d82089adeb7f2eb9c774d961c48f77a4494023afb5
+        member=cargo-machete-v0.10.1-x86_64-unknown-linux-musl/cargo-machete ;;
+    "cargo-machete 0.10.1 ARM64")
+        url=https://github.com/bnjbvr/cargo-machete/releases/download/v0.10.1/cargo-machete-v0.10.1-aarch64-unknown-linux-musl.tar.gz
+        sha256=32271da65eee1b52af60aad7ed34c0466d05b58988fbaeadda510bcef5765282
+        member=cargo-machete-v0.10.1-aarch64-unknown-linux-musl/cargo-machete ;;
+    "cargo-llvm-cov 0.9.2 X64")
+        url=https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.2/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz
+        sha256=8d863ab2df1fb53d4f41052b3fa4627ac003d00c46a6388ce037d17472c504ef
         member=cargo-llvm-cov ;;
-    "cargo-llvm-cov 0.9.1 ARM64")
-        url=https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-aarch64-unknown-linux-musl.tar.gz
-        sha256=49c0085628392a8d727c4464d91ec417c613c5015f5197cd16d5c05aa3fb5ad1
+    "cargo-llvm-cov 0.9.2 ARM64")
+        url=https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.2/cargo-llvm-cov-aarch64-unknown-linux-musl.tar.gz
+        sha256=dab1bfd1f25f7fcd3d6fc6abf9d71b40217a7a103e1da88c1a23111960aa4a40
         member=cargo-llvm-cov ;;
-    "trunk 0.21.14 X64")
-        url=https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-musl.tar.gz
-        sha256=a67f4054b249fe9acc5fabc25de1aebf19783aca3ad6ff64bf34d7da44d0ea20
+    "trunk 0.22.2 X64")
+        url=https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-unknown-linux-musl.tar.gz
+        sha256=4a90216d93c553f3d8b7401fce0dee588e0fb1eb1c6a379ebac81fabe820f25b
         member=trunk ;;
-    "trunk 0.21.14 ARM64")
-        url=https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-aarch64-unknown-linux-musl.tar.gz
-        sha256=e8e2a2bb423ce6702ab9f4f02f8c9ae99d790f0301f7634e986b2dd8706019cc
+    "trunk 0.22.2 ARM64")
+        url=https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-aarch64-unknown-linux-musl.tar.gz
+        sha256=3485963cc854763d098a9702b5c98834fa7bfed7240a457ef00a5612b403c9e1
         member=trunk ;;
     *)
         echo "error: no pinned archive for $tool $version on runner architecture $RUNNER_ARCH" >&2

@@ -104,7 +104,7 @@ impl SamplerChoice {
                 "CMA-ES samples generations from a multivariate normal distribution whose mean and covariance adapt to the ranked results."
             }
             Self::GpEi => {
-                "GP-EI draws its first 5 trials uniformly, then fits a Gaussian process to the results and proposes the point of highest expected improvement. Here its kernel uses closed-form hyperparameters, so each trial fits in a frame, and it searches a seeded random candidate set (atune's earlier GP-EI search) rather than the default Optuna-style search."
+                "GP-EI starts with 5 uniform trials, then fits a Gaussian process and selects the highest expected improvement from seeded random candidates. Closed-form kernel hyperparameters keep each fit within a frame; its search follows atune's earlier GP-EI design, not Optuna's default."
             }
             Self::Nsga2 => {
                 "NSGA-II breeds generations of 16 by tournament selection, simulated binary crossover and polynomial mutation; with one objective it is an elitist genetic algorithm."
@@ -113,7 +113,7 @@ impl SamplerChoice {
                 "DEHB breeds points by differential evolution inside Hyperband brackets. Each trial trains for the 1, 3 or 9 steps its bracket assigns, so a short trial's value is its loss at that step."
             }
             Self::Carbs => {
-                "CARBS is cost-aware: this study has a second objective, a declared cost that rises from 1 at the left edge to 2 at the right, and CARBS searches along the frontier of value against cost. The chart shows that frontier."
+                "CARBS adds declared cost as a second objective; cost rises from 1 to 2 across x. It searches the value-cost Pareto frontier shown in the chart."
             }
         }
     }

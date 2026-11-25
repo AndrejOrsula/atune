@@ -12,19 +12,12 @@
 //!
 //! # One sync per decision point
 //!
-//! A handle keeps its view and advances it through a [`Cursor`]. `Study::view`
-//! calls storage sync once from that cursor and folds in the returned deltas.
-//! `ask` has this sync on its fresh-trial path; stop, budget, resume, and
-//! replacement paths can return before it. The decision points are `ask` and
-//! each terminal `tell`.
+//! A fresh-trial `ask` syncs once from this handle's cursor. Terminal
+//! finalization refreshes the view when callbacks run. Early returns for stop,
+//! deadline, queued work, or spent trial budget can skip the ask sync. Each
+//! handle maintains its own view; concurrent workers coordinate through shared
+//! storage.
 //!
-//! Other reads ride beside the sync, each only when its feature is in use: a
-//! full snapshot per `ask` when the study has a target, each newly reporting
-//! trial's `atune.lineage` record, once, under a fidelity budget, and constraint
-//! state for newly synced completed and pruned trials when the sampler reads
-//! constraints. Resumes, replacements and forks also read the trial records and
-//! checkpoints they start from.
-
 pub(crate) mod finalization;
 pub(crate) mod runtime;
 pub(crate) mod space_policy;

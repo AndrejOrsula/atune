@@ -46,8 +46,9 @@ RELEASE_OR_DEFAULT_DISPATCH = (
 REFERENCE_PYTHON = "3.10.22"
 # setup-python's last CPython 3.10 asset for macOS arm64 and for Windows.
 FINAL_BINARY_PYTHON = "3.10.11"
-# The optional newer-interpreter leg.
-OPTIONAL_PYTHON = "3.12.15"
+# The optional docs leg and required X64 training gate share this
+# newer CPython; rust.yml also uses it for the advisory-scan helper.
+PYTHON_312 = "3.12.16"
 OPTIONAL_PYTHON_JOB = "python-3-12"
 SETUP_PYTHON = "actions/setup-python@"
 
@@ -95,15 +96,15 @@ EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
 ]
 EXPECTED_STAGING_PREFLIGHT: list[tuple[Any, str, str]] = [
     (["self-hosted", "Linux", "X64"], "linux-x86_64", "1.92.0"),
-    (["self-hosted", "Linux", "X64"], "linux-x86_64", "1.98.0"),
+    (["self-hosted", "Linux", "X64"], "linux-x86_64", "1.100.0"),
     (["self-hosted", "Linux", "ARM64"], "linux-aarch64", "1.92.0"),
-    (["self-hosted", "Linux", "ARM64"], "linux-aarch64", "1.98.0"),
+    (["self-hosted", "Linux", "ARM64"], "linux-aarch64", "1.100.0"),
     (["self-hosted", "macOS", "X64"], "macos-x86_64", "1.92.0"),
-    (["self-hosted", "macOS", "X64"], "macos-x86_64", "1.98.0"),
+    (["self-hosted", "macOS", "X64"], "macos-x86_64", "1.100.0"),
     (["self-hosted", "macOS", "ARM64"], "macos-aarch64", "1.92.0"),
-    (["self-hosted", "macOS", "ARM64"], "macos-aarch64", "1.98.0"),
+    (["self-hosted", "macOS", "ARM64"], "macos-aarch64", "1.100.0"),
     (["self-hosted", "Windows", "X64"], "windows-x86_64", "1.92.0"),
-    (["self-hosted", "Windows", "X64"], "windows-x86_64", "1.98.0"),
+    (["self-hosted", "Windows", "X64"], "windows-x86_64", "1.100.0"),
 ]
 
 
@@ -472,7 +473,7 @@ def test_staging_advisory_evidence_names_revision_and_policy_inputs() -> None:
 
 def test_rust_dependency_inventory_uses_a_pinned_tool() -> None:
     parsed = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    assert parsed["env"]["CARGO_MACHETE"] == "0.9.2"
+    assert parsed["env"]["CARGO_MACHETE"] == "0.10.1"
     steps = parsed["jobs"]["deny"]["steps"]
     install = next(
         step["run"]
@@ -750,6 +751,29 @@ def test_docs_lifecycle_checks_select_the_installed_wheel_interpreter(
     assert "pytest docs/_build -q" in script
 
 
+def test_docs_python_examples_do_not_install_the_training_lock() -> None:
+    """The 3.10 docs leg runs ordinary examples; required X64 gate owns training."""
+    parsed = yaml.safe_load(DOCS_WORKFLOW.read_text())
+    steps = parsed["jobs"]["build"]["steps"]
+    install = next(
+        step
+        for step in steps
+        if step.get("name") == "install optional Python example dependencies"
+    )
+    gate = next(
+        step
+        for step in steps
+        if step.get("name") == "gate 11 — every Python example runs"
+    )
+
+    assert "python-adoption-requirements.txt" in install["run"]
+    assert "python-callback-requirements.txt" not in install["run"]
+    assert (
+        'python -m pytest examples/python -q -k "not cpu_training_example"'
+        in gate["run"]
+    )
+
+
 def test_docs_jobs_create_distinct_venvs_without_replacing_runner_temp_files(
     tmp_path: Path,
 ) -> None:
@@ -880,16 +904,21 @@ def setup_python_pins() -> list[tuple[str, str, str, dict[str, Any]]]:
 def test_every_setup_python_selects_the_reference_interpreter() -> None:
     pins = setup_python_pins()
     assert len(pins) >= 20, pins
-    optional = [(path, job) for path, job, pin, _ in pins if pin == OPTIONAL_PYTHON]
-    # The optional test leg and advisory-scan tool interpreter.
-    assert optional == [("docs.yml", OPTIONAL_PYTHON_JOB), ("rust.yml", "deny")]
+    python_312 = [(path, job) for path, job, pin, _ in pins if pin == PYTHON_312]
+    # The docs leg, required X64 training interpreter, and
+    # advisory-scan tool interpreter.
+    assert python_312 == [
+        ("docs.yml", OPTIONAL_PYTHON_JOB),
+        ("rust.yml", "release_gate"),
+        ("rust.yml", "deny"),
+    ]
     for path, job, version, platform in pins:
         if version == FINAL_BINARY_PYTHON:
             assert (platform.get("os"), platform.get("arch")) in {
                 ("macos", "aarch64"),
                 ("windows", "x64"),
             }, (path, job, platform)
-        elif version != OPTIONAL_PYTHON:
+        elif version != PYTHON_312:
             assert version == REFERENCE_PYTHON, (path, job, version)
 
     for path in WORKFLOW_FILES:
@@ -899,7 +928,7 @@ def test_every_setup_python_selects_the_reference_interpreter() -> None:
         for scope in scopes:
             for key, value in scope.items():
                 if key == "OPTIONAL_PYTHON_VERSION":
-                    assert (path.name, value) == ("docs.yml", OPTIONAL_PYTHON)
+                    assert (path.name, value) == ("docs.yml", PYTHON_312)
                 elif key.endswith("PYTHON_VERSION"):
                     assert value == REFERENCE_PYTHON, (path.name, key, value)
         # Outside comments, a CPython 3.10 patch release is only ever one of
@@ -918,10 +947,10 @@ def test_the_advisory_scan_runs_off_path_and_audits_each_ci_interpreter() -> Non
     # the job's PATH, and audits the slice of every lock each CI interpreter
     # installs.
     parsed = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-    assert parsed["env"]["PIP_AUDIT_PYTHON"] == OPTIONAL_PYTHON
+    assert parsed["env"]["PIP_AUDIT_PYTHON"] == PYTHON_312
     assert parsed["env"]["PIP_AUDIT_VIEWS"].split() == [
         REFERENCE_PYTHON,
-        OPTIONAL_PYTHON,
+        PYTHON_312,
     ]
     steps = parsed["jobs"]["deny"]["steps"]
     [setup] = [s for s in steps if s.get("uses", "").startswith(SETUP_PYTHON)]
@@ -955,7 +984,7 @@ def test_sanitizer_builds_the_reference_interpreter() -> None:
 
 def test_optional_python_leg_is_non_blocking_and_runs_installed_wheel_suites() -> None:
     parsed = yaml.safe_load(DOCS_WORKFLOW.read_text(encoding="utf-8"))
-    assert parsed["env"]["OPTIONAL_PYTHON_VERSION"] == OPTIONAL_PYTHON
+    assert parsed["env"]["OPTIONAL_PYTHON_VERSION"] == PYTHON_312
     job = parsed["jobs"][OPTIONAL_PYTHON_JOB]
     # Optional: the job can fail without failing the run.
     assert job["continue-on-error"] is True
@@ -993,7 +1022,7 @@ def test_optional_python_leg_is_non_blocking_and_runs_installed_wheel_suites() -
     probe = re.search(r"-c '([^']*OPTIONAL_PYTHON_VERSION[^']*)'", script)
     assert probe is not None
     current = ".".join(str(part) for part in sys.version_info[:3])
-    other = REFERENCE_PYTHON if current == OPTIONAL_PYTHON else OPTIONAL_PYTHON
+    other = REFERENCE_PYTHON if current == PYTHON_312 else PYTHON_312
     environment = dict(os.environ)
     environment.pop("LD_PRELOAD", None)
     accepted = subprocess.run(

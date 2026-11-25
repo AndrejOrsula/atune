@@ -1,39 +1,14 @@
 # Tune any program
 
-You have a program. It takes settings, it produces a number you would like to be
-smaller (or larger), and it was written without a thought for hyperparameter
-search. This page tunes it from the shell, twice over: once with atune spawning
-the program, and once with your own script staying in charge and asking atune for
-the values.
+Tune a command-line program with the `atune` binary. Use `atune run` to spawn it, or call `atune ask` and `atune tell` from your own script. The program can use any language; it must accept settings through arguments or environment variables and print its result to standard output for the spawned route.
 
-Nothing here needs a Rust or Python integration, and the program's language does
-not matter. What it does need is the `atune` binary — `cargo install --path crates/atune_cli` builds it from a
-clone (nothing is published yet; see [Install](../tutorial/install.md)) — and
-for the spawned route, a program that follows two conventions: it takes its
-settings from its command line or its environment, and it prints its result on
-standard output. The ask/tell route instead has your script call `atune ask` and
-`atune tell`.
+Install the CLI with `cargo install --path crates/atune_cli` from a clone; nothing is published yet. See [Install](../tutorial/install.md).
 
 ## Safety and data handling
 
-`atune run` executes the objective/program directly; it is not a sandbox. Treat
-an untrusted objective as untrusted code and provide an OS/container sandbox with
-least privilege. atune does not enforce that isolation.
+`atune run` executes the objective directly; it is not a sandbox. Run untrusted objectives with least privilege inside an OS or container sandbox.
 
-Local Journal (`*.atj`) and SQLite (`*.db`, `*.sqlite`, `*.sqlite3`) study and
-output data are plaintext. Require restrictive file permissions, an encrypted
-volume, and protected backups. `atune export` also writes plaintext Optuna
-journal or SQLite output, so apply the same protections. The `best`, `trials`,
-`top`, `report`, `doctor`, and `importance` commands read or expose study data;
-treat their output and any logs as sensitive.
-
-Everything below is a transcript of commands that really ran, in the order shown.
-The two sections are files in
-[`examples/cli/`](https://github.com/AndrejOrsula/atune/tree/main/examples/cli)
-that the test suite executes, comparing each command's real output against what
-you are reading; the script being tuned is included from that same directory. If
-the CLI's output stopped matching this page, the build would fail rather than the
-page going quietly stale.
+Journal (`*.atj`) and SQLite (`*.db`, `*.sqlite`, `*.sqlite3`) data are plaintext. Protect study files, backups, exports, logs, and output from `best`, `trials`, `top`, `report`, `doctor`, and `importance` accordingly.
 
 --8\<-- "examples/cli/tune_a_script.md"
 
@@ -43,11 +18,11 @@ page going quietly stale.
 
 | To | Read |
 |---|---|
-| Look up a flag, a default or an output format | [CLI reference](../reference/cli.md) — the binary itself exits `2` on a usage error, `3` when `atune doctor` has findings, and `1` on any other |
-| Write a search space that is more than two float ranges | [Search spaces](../concepts/search-spaces.md), and the [DSL reference](../reference/space-dsl.md) for the grammar |
-| Add trials to yesterday's study, or spread them over machines | [Resume and scale](resume-and-scale.md) |
-| Run each trial on a host a spacedeck fleet manages | [Run trials through spacedeck](spacedeck-executor.md) |
-| Stop a hopeless trial early instead of running it to the end | [Prune and schedule](prune-and-schedule.md) |
-| Read the study once the run is over | [Inspect a study](inspect-a-study.md) |
-| Ask whether your ranges themselves cost you budget | [Read a doctor report](read-a-doctor-report.md) |
-| Understand exactly what "same seed, same answer" promises | [Determinism](../concepts/determinism.md) |
+| Look up flags and output formats | [CLI reference](../reference/cli.md) |
+| Write a larger search space | [Search spaces](../concepts/search-spaces.md) and [DSL reference](../reference/space-dsl.md) |
+| Resume or distribute a study | [Resume and scale](resume-and-scale.md) |
+| Run trials through spacedeck | [Spacedeck executor](spacedeck-executor.md) |
+| Stop trials early | [Prune and schedule](prune-and-schedule.md) |
+| Inspect results | [Inspect a study](inspect-a-study.md) |
+| Review a search space | [Read a doctor report](read-a-doctor-report.md) |
+| Understand reproducibility | [Determinism](../concepts/determinism.md) |

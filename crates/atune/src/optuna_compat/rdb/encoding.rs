@@ -78,7 +78,8 @@ pub(super) fn value_and_type(value: f64) -> (Option<f64>, &'static str) {
 /// | `-inf` | `NULL` | `INF_NEG` |
 /// | anything finite | the number | `FINITE` |
 ///
-/// Mirrors Optuna 5.0.0's
+/// Mirrors behavior captured from Optuna 5.0.0, still used by the 5.1.0
+/// reader's schema.
 /// `TrialIntermediateValueModel.intermediate_value_to_stored_repr` (its `NAN`
 /// variant is `4`), which maps `math.isnan(v)` → `(None, NAN)` and reads it back
 /// as `float('nan')`. Every other value splits as an objective does.

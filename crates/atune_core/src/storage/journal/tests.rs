@@ -169,8 +169,8 @@ const CONFORMANCE_PREFIX: &str = "atune-journal-conformance";
 /// The conformance macro's factory signature is `Fn() -> Box<dyn Storage>`, with
 /// nowhere to park a [`TempDir`] guard, so its journals cannot be cleaned by
 /// `Drop`. This used to `Box::leak` a *fresh* `TempDir` per call, which is
-/// unbounded in the run *and* in history: by the time a reviewer counted, this
-/// suite had left **10 904 directories** under `/tmp`. One root per process
+/// unbounded in the run *and* in history. A previous implementation left many
+/// directories under `/tmp`. One root per process
 /// bounds a run at one directory; sweeping stale siblings when that root is
 /// created bounds the history at one, which is the part that actually mattered.
 fn conformance_root() -> &'static Path {
@@ -330,8 +330,7 @@ fn the_aggregate_conformance_runner_is_green() {
 /// call.
 ///
 /// The `Box::leak` they used to do was unbounded twice over — per call within a
-/// run, and per run forever — and it went unnoticed until a reviewer counted
-/// 10 904 directories under `/tmp`. Counting only this process's own root keeps
+/// run, and per run forever. Counting only this process's own root keeps
 /// the assertion immune to whatever a concurrently-running binary is doing.
 #[test]
 fn the_conformance_factories_leave_at_most_one_directory_behind() {
@@ -1825,7 +1824,7 @@ fn a_corrupt_snapshot_falls_back_to_a_full_replay() {
 /// A snapshot that cannot be written costs a full state encode under the
 /// journal's lock. Once a study outgrows the snapshot budget every attempt
 /// fails, so retrying on the next mutation turned each mutation into that
-/// encode: the soak fell from 20 to about 1 trial per second.
+/// encode and sharply reduced throughput as the journal grew.
 #[test]
 fn a_failed_snapshot_waits_a_full_interval_before_retrying() {
     const EVERY: u64 = 4;
@@ -3475,7 +3474,7 @@ fn a_refused_batch_writes_nothing_and_a_repeat_writes_again() {
     assert_eq!(storage.ops().unwrap(), ops + 3);
 }
 
-/// For a batch, if renewal memory cannot apply, the whole call fails
+/// For a batch, if renewal memory cannot apply a request the whole call fails
 /// before anything of its group is published, and the handle re-reads the
 /// journal, so no renewal of the group is half-applied.
 #[test]
@@ -4855,7 +4854,7 @@ fn a_snapshot_with_unique_scopes_still_round_trips() {
     }
 }
 
-/// a symlink planted at a snapshot's staging name is replaced, never
+/// A symlink planted at a snapshot's staging name is replaced, never
 /// written through, so publishing a snapshot cannot truncate its target.
 #[cfg(unix)]
 #[test]
@@ -5167,7 +5166,7 @@ fn compaction_keeps_superseded_data_files_until_its_head_is_synced() {
             .set_study_user_attr(study, "kept", serde_json::json!(true))
             .unwrap();
         let before = data_files(&path);
-        assert!(!before.is_empty());
+        assert_ne!(before.len(), 0);
 
         super::log::fail_next_compaction_dir_sync();
         storage
@@ -5327,7 +5326,7 @@ fn a_published_record_that_fails_to_apply_is_uncertain_and_reread() {
     assert_eq!(attrs.get("after"), Some(&serde_json::json!(2)));
 }
 
-/// A single record memory cannot apply, planned into its group, fails:
+/// If applying a record while planning its group fails, nothing is published.
 /// The call returns the apply error. The handle re-reads the journal before its
 /// next call.
 #[test]

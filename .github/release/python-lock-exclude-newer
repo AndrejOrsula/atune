@@ -2,4 +2,5 @@
 # checks pass it to `uv pip compile --exclude-newer` and record it in each
 # lock's header, so an upstream release made after it cannot turn a committed
 # lock stale. Move it forward on purpose and regenerate every lock with the
-2026-10-29T00:00:00Z
+# command its header records.
+2026-11-25T00:00:00Z

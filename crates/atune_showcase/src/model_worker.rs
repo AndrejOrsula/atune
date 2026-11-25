@@ -1,8 +1,8 @@
 //! Browser-worker entry and plain-object protocol with `Float64Array` samples.
 
 use js_sys::{Float64Array, Object, Reflect};
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen::{JsCast, JsValue};
+use web_sys::wasm_bindgen::closure::Closure;
+use web_sys::wasm_bindgen::{JsCast, JsValue};
 use web_sys::{DedicatedWorkerGlobalScope, MessageEvent};
 
 use crate::belief::{Belief, ModelMap, Prediction};

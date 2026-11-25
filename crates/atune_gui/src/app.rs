@@ -235,12 +235,12 @@ impl GuiApp {
 
     fn draw_bands(&self, painter: &Painter, plot: Rect, palette: &Palette, data: &StudyData) {
         let Some(trial) = data.view.get(TrialNumber::new(self.band_trial)) else {
-            note(painter, plot, palette, "select a multi-seed trial");
+            note(painter, plot, palette, "Select a multi-seed trial.");
             return;
         };
         let curves = bands::seed_curves(trial, 0);
         if curves.is_empty() {
-            note(painter, plot, palette, "this trial has no per-seed fan");
+            note(painter, plot, palette, "No per-seed data.");
             return;
         }
         let geo = bands::bands_geometry(&curves);
@@ -284,18 +284,13 @@ impl GuiApp {
         derived: &Derived,
     ) {
         if data.view.directions().len() != 1 {
-            note(
-                painter,
-                plot,
-                palette,
-                "slice plots need a single objective",
-            );
+            note(painter, plot, palette, "Slice needs one objective.");
             return;
         }
         let parameters = derived.parameter_names(data);
         if !parameters.contains(&self.slice_param) {
             let message = if self.slice_param.is_empty() {
-                "no parameter is available in this study".to_owned()
+                "No parameters available.".to_owned()
             } else {
                 format!(
                     "parameter `{}` is not present in this study",
@@ -311,7 +306,7 @@ impl GuiApp {
                 painter,
                 plot,
                 palette,
-                "no completed trials set this parameter",
+                "No completed trials for this parameter.",
             );
             return;
         };
@@ -345,7 +340,7 @@ impl GuiApp {
         let parameters = derived.parameter_names(data);
         if !parameters.contains(&self.growth_param) {
             let message = if self.growth_param.is_empty() {
-                "no parameter is available in this study".to_owned()
+                "No parameters available.".to_owned()
             } else {
                 format!(
                     "parameter `{}` is not present in this study",
@@ -361,7 +356,7 @@ impl GuiApp {
                 painter,
                 plot,
                 palette,
-                "no finished trial recorded a numeric range for this parameter",
+                "No finished trial recorded this range.",
             );
             return;
         };
@@ -429,7 +424,7 @@ impl App for GuiApp {
 /// and labels a selection the active study does not have as unavailable.
 fn parameter_control(ui: &mut Ui, params: Vec<String>, selected: &mut String, id: &str) {
     let Some(first) = params.first() else {
-        ui.label("no parameters");
+        ui.label("No parameters.");
         return;
     };
     if selected.is_empty() {
@@ -462,7 +457,7 @@ fn parameter_control(ui: &mut Ui, params: Vec<String>, selected: &mut String, id
 /// not a chart.
 fn draw_findings(painter: &Painter, plot: Rect, palette: &Palette, data: &StudyData) {
     if data.findings.is_empty() {
-        note(painter, plot, palette, "no findings for this study");
+        note(painter, plot, palette, "No findings.");
         return;
     }
     let line_height = 18.0;
@@ -514,7 +509,7 @@ fn draw_history(
         geometry: geo,
     }) = derived.history(data)
     else {
-        note(painter, plot, palette, "no completed trials yet");
+        note(painter, plot, palette, "No results to plot.");
         return;
     };
     for marker in &geo.markers {
@@ -548,7 +543,7 @@ fn draw_parallel(
             painter,
             plot,
             palette,
-            "not enough data for parallel coordinates",
+            "Parallel coordinates need more data.",
         );
         return;
     }
@@ -585,12 +580,7 @@ fn draw_parallel(
 fn draw_importance(painter: &Painter, plot: Rect, palette: &Palette, data: &StudyData) {
     let bars = importance::importance_bars(&data.importances);
     if bars.is_empty() {
-        note(
-            painter,
-            plot,
-            palette,
-            "importance is computed for single-objective studies",
-        );
+        note(painter, plot, palette, "Importance needs one objective.");
         return;
     }
     let rows = bars.len();
@@ -635,17 +625,12 @@ fn draw_pareto(
     derived: &Derived,
 ) {
     if data.view.directions().len() != 2 {
-        note(
-            painter,
-            plot,
-            palette,
-            "the Pareto view needs a two-objective study",
-        );
+        note(painter, plot, palette, "Pareto needs two objectives.");
         return;
     }
     let geo = derived.pareto(data);
     if geo.all.is_empty() {
-        note(painter, plot, palette, "no comparable trials yet");
+        note(painter, plot, palette, "No comparable trials.");
         return;
     }
     for point in &geo.all {
@@ -680,7 +665,7 @@ fn draw_lineage(
 ) {
     let tree = derived.lineage(data);
     if tree.nodes.is_empty() {
-        note(painter, plot, palette, "no trials to show a lineage for");
+        note(painter, plot, palette, "No trials for lineage.");
         return;
     }
     // Edges first, so nodes sit on top.

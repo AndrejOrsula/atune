@@ -1,10 +1,7 @@
 //! Stops a study, reopens it from a file, and proves the resume was exact.
 //!
-//! A study lives in storage, not in a handle. Point one at a journal file and it
-//! survives the process that created it: a later handle re-reads the file,
-//! continues the trial numbering, restores whatever state the sampler and
-//! scheduler persisted, and carries on. That is what makes a long study
-//! survivable — a lost machine costs the trials in flight, not the study.
+//! A journal lets a later handle continue a study after the original process
+//! exits, preserving trial numbering and persisted sampler or scheduler state.
 //!
 //! Run it with:
 //!
@@ -14,34 +11,25 @@
 //!
 //! # What it checks, and why that is the interesting part
 //!
-//! "Resume works" is easy to demonstrate and easy to get subtly wrong: a resumed
-//! study that quietly restarts its seed, or renumbers its trials, still *looks*
-//! like it worked. So this example runs the same study **twice** —
-//! [`SEGMENT`] + [`SEGMENT`] trials across two handles on a journal file, and
-//! [`TRIALS`] trials in one uninterrupted in-memory handle — and requires the two
-//! to agree on the best trial's number, its value **and every parameter, bit for
-//! bit**. If the interruption changed anything at all, this example exits
-//! non-zero, and `cargo dev run-examples` reddens with it.
+//! The example compares [`SEGMENT`] trials before and after reopening a journal
+//! with [`TRIALS`] uninterrupted in-memory trials. It requires the best trial's
+//! number, value, and every parameter to match **bit for bit**; any difference
+//! returns an error and fails `cargo dev run-examples`. Both runs use seed 42
+//! and the stateless `Random` sampler.
 //!
 //! # The parity block
 //!
-//! `examples/python/resume.py` is this same program in Python — `atune.load_study`
-//! is that arm's second handle — and both versions end by printing the same
-//! `atune-parity/1` block. `cargo dev check-parity` runs both and compares the two
-//! blocks field by field, floats **bit for bit**, so "a study resumed from Python
-//! and a study resumed from Rust reach the same answer" is a test rather than a
-//! claim.
+//! The Python and Rust versions print the same `atune-parity/1` block;
+//! `cargo dev check-parity` compares every field, including floats **bit for
+//! bit**.
 //!
-//! The objective is a plain quadratic — no transcendental, so nothing here depends
-//! on the platform's libm — and the block's `best.*` fields are the *resumed*
-//! study's, which puts the whole reopen path upstream of every compared field.
+//! The objective is a plain quadratic, independent of platform libm. The block
+//! uses the resumed study, so its reopen path affects every compared field.
 //!
 //! # The journal file
 //!
-//! It goes in the platform temporary directory, not the working directory: an
-//! example that writes a study file next to itself leaves the repository dirty
-//! and, worse, resumes *that* file on its next run. The path is removed before
-//! the run as well as after it, so a crashed run cannot poison the next one.
+//! The file lives in the platform temporary directory and is removed before
+//! and after each run, so stale files cannot affect later runs or dirty the repo.
 
 use std::path::{Path, PathBuf};
 
@@ -51,23 +39,15 @@ use atune::{
 };
 use std::{env, fs, process};
 
-/// The study's name.
 const STUDY: &str = "resume";
 
-/// How many trials the study runs in total.
 const TRIALS: u64 = 40;
 
 /// How many of them the first handle runs before the study is put down.
 const SEGMENT: u64 = 20;
 
-/// The seed that makes both runs reproducible.
 const SEED: u64 = 42;
 
-/// The sampler this study runs under, for the parity block.
-///
-/// Written out rather than queried: building the study *without* `.sampler(…)` is
-/// what selects the default `Random`, and the `Sampler` trait exposes no name for
-/// a printer to ask for.
 const SAMPLER: &str = "Random";
 
 /// The study id every single-study journal file uses — the same convention
@@ -93,19 +73,15 @@ fn evaluate(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
 // --8<-- [end:objective]
 
 // --8<-- [start:resume]
-/// Runs the study in two halves, with the handle dropped in between.
+/// Runs the study in two halves, dropping the handle between them.
 ///
-/// The second handle knows only the file and the study id. Everything else — the
-/// seed, the direction, the declared space, the seed protocol, the trial
-/// numbering, and any state the sampler or scheduler persisted — comes back out
-/// of storage, which is why a resumed study cannot silently disagree with the one
-/// it continues.
+/// The second handle loads the study id from the same file; configuration,
+/// numbering, and persisted sampler or scheduler state come from storage.
 fn run_in_two_halves(path: &Path) -> Result<FrozenTrial> {
     let spec = path.to_string_lossy().into_owned();
 
-    // First handle: create the study in the journal file and spend half the
-    // budget. Dropping it at the end of this scope is the "interruption" — a
-    // crashed worker, a pre-empted spot instance, a laptop closing.
+    // First handle runs half the budget; dropping it simulates interruption,
+    // such as worker loss or preemption.
     {
         let study = Study::builder()
             .storage(atune::open_storage(&spec)?)
@@ -115,9 +91,7 @@ fn run_in_two_halves(path: &Path) -> Result<FrozenTrial> {
         expect_count(&study, SEGMENT, "the first handle")?;
     }
 
-    // Second handle: a fresh `open_storage` on the same path, then `load` rather
-    // than `create`. The budget counts the trials already in the study, so
-    // `trials(TRIALS)` means "run up to TRIALS", not "run TRIALS more".
+    // Reopen the same file and load; the budget is the total trial count.
     let study = Study::builder()
         .storage(atune::open_storage(&spec)?)
         .budget(Budget::new_with_trials(TRIALS))
@@ -125,8 +99,7 @@ fn run_in_two_halves(path: &Path) -> Result<FrozenTrial> {
     study.optimize(evaluate)?;
     expect_count(&study, TRIALS, "the resumed handle")?;
 
-    // The numbering continued rather than restarting: trial `SEGMENT` is the
-    // first one the second handle ran, and it exists exactly once.
+    // Trial `SEGMENT` is the first trial after reopening.
     let view = study.view()?;
     let first_after = TrialNumber::new(SEGMENT);
     if view.get(first_after).is_none() {
@@ -240,17 +213,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Prints the `atune-parity/1` block: the last thing this program writes, and the
-/// only part `cargo dev check-parity` reads.
-///
-/// One `key: value` per line, one space after the colon, the fixed keys first and
-/// the `best.param.*` lines last — **sorted here, by name**, rather than left to
-/// the iteration order of whatever map holds the parameters.
-///
-/// `best` is the **resumed** study's best trial, which is the point: every field
-/// below is downstream of the file being closed and reopened. Floats print with
-/// `{:?}`, which is shortest-round-trip, so the text parses back to the same bits
-/// on the other side.
+/// Prints the `atune-parity/1` block.
 fn print_parity_block(best: &FrozenTrial, value: f64) {
     println!("atune-parity/1");
     println!("study: {STUDY}");
@@ -267,13 +230,6 @@ fn print_parity_block(best: &FrozenTrial, value: f64) {
     }
 }
 
-/// One parameter value, spelled so that Python's `repr` of the same value is
-/// byte-identical.
-///
-/// `{}` on an `f64` prints `1` where Python's `repr` prints `1.0`, and both are
-/// shortest-round-trip; `{:?}` is the spelling the two languages share. This
-/// example's space is float-only, so the other kinds are here for completeness
-/// rather than exercised by the gate.
 fn parity_value(value: ParamValue) -> String {
     match value {
         ParamValue::F64(v) => format!("{v:?}"),
@@ -310,8 +266,7 @@ fn main() -> Result<()> {
     }
     println!("uninterrupted control: identical trial, value and parameters, bit for bit");
 
-    // Last, always: the comparator starts at the header line and ignores
-    // everything a reader-friendly example prints above it.
+    // Keep the parity block last; the comparator starts at its header.
     print_parity_block(&resumed, value_of(&resumed)?);
     Ok(())
 }

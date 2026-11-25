@@ -1,19 +1,15 @@
 # atune_bench
 
-Internal benchmark tooling (`publish = false`), not part of the public API.
-It drives the real atune samplers and schedulers; it does not reimplement them.
+Unpublished benchmark tooling, not a public API. It runs the real atune
+samplers and schedulers.
 
 <a id="the-self-contained-oracle-runs-in-the-normal-test-gate"></a>
 
 ## In-repository oracles
 
-`cargo test --locked -p atune_bench` runs the self-contained regression and
-per-algorithm oracles. The regression test checks determinism, established
-quality orderings for `Random`, `Sobol`/`Qmc`, and `Tpe`, and a pinned TPE
-baseline. The other integration tests each check one sampler or scheduler
-claim, including its relevant ablation. `tests/open_range.rs` checks the
-diagnose/widen/warm-start workflow; `tests/calibration.rs` checks pressure
-thresholds. Problem definitions and harnesses live under `src/`.
+`cargo test --locked -p atune_bench` runs deterministic regression,
+per-algorithm, open-range, and calibration oracles. Problem definitions and
+harnesses live under `src/`.
 
 Print the standard sampler curves and gap-to-optimum table with:
 
@@ -21,8 +17,8 @@ Print the standard sampler curves and gap-to-optimum table with:
 cargo run --locked -p atune_bench --bin atune-bench -- [budget] [seeds]
 ```
 
-Regenerate the TPE baseline only after an intentional TPE change; review the
-resulting `tests/goldens/tpe_baseline.json` diff:
+Regenerate the TPE baseline only after an intentional TPE change, then review
+`tests/goldens/tpe_baseline.json`:
 
 ```console
 ATUNE_BENCH_BLESS=1 cargo test --locked -p atune_bench --test regression
@@ -30,11 +26,11 @@ ATUNE_BENCH_BLESS=1 cargo test --locked -p atune_bench --test regression
 
 ## The kurobako solver adapter (`atune-solver`)
 
-`atune-solver` implements kurobako's newline-delimited JSON solver protocol.
-Build it with `cargo build --locked --release -p atune_bench --bin atune-solver`;
-the [`kurobako` module docs](src/kurobako.rs) define protocol translation,
-capabilities, and live-verification limits. Captured inbound traffic is replayed
-by `tests/kurobako_wire.rs`; `tests/solver_cli.rs` covers CLI framing.
+`atune-solver` implements kurobako's newline-delimited JSON protocol. Build it
+with `cargo build --locked --release -p atune_bench --bin atune-solver`.
+Protocol limits are in [`kurobako` module docs](src/kurobako.rs); captured
+traffic and CLI framing are tested by `tests/kurobako_wire.rs` and
+`tests/solver_cli.rs`.
 
 The relevant flags are:
 
@@ -61,12 +57,10 @@ The relevant flags are:
 - `--gp-cost-budget <units>` sets the `auto` sampler's GP cost budget; the
   default binds only after about 256 completed trials.
 
-CARBS is not an arm: kurobako problems cannot express its required cost
-objective. `auto` may choose finite `Grid`; after it exhausts the space, the
-adapter uses uniform `Random` for the rest of that study because kurobako has
-no normal exhaustion reply. Such scores are mixtures, and the switch is logged
-to stderr. The adapter does not advertise concurrency, conditionals,
-multi-objective, or multi-step/pruning support.
+CARBS is unavailable because kurobako cannot express its cost objective. If
+`auto` exhausts a finite `Grid`, the adapter uses uniform `Random` for remaining
+trials (kurobako has no exhaustion reply) and logs the switch to stderr. It
+does not advertise concurrency, conditionals, multi-objective, or pruning.
 
 For a basic live run, with kurobako installed:
 
@@ -82,34 +76,29 @@ kurobako studies --solvers "$SOLVER" "$(kurobako solver random)" \
 cat result.json | kurobako report
 ```
 
-The [`bench/` suite](bench/README.md) runs the full atune/Optuna comparison
-matrix and documents its artifacts and reproduction.
+The [`bench/` suite](bench/README.md) documents the atune/Optuna comparison and
+its reproduction.
 
 ## Storage ask/tell overhead (`atune-overhead`)
 
-The `Random` arm measures real `Study` ask/suggest/tell bookkeeping with a
-constant objective across memory, journal, and SQLite storage. Each
-count/backend/repeat uses fresh owned storage. Journal rows explicitly allow
-512 MiB of logical journal bytes and 8,388,608 operation/snapshot collection
-entries so the 10⁵-trial lifecycle trace and its snapshots fit. Production
-admission defaults and snapshot cadence remain unchanged. Run the 10³/10⁴/10⁵ scale case
-from the workspace root:
+The `Random` arm measures ask/suggest/tell with a constant objective on memory,
+journal, and SQLite, using fresh storage for each case. The large journal arm
+sets benchmark-only byte and entry limits; production defaults do not change.
+Run from the workspace root:
 
 ```sh
 cargo run --locked --release -p atune_bench --bin atune-overhead -- --trials 1000,10000,100000 --backends mem,journal,sqlite --seed 20261010 --repeats 3 --out target/benchmark-work/atune-overhead.json
 ```
 
-The default `overhead` feature enables `system` and SQLite. The pinned Python
-references and shared JSON protocol are documented in the
+The default `overhead` feature enables `system` and SQLite. Python references
+and the shared protocol are in the
 [bench README](bench/README.md#storage-overhead-references); Python timings
 include binding/runtime cost, Rust timings do not.
 
 ### TPE per-ask scale arm
 
-`--sampler tpe` uses univariate TPE (the earlier default, every promoted
-setting opted out, which the protocol was recorded with) and objective `x²`; it
-measures ask/suggest/tell with a growing history. The multivariate default's
-per-ask scale is not measured by this arm. Its protocol is
+`--sampler tpe` measures univariate TPE ask/suggest/tell on objective `x²` as
+history grows. It does not measure the current multivariate default. Protocol:
 `tpe-ask-suggest-tell-square-v1`; there is no Python reference. Small memory
 smoke coverage is part of the normal test suite.
 
@@ -119,10 +108,10 @@ cargo run --locked --release -p atune_bench --bin atune-overhead -- --sampler tp
 
 ## Multi-objective measurement harness (`atune-mo-suite`)
 
-This is a measurement harness, not a gate: it runs paired problem/arm/seed
-cells, reports hypervolume, convergence, IGD and paired comparisons, and does
-not commit verdicts. Default problems cover continuous ZDT and DTLZ families;
-default arms are `random,tpe,tpe-hssp,nsga2,nsga3`.
+This measurement harness runs paired problem/arm/seed cells and reports
+hypervolume, convergence, IGD, and paired comparisons; it does not set
+verdicts. Defaults cover ZDT and DTLZ problems with
+`random,tpe,tpe-hssp,nsga2,nsga3` arms.
 
 ```sh
 cargo run --release -p atune_bench --bin atune-mo-suite -- --problems zdt1,zdt2,dtlz2:12 --arms random,tpe-hssp,nsga2 \

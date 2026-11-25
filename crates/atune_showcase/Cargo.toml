@@ -58,8 +58,6 @@ eframe = { version = "0.37", default-features = false, features = [
 ] }
 js-sys = "0.3"
 log = "0.4"
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = [
     "console",
     "Document",

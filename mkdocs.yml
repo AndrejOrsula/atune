@@ -1,12 +1,10 @@
-# The atune documentation site.
-# Build: uv run --with-requirements docs/requirements.txt mkdocs build --strict
-# The build needs the `atune` wheel importable, because `docs/api/python.md`
-# carries `::: atune` and `--strict` fails on a directive that cannot resolve
-# (`Could not collect 'atune'`): add `--with <maturin-built wheel>` or run in an
-# environment with `pip install -e crates/atune_py`. `docs.yml` installs a real
-# wheel into its job's virtualenv.
+# Documentation site. Build with `uv run --with-requirements
+# docs/requirements.txt mkdocs build --strict` and an installed `atune` wheel;
+# `docs/api/python.md` imports it, and CI installs the wheel.
 
 site_name: atune
+# Canonical site base. mike rewrites it to `/atune/latest/` for versioned pages;
+# `docs/api_links.yml` derives its site-base policy from this value.
 site_url: https://andrejorsula.github.io/atune/
 site_description: >-
   Rust-native hyperparameter optimization built for reinforcement learning:
@@ -14,20 +12,14 @@ site_description: >-
 site_author: Andrej Orsula
 repo_url: https://github.com/AndrejOrsula/atune
 repo_name: AndrejOrsula/atune
-# Enables the per-page "edit" pencil (theme feature `content.action.edit`).
+# Enables the per-page edit link.
 edit_uri: edit/main/docs/
 
-# The documentation build is `mkdocs build --strict`; strictness is the file's default.
+# The documentation build runs `mkdocs build --strict`.
 strict: true
 
-# An allow-list: `docs/` also holds the build machinery and build inputs such
-# as `requirements.txt` and `api_links.yml`, none of which is a page.
-# Everything is excluded and markdown is added back, so a new non-markdown file
-# is never published silently (`validation.nav.omitted_files` only sees `.md`).
-# The theme assets that Material's HTML references are named exactly; a locked
-# theme update must update them. Directory rules use `_build/**`, not
-# `_build/`: under `pathspec`'s gitignore matching, a trailing-slash pattern
-# after a negation does not exclude the directory again.
+# Allow-list Markdown and the exact hashed Material assets; exclude build inputs
+# and generated machinery. Update asset names with a locked theme change.
 exclude_docs: |
   *
   !*.md
@@ -38,33 +30,24 @@ exclude_docs: |
   !assets/stylesheets/palette.ab4e12ef.min.css
   _build/**
 
-# External URLs and raw HTML `href`/`src` are lychee's job
-# (`docs.yml`), which matters because the links to `/demo/` and `/bench/` are
-# raw HTML. Every setting is named so the list reads as the whole policy;
-# `strict: true` turns each into a build failure.
+# Strict mode turns each warning below into a build failure. docs.yml checks
+# external URLs and raw HTML links with lychee.
 validation:
   nav:
-    # A nav line pointing at a file that does not exist.
+    # Catch missing navigation targets.
     not_found: warn
-    # The documentation policy also covers this case (`docs/project/contributing.md`):
-    # a page added to `docs/` and *not* to `nav`
-    # is as broken as a nav line with no page, and silent by default.
+    # Require each Markdown page in the navigation.
     omitted_files: warn
-    # A nav entry written as a site-absolute path. It resolves under `mkdocs
-    # serve` at the root and 404s under every `mike` version prefix, which is the
-    # worst shape of link this site can carry.
+    # Avoid paths that fail under mike's version prefix.
     absolute_links: warn
   links:
-    # A Markdown link to a page that does not exist.
+    # Catch missing pages.
     not_found: warn
-    # `[x](page.md#section)` where the heading was renamed.
+    # Catch renamed heading anchors.
     anchors: warn
-    # `[x](/tutorial/install.md)` — same trap as the nav one above, and the form
-    # a writer reaches for most naturally.
+    # Avoid links that fail under mike's version prefix.
     absolute_links: warn
-    # A link mkdocs cannot classify at all, most often `[x](tutorial/install/)` —
-    # the *rendered* URL pasted back into a source page, which resolves on the
-    # built site and not in the source tree, so no other setting sees it.
+    # Catch rendered URLs pasted into source Markdown.
     unrecognized_links: warn
 
 theme:
@@ -116,17 +99,11 @@ plugins:
   # reference pages are emitted by `cargo dev` from the live API.
   - macros:
       module_name: docs/_build/macros
-      # Fail the build on a macro error instead of rendering the traceback into
-      # the page as if it were prose. The macros are deliberately full of
-      # raises (see docs/_build/macros.py); this is what makes them bite.
+      # Fail the build on macro errors instead of rendering tracebacks.
       on_error_fail: true
-      # An undefined Jinja variable is a typo, not content. Default is to leave
-      # `{{ typo }}` in the output verbatim.
+      # Treat undefined Jinja variables as errors.
       on_undefined: strict
-  # the Python API reference lives *inside* this site rather than in a
-  # second one. `--strict` fails on a directive that cannot resolve, and
-  # `docs/api/python.md` carries `::: atune`, which is why this job needs the
-  # wheel installed in the environment it runs in.
+  # The Python API reference is part of this site and needs the installed wheel.
   - mkdocstrings:
       default_handler: python
       handlers:
@@ -135,27 +112,19 @@ plugins:
             # The "source" of `atune.Study` is a Rust `#[pyclass]`. Griffe
             # would show the generated `.pyi` stub and call it the source.
             show_source: false
-            # `docs/api/python.md` carries one `::: atune`; the two submodule
-            # sections are hand-written because `#[pymodule]` gives `griffe` no
-            # file to find. The option is kept because a directive
-            # without its own heading merges into the prose above it, which is
-            # what would happen the moment a second one is added.
+            # Keep the directive under its own heading; submodule sections are
+            # handwritten because Griffe cannot locate their Rust modules.
             show_root_heading: true
             # A reference is read by name. Alphabetical also makes the page
             # independent of whatever order the `pystub` generator emits.
             members_order: alphabetical
-  # versioned from the first commit; used by `mike deploy` only.
+  # versioned with mike.
   - mike:
-      # Every version's canonical link names `latest`, so versions do not
-      # compete for one page. Accepted cost: `mike` rewrites `site_url`, so each
-      # version's sitemap also lists `/atune/latest/…` URLs.
+      # Keep canonical links on the shared latest page across versions.
       canonical_version: latest
 
-# `/api/rust/`, `/demo/` and `/bench/` are built by cargo, trunk and the
-# benchmark suite, not by mkdocs, and they are copied in by an `on_post_build`
-# hook rather than by a `cp` in the deploy job — because `mike deploy` runs its
-# own `mkdocs build` and publishes *that*, so anything copied into `site/`
-# afterwards is absent from every published version. See docs/_build/assemble.py.
+# Assemble Cargo, Trunk and benchmark outputs during the build; a deploy-time
+# copy would be absent because mike runs and publishes its own MkDocs build.
 hooks:
   - docs/_build/assemble.py
 
@@ -181,15 +150,10 @@ markdown_extensions:
       alternate_style: true
   # A page includes a file from `examples/`, which is *outside* `docs/`.
   - pymdownx.snippets:
-      # The repository root, so a snippet path reads exactly like a path in a
-      # shell command (`examples/rust/rastrigin.rs`). `!relative $config_dir`
-      # ties it to this file rather than to the caller's working directory.
+      # Resolve snippet paths from the repository root, relative to this file.
       base_path: [!relative $config_dir]
-      # Fail the build on an include of a file that does not exist, instead of
-      # emitting nothing and leaving an empty code fence on the page. The other
-      # half of the fail-closed policy lives in docs/_build/macros.py, which
-      # catches what this cannot see: an empty file, and a `:region` suffix
-      # naming a region the file does not contain.
+      # Fail on missing includes; docs/_build/macros.py checks empty files and
+      # missing regions.
       check_paths: true
       # Region markers mostly sit inside function bodies; without this, every
       # extracted region renders with its original indentation baked in.

@@ -237,11 +237,11 @@ def _run(
 @pytest.mark.parametrize(
     ("tool", "version", "arch", "version_output"),
     [
-        ("cargo-deny", "0.20.2", "X64", "cargo-deny 0.20.2"),
-        ("cargo-audit", "0.22.2", "ARM64", "cargo-audit 0.22.2"),
-        ("cargo-machete", "0.9.2", "ARM64", "0.9.2"),
-        ("cargo-llvm-cov", "0.9.1", "X64", "cargo-llvm-cov 0.9.1"),
-        ("trunk", "0.21.14", "ARM64", "trunk 0.21.14"),
+        ("cargo-deny", "0.22.1", "X64", "cargo-deny 0.22.1"),
+        ("cargo-audit", "0.23.0", "ARM64", "cargo-audit 0.23.0"),
+        ("cargo-machete", "0.10.1", "ARM64", "0.10.1"),
+        ("cargo-llvm-cov", "0.9.2", "X64", "cargo-llvm-cov 0.9.2"),
+        ("trunk", "0.22.2", "ARM64", "trunk 0.22.2"),
     ],
 )
 def test_a_verified_archive_installs_only_its_binary_on_github_path(
@@ -270,9 +270,9 @@ def test_a_digest_mismatch_installs_nothing(tmp_path: Path) -> None:
     result, target, github_path, _ = _run(
         tmp_path,
         "cargo-deny",
-        "0.20.2",
+        "0.22.1",
         "ARM64",
-        version_output="cargo-deny 0.20.2",
+        version_output="cargo-deny 0.22.1",
         digest_matches=False,
     )
     assert result.returncode != 0
@@ -283,10 +283,10 @@ def test_a_digest_mismatch_installs_nothing(tmp_path: Path) -> None:
 
 def test_a_binary_reporting_another_version_is_refused(tmp_path: Path) -> None:
     result, target, github_path, _ = _run(
-        tmp_path, "trunk", "0.21.14", "X64", version_output="trunk 0.21.13"
+        tmp_path, "trunk", "0.22.2", "X64", version_output="trunk 0.22.1"
     )
     assert result.returncode != 0
-    assert "expected 'trunk 0.21.14'" in result.stderr
+    assert "expected 'trunk 0.22.2'" in result.stderr
     assert not target.exists()
     assert not github_path.exists()
 

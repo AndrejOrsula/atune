@@ -1,22 +1,10 @@
-"""Optuna's pruner classes, run by atune.
+"""Optuna pruners adapted to atune schedulers.
 
-Each class records Optuna's keywords and builds the matching
-:mod:`atune.schedulers` handle, so pruning runs in atune's Rust scheduler.
-Three kinds of pruner run differently:
-
-* :class:`ThresholdPruner` and any subclass of :class:`BasePruner` that
-  implements Optuna's ``prune(study, trial)`` are evaluated in Python, on the
-  atune study, each time the objective calls ``trial.should_prune()``.
-* ``SuccessiveHalvingPruner(min_resource="auto")`` and
-  ``HyperbandPruner(max_resource="auto")`` (Optuna's defaults) estimate the
-  resource from the first completed trial, as Optuna does, and prune from then
-  on.
-* A keyword atune cannot honor (``interval_steps != 1``, ``bootstrap_count``,
-  ...) is never ignored: the study runs on real Optuna instead and warns once
-  (see :func:`atune.optuna.set_fallback`).
-
-An :mod:`atune.schedulers` handle is also accepted wherever these classes are,
-which is how atune's pause-and-fork schedulers reach a facade study.
+Custom ``prune(study, trial)`` implementations run in Python when
+``trial.should_prune()`` is called. Native pruners use atune schedulers, with
+``"auto"`` resource bounds inferred from the first completed trial. Unsupported
+options select real Optuna fallback instead of being ignored. Atune scheduler
+handles are also accepted, including pause-and-fork schedulers.
 """
 
 from __future__ import annotations

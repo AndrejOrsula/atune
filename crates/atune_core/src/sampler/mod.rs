@@ -2,77 +2,41 @@
 //!
 //! # Deliberate divergences from prior art
 //!
-//! Every one of these is a fix for something that hurt in a framework we
-//! looked at:
-//!
-//! - **Fallible everywhere.** Sampling returns
-//!   [`Result`]. An infallible `sample()` forces
-//!   implementations to panic when a space is exhausted or a numeric
-//!   decomposition fails, and a panicking sampler takes the whole study down.
-//! - **Joint-space aware.** [`Sampler::sample_relative`] receives the entire
-//!   relative space at once, so a sampler can model correlations between
-//!   parameters. A strictly per-parameter API cannot express that, no matter
-//!   how good the sampler is.
-//! - **State is data, not object innards.** [`Sampler::state`] returns a
-//!   serializable [`StateBlob`](crate::storage::StateBlob) that the framework
-//!   persists. No pickled objects, no in-instance caches that quietly break
-//!   multi-process runs.
-//! - **Pending trials are always visible.**
-//!   [`StudyView::running`](crate::study::StudyView::running) exposes
-//!   in-flight trials to every sampler, so constant-liar and qEI-style
-//!   repulsion is possible without each sampler plumbing its own bookkeeping.
-//! - **Seeds are handed in, not taken.** The framework precomputes
-//!   [`TrialMeta::sampler_seed`](crate::trial::TrialMeta::sampler_seed); a stateless sampler that seeds
-//!   [`ChaCha8Rng`](rand_chacha::ChaCha8Rng) from it is deterministic per
-//!   trial number by construction.
+//! The interface makes failures explicit, supports joint spaces, and persists
+//! algorithm state as typed, versioned blobs.
 //!
 //! # The built-in samplers
 //!
 //! | Sampler | Chooses | Keyed on | Determinism |
 //! |---|---|---|---|
-//! | [`Random`] | uniformly over each support, independently | `(sampler seed, parameter name)` | strongest (stateless) |
-//! | [`Grid`] | every point of a finite space, once each | the trial number | strongest (stateless) |
-//! | [`Qmc`] | a low-discrepancy Sobol (default) or Halton point, filling space evenly | the trial number | strongest (stateless) |
+//! | [`Random`] | uniformly over each support, independently | `(sampler seed, parameter name)` | stateless |
+//! | [`Grid`] | every point of a finite space, once each | the trial number | stateless |
+//! | [`Qmc`] | a low-discrepancy Sobol (default) or Halton point, filling space evenly | the trial number | stateless |
 //! | [`Tpe`] | the point a learned density ratio prefers | the history it is shown | single-worker + replay |
 //! | [`Dehb`] | a differential-evolution child of a per-fidelity population | the DE state it carries | single-worker + replay |
 //! | [`Nsga2`] | a crossover-and-mutation child of a Pareto-ranked population | the population it carries | single-worker + replay |
 //! | [`Nsga3`] | an NSGA-II child, kept by reference-direction survival | the population it carries | single-worker + replay |
 //!
-//! [`Random`], [`Grid`] and [`Qmc`] are **stateless**: their draw is a pure
-//! function of the trial number and the space, so they carry the strongest
-//! promise the [determinism
-//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)
-//! offers. `Random` never draws sequentially from one per-trial RNG —
-//! each parameter gets its own stream, derived with
-//! [`seed_for_name`](crate::seed::seed_for_name), so a value is stable when the
-//! search space gains, loses or reorders a parameter, and
-//! [`Sampler::sample_relative`] and [`Sampler::sample_independent`] agree by
-//! construction.
+//! [`Random`], [`Grid`], and [`Qmc`] are stateless: their draws depend on the
+//! trial number and space. `Random` derives a separate stream for each
+//! parameter with [`seed_for_name`](crate::seed::seed_for_name), so adding,
+//! removing, or reordering other parameters does not change its value. Its
+//! relative and independent sampling paths produce the same draw per parameter.
 //!
-//! [`Tpe`] is **history-dependent** — it learns from completed and pending
-//! trials — so it deliberately does *not* get trial-number determinism under parallelism. It
-//! keeps no hidden mutable state (everything is recomputed from the
-//! [`StudyView`](crate::study::StudyView) each decision), which buys it single-worker determinism plus
-//! replayability instead; its own documentation states this precisely.
+//! [`Tpe`] is history-dependent. It is deterministic with one worker and
+//! replayable from the recorded history, but completion order can affect its
+//! choices under parallelism.
 //!
-//! [`Dehb`] is the first genuinely **stateful** sampler: it carries DE
-//! populations, one per multi-fidelity budget, that cannot be recomputed from
-//! history — so it is the first real consumer of the sampler-state seam
-//! ([`state`](Sampler::state)/[`restore_state`](Sampler::restore_state)), and a
-//! study reopened from storage continues with the exact populations it left.
-//! Like [`Tpe`] it is single-worker deterministic and parallel-replayable.
+//! [`Dehb`] persists its per-budget differential-evolution populations, so a
+//! resumed study continues with the saved populations. Like [`Tpe`], it is
+//! deterministic with one worker and replayable from history.
 //!
-//! [`Nsga2`] is the general **multi-objective** sampler: it carries a Pareto-ranked
-//! population, ranks it by non-domination and crowding distance
-//! ([`pareto`](crate::pareto)), and answers the question
-//! [`StudyView::best`](crate::study::StudyView::best) deliberately refuses for a
-//! multi-objective study. Like [`Dehb`] it is stateful, single-worker
-//! deterministic and parallel-replayable.
+//! [`Nsga2`] ranks a saved population by non-domination and crowding distance
+//! ([`pareto`](crate::pareto)). It is deterministic with one worker and
+//! replayable from history.
 //!
-//! [`Nsga3`] is its **many-objective** counterpart: it breeds the same way but
-//! replaces crowding distance with survival along reference directions, which
-//! keeps a population spread where, beyond three objectives, nearly every
-//! solution is non-dominated. It carries the same promises as [`Nsga2`].
+//! [`Nsga3`] uses reference-direction survival to maintain diversity across
+//! many objectives. It has the same determinism guarantees as [`Nsga2`].
 
 use crate::error::{Error, Result};
 use crate::space::{Assignment, SpaceSchema};

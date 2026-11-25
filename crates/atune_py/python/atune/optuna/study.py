@@ -1,28 +1,14 @@
-"""Optuna's ``optuna.study`` API over an atune study.
+"""Optuna-style study API backed by an :class:`atune.Study`.
 
-:class:`Study` wraps :class:`atune.Study` and answers Optuna's names, types
-and errors: ``best_trial`` raises ``ValueError`` before a trial completes,
-``direction`` returns :class:`StudyDirection`, trials are
-:class:`~atune.optuna.trial.FrozenTrial` objects, ``optimize`` hands the
-objective an Optuna-style :class:`~atune.optuna.trial.Trial`. Attributes it does
-not define fall through to the wrapped atune study, so atune-only methods
-such as ``study.param_importance()`` remain reachable.
+The wrapper supplies Optuna's names, types and errors; unknown attributes
+forward to atune, so methods such as ``param_importance()`` remain available.
+Concurrent outstanding trials on an in-memory study use a private temporary
+SQLite file. Joint samplers and pruners with ``"auto"`` resources infer their
+space or resource range from the first completed trial. Categorical enqueued
+values unsupported by atune run as detached trials.
 
-Where Optuna's behavior needs more than one atune call, the study does the
-bookkeeping itself:
-
-* Several asked trials may be open at once. An in-memory study moves to a
-  private temporary SQLite file the first time a second trial is asked, and
-  each open trial gets its own handle on that file.
-* Joint samplers (CMA-ES, GP, NSGA) on an in-memory study learn their search
-  space from the first completed trial, as Optuna's do, and the ``"auto"``
-  resources of the successive-halving and Hyperband pruners are estimated from
-  it. The study is then rebuilt with the same history and seed.
-* An enqueued categorical value atune cannot store yet runs as a detached
-  trial (see :class:`~atune.optuna.trial.Trial`).
-
-A study whose configuration needs a feature atune lacks runs on real Optuna
-instead, behind this same interface (see :func:`atune.optuna.set_fallback`).
+Unsupported configurations use installed Optuna when fallback is enabled; see
+:func:`atune.optuna.set_fallback`.
 """
 
 from __future__ import annotations

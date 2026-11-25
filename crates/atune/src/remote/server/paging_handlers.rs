@@ -1616,9 +1616,9 @@ mod tests {
     #[test]
     fn a_page_ending_between_sequences_retains_nothing() {
         let (retained, _) = super::retain_after_page(deltas(&[3, 5, 7]), 2, None, Some(5));
-        assert!(retained.is_empty(), "later deltas are read again");
+        assert_eq!(retained.len(), 0, "later deltas are read again");
         let (retained, _) = super::retain_after_page(deltas(&[]), 0, None, None);
-        assert!(retained.is_empty());
+        assert_eq!(retained.len(), 0, "an empty page retains no deltas");
     }
 
     #[test]

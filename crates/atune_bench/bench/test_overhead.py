@@ -85,7 +85,7 @@ def test_tiny_reference_reaches_storage_counts_and_cleans_up(arm, tmp_path):
 def test_pins_fail_clearly_before_running():
     with patch.object(importlib.metadata, "version", return_value="0.0.0"):
         with pytest.raises(
-            RuntimeError, match="optuna==5.0.0 required; installed 0.0.0"
+            RuntimeError, match="optuna==5.1.0 required; installed 0.0.0"
         ):
             overhead.pinned_module("optuna")
     with patch.object(
@@ -94,7 +94,7 @@ def test_pins_fail_clearly_before_running():
         side_effect=importlib.metadata.PackageNotFoundError,
     ):
         with pytest.raises(
-            RuntimeError, match="rustuna==0.1.1 required; package is not installed"
+            RuntimeError, match="rustuna==0.3.1 required; package is not installed"
         ):
             overhead.pinned_module("rustuna")
 

@@ -22,6 +22,10 @@
 //! - `web` (wasm only) wires the semantic DOM controls, the eframe canvas,
 //!   visibility pausing, and the portfolio embed messages. It is started only
 //!   by the `atune_showcase` binary.
+//! - `page` (wasm, and host tests) holds the page's readable text and its
+//!   query: the run and view a link asks for and the share link. `web` shows
+//!   and reads them through the DOM, so host tests check them without a
+//!   browser.
 
 #[cfg(test)]
 use egui::{FullOutput, RawInput, Ui};
@@ -37,6 +41,8 @@ pub mod landscape;
 pub mod model_job;
 #[cfg(target_arch = "wasm32")]
 pub mod model_worker;
+#[cfg(any(target_arch = "wasm32", test))]
+mod page;
 pub mod problem;
 pub mod training;
 #[cfg(target_arch = "wasm32")]

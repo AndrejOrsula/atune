@@ -962,7 +962,7 @@ mod tests {
     use crate::trial::{FrozenTrial, TrialRecord, TrialTemplate};
     use std::any::Any;
     use std::collections::VecDeque;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     /// Supplies scripted sync pages while rejecting unrelated storage calls.
@@ -1059,6 +1059,119 @@ mod tests {
 
         fn get_trial(&self, _trial: TrialId) -> Result<FrozenTrial> {
             Err(Error::Unsupported("unused sync fixture method".into()))
+        }
+    }
+
+    /// Forwards the five-trial public check while recording bounded reads and
+    /// optionally reproducing a backend that claims a full page was truncated.
+    struct RecordingSyncStorage {
+        inner: MemStorage,
+        requests: Arc<Mutex<Vec<(StudyId, Cursor, usize)>>>,
+        head: Arc<Mutex<Option<(StudyId, Cursor)>>>,
+        claims_more_on_full_page: bool,
+    }
+
+    impl RecordingSyncStorage {
+        fn new(
+            requests: Arc<Mutex<Vec<(StudyId, Cursor, usize)>>>,
+            head: Arc<Mutex<Option<(StudyId, Cursor)>>>,
+            claims_more_on_full_page: bool,
+        ) -> Self {
+            Self {
+                inner: MemStorage::new(),
+                requests,
+                head,
+                claims_more_on_full_page,
+            }
+        }
+    }
+
+    impl Storage for RecordingSyncStorage {
+        fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+            self.inner.create_study(cfg)
+        }
+
+        fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+            self.inner.study_config(study)
+        }
+
+        fn create_trial(
+            &self,
+            study: StudyId,
+            template: Option<TrialTemplate>,
+        ) -> Result<TrialRecord> {
+            self.inner.create_trial(study, template)
+        }
+
+        fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+            self.inner.try_transition(trial, from, to)
+        }
+
+        fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
+            self.inner.write_params(trial, batch)
+        }
+
+        fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+            self.inner.report(trial, step, values)
+        }
+
+        fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+            self.inner.set_values(trial, values)
+        }
+
+        fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+            self.inner.set_error(trial, message)
+        }
+
+        fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+            self.inner.heartbeat(trial, now_millis)
+        }
+
+        fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+            self.inner.put_state(scope, blob)
+        }
+
+        fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
+            self.inner.get_state(scope)
+        }
+
+        fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
+            let page = self.inner.sync(study, cursor)?;
+            *self
+                .head
+                .lock()
+                .map_err(|_| Error::Storage("sync head lock poisoned".into()))? =
+                Some((study, page.cursor));
+            Ok(page)
+        }
+
+        fn sync_limited(
+            &self,
+            study: StudyId,
+            cursor: Cursor,
+            max_trials: usize,
+        ) -> Result<SyncPage> {
+            self.requests
+                .lock()
+                .map_err(|_| Error::Storage("sync request lock poisoned".into()))?
+                .push((study, cursor, max_trials));
+            let mut page = self.inner.sync_limited(study, cursor, max_trials)?;
+            if self.claims_more_on_full_page
+                && max_trials != 0
+                && page.deltas.len() == max_trials
+                && !page.more
+            {
+                page.more = true;
+                page.cursor = page
+                    .deltas
+                    .last()
+                    .map_or(cursor, |delta| Cursor::new(delta.seq));
+            }
+            Ok(page)
+        }
+
+        fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+            self.inner.get_trial(trial)
         }
     }
 
@@ -1472,6 +1585,45 @@ mod tests {
                 1,
             );
         });
+    }
+
+    #[test]
+    fn five_trial_check_rejects_a_full_page_claimed_as_truncated() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let head = Arc::new(Mutex::new(None));
+        let check_requests = Arc::clone(&requests);
+        let check_head = Arc::clone(&head);
+        expect_failure_with(
+            "an exactly full page is not marked as truncated",
+            move || {
+                check_sync_limited_pages_fold_to_one_full_sync(&|| {
+                    Box::new(RecordingSyncStorage::new(
+                        Arc::clone(&check_requests),
+                        Arc::clone(&check_head),
+                        true,
+                    )) as Box<dyn Storage>
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn paged_head_check_requests_a_one_trial_bound() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let head = Arc::new(Mutex::new(None));
+        let check_requests = Arc::clone(&requests);
+        let check_head = Arc::clone(&head);
+        check_sync_limited_pages_fold_to_one_full_sync(&|| {
+            Box::new(RecordingSyncStorage::new(
+                Arc::clone(&check_requests),
+                Arc::clone(&check_head),
+                false,
+            )) as Box<dyn Storage>
+        });
+
+        let (study, head) = head.lock().expect("sync head lock").expect("sync head");
+        let requests = requests.lock().expect("sync requests lock");
+        assert_eq!(requests.last(), Some(&(study, head, 1)));
     }
 
     #[test]

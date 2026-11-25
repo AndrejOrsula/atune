@@ -28,7 +28,7 @@ readonly PYTHON_VERSION="3.10.22"
 readonly SOURCE_ARCHIVE="Python-${PYTHON_VERSION}.tar.xz"
 readonly SOURCE_URL_DEFAULT="https://www.python.org/ftp/python/${PYTHON_VERSION}/${SOURCE_ARCHIVE}"
 readonly SOURCE_SHA256_DEFAULT="c61fe9b1a1a7ec2a0b0388e664187c378a5325a89e3606d220abf5bdfccb2543"
-readonly LLVM_MAJOR_DEFAULT="22"
+readonly LLVM_MAJOR_DEFAULT="23"
 readonly JOBS_DEFAULT="2"
 readonly TIMEOUT_DEFAULT="1800"
 readonly KILL_AFTER_DEFAULT="5"
@@ -74,7 +74,7 @@ Options:
   --disable-float-freelist define PyFloat_MAXFREELIST=0 in the diagnostic build
   --help                   show this help
 
-The default compiler major is LLVM 22, matching nightly-2026-07-26.  Override
+The default compiler major is LLVM 23, matching nightly-2026-11-24.  Override
 only for a separately reviewed toolchain with ATUNE_EXPECTED_LLVM_MAJOR.
 Controls require .github/release/python_safety_probe.c beside this helper;
 there is no fallback fixture.
@@ -351,18 +351,16 @@ fi
 run_bounded() {
     # The nested shell creates a non-leader before setsid so the command owns
     # its process group; its TERM trap escalates the entire group immediately.
-    # shellcheck disable=SC2016
-    timeout --kill-after "$kill_after_seconds" "$step_timeout" \
-        "$BASH" -c '
-            set +e
-            setsid "$1" --__run-process-group "${@:2}" &
-            child=$!
-            trap '\''kill -KILL -- -$child 2>/dev/null || true'\'' TERM INT HUP
-            wait "$child"
-            status=$?
-            trap - TERM INT HUP
-            exit "$status"
-    ' -- "$SCRIPT_PATH" "$@"
+    timeout --kill-after "$kill_after_seconds" "$step_timeout" "$BASH" -s -- "$SCRIPT_PATH" "$@" <<'BASH'
+    set +e
+    setsid "$1" --__run-process-group "${@:2}" &
+    child=$!
+    trap 'kill -KILL -- -$child 2>/dev/null || true' TERM INT HUP
+    wait "$child"
+    status=$?
+    trap - TERM INT HUP
+    exit "$status"
+BASH
 }
 
 write_metadata started
@@ -481,7 +479,7 @@ if ! run_bounded tar --list --xz --file "$archive_path" >"$logs_root/source.list
     cat "$logs_root/source-list.log" >&2
     die "source archive listing failed"
 fi
-if ! awk -v root="Python-${PYTHON_VERSION}" '
+if ! awk -v root="Python-${PYTHON_VERSION}" -f - "$logs_root/source.list" <<'AWK'
     {
         path = $0
         sub(/\r$/, "", path)
@@ -495,7 +493,8 @@ if ! awk -v root="Python-${PYTHON_VERSION}" '
         }
     }
     END { exit (bad || !found) }
-' "$logs_root/source.list"; then
+AWK
+then
     die "source archive has an unexpected or unsafe layout"
 fi
 if ! run_bounded tar --list --verbose --xz --file "$archive_path" \
@@ -503,7 +502,7 @@ if ! run_bounded tar --list --verbose --xz --file "$archive_path" \
     cat "$logs_root/source-types.log" >&2
     die "source archive type listing failed"
 fi
-if ! awk '
+if ! awk -f - "$logs_root/source.types.list" <<'AWK'
     {
         type = substr($0, 1, 1)
         count++
@@ -512,7 +511,8 @@ if ! awk '
         }
     }
     END { exit (bad || count == 0) }
-' "$logs_root/source.types.list"; then
+AWK
+then
     die "source archive contains an unsupported member type"
 fi
 if ! run_bounded tar --extract --xz --no-same-owner --directory "$source_root" --file "$archive_path" \

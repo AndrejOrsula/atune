@@ -21,71 +21,53 @@ use atune_facade::scheduler::NopScheduler;
 use atune_facade::study::ResourceUnit;
 use atune_facade::{Budget, Random, sampler, scheduler};
 
-/// Creates a study.
+/// Creates a study. Defaults: minimize, in-memory storage, seed `0`, uniform
+/// random sampling, no pruning, and one tuning seed.
 ///
-/// `direction` is `"minimize"` (default) or `"maximize"`, **or a list of them**
-/// for a multi-objective study; `metric_names` optionally names the objectives.
-/// `search_space` optionally declares fixed atune distribution descriptions
-/// (the dict shape `FrozenTrial.distributions` returns). Population and GP
-/// models require a declared space; omission preserves their independent
-/// fallback. `Auto` carries its explicit space into the study automatically.
+/// `direction` accepts `"minimize"`, `"maximize"`, or a list for multiple
+/// objectives; `metric_names` optionally names them. `search_space` is a dict
+/// of atune distribution descriptions (the shape returned by
+/// `FrozenTrial.distributions`). Population and GP samplers need it to sample
+/// jointly; otherwise they use their independent fallback. `Auto` carries its
+/// declared space into the study.
 ///
-/// `sampler` is an opaque handle from `atune.samplers` (default: uniform
-/// `Random`); `scheduler` an opaque handle from `atune.schedulers` (default:
-/// prune nothing). `storage` is a spec string opened through the facade's
-/// `open_storage` (`":memory:"` by default, a `*.atj` journal, a `*.db`
-/// `SQLite` file, or `atune://host:port` for a study served by `atune serve`
-/// over plaintext TCP with no authentication or TLS). `journal_max_records` and `journal_max_bytes` set
-/// a `*.atj` journal's caps between compactions (positive integers; `None` keeps
-/// the defaults, 1,048,576 records and 128 MiB), raise for any other spec, and
-/// are not recorded, so a reopen of a journal grown past the defaults passes
-/// them again. `seed` is the root of every derived seed and is the
-/// whole reproducibility story (see
-/// [Determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
+/// Pass sampler and scheduler handles from `atune.samplers` and
+/// `atune.schedulers`. `storage` accepts `":memory:"`, a `*.atj` journal, a
+/// `SQLite` file (`*.db`), or `atune://host:port` (plaintext TCP, without
+/// authentication or TLS). Journal caps `journal_max_records` and
+/// `journal_max_bytes` are positive integers, defaulting to 1,048,576 records
+/// and 128 MiB. They apply only to journals, are not stored, and must be passed
+/// again when reopening a journal that has grown beyond the defaults. Caps
+/// apply between compactions.
+/// Passing either cap for another storage spec raises.
+/// `seed` roots all derived sampler seeds; see the
+/// [determinism guide](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
 ///
-/// The [multi-seed
-/// protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/) is configured
-/// inline: `n_seeds` tune replicates per trial, `n_test_seeds` disjoint held-out
-/// seeds for [`reevaluate`](crate::study::Study::reevaluate), `aggregate` (`"mean"` /
-/// `"median"` / `"iqm"` / `"mean_minus_std"`, the last using `risk_lambda`) and
-/// `pairing` (`"paired"` common-random-numbers / `"independent"`). All-default
-/// leaves the study single-seed, byte-for-byte as before.
+/// The [multi-seed protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)
+/// uses `n_seeds` tuning replicates, `n_test_seeds` held-out seeds for
+/// `Study.reevaluate`, `aggregate` (`"mean"`,
+/// `"median"`, `"iqm"`, or `"mean_minus_std"` with `risk_lambda`), and
+/// `pairing` (`"paired"` or `"independent"`). Defaults are one tuning seed, no
+/// held-out seeds, mean aggregation, paired seeds, and `risk_lambda=1.0`.
+/// `resource_unit` labels `Trial.report` steps: `"steps"` (default),
+/// `"episodes"`, `"walltime"` (milliseconds, exposed as `"walltime_ms"`), or
+/// any non-empty custom name. It is stored with the study; reopening with a
+/// different unit raises. `Study.optimize(max_resource=...)` uses this unit.
 ///
-/// `resource_unit` names what `Trial.report` steps count and is stored with the
-/// study: `"steps"` (environment steps, the default), `"episodes"`,
-/// `"walltime"` (milliseconds, labelled `"walltime_ms"`), or any other
-/// non-empty name as a custom unit. The resource ledger and
-/// [`optimize(max_resource=...)`](crate::study::Study::optimize) count in it. A reopen
-/// keeps the stored unit, and an explicit different one raises.
+/// `fan_sync_steps` and `target_value` belong to the handle, not stored study
+/// state; pass them again to `load_study`. Positive `fan_sync_steps` require
+/// `n_seeds >= 2` and make a fan wait at each listed step before scheduler
+/// decisions. Objectives must save a
+/// checkpoint before reporting and propagate `atune.Paused`, then resume from
+/// `trial.parent_checkpoint` and `trial.parent_step`. A target ends `optimize`
+/// and prevents `ask` once a feasible best result meets or passes it in the
+/// study direction; it requires one objective.
 ///
-/// Two settings belong to the handle rather than to the stored study, so
-/// [`load_study`] accepts them too and a reopened study needs them again.
-/// `fan_sync_steps` makes a multi-seed fan rung-synchronous: every replicate
-/// runs to each listed step before the scheduler decides on the aggregate, so
-/// a pruner can cut the fan there (pass the pruner's rung steps). The objective
-/// must then be resumable: record a checkpoint before `report`, let the
-/// `atune.Paused` it raises at a sync step propagate, and continue from
-/// `trial.parent_checkpoint` at `trial.parent_step`. `target_value` ends
-/// `optimize` (and makes `ask` refuse) once a feasible best trial is at least
-/// as good as it; it needs a single-objective study.
-///
-/// **One storage spec holds exactly one study.** Creating a study in a storage
-/// that already holds one is an error, because a second study would renumber its
-/// trials from zero and look like a resume until they were counted.
-/// `load_if_exists=True` reopens the study that is there instead — the Optuna
-/// idiom of rerunning the same script against the same file — and verifies that
-/// its stored name is the `name` given here. [`load_study`] is the same reopen
-/// without the create.
-///
-/// **Three arguments accept Optuna's spelling as well as atune's.**
-/// `directions=` is accepted for `direction=`, `pruner=` for `scheduler=`,
-/// and `study_name=` for `name=`, so
-/// that the two most common mechanical edits in a migrated script do not have to
-/// be made. The **canonical** names are atune's — `scheduler` (a scheduler
-/// is the superset of a pruner: it can also pause and fork) and `name` — and
-/// they are what the documentation, the stub and the error messages use.
-/// Passing both spellings of the same argument raises rather than one of them
-/// silently winning; passing neither keeps the default.
+/// Each storage spec holds one study. An occupied storage raises unless
+/// `load_if_exists=True`, which reopens it and verifies `name`; `load_study`
+/// reopens without creating. The aliases `directions`, `pruner`, and
+/// `study_name` correspond to `direction`, `scheduler`, and `name`. Supplying
+/// both names for one setting raises; use the atune names in new code.
 #[pyfunction]
 #[pyo3(signature = (
     direction=None,

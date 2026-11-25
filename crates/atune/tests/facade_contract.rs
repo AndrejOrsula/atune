@@ -1509,7 +1509,11 @@ fn assert_completed_trials(resumed: &Study, view: &StudyView) {
         assert!(matches!(trial.params.get("lr"), Some(ParamValue::F64(_))));
         assert!(trial.distributions.contains_key("lr"));
         assert_eq!(trial.values.as_ref().map(Vec::len), Some(1));
-        assert!(trial.intermediates.is_empty());
+        assert_eq!(
+            trial.intermediates,
+            Vec::new(),
+            "completed trials do not retain intermediate values"
+        );
         assert_eq!(
             resumed.trial_constraints(trial.id).unwrap().as_deref(),
             Some(&[-1.0][..])

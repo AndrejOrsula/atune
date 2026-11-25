@@ -1,15 +1,9 @@
 # Write a scheduler
 
-A scheduler answers a different question from a sampler, at a different moment:
-*what should happen to this trial, now?* It is handed every intermediate report a
-running trial makes, and it replies with one of four decisions.
-
-The thing to know before you start is that **a scheduler is a superset of a
-pruner**. Conflating the two makes pause, resume and fork inexpressible, which
-rules out the whole population-based family; here a pruner is simply a scheduler
-that only ever answers *continue* or *prune*. `Pbt` and `FreezeThaw` implement the
-same trait you are about to implement, and they use it to fork and to revive
-trials rather than only to stop them.
+A scheduler decides what happens when a running trial reports an intermediate
+result. It can prune, pause, or fork as well as continue; a pruner is a scheduler
+that only continues or prunes. `Pbt` and `FreezeThaw` use the same trait to fork
+and revive trials.
 
 ## The four decisions
 
@@ -20,18 +14,9 @@ trials rather than only to stop them.
 | `Pause` | The trial transitions to a resumable, non-terminal `Paused` state that keeps its checkpoint reference. It may be woken later. | yes |
 | `Fork` | A **new** trial is created from the named parent's parameters and checkpoint, with a mutation applied. The trial that reported is *not* stopped. | no |
 
-Two of those carry obligations that are easy to miss.
-
-**`Fork` may only mutate scalars.** The child starts from the parent's checkpoint
-*reference*, and a perturbed shape or categorical parameter would make that
-checkpoint unloadable — so a non-scalar mutation is refused loudly rather than
-producing a child that cannot resume.
-
-**`Pause` needs a way back.** A pause is non-terminal, so it never triggers the
-end-of-trial hook; a scheduler that pauses trials nothing later revives strands
-them, and the paused pool is never drained. That is what `resume_candidates`
-below exists for, and `FreezeThaw` is exactly that regime — a slot is freed by a
-*pause*, not by a finish.
+`Fork` mutations are restricted to scalars so the parent's checkpoint remains
+loadable. `Pause` is non-terminal and does not call the end hook; implement
+`resume_candidates` to wake paused trials when a work slot opens.
 
 ## What the trait asks for
 
@@ -49,11 +34,9 @@ Nine methods, of which **one** is required:
 | `population_report_mode` | no | Whether the scheduler accepts one shared report batch from population members; the default rejects it. |
 | `on_population_report` | no | Decides a population batch from one shared study snapshot; the default returns `Unsupported`. |
 
-`step` is counted in the study's declared resource unit, so multi-fidelity
-arithmetic is explicit rather than "whatever `step` meant to the caller".
+`step` uses the study's declared resource unit.
 
-Three constraints on `on_report` follow from *where* it runs — inside the
-objective's inner loop, on every worker:
+`on_report` runs in the objective's inner loop, on every worker:
 
 - **It must be cheap.** Every report pays for it.
 - **It must not go back to storage** beyond the view it was handed.
@@ -64,16 +47,13 @@ objective's inner loop, on every worker:
 
 ## What you can and cannot see
 
-**The snapshot does not contain the trial that is reporting.** It was taken when
-that trial was created. So a scheduler that needs the reporting trial's own
-history — a patience counter, a paired test, a curve fit — keeps that bookkeeping
-itself. The built-ins that need it (`Patient`, `WilcoxonPruner`, `FreezeThaw`) do
-exactly that, behind interior mutability, because the trait hands you `&self`.
+The study snapshot predates the reporting trial. Keep any reporting-trial history
+you need (as `Patient`, `WilcoxonPruner`, and `FreezeThaw` do), using interior
+mutability because the trait methods take `&self`.
 
-**A multi-seed fan reports only aligned aggregates.** Per-replicate reports are
-captured rather than streamed. After all required replicates finish, equal step
-sets and arities are verified and `on_report` receives one deterministic
-aggregate per step; its decision applies to the whole logical trial. Opt in with
+For multi-seed fans, per-replicate reports are captured. Equal step sets and
+arities are checked before `on_report` receives one aggregate per step; its
+decision applies to the whole trial. Opt in with
 `fan_report_mode() == FanReportMode::AlignedAggregate`; the default rejects a
 fan before trial creation. When the trial ends, `on_trial_end` receives it with
 its per-seed fan filled in — but the *other* trials reachable through the study
@@ -82,8 +62,7 @@ therefore remains caller-side.
 
 ## Registering it
 
-One line, and it is the same line a built-in uses. The builder takes an
-`Arc<dyn Scheduler>`:
+The builder takes an `Arc<dyn Scheduler>`:
 
 {{ code_block("pbt", section="study", languages=["rust"]) }}
 
@@ -110,11 +89,9 @@ recomputed from history, not by reflex.
 
 ## Determinism, honestly
 
-Every real scheduler decides from the trials it can see, and which trials those
-are depends on completion order — which under parallelism is thread scheduling. A
-scheduled study is therefore **replayable** (its recorded history explains every
-prune, pause and fork) rather than **pre-determined** (computable from the seed
-before it runs). Under a single worker with a fixed seed it is fully reproducible.
+History-dependent decisions depend on completion order under parallelism. Such a
+study is **replayable** from its recorded history, not **pre-determined** from its
+seed. With one worker and a fixed seed it is reproducible.
 
 Say which of those your scheduler offers, in its own documentation. Every built-in
 does, and [Determinism](../concepts/determinism.md) is the contract those words

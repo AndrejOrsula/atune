@@ -1,14 +1,11 @@
 # Prior art
 
-atune is not the first hyperparameter optimiser, and most of what it does was
-done first by somebody else. This page records **where each capability lives** in
-the tools it is comparable to.
+Most of atune's capabilities predate it. This page records **where each lives**
+in comparable tools.
 
-It is a table of citations, not a scoreboard. There is no total, no gap column
-and no recommendation, because which capabilities matter depends entirely on
-what you are tuning. Each cell names the symbol, module or facility that
-provides the capability in that tool — so a cell *is* the evidence, and you can
-check it.
+This is a citation table, not a scoreboard or recommendation: relevance depends
+on what you are tuning. Each cell names the symbol, module or facility that
+provides that capability and serves as its evidence.
 
 ## How the table was built
 
@@ -26,16 +23,14 @@ itself:
 | [rustuna](https://github.com/optuna/rustuna) (Rust) | commit `aa68144`, untagged | `git rev-parse` in the checkout; see below |
 | atune | `0.1.0`, unreleased | this repository |
 
-**"none found" is a statement about that search, not about the tool.** It means
-the capability was not located in that version's source under any name looked
-for. A tool may provide it through a plugin, an example, or a name the search
-missed; if you know of one, the page's edit link is at the top right.
+**"none found" describes the search, not the tool.** The capability was not
+located in that version's source under the names searched; it may exist through
+a plugin, example, or another name. Use the edit link to suggest one.
 
 The *declared bounds that grow during the study* row was checked on
-**2026-08-25**, against the same four checkouts. The nearest thing found anywhere was a
-commented-out trust-region experiment in SMAC3's `smac/main/old/` — a local
-*subspace* that moves inside the declared box, never a declared bound that
-moves outward.
+**2026-08-25** against the same four checkouts. SMAC3's commented-out
+`smac/main/old/` trust-region experiment moves a local *subspace* inside the
+declared box; it does not expand the bounds.
 
 The rustuna column was checked on **2026-10-11** against commit
 `aa681448f722407915b1fb979bb79fbee818296d` on rustuna's `main` branch, committed
@@ -49,10 +44,8 @@ sits on the separate `release-python-v0.1.1` branch, which left `main` at
 descend from the tag. So the column describes `main` shortly after the 0.1.1
 Python release, not the release itself.
 
-The Optuna row is worth one caveat: the checkout is a development snapshot, which
-is why its version string is a `.dev`. The Optuna arm on
-[Benchmarks](benchmarks.md) is the released 4.9.0, a different thing measured for
-a different purpose.
+Optuna's matrix version is a `.dev` snapshot; [Benchmarks](benchmarks.md) uses
+released 4.9.0 for a separate measurement.
 
 ## The matrix
 
@@ -77,53 +70,42 @@ a different purpose.
 
 ## What is not in the table, and why
 
-The selection rule is: a general-purpose hyperparameter optimiser of comparable
-scope, with a source checkout available to cite from. Tools that fail the second
-half are absent, however relevant they are:
+Selection rule: comparable-scope, general-purpose optimisers with source
+checkouts available for citation. Relevant tools without a checkout are absent:
 
-- **Ray Tune** is the most significant absence: it is the tool whose separation
-  of a scheduler from a searcher atune's own seam is modelled on. There was no
-  checkout on this machine to read, and a row of unchecked cells is worse than no
-  row at all.
+- **Ray Tune** is the most significant absence: atune's scheduler/searcher seam
+  follows its separation. No local checkout was available, so its cells remain
+  unchecked and omitted.
 - **Ax/BoTorch, nevergrad, hyperopt, Vizier, NePS, HEBO** each cover part of the
   surface — acquisition functions, gradient-free algorithm zoos, service
   architecture, prior-guided multi-fidelity — rather than the whole framework
   shape this table is about.
-- **goptuna** is an Optuna port in Go, and a second static-language data point,
-  but a port's capability set mostly restates the original's. **rustuna** is
-  also an Optuna reimplementation, and is in the table anyway: its core is
-  Rust, the language atune's is written in, and it implements a chosen subset
-  of Optuna (no pruners, for one), so its column differs from Optuna's.
+- **goptuna** is an Optuna port in Go, but mostly restates its capability set.
+  **rustuna**, also an Optuna reimplementation, is included because its Rust
+  core and chosen Optuna subset (including no pruners) make a distinct column.
 - **Managed services** (Weights & Biases sweeps, Katib, Determined) are not
-  libraries; the comparison would be about operating models, not capabilities.
+  libraries; comparing them would cover operating models, not capabilities.
 
 ## What atune took from which
 
 Attribution, since the table above does not carry it:
 
-- **Optuna** supplies the storage contract atune's own backends implement:
-  race-safe trial numbering, immutable finished trials, workers coordinating only
-  through storage, and an append-only journal with periodic snapshots. Its
-  relative/independent sampling split is also why a model-based sampler can
-  survive a define-by-run space at all. atune reads and writes Optuna's journal
-  format for exactly this reason — see [Optuna interop](../howto/optuna-interop.md).
-- **Ray Tune** supplies the idea that a scheduler and a searcher are different
-  objects, and that a scheduler may pause, resume and mutate a trial rather than
-  only stopping it.
-- **SMAC3** supplies, through ConfigSpace, the model of the search space as a
-  serialisable object separate from the objective — which is how atune's
-  `SpaceSchema` and its DSL are shaped. ConfigSpace's schema-level
-  *conditionals* were read and deliberately not adopted: atune keeps conditional
-  structure as control flow inside a define-by-run objective
-  ([search spaces](../concepts/search-spaces.md) states the trade).
-- **Syne Tune** was the scheduler reading list: the breadth of its zoo is what
-  told atune which schedulers were worth implementing.
-- **`optimizer`** is the Rust framework atune's seams were designed against, and
-  the source of several negative lessons — parameters keyed by construction order
-  rather than by name, and a per-parameter sampler API that cannot express joint
-  sampling or return an error.
-- **kurobako**, Optuna's own benchmark harness, is used rather than reimplemented;
-  it is what drives [Benchmarks](benchmarks.md).
+- **Optuna** supplies the storage contract atune's backends implement: race-safe
+  trial numbering, immutable finished trials, storage-coordinated workers and
+  an append-only journal with periodic snapshots. Its relative/independent
+  sampling split supports model-based sampling over define-by-run spaces. atune
+  reads and writes its journal format ([Optuna interop](../howto/optuna-interop.md)).
+- **Ray Tune** supplies the separate scheduler and searcher objects, and
+  schedulers that pause, resume and mutate trials rather than only stop them.
+- **SMAC3**, through ConfigSpace, supplies a serialisable search-space object
+  separate from the objective, shaping atune's `SpaceSchema` and DSL. atune
+  deliberately keeps conditionals as define-by-run control flow instead of
+  adopting schema-level *conditionals* ([search spaces](../concepts/search-spaces.md)).
+- **Syne Tune**'s scheduler zoo guided which schedulers to implement.
+- **`optimizer`** is the Rust framework atune's seams were designed against. Its
+  lessons include construction-order rather than name-keyed parameters and a
+  per-parameter sampler API that cannot express joint sampling or return errors.
+- **kurobako**, Optuna's benchmark harness, drives [Benchmarks](benchmarks.md).
 
 ## Where to go next
 

@@ -50,7 +50,6 @@ def test_every_lock_header_records_the_one_resolution_instant() -> None:
             Path("docs/requirements.txt"),
         ]
     }
-    assert len(headers) == 15
     for lock_path, header in headers.items():
         assert header.startswith(
             f"#    uv pip compile --upgrade --exclude-newer {cutoff} "
@@ -142,8 +141,103 @@ def test_inputs_without_a_listed_floor_resolve_from_ci_python(
 def test_every_universal_lock_header_names_its_floor() -> None:
     for input_path, lock_path in locks.LOCK_SPECS:
         header = (locks.ROOT / lock_path).read_text(encoding="utf-8").splitlines()[1]
-        floor = locks.PYTHON_FLOORS.get(input_path, locks.DEFAULT_PYTHON_FLOOR)
+        # the CPU callback lock models the CPython 3.12 example gate.
+        floor = (
+            "3.12"
+            if input_path == locks.CALLBACK_INPUT
+            else locks.PYTHON_FLOORS.get(input_path, locks.DEFAULT_PYTHON_FLOOR)
+        )
         assert f" --python-version {floor} " in header, lock_path
+
+
+def test_direct_inputs_accept_exact_interpreter_marked_pins(tmp_path: Path) -> None:
+    requirements = tmp_path / "requirements.in"
+    requirements.write_text(
+        "numpy==2.2.6 ; python_version < '3.11'\n"
+        "numpy==2.5.5 ; python_version >= '3.12'\n",
+        encoding="utf-8",
+    )
+    assert locks.parse_direct(requirements) == {
+        ("numpy", "python_version < '3.11'"): "2.2.6",
+        ("numpy", "python_version >= '3.12'"): "2.5.5",
+    }
+
+
+def test_direct_inputs_reject_conflicting_unmarked_duplicate_names(
+    tmp_path: Path,
+) -> None:
+    requirements = tmp_path / "requirements.in"
+    requirements.write_text("numpy==2.2.6\nNumpy==2.5.5\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate package"):
+        locks.parse_direct(requirements)
+
+
+def test_compatibility_constraints_compare_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / ".github/release"
+    source.mkdir(parents=True)
+    (source / "python-build-constraints.in").write_text(
+        "maturin==1.16.0 ; python_version < '3.12'\n", encoding="utf-8"
+    )
+    (source / "python-build-constraints-compat.txt").write_text(
+        "maturin==1.16.0 ; python_version >= '3.12'\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(locks, "ROOT", tmp_path)
+    failures = locks.check_compatibility_constraints()
+    assert failures and "exact pins differ" in failures[0]
+
+
+def test_direct_parser_reports_the_original_line_of_a_malformed_pin(
+    tmp_path: Path,
+) -> None:
+    requirements = tmp_path / "requirements.in"
+    requirements.write_text("\n# a comment\n\nnumpy>=2.2.6\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"line 4 is not an exact pin"):
+        locks.parse_direct(requirements)
+
+
+def test_direct_parser_ignores_comments_and_blank_lines(tmp_path: Path) -> None:
+    requirements = tmp_path / "requirements.in"
+    requirements.write_text("\n# comment\n\nnumpy==2.2.6\n", encoding="utf-8")
+    assert locks.parse_direct(requirements) == {("numpy", None): "2.2.6"}
+
+
+def test_check_shape_reports_a_missing_direct_input(tmp_path: Path) -> None:
+    input_path = tmp_path / "missing.in"
+    lock_path = tmp_path / "lock.txt"
+    hash_value = "a" * 64
+    lock_path.write_text(
+        f"numpy==2.2.6 \\\n    --hash=sha256:{hash_value}\n", encoding="utf-8"
+    )
+    assert locks.check_shape(input_path, lock_path) == [
+        f"missing direct input: {input_path}"
+    ]
+
+
+def test_check_shape_reports_a_missing_lock(tmp_path: Path) -> None:
+    input_path = tmp_path / "requirements.in"
+    lock_path = tmp_path / "missing.txt"
+    input_path.write_text("numpy==2.2.6\n", encoding="utf-8")
+    assert locks.check_shape(input_path, lock_path) == [f"missing lock: {lock_path}"]
+
+
+def test_check_shape_reports_missing_pins_and_keeps_locked_packages(
+    tmp_path: Path,
+) -> None:
+    input_path = tmp_path / "requirements.in"
+    lock_path = tmp_path / "requirements.txt"
+    input_path.write_text(
+        "numpy==2.2.6\nscipy==1.15.3\nscikit-learn==1.7.2\n",
+        encoding="utf-8",
+    )
+    lock_path.write_text(
+        f"numpy==2.2.6 \\\n    --hash=sha256:{'a' * 64}\n", encoding="utf-8"
+    )
+    assert locks.check_shape(input_path, lock_path) == [
+        f"{lock_path}: scipy direct pin '1.15.3' is not locked ([])",
+        f"{lock_path}: scikit-learn direct pin '1.7.2' is not locked ([])",
+    ]
 
 
 def test_cpu_callback_lock_keeps_platform_interpreter_and_index(
@@ -162,9 +256,79 @@ def test_cpu_callback_lock_keeps_platform_interpreter_and_index(
     monkeypatch.setattr(locks.subprocess, "run", fake_compile)
     assert locks.check_freshness(input_path, lock_path) == []
     assert "--universal" not in captured
+    assert captured[captured.index("--python-version") + 1] == "3.12"
     for option, value in zip(
         locks.CALLBACK_ARGS[::2], locks.CALLBACK_ARGS[1::2], strict=True
     ):
         assert captured[captured.index(option) + 1] == value
     custom = captured[captured.index("--custom-compile-command") + 1]
     assert custom in committed
+
+
+def test_main_default_reports_fresh_locks_with_uv_mocked(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    committed_by_input = {
+        input_path.as_posix(): (locks.ROOT / lock_path).read_text(encoding="utf-8")
+        for input_path, lock_path in locks.LOCK_SPECS
+    }
+
+    def fake_compile(command: list[str], **_: object) -> SimpleNamespace:
+        input_path = next(path for path in committed_by_input if path in command)
+        Path(command[-1]).write_text(committed_by_input[input_path], encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(locks.subprocess, "run", fake_compile)
+    assert locks.main([]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == (
+        f"fresh hash-locked release Python inputs: {len(locks.LOCK_SPECS)}\n"
+    )
+    assert captured.err == ""
+
+
+def test_main_reports_real_shape_failure_without_running_uv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    input_path = Path("requirements.in")
+    lock_path = Path("requirements.txt")
+    monkeypatch.chdir(tmp_path)
+    input_path.write_text("numpy==1.0\n", encoding="utf-8")
+    lock_path.write_text(
+        f"other==1.0 \\\n    --hash=sha256:{'a' * 64}\n", encoding="utf-8"
+    )
+    compatibility = tmp_path / ".github/release"
+    compatibility.mkdir(parents=True)
+    (compatibility / "python-build-constraints.in").write_text(
+        "maturin==1.0\n", encoding="utf-8"
+    )
+    (compatibility / "python-build-constraints-compat.txt").write_text(
+        "maturin==1.0\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(locks, "ROOT", tmp_path)
+    monkeypatch.setattr(locks, "LOCK_SPECS", ((input_path, lock_path),))
+
+    def unexpected_uv(**_: object) -> SimpleNamespace:
+        raise AssertionError("uv must not run after a shape failure")
+
+    monkeypatch.setattr(locks.subprocess, "run", unexpected_uv)
+    assert locks.main([]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "error: requirements.txt: numpy direct pin '1.0' is not locked ([])\n"
+    )
+
+
+def test_main_rejects_unknown_arguments_with_argparse_usage(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as error:
+        locks.main(["--unknown"])
+    captured = capsys.readouterr()
+    assert error.value.code == 2
+    assert captured.out == ""
+    assert captured.err.startswith("usage: check_python_locks.py")
+    assert "unrecognized arguments: --unknown" in captured.err

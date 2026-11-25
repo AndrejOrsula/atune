@@ -986,9 +986,9 @@ class BenchmarkWorkflowContractTests(unittest.TestCase):
         self.assertIn("crate benchmark README", docs)
         self.assertIn("#running-it", docs)
         for pin in (
-            "optuna==4.9.0",
+            "optuna==5.1.0",
             "kurobako==0.2.1",
-            "cmaes==0.13.0",
+            "cmaes==0.13.1",
             "scipy==1.15.3",
             "numpy==2.2.6",
         ):

@@ -1,15 +1,7 @@
 ## Read a study after the fact
 
-A study is a file, and every command below only reads it. That has consequences
-worth spelling out: you can inspect a run that finished last week, on a machine
-that no longer exists, from a copy of the file; you can inspect one that is still
-running, from another terminal, without slowing it down or risking it; and none of
-it needs a server, a database or a browser.
-
-The directory this page runs in contains one study, `thermostat.atj`. It is
-what the tuning page's command produced under atune's earlier, univariate TPE
-default — twelve trials of a simulated thermostat, searching two controller
-gains:
+From this directory, run `atune best --study thermostat.atj` to print the
+best completed trial and its parameter values:
 
 ```console
 $ atune best --study thermostat.atj
@@ -19,11 +11,9 @@ best trial #11: f = 1.277267
 
 ```
 
-`best` answers the only question most runs are asked: what should I set? For a
-minimising study it is the smallest objective among the *completed* trials —
-failed and pruned trials are not candidates, and a study with no completed trial
-says so instead of inventing one. A completed trial without an objective also
-cannot be ranked.
+`best` selects the lowest objective among completed trials. Failed and pruned
+trials are excluded. If no trial completed, atune reports that; a completed trial
+without an objective cannot be ranked.
 
 ### Every trial, not just the winner
 
@@ -45,21 +35,15 @@ $ atune trials --study thermostat.atj
 
 ```
 
-The `#` column is the trial *number*, which is the study's own counter and the
-thing determinism is stated in terms of: trial 7 of a study is trial 7 whatever
-ran it. `state` is one of `waiting`, `running`, `paused`, `complete`, `pruned` or
-`failed`, and a trial with no objective prints `—` in that column rather than a
-misleading `0`.
+`#` is the stable trial number. `state` is `waiting`, `running`, `paused`,
+`complete`, `pruned` or `failed`; a trial without an objective shows `—`.
 
-Read across the table and the shape of this particular search shows up: the ten
-random trials at the top cover the space, `ki` above `0.02` is uniformly bad
-(trials 1 and 4, the two worst), and the last two — the ones TPE chose once it had
-those ten to learn from — close in on the best corner of it.
+Trials 0–9 are random startup trials; TPE proposes trials 10 and 11. Trial 11
+has the lowest objective in this run.
 
 ### For a script, not a screen
 
-Both commands take `--format json`, which prints the same facts with no column
-alignment to parse:
+Add `--format json` for machine-readable output:
 
 ```console
 $ atune best --study thermostat.atj --format json
@@ -80,17 +64,12 @@ $ atune best --study thermostat.atj --format json
 
 ```
 
-`values` is always the list — one entry per direction the study was created with.
-`value` is that single number again for the single-objective case that most
-studies are, and `null` when there is more than one, because a trial on a
-multi-objective front has no one value to report. `error` carries the message of a
-failed trial and is `null` otherwise.
+`values` contains one value per objective direction. `value` repeats the single
+objective, or is `null` for multi-objective studies. `error` contains a failed
+trial's message and is otherwise `null`.
 
-`id` and `number` are two different things and both are printed on purpose. The
-number is the study's own counter, and it is the determinism key — the seeds of
-trial *n* are derived from it. The id addresses the trial inside its storage
-backend, is unique across every study in that storage, and may have gaps. They
-happen to coincide here, in a journal holding one study; quote the number.
+Use `number` as the study's deterministic trial index. `id` identifies a trial
+within its storage backend, is unique across studies there, and may have gaps.
 
 ### Which knob mattered
 
@@ -102,15 +81,10 @@ kp                 0.182265
 
 ```
 
-The ranking is PED-ANOVA, computed from the study's own trials: it asks how much
-of the variation in the objective each parameter accounts for, and normalises the
-answers to sum to one. `--raw` prints them un-normalised.
-
-Read it as a statement about *this* study, not about thermostats: twelve trials
-is a small sample, and a parameter that was searched over a narrow range cannot
-look important however much it matters. Here it is telling the truth — an
-over-large `ki` wrecks the run, as trials 1 and 4 show — but that is confirmed by
-looking at the table, not asserted by the number.
+PED-ANOVA scores each parameter's share of objective variation and normalises
+the scores to sum to one; `--raw` omits normalisation. Interpret them within this
+study: twelve trials and narrow parameter ranges can hide effects. Here `ki` is
+most important, consistent with poor results at trials 1 and 4.
 
 ### A report you can send to someone
 
@@ -119,11 +93,8 @@ $ atune report --study thermostat.atj --out report.html
 
 ```
 
-That writes a single self-contained HTML file: no assets, no network, no
-JavaScript, so it survives being emailed, committed or opened from a USB stick.
-Omit `--out` and it goes to standard output instead, which is how it ends up in a
-CI artefact. The `...` on the second line below is not output — it is how this
-page, which is checked against the CLI's real output, says "and the rest of it":
+`--out` writes a self-contained HTML file; omit it to write the report to stdout.
+The `...` below marks omitted output in this checked example:
 
 ```console
 $ atune report --study thermostat.atj
@@ -134,16 +105,9 @@ $ atune report --study thermostat.atj
 
 ### While it is still running
 
-The one command that cannot be shown on a page is `atune top --study thermostat.atj`: a live view that takes over the terminal, re-reading the study
-every second (`--interval MS` to change that) and redrawing. It is read-only like
-everything else here, so it is safe to point at a study that four workers are
-writing to.
+Run `atune top --study thermostat.atj` for a read-only live view; it refreshes
+every second. Set `--interval MS` to change the refresh period.
 
-To hand the study to Optuna's tooling instead — `optuna-dashboard`, or a Python
-script that expects an Optuna study — `atune export` writes an Optuna journal file
-or an RDB-sqlite database from the same file.
-
-One more reader belongs to this set: `atune doctor` reads the same file and
-reports findings that likely cost you budget — a crowded bound, a range on the
-wrong scale — each with a paste-ready fix. The how-to *Read a doctor report*
-walks through one.
+Use `atune export` to create an Optuna journal or SQLite database. `atune doctor`
+reports likely search-space issues and gives paste-ready fixes; see *Read a doctor
+report* for an example.

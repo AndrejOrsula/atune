@@ -8,32 +8,30 @@ and their generated sibling stubs are typing artifacts, not documentation source
 
 # Python API
 
-The reference for the `atune` package: every class, every method and every
-factory, with the signatures and defaults the extension module actually
-carries. It is generated from the installed module, so it cannot describe a
-binding that is not there.
+Reference for every `atune` class, method and factory, including the signatures
+and defaults carried by the installed extension module.
 
-The same objects are documented one layer down in the [Rust API](rust.md) —
-`atune.Study` is a handle on `atune::Study`. Both surfaces share one
-implementation, and the [parity gate](../project/contributing.md#the-parity-gate) checks that
-they produce bit-identical results.
+The [Rust API](rust.md) documents the underlying implementation (`atune.Study`
+wraps `atune::Study`). The [parity gate](../project/contributing.md#the-parity-gate)
+checks that both surfaces produce bit-identical results.
 
-The wheel uses a mixed package: the import shim and native extension sit beside
-the generated typing files `atune/__init__.pyi`, `atune/samplers.pyi`,
-`atune/schedulers.pyi`, `atune/pb2.pyi`, and the `atune/py.typed` marker.
+The wheel includes the import shim, native extension, generated typing files
+(`atune/__init__.pyi`, `atune/samplers.pyi`, `atune/schedulers.pyi`,
+`atune/pb2.pyi`) and `atune/py.typed`.
 
 `Study.trials_dataframe()` returns a column mapping: numeric columns are NumPy
 arrays, while state and categorical columns are Python lists. NumPy is optional;
-install `atune[dataframe]` for this operation. Import and optimization do not load it.
+install `atune[dataframe]` for this operation. Import and optimization do not
+load it.
 
 !!! note "`seed=` on a sampler raises"
-    `atune.samplers.Random(seed=…)` and `atune.samplers.Tpe(seed=…)` keep
-    Optuna's keyword in their signatures, and passing it raises `AtuneError`
-    naming the knob that does work. Determinism comes from the **study** seed —
+    `atune.samplers.Random(seed=…)` and `atune.samplers.Tpe(seed=…)` retain
+    Optuna's keyword but raise `AtuneError` naming the effective setting.
+    Determinism comes from the **study** seed —
     `atune.create_study(seed=…)` — from which every per-trial sampler, scheduler
     and objective seed is derived, so a per-sampler seed has nothing left to
     govern. It raises rather than being ignored because a keyword that is
-    accepted and does nothing makes the script run and mean something else.
+    accepted no-op makes the script run with unintended semantics.
 
 ## `atune`
 
@@ -42,11 +40,9 @@ install `atune[dataframe]` for this operation. Import and optimization do not lo
 ## `atune.samplers`
 
 !!! note "Compiled submodule, generated sibling stub"
-    `atune.samplers` is registered by Rust's `#[pymodule]`. The wheel also
-    carries the generated `atune/samplers.pyi`, so mypy and pyright discover
-    the factory signatures even though there is no `atune/samplers.py` source
-    file. The factories are listed below because the API page imports the
-    compiled module for its runtime reference.
+    Rust's `#[pymodule]` registers `atune.samplers`; the wheel's generated
+    `atune/samplers.pyi` exposes signatures to mypy and pyright. This page lists
+    the factories because it imports the compiled module for runtime reference.
 
     `Sampler`, `Random`, `Grid`, `Tpe`, `Qmc`, `Dehb`, `Nsga2`, `Nsga3`,
     `CmaEs`, `GpEi`, `Auto`, `Carbs` —
@@ -59,11 +55,9 @@ install `atune[dataframe]` for this operation. Import and optimization do not lo
 ## `atune.schedulers`
 
 !!! note "Compiled submodule, generated sibling stub"
-    `atune.schedulers` is registered by Rust's `#[pymodule]`. The wheel also
-    carries the generated `atune/schedulers.pyi`, so mypy and pyright discover
-    the factory signatures even though there is no `atune/schedulers.py` source
-    file. The factories are listed below because the API page imports the
-    compiled module for its runtime reference.
+    Rust's `#[pymodule]` registers `atune.schedulers`; the wheel's generated
+    `atune/schedulers.pyi` exposes signatures to mypy and pyright. This page
+    lists the factories because it imports the compiled module for runtime reference.
 
     `Scheduler`, `Median`, `Percentile`, `Asha`, `Hyperband`, `Patient`,
     `Wilcoxon`, `Pbt`, `Pb2`, `FreezeThaw` — each returns an opaque handle for

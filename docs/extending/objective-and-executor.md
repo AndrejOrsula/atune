@@ -1,15 +1,8 @@
 # Write an objective or an executor
 
-The sampler seam decides *what* a trial tries and the scheduler seam decides *what
-happens to it*. This one decides **how it gets evaluated**: on a thread in this
-process, in a child process, or somewhere neither of those describes — a job
-queue, a cluster scheduler, a rig with hardware in the loop.
-
-There is one sentence to take away before the detail. **An executor is not a new
-loop; it is an `Objective`.** The subprocess executor that ships with atune is an
-ordinary implementation of the trait, and its `run` method is a thin wrapper over
-the study's own `optimize_with`. That is why it inherits parallelism, retries,
-budgets and resume rather than reimplementing them, and it is the shape to copy.
+An `Objective` evaluates a trial. An executor is an `Objective` that delegates
+evaluation elsewhere; atune's subprocess executor uses the same study loop, so it
+inherits its parallelism, retries, budgets, and resume behavior.
 
 ## The objective seam
 
@@ -38,15 +31,10 @@ chosen at run time.
 | Constraints | Recording constraint values alongside the objective, for a constrained study. |
 | Budget and identity | The trial's number, its ids, and what remains of the study's budget. |
 
-The chain matters when you write an objective that suggests conditionally: a
-relative draw is used only when it was made under **exactly** the distribution you
-ask for, and otherwise the independent path answers, keyed on the parameter's name
-and distribution. [Search spaces](../concepts/search-spaces.md) is the full story.
-
-For determinism, take every random number from the seeds the context hands you.
-Ambient entropy cannot be saved by anything else in the system, and a
-process-global generator that nothing seeds is not reproducible in one language,
-let alone two.
+Conditional suggestions reuse a relative draw only when its distribution matches
+exactly; otherwise the independent path samples by parameter name and distribution.
+See [Search spaces](../concepts/search-spaces.md) for details. Use the context's
+seeds for randomness so results remain reproducible.
 
 ## Errors are how you reach the other terminal states
 
@@ -60,15 +48,10 @@ An objective does not set a trial's state; the error it returns does.
 | any other error | failed, with the message kept in the record |
 | a Rust panic | is not caught around the objective. In a sequential run it unwinds through the driver; with threaded workers the worker join reports `Error::Storage`. It does not become a failed trial, which may remain `Running` until stale-lease failover. |
 
-Study lifecycle observers run after the associated event is committed. If an
-observer panics, the panic propagates to its caller; the committed event is not
-rolled back.
-
-The Python binding has a separate boundary: an exception from a Python objective
-is recorded as a failed trial, while an exception from a Python application
-callback skips the remaining callbacks for that trial. The run continues, then
-re-raises the first Python exception after the run; the callback error does not
-change the already committed trial state.
+Lifecycle observers run after the event commits; a panic propagates without
+rolling back that event. In Python, objective exceptions fail the trial.
+Application-callback exceptions skip remaining callbacks for that trial, then
+the run re-raises the first exception without changing the committed trial state.
 
 The first two are **sentinels, not faults**: `report` returns them, and letting `?`
 propagate is the idiomatic path rather than a shortcut — the study listing below
@@ -86,13 +69,10 @@ carries the `ctx.report(step, &values)?` call, applied to this curve:
 | The subprocess executor | The thing to evaluate is a program | A command template and a result convention |
 | `ask` / `tell` by hand | The driver has to stay in charge — a submission script, a queue consumer, a notebook | Your own parallelism, retries and panic handling |
 
-`ask` and `tell` are not a lower-tier API: `optimize` is "a convenience loop over
-ask/tell and nothing more". `ask` still checks the budget, still has storage assign
-the contiguous trial number, still derives the sampler seed and still persists the
-joint sample as one batch write, so a hand-rolled loop keeps every determinism
-property. What it does *not* keep is what the loop layered on top — the thread
-fan-out and retry policy. A panic from an objective propagates through the
-driver; a hand-written loop must choose its own panic boundary.
+`optimize` is a convenience loop over `ask`/`tell`. The handshake retains budget
+checks, storage-assigned trial numbers, derived sampler seeds, and batch-persisted
+joint samples. A hand-written driver must provide its own parallelism, retries,
+and panic boundary.
 
 `tell` has three siblings — `tell_pruned`, `tell_failed` and `tell_paused` — which
 are how a hand-rolled driver reaches the states an `Objective` reaches by returning
@@ -110,10 +90,8 @@ The shipped executor spawns a child per trial, feeds it the sampled parameters, 
 reads a result back. It lives behind the `system` feature, because spawning a child
 is operating-system code that `wasm32` does not have.
 
-Substitution is **argv-level and shell-free**: a program and its argument templates
-are handed to the process API as an explicit argument vector, so there is no
-`/bin/sh -c`, no word splitting, no glob expansion, and no shell-metacharacter
-surface. A sampled value of `; rm -rf /` is one literal argument.
+Substitution is **argv-level and shell-free**: the child receives an explicit
+argument vector, with no shell expansion. Sampled values remain literal arguments.
 
 The contract the child honours has two halves:
 
@@ -140,18 +118,12 @@ the trust boundary is the one the user already accepted by naming the program.
 
 ## Writing your own executor
 
-Implement `Objective`, and inside `evaluate` do whatever getting a number costs
-you: submit a job and block on it, post to a queue and await a reply, drive a rig.
-You get the study loop's parallelism for free by setting the study's parallelism —
-your `evaluate` is simply called on several threads, so keep it `Send + Sync` and
-keep any shared client behind a lock or a pool.
+Implement `Objective` and submit or await work inside `evaluate`. Study parallelism
+calls `evaluate` on several threads, so keep the implementation `Send + Sync` and
+protect shared clients with a lock or pool.
 
-Two things not to do. Do not sample parameters yourself and hand them in: suggest
-them through the context, so trial *n* gets the sampler's decision for *n* and
-nothing else — that is exactly what the subprocess executor does, iterating the
-declared schema in order and injecting nothing. And do not spawn your own trial
-loop when an `Objective` will do; reach for `ask`/`tell` only when the driver
-genuinely cannot be called by atune.
+Suggest parameters through the context; do not sample them yourself. Use
+`ask`/`tell` only when atune cannot drive the external system through an objective.
 
 ## Where to go next
 

@@ -1,95 +1,36 @@
-//! `AutoSampler`: a rule-based sampler pick from a study's shape and budget.
+//! Rule-based sampler selection from a study's space, budget, and objective
+//! directions. [`auto_sampler`] is deterministic and opt-in; the study default
+//! remains [`Random`]. Pass its returned sampler to
+//! [`StudyBuilder::sampler`](crate::study::StudyBuilder::sampler).
 //!
-//! [`auto_sampler`] answers "which built-in sampler should this study use?"
-//! from three cheap, static inputs — the [`SpaceSchema`], the [`Budget`] and
-//! the objective [`Direction`]s — with **no meta-learning, no ambient state and
-//! no RNG**: the same inputs always yield the same pick (the [determinism
-//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
-//! It is **opt-in by construction**:
-//! the [`StudyBuilder`](crate::study::StudyBuilder) default stays
-//! [`Random`], so a caller that ignores this helper
-//! regresses nothing. Pass the returned `Arc<dyn Sampler>` to
-//! [`StudyBuilder::sampler`](crate::study::StudyBuilder).
+//! # Selection rules
 //!
-//! # The rule ladder
+//! <a id="the-rule-ladder"></a>
 //!
-//! The first matching rule wins, top to bottom:
-//!
-//! 1. **Multi-objective** (`directions.len() > 1`) → [`Nsga2`]
-//!    — the default front-ranking built-in (`Nsga3`, and `Tpe` and `GpEi`
-//!    in their multi-objective modes, are opt-in).
-//! 2. **Empty space** (nothing to sample) → [`Random`].
-//! 3. **Small finite space the budget can enumerate** — a finite
-//!    [`cardinality`](crate::space::SpaceSchema) `c ≤ 256` with a trial budget
-//!    of at least `c` — → [`Grid`]: exhaustive
-//!    enumeration is optimal when it is affordable.
-//! 4. **A budget too small to fit a model** (`max_trials < 8`) →
-//!    [`Qmc`]: a low-discrepancy space-filling design beats
-//!    both uniform random and a starved history model on a handful of points.
-//! 5. **Categorical-heavy** (at least half the parameters are categorical or
-//!    boolean) → [`Tpe`]: TPE models categorical and mixed
-//!    spaces natively, where a continuous GP kernel does not.
-//! 6. **All-continuous with an adequate budget**, by dimension:
-//!    **low-dimensional** (`dim ≤ 8`) → `GpEi` (the `gp` feature), else [`Tpe`];
-//!    **medium-dimensional** (`9 ≤ dim ≤ 40`) → `Cmaes` (the `cmaes` feature) with
-//!    a budget that covers it when every dimension is a non-degenerate,
-//!    unstepped float with finite bounds and span, else [`Tpe`]. So a small
-//!    continuous space never picks CMA-ES, whether or not `gp` is compiled in.
-//! 7. **Anything else** (a mixed space that is not categorical-heavy) →
-//!    [`Tpe`].
-//!
-//! [`Random`] is deliberately reserved for the
-//! degenerate cases (rules 2); everywhere else a history-aware sampler
-//! dominates uniform random as a default. `Dehb` and `Carbs` are **not**
-//! auto-selected: DEHB needs a multi-fidelity objective (intermediate reports
-//! against a resource budget) and CARBS needs a per-trial cost signal, neither
-//! of which this static entry point can detect — selecting them blind would
-//! misconfigure the study.
+//! The first matching rule wins: multi-objective studies use [`Nsga2`]; empty
+//! spaces use [`Random`]; closed finite spaces of at most 256 points use [`Grid`] when
+//! the trial budget can enumerate them; budgets below eight trials use [`Qmc`];
+//! spaces with at least half categorical or boolean parameters use [`Tpe`].
+//! Other all-continuous spaces use GP-EI at up to eight dimensions when `gp` is
+//! enabled and the trial budget is at least four times the dimension. At
+//! dimensions 9 through 40, CMA-ES is selected when `cmaes` is enabled, no
+//! growth policy is open, the budget is at least `max(50, 10 × dimensions)`,
+//! and every axis is a non-degenerate, unstepped float with finite bounds and
+//! span. Other cases use TPE. An open policy skips Grid and CMA-ES; open
+//! multi-objective studies are unsupported. DEHB and CARBS are not selected
+//! because this helper cannot infer multi-fidelity reports or a cost signal.
 //!
 //! # Introspection
 //!
-//! [`auto_sampler`] is [`auto_sampler_choice`] (the nameable
-//! [`SamplerChoice`] discriminant, the pick without constructing the sampler)
-//! followed by construction, so a caller can log or assert the decision without
-//! building anything.
+//! [`auto_sampler_choice`] exposes the decision as [`SamplerChoice`] without
+//! constructing the sampler. [`AutoSamplerSettings::with_gp_cost_budget`]
+//! optionally switches from GP-EI to TPE when a deterministic work estimate
+//! exceeds the configured budget; it is disabled by default.
 //!
 //! # Cost-aware GP routing (opt-in)
 //!
-//! GP-EI refits its Gaussian process on every ask, and the fit factors an
-//! `n × n` covariance (`O(n³)`, Rasmussen & Williams 2006, *Gaussian Processes
-//! for Machine Learning*, Algorithm 2.1) — several times, for the
-//! marginal-likelihood multi-start — so its per-ask cost grows cubically with
-//! the completed-trial count `n`, up to the fit's `gp::MAX_TRAIN` (512)
-//! sliding window.
-//! [`AutoSamplerSettings::with_gp_cost_budget`] bounds that cost: when the
-//! ladder picks `GpEi`, [`auto_sampler_with`] hands back a router that asks
-//! GP-EI only while the **estimated per-ask cost**
-//!
-//! ```text
-//! cost(n, d) = n³ + n²·d        n = min(completed trials, gp::MAX_TRAIN)
-//! ```
-//!
-//! ([`gp_ask_cost`]: the Cholesky's cubic term plus the `n²·d` covariance
-//! assembly, in abstract work units — the factorization's constant factor and
-//! the fit's restart count are absorbed into the budget) stays within the
-//! budget, and asks [`Tpe`] — the ladder's own non-GP continuous route — from
-//! then on. Equivalently, GP-EI serves every ask made with at most
-//! <code>[gp_cost_trial_cap](d, budget)</code> completed trials and TPE every later one.
-//! The rule reads only the trial count and the dimension: **no wall clock**, so
-//! the switch lands on the same trial on every machine. Completed trials stay
-//! completed, so the switch happens at most once.
-//!
-//! [`DEFAULT_GP_COST_BUDGET`] is the stated calibration: `cost(256, 8)`, so a
-//! study at the GP's largest auto-selected dimension (8) switches after its
-//! 256th completed trial — half the fit window, so the budget binds before the
-//! window does. The setting is **off by default** ([`AutoSamplerSettings::new`])
-//! and [`auto_sampler`] never enables it, so default routing is unchanged.
-//!
-//! Both delegates are stateless-by-recomputation (they refit from the
-//! [study view](atune_core::study::StudyView) on every ask and persist
-//! nothing), so the mid-study switch is valid by construction: TPE simply
-//! models the history GP-EI built. The routed study keeps single-worker
-//! determinism plus replay, the promise both delegates make.
+//! The routing thresholds and GP work estimate are policy choices, not learned
+//! values. See the referenced sampler documentation for algorithm behavior.
 
 use std::sync::Arc;
 

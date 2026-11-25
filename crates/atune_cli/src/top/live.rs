@@ -7,10 +7,10 @@ use crate::cli::TopArgs;
 use crate::common::{self, CliResult};
 use crate::summary::StudySummary;
 use atune::study::StudyReader;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
-use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use ratatui::{Terminal, crossterm};
 
 /// The smallest refresh interval the loop honours, in milliseconds. A too-eager
 /// timer would replay the journal tail continuously for no visible gain.
@@ -218,10 +218,10 @@ mod tests {
     };
     use atune::study::{Direction, StudyConfig, StudyReader, StudyView};
     use atune::trial::{FrozenTrial, Intermediate, TrialRecord, TrialState, TrialTemplate};
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use ratatui::layout::Rect;
     use std::cell::Cell;
     use std::collections::BTreeMap;

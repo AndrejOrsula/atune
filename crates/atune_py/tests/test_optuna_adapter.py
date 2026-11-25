@@ -1,4 +1,4 @@
-"""Required installed-wheel gate against Optuna 5.0.0; no dependency skips."""
+"""Required installed-wheel gate against Optuna 5.1.0; no dependency skips."""
 
 from __future__ import annotations
 
@@ -14,16 +14,15 @@ import venv
 from pathlib import Path
 from types import SimpleNamespace
 
+import atune
 import optuna
 import pytest
 from atune.optuna import to_optuna_study
 
-import atune
-
 
 @pytest.fixture(autouse=True)
 def pinned_wheel() -> None:
-    assert optuna.__version__ == "5.0.0", "the adapter gate requires Optuna 5.0.0"
+    assert optuna.__version__ == "5.1.0", "the adapter gate requires Optuna 5.1.0"
     assert "site-packages" in str(Path(atune.__file__).resolve())
     assert importlib.metadata.version("atune") == atune.__version__
 

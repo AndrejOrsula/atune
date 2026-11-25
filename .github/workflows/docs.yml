@@ -72,7 +72,7 @@ env:
   # The GUI line: `atune_gui` and `atune_showcase` declare
   # `rust-version = 1.95`, so the wasm demo builds on this toolchain.
   GUI_RUST: "1.95.0"
-  RUST_NIGHTLY: "nightly-2026-07-26"
+  RUST_NIGHTLY: "nightly-2026-11-24"
   CARGO_TERM_COLOR: always
   # 3.10 is the abi3 floor, so the wheel this job builds and installs is
   # the oldest interpreter the project supports; 3.10.22 is its final
@@ -80,10 +80,10 @@ env:
   PYTHON_VERSION: "3.10.22"
   # The optional `python-3-12` leg: the newest 3.12 release with a
   # setup-python Linux asset.
-  OPTIONAL_PYTHON_VERSION: "3.12.15"
-  UV_VERSION: "0.8.24"
+  OPTIONAL_PYTHON_VERSION: "3.12.16"
+  UV_VERSION: "0.13.10"
   # The wasm bundler (`install trunk`); `release-staging.yml` pins the same.
-  TRUNK_VERSION: "0.21.14"
+  TRUNK_VERSION: "0.22.2"
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -126,7 +126,7 @@ jobs:
       # the GUI crates the published reference also covers), or it fails before
       # compiling anything with a message about MSRV rather than about
       # documentation.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.RUST_NIGHTLY }}
 
@@ -134,7 +134,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.GUI_RUST }}
           targets: wasm32-unknown-unknown
@@ -143,7 +143,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -177,7 +177,7 @@ jobs:
           test -s "${pythonLocation:?}/lib/libpython3.10.so"
           printf 'LIBRARY_PATH=%s/lib%s\n' "$pythonLocation" "${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
 
@@ -290,14 +290,14 @@ jobs:
           # `numpy` is the runtime import `atune_py`'s dataframe test exercises.
           uv pip install --require-hashes --only-binary=:all: -r .github/release/python-docs-build-requirements.txt
 
-      # Gate 11 discovers every Python example, including the CPU callbacks.
+      # Gate 11 runs every ordinary example on the reference CPython 3.10.
+      # The three CPU training examples use patched filelock on Python 3.12.16;
+      # the required X64 `release_gate` runs them from the same examples suite.
       - name: install optional Python example dependencies
         run: |
           set -euo pipefail
-          uv pip install --require-hashes --only-binary=:all: \
-            --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match \
-            -r .github/release/python-adoption-requirements.txt -r .github/release/python-callback-requirements.txt
-          python -c 'import optuna, torch; assert optuna.__version__ == "5.0.0"; assert torch.__version__ == "2.7.1+cpu"; assert torch.version.cuda is None'
+          uv pip install --require-hashes --only-binary=:all: -r .github/release/python-adoption-requirements.txt
+          python -c 'import optuna; assert optuna.__version__ == "5.1.0"'
 
       # A real wheel, not `maturin develop`: it is what a user installs, it is
       # what `mkdocstrings` should be documenting, and the deploy job installs the
@@ -360,7 +360,7 @@ jobs:
 
       # Gate 11.
       - name: gate 11 — every Python example runs
-        run: python -m pytest examples/python -q
+        run: python -m pytest examples/python -q -k "not cpu_training_example"
 
       # The resolver's and the assembly hook's own tests. Once ungated: they
       # existed and ran only when someone ran them by hand.
@@ -728,7 +728,7 @@ jobs:
         shell: bash
         run: bash .github/release/bootstrap_rustup_path.sh
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # upstream commit of 2026-10-16
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -784,7 +784,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
 
@@ -842,7 +842,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.UV_VERSION }}
 

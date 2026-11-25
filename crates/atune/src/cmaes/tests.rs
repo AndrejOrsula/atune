@@ -1577,10 +1577,10 @@ fn separable_multi_step_h_sigma_matches_hand_equations() {
         assert!(state.cov.iter().all(|value| value.is_finite()));
         // The independently written reference uses a full covariance helper;
         // sep-CMA's contract zeroes its off-diagonals after each update.
-        for i in 0..dim {
-            for j in 0..dim {
+        for (i, row) in reference.cov.iter_mut().enumerate() {
+            for (j, value) in row.iter_mut().enumerate() {
                 if i != j {
-                    reference.cov[i][j] = 0.0;
+                    *value = 0.0;
                 }
             }
         }

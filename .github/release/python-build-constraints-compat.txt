@@ -2,5 +2,4 @@
 # The separate hashed build lock is downloaded with --require-hashes before the
 # isolated build; putting --hash options in a constraint file enables pip's
 # require-hashes mode before it evaluates pyproject's declared range.
-maturin==1.15.0
-numpy==2.2.6
+maturin==1.16.0

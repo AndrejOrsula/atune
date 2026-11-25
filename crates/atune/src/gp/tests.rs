@@ -574,7 +574,6 @@ fn optuna_search_on_is_the_default_bit_for_bit() {
         for pending in [false, true] {
             let base = GpEi::new().with_ard(ard).with_pending_points(pending);
             let default = base
-                .clone()
                 .sample_relative(&study, &meta(717, 20), &space)
                 .unwrap();
             let on = base

@@ -1351,7 +1351,11 @@ mod tests {
 
         assert!(matches!(error, Error::ResourceLimit { resource, limit: 0 }
             if resource == super::super::importer::IMPORT_MODEL_ENTRIES_RESOURCE));
-        assert!(trial.system_attrs.is_empty());
+        assert_eq!(
+            trial.system_attrs.len(),
+            0,
+            "rejected attrs are not retained"
+        );
     }
 
     #[test]

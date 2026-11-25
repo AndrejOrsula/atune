@@ -1,40 +1,25 @@
-"""Runs every claim the Optuna migration page makes, so none of them can drift.
+"""Checks the API mappings in ``docs/howto/migrate-from-optuna.md``.
 
-``docs/howto/migrate-from-optuna.md`` is a mapping between two APIs, and a mapping
-written as prose is a mapping that goes stale the next time a keyword moves. Every
-row of that page's tables is therefore *this file*: the names it says are accepted
-are called here, the traps it warns about are reproduced here, and the errors it
-promises are caught here by type. If the binding changes under it, this example
-stops running and both ``pytest examples/python`` and the documentation build's
-snippet resolution redden with it.
+The page's supported names, migration traps and errors are exercised here, so
+an API change cannot silently make its examples stale.
 
-Build and install the wheel first, e.g. from ``crates/atune_py``::
+From the checkout, with a virtual environment active, run::
 
-    maturin develop --release
-
-then run::
-
+    maturin develop --release -m crates/atune_py/Cargo.toml
     python examples/python/migrate.py
 
 Why this one is Python-only
 --------------------------
 
-Every other example here has a Rust twin that ``cargo dev check-parity`` compares
-it against, bit for bit. This one is about the *Python* surface's relationship to
-another *Python* library's surface, so there is nothing for a Rust arm to be. It is
-recorded in ``examples/parity.toml`` as ``[[unpaired]]`` with that reason, which is
-the manifest's way of distinguishing "one language on purpose" from "a gap".
+This example compares two Python APIs, so it has no Rust twin. Its
+``examples/parity.toml`` entry marks it ``[[unpaired]]`` for that reason.
 
 What it does *not* do
 ---------------------
 
-Optuna is optional. When it is installed, the final check imports it explicitly
-and exercises its real TrialPruned class. The wheel itself never imports Optuna;
-all other checks run without it. The installed-wheel gate pins Optuna 5.0.0.
-
-Each check below returns one line of output, and a failing check raises rather than
-printing a warning — an example that reports "not as documented" and exits 0 is
-worse than no example.
+Optuna is optional: the wheel never imports it. If installed, the final check
+tests its real ``TrialPruned`` class. The installed-wheel gate pins Optuna
+5.1.0. Checks raise on mismatch and print one result line each.
 """
 
 import importlib.util
@@ -46,8 +31,7 @@ import tempfile
 
 import atune
 
-#: Trials per study. Small on purpose: this file checks an API surface, not
-#: convergence, and it runs on every push.
+#: Trials per study; this example checks the API, not convergence.
 TRIALS = 6
 
 #: The seed every study here is created with, so two runs of this file agree.
@@ -55,31 +39,18 @@ SEED = 7
 
 
 def require(condition: object, message: str) -> None:
-    """Raises ``AssertionError(message)`` unless ``condition`` holds.
-
-    Written out rather than using ``assert`` because ``python -O`` removes
-    ``assert`` statements, and a check that vanishes under a flag is not a check.
-    """
+    """Raise ``AssertionError(message)`` if ``condition`` is false, even under ``-O``."""
     if not condition:
         raise AssertionError(message)
 
 
 # --8<-- [start:pruning]
 def objective(trial: atune.Trial) -> float:
-    """Pruning with atune's raising report.
+    """Show both pruning idioms: raising ``report`` and ``should_prune``.
 
-    Both halves of the idiom work, and they are two spellings of one mechanism:
-
-    * ``trial.report(value, step)`` raises ``atune.Pruned`` **itself** when the
-      scheduler decides to stop the trial, so an objective that only reports is
-      already prunable;
-    * ``atune.TrialPruned`` **is** ``atune.Pruned`` — one class object under two
-      names — so ``if trial.should_prune(): raise atune.TrialPruned()`` propagates
-      the same sentinel by hand, and ``optimize`` records the trial **pruned**
-      rather than failed.
-
-    ``should_prune()`` is Optuna's name for ``should_stop()``; both answer ``True``
-    for a *paused* trial too, which is why atune's own spelling is the wider one.
+    ``report`` raises ``atune.Pruned`` when pruning; ``TrialPruned`` is an alias
+    for that class. Both paths record a prune, not a failure. ``should_prune``
+    is Optuna's name for ``should_stop`` and also returns true for paused trials.
     """
     x = trial.suggest_float("x", 0.0, 10.0)
     for step in range(1, 4):
@@ -88,7 +59,7 @@ def objective(trial: atune.Trial) -> float:
 
 
 def run_pruning() -> str:
-    """Runs the objective above under a scheduler that actually prunes."""
+    """Check automatic and explicit pruning are recorded as pruned."""
     study = atune.create_study(
         direction="minimize",
         # `pruner=` is accepted for `scheduler=`; `Median` is atune's name for
@@ -130,17 +101,8 @@ def run_pruning() -> str:
 
 # --8<-- [start:report]
 def run_report_order() -> str:
-    """``Trial.report`` takes ``(value, step)`` — Optuna's order, unchanged.
-
-    A migrated objective needs no edit here. The difference that remains is
-    *between languages*, not between libraries: Rust's ``TrialCtx::report`` takes
-    ``(step, value)``, because that is what its own callers already write. Both
-    forms are exercised by the paired Rust example next to this one.
-
-    The hazard is a call ported from Rust's ``(step, value)``. When both
-    arguments are integral — a reward total, a token count — it still
-    type-checks and records the pair swapped. Nothing in the call distinguishes
-    the two, so every ported ``report`` call has to be read once by a human.
+    """Keep Optuna's ``report(value, step)`` order. Rust uses ``(step, value)``;
+    swapping two integer arguments still type-checks, so review ported calls.
     """
     study = atune.create_study(direction="maximize", seed=SEED)
 
@@ -169,12 +131,10 @@ def run_report_order() -> str:
 
 # --8<-- [start:one_study]
 def run_one_study(path: str) -> str:
-    """One storage spec holds exactly one study, and the resume is ``load_study``.
+    """One storage spec holds one study; resume it with ``load_study``.
 
-    Optuna's storage holds many studies keyed by name, so rerunning a script
-    against the same file resumes. atune's spec holds **one** study, so the same
-    rerun is an error rather than a second study that renumbers from zero and looks
-    like a resume until the trials are counted. Two reopens are offered instead.
+    Unlike Optuna's named studies, recreating a study on the same atune storage
+    is an error. This checks both supported reopen methods.
     """
     study = atune.create_study(
         direction="minimize", storage=path, name="one", seed=SEED
@@ -220,13 +180,7 @@ def run_one_study(path: str) -> str:
 
 # --8<-- [start:seed]
 def run_seed() -> str:
-    """Determinism is ``create_study(seed=)``, and a sampler ``seed=`` raises.
-
-    ``TPESampler(seed=7)`` is a line thousands of Optuna scripts contain. atune
-    derives every per-trial sampler, scheduler and objective seed from the study
-    seed, so a per-sampler seed has nothing left to govern — and it raises rather
-    than being accepted and ignored.
-    """
+    """Seed the study with ``create_study(seed=...)``; sampler ``seed=`` is refused."""
     try:
         atune.samplers.Tpe(seed=SEED)
     except atune.AtuneError as error:
@@ -337,18 +291,10 @@ def run_names() -> str:
 
 # --8<-- [start:categorical]
 def run_categorical() -> str:
-    """A categorical reads back as the type it was suggested with.
+    """Read categorical values back with their original scalar types.
 
-    Optuna's most-copied final line is ``Model(**study.best_params)``, so the type
-    a categorical has *inside* the objective and the type it has when read back out
-    of storage had better be the same one. It is: each choice records a stable
-    label **and** its exact bool / int / finite-float / string payload, and the
-    read side resolves the payload rather than parsing the label.
-
-    Two consequences worth knowing before they surprise you. A numeric-looking
-    *string* stays a string, because no label is ever parsed. And a choice that is
-    none of those four scalars is refused at ``suggest_categorical`` time rather
-    than stringified — Optuna accepts any object and warns.
+    Numeric strings stay strings. Choices must be booleans, integers, finite
+    floats or strings; unsupported objects are refused rather than stringified.
     """
     study = atune.create_study(direction="minimize", seed=SEED)
 
@@ -393,17 +339,12 @@ def run_categorical() -> str:
 
 # --8<-- [start:loop]
 def run_loop() -> str:
-    """``optimize``'s Optuna-shaped arguments, and the one that needs ``n_jobs=1``.
-
-    The positional order is Optuna's — ``(objective, n_trials, timeout, n_jobs,
-    catch, callbacks)`` — so a migrated call needs no edit, and ``n_jobs`` is the
-    *fourth* argument rather than the third. Pass it by keyword.
-    """
+    """Keep Optuna's argument order: ``n_jobs`` is fourth and callbacks require 1."""
     seen: list[int] = []
     study = atune.create_study(direction="minimize", seed=SEED)
 
     def watch(current: atune.Study, trial: atune.FrozenTrial) -> None:
-        """A callback with Optuna's signature and Optuna's call site."""
+        """Stop after two completed trials."""
         seen.append(trial.number)
         if len(seen) == 2:
             current.stop()  # ends the run at the trial that decides it has seen enough
@@ -459,15 +400,11 @@ def run_loop() -> str:
 
 # --8<-- [start:read]
 def run_read_model() -> str:
-    """The accessors a migrated read-back path reaches for.
+    """Check matching read accessors and the moved importance method.
 
-    ``study.trials`` is a property here as it is in Optuna, ``get_trials(states=)``
-    takes the ``TrialState`` members *or* their lowercase strings, and
-    ``intermediate_values`` is the ``dict[int, float]`` Optuna's is. The one that
-    moved is importance: Optuna's free function
-    ``optuna.importance.get_param_importances(study)`` is a **method** here,
-    ``study.param_importance()``, returning the same most-important-first dict;
-    ``conditional=True`` selects Optuna 5's conditional PED-ANOVA.
+    ``get_trials`` accepts enum members or lowercase strings. Importance moves
+    from Optuna's free function to ``study.param_importance``; conditional mode
+    selects Optuna 5's PED-ANOVA.
     """
     study = atune.create_study(direction="minimize", name="read", seed=SEED)
     study.set_user_attr("dataset", "cifar10/v3")  # study-level, JSON-valued
@@ -528,14 +465,7 @@ def run_read_model() -> str:
 
 # --8<-- [start:storage]
 def run_storage_specs() -> str:
-    """Optuna's storage URLs, and what each is answered with.
-
-    Python storage specs accept filesystem paths and ``atune://`` remote
-    addresses, not SQLAlchemy URLs. Both SQLAlchemy refusals name the thing
-    to do instead, because
-    "unable to open database file: sqlite:///study.db" is loud and teaches
-    nothing.
-    """
+    """Reject SQLAlchemy URLs and suggest filesystem paths or ``atune://``."""
     answers = {}
     for spec in ("sqlite:///study.db", "postgresql://localhost/optuna"):
         try:
@@ -561,7 +491,7 @@ def run_storage_specs() -> str:
 
 # --8<-- [start:surface]
 def run_python_surface() -> str:
-    """Named constraints, terminal history, sampler factories, and stopping."""
+    """Check Python-only constraints, history, factories and stopping APIs."""
     space = {"x": {"kind": "float", "low": 0.0, "high": 1.0}}
     study = atune.create_study(
         sampler=atune.samplers.Tpe(n_startup_trials=2, constraints=True), seed=SEED
@@ -673,21 +603,14 @@ def run_optional_dependencies() -> str:
 
 
 def journal_path() -> str:
-    """Where the one-study check writes, keyed by process id.
-
-    The temporary directory rather than the working directory: an example that
-    writes a study file next to itself leaves the repository dirty and, worse,
-    resumes *that* file on its next run.
-    """
+    """Return a process-specific journal path in the system temp directory."""
     return os.path.join(
         tempfile.gettempdir(), f"atune-example-migrate-py-{os.getpid()}.atj"
     )
 
 
 def remove_journal(path: str) -> None:
-    """Deletes a journal after its last handle closed: the head, then its
-    ``.d/`` extent directory and its optional ``.snapshot`` cache. A part that
-    is not there is the normal case."""
+    """Remove the journal head and its sidecar files after handles close."""
     for part in (path, path + ".snapshot"):
         try:
             os.remove(part)
@@ -697,10 +620,8 @@ def remove_journal(path: str) -> None:
 
 
 def main() -> None:
-    """Runs every check and prints one line each."""
     path = journal_path()
-    # Before, not only after: a crashed earlier run must not be reopened by this
-    # one, which would make the one-study check assert against the wrong trials.
+    # Clear a crashed run so this check cannot reopen stale trials.
     remove_journal(path)
 
     try:

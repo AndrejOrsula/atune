@@ -1448,6 +1448,7 @@ mod tests {
     use crate::error::Error;
     use crate::id::StudyId;
     use crate::sampler::{Random, Sampler, SamplerState};
+    use crate::scheduler::{Command, Decision, RestartMode, Scheduler};
     use crate::space::{Assignment, Distribution, ParamValue, SpaceSchema};
     use crate::storage::{
         AbandonRequest, ClaimRequest, Cursor, FailStaleRequest, FencedMutationRequest,
@@ -1457,8 +1458,40 @@ mod tests {
     };
     use crate::study::{Budget, StudyConfig, StudyEvent, StudyView};
     use crate::trial::{FrozenTrial, TrialMeta, TrialRecord};
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, Default)]
+    struct RestartingScheduler {
+        restarted: AtomicBool,
+        fail_resume_candidates: AtomicBool,
+    }
+
+    impl Scheduler for RestartingScheduler {
+        fn on_report(
+            &self,
+            _study: &StudyView,
+            trial: &TrialMeta,
+            _step: u64,
+            _values: &[f64],
+        ) -> Result<Decision> {
+            if self.restarted.swap(true, AtomicOrdering::SeqCst) {
+                return Ok(Decision::Continue);
+            }
+            Ok(Decision::Restart {
+                parent: trial.id,
+                mutation: Assignment::new(),
+                mode: RestartMode::Fresh,
+            })
+        }
+
+        fn resume_candidates(&self, _study: &StudyView) -> Result<Vec<Command>> {
+            if self.fail_resume_candidates.load(AtomicOrdering::SeqCst) {
+                return Err(Error::Scheduler("injected resume candidate failure".into()));
+            }
+            Ok(Vec::new())
+        }
+    }
 
     /// [`MemStorage`] that rejects the first owned terminal commit, then
     /// delegates so the caller's failed-trial fallback can complete.
@@ -1860,5 +1893,118 @@ mod tests {
         assert!(matches!(error, Error::Storage(message)
             if message.contains("primary finalization failure")
                 && message.contains("cleanup error")));
+    }
+
+    #[test]
+    fn a_live_fresh_restart_reservation_keeps_the_next_ask_inside_its_budget() {
+        let scheduler = Arc::new(RestartingScheduler::default());
+        let study = Study::builder()
+            .scheduler(Arc::clone(&scheduler) as Arc<dyn Scheduler>)
+            .budget(Budget::new_with_trials(2))
+            .create(StudyConfig::new("live-fresh-restart-budget"))
+            .expect("study creation succeeds");
+
+        let mut donor = study
+            .ask()
+            .expect("donor ask succeeds")
+            .expect("donor exists");
+        donor
+            .report(1, &[0.25])
+            .expect("the scheduler requests a fresh restart");
+        study
+            .tell(donor, 0.25.into())
+            .expect("the donor finalizes and creates its replacement");
+
+        let replacement = study
+            .ask()
+            .expect("replacement ask succeeds")
+            .expect("the durable restart replacement is dispatched");
+        study
+            .tell(replacement, 0.5.into())
+            .expect("the replacement finalizes");
+        scheduler
+            .fail_resume_candidates
+            .store(true, AtomicOrdering::SeqCst);
+
+        assert!(
+            study
+                .ask()
+                .expect("a spent budget returns before consulting the scheduler")
+                .is_none(),
+            "both the donor and its replacement consume the two durable slots"
+        );
+    }
+
+    #[test]
+    fn a_rehydrated_done_restart_reservation_keeps_the_next_ask_inside_its_budget() {
+        let storage = Arc::new(MemStorage::new());
+        let scheduler = Arc::new(RestartingScheduler::default());
+        let study = Study::builder()
+            .storage(Arc::clone(&storage) as Arc<dyn Storage>)
+            .scheduler(Arc::clone(&scheduler) as Arc<dyn Scheduler>)
+            .budget(Budget::new_with_trials(2))
+            .create(StudyConfig::new("rehydrated-done-restart-budget"))
+            .expect("study creation succeeds");
+
+        let donor = study
+            .ask()
+            .expect("donor ask succeeds")
+            .expect("donor exists");
+        let donor_id = donor.meta().id;
+        let owner = donor.handoff_token().expect("donor owner token exists");
+        drop(donor);
+
+        let spec = ReplacementSpec::new(TrialTemplate::default(), 1, Some(donor_id))
+            .with_max_trials(Some(2));
+        let effect = OutboxEffectIntent::new_with_replacement(0, spec);
+        let lifecycle = storage
+            .trial_lifecycle()
+            .expect("memory storage supports trial lifecycle");
+        let outbox = lifecycle
+            .terminal_with_intent(
+                TerminalRequest::new(owner, TerminalOutcome::Complete(vec![0.25])),
+                FinalizationIntent::new().with_effect(effect),
+            )
+            .expect("the persisted fixture has a pending replacement effect");
+        for phase in [
+            OutboxPhase::Initial,
+            OutboxPhase::Sampler,
+            OutboxPhase::Scheduler,
+            OutboxPhase::Resume,
+        ] {
+            lifecycle
+                .advance_outbox(OutboxAdvanceRequest::new(outbox, phase))
+                .expect("the fixture advances through callback phases");
+        }
+        let persisted = lifecycle
+            .get_outbox(outbox)
+            .expect("the outbox is readable")
+            .expect("the outbox exists");
+        let done = OutboxRecord {
+            phase: OutboxPhase::Done,
+            ..persisted
+        };
+        study
+            .rehydrate_outbox_effects(&done, OperationId::NONE)
+            .expect("a done outbox reconstructs its volatile replacement queue");
+
+        let replacement = study
+            .ask()
+            .expect("replacement ask succeeds")
+            .expect("the rehydrated replacement is dispatched");
+        study
+            .tell(replacement, 0.5.into())
+            .expect("the replacement finalizes");
+        scheduler
+            .fail_resume_candidates
+            .store(true, AtomicOrdering::SeqCst);
+
+        assert!(
+            study
+                .ask()
+                .expect("a spent budget returns before consulting the scheduler")
+                .is_none(),
+            "the donor and rehydrated replacement consume the two durable slots"
+        );
     }
 }

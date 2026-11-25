@@ -1,43 +1,26 @@
 [workspace]
 members = [
-    # Model, traits, samplers, schedulers, storage — wasm-clean
+    # Core model and algorithms.
     "crates/atune_core",
-    # Facade: re-exports, feature wiring, heavy-dep algorithms
+    # Public Rust facade.
     "crates/atune",
-    # Binary `atune`
+    # CLI.
     "crates/atune_cli",
-    # Procedural macros (`#[derive(Space)]`)
+    # `#[derive(Space)]` proc macro.
     "crates/atune_derive",
-    # Benchmark harness + kurobako solver adapter (`publish = false`).
-    # The sampler-quality gate: a self-contained sampler-quality oracle that runs
-    # in the normal test gate, plus a program that speaks kurobako's solver
-    # protocol so kurobako can drive atune as a solver.
+    # Internal benchmark harness and kurobako adapter.
     "crates/atune_bench",
-    # The Python package `atune` (maturin + pyo3 abi3-py310). Hand-written
-    # bindings over the facade; `publish = false` (published to PyPI as a wheel,
-    # not to crates.io). Its `.so` is named `atune` so Python does `import atune`.
+    # Python bindings, published to PyPI as a wheel.
     "crates/atune_py",
-    # The egui/eframe study GUI is a read-only layer over `Study` and `StudyView`; its dependencies stay out of `atune_core`.
+    # Internal native and browser study viewer; GUI dependencies stay out of core.
     "crates/atune_gui",
-    # The live browser demo: a seeded study optimizing a test
-    # function at a chosen pace, drawn with `atune_gui`'s read-only charts.
-    # `publish = false`; the controller is host-tested without a window.
+    # Internal live browser demo.
     "crates/atune_showcase",
-    # The documentation generators. `publish = false`: it
-    # WRITES the repository's generated reference pages and, under
-    # `--mode check`, fails the gate when one has drifted from the code it
-    # describes. Driven by the `cargo dev` alias in `.cargo/config.toml`; every
-    # generator reads the code's own registries (clap's `CommandFactory`, the
-    # `[features]` tables, the `Error` enum), never a hand-written list.
+    # Internal documentation and reference generators.
     "crates/atune_dev",
-    # Example sampler implemented against the public core interfaces.
-    # `publish = false`, and it exists to be COMPILED: it depends on
-    # `atune_core` alone with `default-features = false`, so the gate proves on
-    # every run that the seams are implementable from outside the workspace —
-    # written outside the repository and then thrown away.
+    # Internal compile-only example of an external sampler plugin.
     "crates/atune_plugin_example",
-    # `atune_macros` is not a workspace member.
-    # DSL earns its existence).
+    # `atune_macros` is not a member: its crates.io name is reserved.
 ]
 resolver = "3"
 
@@ -55,14 +38,10 @@ categories = ["science", "algorithms"]
 
 [workspace.dependencies]
 ## Internal crates (path + version so they are publishable)
-# `default-features = false` on both internal entries is what makes
-# `cargo test -p atune_core --no-default-features` mean anything: with defaults
-# left on, `atune_cli -> atune -> atune/default -> atune_core/system` would be
-# unified back in and `atune_core` would compile *with* `system` regardless of
-# the flag. Each dependent opts back into the features it actually needs.
+# Keep internal workspace entries default-free so isolated no-default-features
+# checks are not undone by feature unification. Dependents opt in as needed.
 atune = { path = "crates/atune", version = "0.1.0", default-features = false }
-# The facade owns the feature wiring and forwards `atune_core/system` through
-# its own `system` feature.
+# The facade owns feature forwarding to `atune_core`.
 atune_core = { path = "crates/atune_core", version = "0.1.0", default-features = false }
 atune_derive = { path = "crates/atune_derive", version = "0.1.0" }
 
@@ -76,14 +55,11 @@ rand = { version = "0.10", default-features = false, features = ["std"] }
 rand_chacha = { version = "0.10", default-features = false, features = [
     "std",
 ] }
-# Proc-macro toolchain for `atune_derive`'s `#[derive(Space)]`. Same majors
-# the sibling derive crate uses; `syn` needs `full` (to parse arbitrary field
-# types and the range/expr attribute arguments) and `extra-traits` (AST
-# `Debug`/`PartialEq` for diagnostics). Host-only — the derive never compiles
-# for `wasm32`.
+# The derive parses arbitrary field types and range expressions. The developer
+# tools enable additional AST traits for their own source analysis.
 proc-macro2 = "1"
 quote = "1"
-syn = { version = "3", features = ["full", "extra-traits"] }
+syn = { version = "3", features = ["full"] }
 serde = { version = "1.0.229", features = ["derive"] }
 # `float_roundtrip` makes serde_json's PARSER exact: by default it uses a fast
 # approximate float parser that can land 1 ULP off, so a value written by ryu
@@ -91,7 +67,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 # IS the interrupted one" guarantee and a history-dependent sampler's
 # determinism across a reopen. Measured: ~29% of random f64 drift 1 ULP without
 # it, 0% with. Pure-Rust, no new deps.
-serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 thiserror = "2.0"
 # Structured library events. Libraries install no subscriber; binaries decide
 # formatting and filtering. Keeping only `std` avoids proc-macro and OS edges,
@@ -124,18 +100,11 @@ rustix = { version = "1", features = ["process"], default-features = false }
 # `default-features = false` drops `fork` and `timeout`, which exist to run each
 # case in a subprocess with a watchdog: nothing here needs that isolation, and
 # leaving them on would pull `rusty-fork`, `wait-timeout` and `tempfile` into the
-# dev graph for no benefit. It also drops `regex-syntax`, so string strategies
-# must be built from explicit vocabularies rather than regexes — which is what
-# these properties want anyway, since an arbitrary Unicode study name tests
-# `serde_json`, not atune. `std` and `bit-set` are what the engine itself needs.
-proptest = { version = "1.11", default-features = false, features = [
-    "std",
-    "bit-set",
-] }
+# dev graph for no benefit. The generated collections use proptest's standard
+# vector-backed bit set; none requests its optional bit-set strategies.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 
-# Lint policy. Applied to every member via
-# `[lints] workspace = true`. The release gate runs clippy with `-D warnings`,
-# so everything below that is a `warn` is effectively an error in CI.
+# Shared lint policy, inherited by members with `[lints] workspace = true`.
 [workspace.lints.rust]
 # Default policy inherited by workspace members. `atune_py` deliberately
 # overrides this to `deny` for its documented PyO3 lifetime/pointer bridge.
@@ -151,28 +120,18 @@ pedantic = { level = "warn", priority = -1 }
 # Midpoint formulas in sampler math deliberately preserve their established
 # floating-point evaluation order; the generic Clippy rewrite is not neutral.
 manual_midpoint = "allow"
-# Library paths report failures through `Result` instead of panicking.
-# The Clippy lints stay at `warn`, so CI rejects violations while local test
-# helpers and proven-infallible code can use a documented exception.
+# Library paths return errors; local test or proven-infallible exceptions use
+# `#[expect]` with a reason.
 unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
-# Flipped back to "warn": the early seam stubs are implemented, so a
-# `todo!` in this workspace is now a real defect rather than a declared gap.
 todo = "warn"
 unimplemented = "warn"
-# `unreachable!` is a panic too, and it was outside the four lints above — so
-# the rule "no panics on library paths" had a spelling it did not cover. Each
-# surviving site now carries its own `#[expect]` and the argument for why the
-# branch cannot be taken, which is the point: an unreachable branch is a claim,
-# and a claim belongs next to its reason rather than in a macro name.
+# Unreachable branches are panics too; exceptions document why the branch
+# cannot occur.
 unreachable = "warn"
-# Nursery and restriction lints the workspace is clean of, enforced so it stays
-# that way. Each is an idiom rather than a judgement call: no needless clones
-# or collects, `Self` inside impls, `Arc::clone(&x)` for reference-count bumps,
-# trait-matching parameter names, and no format-looking literals outside format
-# macros, and assertions that show the error they reject. A site that needs the
-# other spelling says why in an `#[expect]`.
+# Nursery and restriction lints kept clean across the workspace; exceptions use
+# `#[expect]` with a reason.
 assertions_on_result_states = "warn"
 branches_sharing_code = "warn"
 clone_on_ref_ptr = "warn"
@@ -199,17 +158,11 @@ single_option_map = "warn"
 str_to_string = "warn"
 use_self = "warn"
 useless_let_if_seq = "warn"
-# Google Rust Style Guide rules a lint can check: types are imported and
-# free functions called through their module, so no path in code has more than
-# two segments (`absolute_paths`); every `unsafe` block and impl carries its
-# `// SAFETY:` comment directly above it (`undocumented_unsafe_blocks`).
+# Google Rust Style Guide lints.
 absolute_paths = "warn"
 undocumented_unsafe_blocks = "warn"
-# Every lint suppression states its reason. Prefer `#[expect]`, which fails
-# once the lint stops firing; `#[allow]` is for code where whether the lint
-# fires depends on features, the target, the toolchain, test-only use, or (in a
-# derive) the caller's types, and for `unsafe_code`, whose item-level
-# `#[allow]` the unsafe inventory (`cargo dev check-lints`) records.
+# Suppressions state a reason; prefer `#[expect]` unless lint activation depends
+# on features, target, toolchain, tests, derive callers, or the unsafe inventory.
 allow_attributes_without_reason = "warn"
 
 # The live browser demo's size profile, selected only by the Trunk link

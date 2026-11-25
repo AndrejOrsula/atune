@@ -1451,9 +1451,7 @@ fn assert_mode_replays(
         let right = resumed.sample_relative(&v, &meta(n, 21), space).unwrap();
         assert_eq!(left, right, "{name}: trial {n} after a restore");
         let value = objective(&left);
-        first
-            .after_trial(&v, &finished(n, left.clone(), value))
-            .unwrap();
+        first.after_trial(&v, &finished(n, left, value)).unwrap();
         resumed.after_trial(&v, &finished(n, right, value)).unwrap();
     }
     assert_eq!(

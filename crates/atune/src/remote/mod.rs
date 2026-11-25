@@ -46,7 +46,7 @@
 //!   at a time. The server measures each page with a counting writer *before*
 //!   building it, and bounds retained page sessions by entries, bytes, and idle
 //!   lifetime. A paged `sync` reads one bounded backend page per response at a
-//!  sequence-bound epoch. The [`Storage`](atune_core::storage::Storage)
+//!   sequence-bound epoch. The [`Storage`](atune_core::storage::Storage)
 //!   snapshot seam still materializes a complete backend result before the page
 //!   cache can admit it; for a snapshot the cache bound therefore limits
 //!   retained encoded accounting, not that transient backend allocation or the
@@ -59,7 +59,7 @@
 //!   it: the client cannot learn the server's setting.
 //! - **Frame cap, both directions.** Every frame *read* is capped at 64 MiB so a
 //!   peer cannot size an allocation (the server reads a client's handshake
-//!  frame under a 4 KiB cap), and every frame *write* is capped too: an
+//!   frame under a 4 KiB cap), and every frame *write* is capped too: an
 //!   over-cap frame is never transmitted, because the peer's reader rejects it at
 //!   the cap *without draining to the newline*, which would offset the byte
 //!   stream by a whole frame and turn a later read into silent wrong data. With

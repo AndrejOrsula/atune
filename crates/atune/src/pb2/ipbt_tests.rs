@@ -1035,8 +1035,8 @@ fn default_restart_has_exact_uniform_prefix_and_bo_box() {
     for (i, params) in expected.iter().enumerate() {
         assert_eq!(p.params(i).unwrap(), params);
     }
-    for slot in 8..16 {
-        assert!((p.state.members[slot].theta[0] - centre[0]).abs() <= 0.2);
+    for member in &p.state.members[8..16] {
+        assert!((member.theta[0] - centre[0]).abs() <= 0.2);
     }
 }
 

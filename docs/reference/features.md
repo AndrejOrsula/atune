@@ -107,7 +107,7 @@ Enables `dep:serde`, `dep:serde_json`.
 
 ### `optuna-rdb`
 
-Optuna **RDB-sqlite** export: `atune export --optuna-rdb <file.db>` writes Optuna's relational on-disk form (the `sqlite:///…` `RDBStorage` database), with the schema mirrored from what Optuna 5.0.0 actually writes. It is `optuna-compat` (the shared distribution/state/attr mapping) plus `sqlite` (the bundled `rusqlite` this writer opens the fresh database with), so the heavy `rusqlite` edge only enters when this feature is on — the plain journal export stays dependency-light.
+Optuna **RDB-sqlite** export: `atune export --optuna-rdb <file.db>` writes Optuna's relational on-disk form (the `sqlite:///…` `RDBStorage` database), with the schema mirrored from Optuna 5.0.0; the live interop gate checks it with Optuna 5.1.0. It is `optuna-compat` (the shared distribution/state/attr mapping) plus `sqlite` (the bundled `rusqlite` this writer opens the fresh database with), so the heavy `rusqlite` edge only enters when this feature is on — the plain journal export stays dependency-light.
 
 Enables `optuna-compat`, `sqlite`.
 

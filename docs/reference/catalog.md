@@ -33,7 +33,7 @@ hand-written and is never touched.
 
 ## Samplers
 
-Every type that implements `Sampler`, from `atune::sampler`. Pass one to `StudyBuilder::sampler`; the default is `Random`. There are 10 today, and each row's description is that type's own rustdoc summary.
+A sampler chooses the next point. The default is `Random`.
 
 | Type | Path | Feature | What it does |
 |---|---|---|---|
@@ -50,7 +50,7 @@ Every type that implements `Sampler`, from `atune::sampler`. Pass one to `StudyB
 
 ## Schedulers
 
-Every type that implements `Scheduler`, from `atune::scheduler`. A scheduler decides whether a reporting trial continues, is pruned, is paused or forks; the default is `NopScheduler`, which never stops anything. There are 9 today, and each row's description is that type's own rustdoc summary.
+A scheduler decides whether a trial continues, is pruned or paused, or forks. The default is `NopScheduler`, which never stops a trial.
 
 | Type | Path | Feature | What it does |
 |---|---|---|---|
@@ -66,7 +66,7 @@ Every type that implements `Scheduler`, from `atune::scheduler`. A scheduler dec
 
 ## Storage backends
 
-Every type that implements `Storage`, from `atune::storage`. They all pass the same conformance suite, so the choice between them is operational rather than semantic. There are 4 today, and each row's description is that type's own rustdoc summary.
+Choose a backend for its deployment needs. All pass the same conformance suite.
 
 | Type | Path | Feature | What it does |
 |---|---|---|---|

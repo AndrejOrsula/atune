@@ -1370,9 +1370,11 @@ mod tests {
     use crate::id::{StudyId, TrialId, WorkerId};
     use crate::space::Assignment;
     use crate::storage::{
-        ClaimRequest, ClaimTarget, Cursor, MemStorage, ParamWrite, ReplacementSpec,
+        AbandonRequest, ClaimRequest, ClaimTarget, Cursor, FailStaleRequest, FencedMutationRequest,
+        FinalizationAcquireRequest, FinalizationObservation, FinalizationToken, LeaseObservation,
+        MemStorage, OutboxPage, OutboxPageRequest, ParamWrite, RenewRequest, ReplacementSpec,
         ReservationOutcome, ReserveAndCreateRequest, Scope, StateBlob, Storage, SyncPage,
-        TrialLifecycleStorage,
+        TerminalRequest, TrialLifecycleStorage, TrialOwnerToken,
     };
     use crate::study::{Budget, StudyConfig};
     use crate::telemetry::OperationId;
@@ -1380,6 +1382,155 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
     use std::thread;
+
+    #[derive(Clone, Copy)]
+    enum ClaimFailure {
+        BeforeCommit,
+        // Only the journal-backed snapshot test commits first.
+        #[cfg(feature = "system")]
+        AfterCommit,
+    }
+
+    struct ClaimFailureLifecycle<T> {
+        inner: Arc<T>,
+        claim_failure: ClaimFailure,
+        observation: Option<LeaseObservation>,
+    }
+
+    impl<T: TrialLifecycleStorage> TrialLifecycleStorage for ClaimFailureLifecycle<T> {
+        fn reserve_and_create_if_budget(
+            &self,
+            request: ReserveAndCreateRequest,
+        ) -> Result<ReservationOutcome> {
+            TrialLifecycleStorage::reserve_and_create_if_budget(self.inner.as_ref(), request)
+        }
+
+        fn abandon(&self, request: AbandonRequest) -> Result<bool> {
+            TrialLifecycleStorage::abandon(self.inner.as_ref(), request)
+        }
+
+        fn observe(&self, trial: TrialId) -> Result<LeaseObservation> {
+            self.observation.map_or_else(
+                || TrialLifecycleStorage::observe(self.inner.as_ref(), trial),
+                Ok,
+            )
+        }
+
+        fn observe_finalization(&self, study: StudyId) -> Result<FinalizationObservation> {
+            TrialLifecycleStorage::observe_finalization(self.inner.as_ref(), study)
+        }
+
+        fn acquire_finalization(
+            &self,
+            request: FinalizationAcquireRequest,
+        ) -> Result<FinalizationToken> {
+            TrialLifecycleStorage::acquire_finalization(self.inner.as_ref(), request)
+        }
+
+        fn renew_finalization(&self, token: FinalizationToken) -> Result<FinalizationObservation> {
+            TrialLifecycleStorage::renew_finalization(self.inner.as_ref(), token)
+        }
+
+        fn release_finalization(&self, token: FinalizationToken) -> Result<()> {
+            TrialLifecycleStorage::release_finalization(self.inner.as_ref(), token)
+        }
+
+        fn list_outbox_page(&self, request: OutboxPageRequest) -> Result<OutboxPage> {
+            TrialLifecycleStorage::list_outbox_page(self.inner.as_ref(), request)
+        }
+
+        fn claim(&self, request: ClaimRequest) -> Result<TrialOwnerToken> {
+            match self.claim_failure {
+                // Storage never sees the request.
+                ClaimFailure::BeforeCommit => {
+                    let _ = request;
+                }
+                #[cfg(feature = "system")]
+                ClaimFailure::AfterCommit => {
+                    TrialLifecycleStorage::claim(self.inner.as_ref(), request)?;
+                }
+            }
+            Err(Error::Storage("injected ambiguous claim failure".into()))
+        }
+
+        fn renew(&self, request: RenewRequest) -> Result<LeaseObservation> {
+            TrialLifecycleStorage::renew(self.inner.as_ref(), request)
+        }
+
+        fn fail_stale(&self, request: FailStaleRequest) -> Result<bool> {
+            TrialLifecycleStorage::fail_stale(self.inner.as_ref(), request)
+        }
+
+        fn fenced_mutate(&self, request: FencedMutationRequest) -> Result<()> {
+            TrialLifecycleStorage::fenced_mutate(self.inner.as_ref(), request)
+        }
+
+        fn terminal(&self, request: TerminalRequest) -> Result<()> {
+            TrialLifecycleStorage::terminal(self.inner.as_ref(), request)
+        }
+    }
+
+    impl<T: Storage + TrialLifecycleStorage> Storage for ClaimFailureLifecycle<T> {
+        fn create_study(&self, cfg: StudyConfig) -> Result<StudyId> {
+            self.inner.create_study(cfg)
+        }
+
+        fn study_config(&self, study: StudyId) -> Result<StudyConfig> {
+            self.inner.study_config(study)
+        }
+
+        fn create_trial(
+            &self,
+            study: StudyId,
+            template: Option<TrialTemplate>,
+        ) -> Result<TrialRecord> {
+            self.inner.create_trial(study, template)
+        }
+
+        fn try_transition(&self, trial: TrialId, from: TrialState, to: TrialState) -> Result<bool> {
+            self.inner.try_transition(trial, from, to)
+        }
+
+        fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()> {
+            self.inner.write_params(trial, batch)
+        }
+
+        fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
+            self.inner.report(trial, step, values)
+        }
+
+        fn set_values(&self, trial: TrialId, values: &[f64]) -> Result<()> {
+            self.inner.set_values(trial, values)
+        }
+
+        fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
+            self.inner.set_error(trial, message)
+        }
+
+        fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
+            self.inner.heartbeat(trial, now_millis)
+        }
+
+        fn put_state(&self, scope: Scope, blob: StateBlob) -> Result<()> {
+            self.inner.put_state(scope, blob)
+        }
+
+        fn get_state(&self, scope: &Scope) -> Result<Option<StateBlob>> {
+            self.inner.get_state(scope)
+        }
+
+        fn trial_lifecycle(&self) -> Option<&dyn TrialLifecycleStorage> {
+            Some(self)
+        }
+
+        fn sync(&self, study: StudyId, cursor: Cursor) -> Result<SyncPage> {
+            self.inner.sync(study, cursor)
+        }
+
+        fn get_trial(&self, trial: TrialId) -> Result<FrozenTrial> {
+            self.inner.get_trial(trial)
+        }
+    }
 
     /// Claims one selected trial after returning its stored snapshot.
     #[derive(Debug)]
@@ -1557,6 +1708,119 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_failed_resume_claim_does_not_recover_an_epoch_zero_observation() {
+        let storage = Arc::new(MemStorage::new());
+        let study = Study::builder()
+            .storage(Arc::<MemStorage>::clone(&storage))
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::new_with_trials(1))
+            .create(StudyConfig::new("resume-epoch-zero"))
+            .unwrap();
+        let ctx = study.ask().unwrap().expect("fresh trial");
+        let target = ctx.meta().id;
+        let study_id = study.id;
+        let worker = study.worker;
+        study.tell_paused(ctx).unwrap();
+        drop(study);
+
+        let lifecycle = ClaimFailureLifecycle {
+            inner: storage,
+            claim_failure: ClaimFailure::BeforeCommit,
+            observation: Some(LeaseObservation::new(
+                target,
+                TrialState::Running,
+                Some(worker),
+                0,
+                None,
+                0,
+            )),
+        };
+        let study = Study::builder()
+            .storage(Arc::new(lifecycle))
+            .clock(Arc::new(ManualClock::new(0)))
+            .load(study_id)
+            .unwrap();
+        study.resume_command(target).unwrap();
+
+        assert!(study.try_resume(0).unwrap().is_none());
+    }
+
+    // The snapshot this test edits is the journal's, which needs `system`.
+    #[cfg(feature = "system")]
+    #[test]
+    fn a_failed_resume_claim_recovers_the_next_epoch_from_a_snapshot() {
+        use crate::storage::JournalStorage;
+        use crate::test_support::TempDir;
+        use std::fs;
+
+        let directory = TempDir::new("resume-epoch-snapshot");
+        let path = directory.join("study.jsonl");
+        let storage = Arc::new(JournalStorage::try_new(&path).unwrap());
+        let study = Study::builder()
+            .storage(Arc::<JournalStorage>::clone(&storage))
+            .clock(Arc::new(ManualClock::new(0)))
+            .budget(Budget::new_with_trials(1))
+            .create(StudyConfig::new("resume-next-epoch"))
+            .unwrap();
+        let study_id = study.id;
+        let ctx = study.ask().unwrap().expect("fresh trial");
+        let target = ctx.meta().id;
+        study.tell_paused(ctx).unwrap();
+        assert_eq!(
+            study.storage.get_trial(target).unwrap().state,
+            TrialState::Paused
+        );
+        storage.snapshot().unwrap();
+        drop(study);
+        drop(storage);
+
+        let snapshot_path = directory.join("study.jsonl.snapshot");
+        let mut snapshot: serde_json::Value =
+            serde_json::from_slice(&fs::read(&snapshot_path).unwrap()).unwrap();
+        let lifecycle = &mut snapshot["state"]["lifecycle"][0];
+        assert_eq!(lifecycle["epoch"], 1);
+        lifecycle["epoch"] = 0.into();
+        fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+        let reopened = Arc::new(JournalStorage::try_new(&path).unwrap());
+        assert_eq!(
+            reopened.get_trial(target).unwrap().state,
+            TrialState::Paused
+        );
+        let lifecycle = ClaimFailureLifecycle {
+            inner: Arc::<JournalStorage>::clone(&reopened),
+            claim_failure: ClaimFailure::AfterCommit,
+            observation: None,
+        };
+        let study = Study::builder()
+            .storage(Arc::new(lifecycle))
+            .clock(Arc::new(ManualClock::new(0)))
+            .load(study_id)
+            .unwrap();
+        assert_eq!(
+            study.storage.get_trial(target).unwrap().state,
+            TrialState::Paused
+        );
+        study.resume_command(target).unwrap();
+        assert_eq!(
+            study.storage.get_trial(target).unwrap().state,
+            TrialState::Paused
+        );
+        let resumed = study.try_resume(0).unwrap();
+        assert!(
+            resumed.is_some(),
+            "committed claim is recovered from its next epoch: {:?}",
+            reopened
+                .trial_lifecycle()
+                .expect("journal lifecycle")
+                .observe(target)
+                .unwrap()
+        );
+
+        assert_eq!(resumed.unwrap().meta().id, target);
     }
 
     #[test]

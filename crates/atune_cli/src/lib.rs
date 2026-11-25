@@ -1,33 +1,14 @@
 #![forbid(unsafe_code)]
-//! `atune` — the command-line interface to the atune tuner.
+//! `atune` — the command-line interface to atune.
 //!
-//! `hone`'s interaction model, modernized: no daemon and no RPC stack, because
-//! the journal file *is* the coordination point ([tune any
-//! program](https://andrejorsula.github.io/atune/latest/howto/tune-any-program/)). Thirteen subcommands:
-//!
-//! - `run` — the headline one-shot tuner: sample the `--param` distributions,
-//!   substitute them into a child process's argument vector and environment, run
-//!   `N` trials (up to `K` at once), and map each child's stdout/exit-status to
-//!   a trial outcome;
-//! - `ask` / `tell` — the scripted handshake, for tuning a program in any
-//!   language from a shell loop;
-//! - `best` / `trials` — read a study back, as text or JSON;
-//! - `export` — write a study as an Optuna journal file (`--optuna`), so it
-//!   opens in optuna-dashboard with zero atune GUI code;
-//! - `import` — read an Optuna journal file into an atune storage (the
-//!   reverse of `export`);
-//! - `recipe` — export one trial's root-to-leaf population-training schedule
-//!   as JSON;
-//! - `top` — a live terminal view of a study (ratatui), read-only, no server;
-//! - `report` — a self-contained static HTML report of a study;
-//! - `importance` — rank a study's parameters by in-house PED-ANOVA importance;
-//! - `doctor` — read a study and report findings that likely cost you budget:
-//!   a crowded bound, an inert parameter, a scale that hides the optimum, a
-//!   sampler that no longer fits;
-//! - `serve` — expose a study over TCP so remote workers share it through
-//!   `RemoteStorage`; the one subcommand that *is* a server, and the only
-//!   one whose default (loopback) and non-loopback-opt-in warning are a security
-//!   posture ([add workers](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/)).
+//! The journal is the coordination point; no daemon or RPC stack is needed.
+//! Thirteen subcommands cover subprocess tuning (`run`), scripted sampling
+//! (`ask`/`tell`), study queries (`best`/`trials`), Optuna exchange
+//! (`export`/`import`), recipe export, terminal and HTML views (`top`/`report`),
+//! parameter importance, budget diagnostics, and remote workers (`serve`).
+//! `serve` binds to loopback by default and provides no authentication or TLS.
+//! See [tune any program](
+//! https://andrejorsula.github.io/atune/latest/howto/tune-any-program/).
 //!
 //! Every fallible path returns a value: a bad argument or a failed child is a
 //! `CliError` and a non-zero exit, never a panic. Argument parsing itself is

@@ -1,3 +1,2 @@
 # Exact PEP 517 builder constraints for the staged source distribution.
-maturin==1.15.0
-numpy==2.2.6
+maturin==1.16.0

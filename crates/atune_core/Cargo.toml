@@ -78,7 +78,7 @@ sha2 = "0.11.1"
 # like the signals. Test-only 0.4, beside the 0.3 that `crossterm` pulls (a
 # features are not needed.
 [target.'cfg(unix)'.dev-dependencies]
-signal-hook = { version = "0.4.5", default-features = false }
+signal-hook = { version = "0.4.6", default-features = false }
 
 [lints]
 workspace = true

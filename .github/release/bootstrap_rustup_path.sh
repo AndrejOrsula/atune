@@ -55,12 +55,12 @@ if [[ -e "${candidate}" || -L "${candidate}" ]]; then
     mkdir -p "${CARGO_HOME}" "${RUSTUP_HOME}"
     case "$(uname -s)-$(uname -m)" in
         Linux-x86_64)
-            rustup_init_url=https://static.rust-lang.org/rustup/archive/1.29.2/x86_64-unknown-linux-gnu/rustup-init
-            rustup_init_sha256=5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4
+            rustup_init_url=https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
+            rustup_init_sha256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
             ;;
         Linux-aarch64)
-            rustup_init_url=https://static.rust-lang.org/rustup/archive/1.29.2/aarch64-unknown-linux-gnu/rustup-init
-            rustup_init_sha256=a9c168dbea81a84671c6b7a5c1795cb0eb699020110d107ddfca427bd797e697
+            rustup_init_url=https://static.rust-lang.org/rustup/archive/1.29.3/aarch64-unknown-linux-gnu/rustup-init
+            rustup_init_sha256=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
             ;;
         *)
             printf 'error: no pinned rustup-init for %s-%s\n' "$(uname -s)" "$(uname -m)" >&2

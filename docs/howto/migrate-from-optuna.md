@@ -1,11 +1,7 @@
 # Migrate from Optuna
 
-**Goal: run the Optuna code you already have, and know the places where it
-means something else.**
-
-There are two routes. Change one import and keep your Optuna script as it is
-(below), or port the script to atune's own API (the rest of this page) to reach
-what atune adds.
+Use the Optuna-compatible facade to keep an existing script, or port it to
+atune's own API for atune-specific features.
 
 ## One import: `atune.optuna`
 
@@ -13,8 +9,8 @@ what atune adds.
 import atune.optuna as optuna  # was: import optuna
 ```
 
-`atune.optuna` is a pure-Python facade over the native binding that
-answers Optuna 5's names, keywords, enums and errors: `create_study`,
+`atune.optuna` is a Python facade over the native binding for Optuna 5
+names, keywords, enums, and errors: `create_study`,
 `load_study`, `delete_study`, `copy_study`, `get_all_study_names`,
 `get_all_study_summaries`, `optimize`, `ask`/`tell`, `Trial`, `FrozenTrial`,
 `TrialState`, `StudyDirection`, `TrialPruned`, the sampler and pruner classes,
@@ -24,16 +20,11 @@ distribution objects, `create_trial`, `MaxTrialsCallback`, `trials_dataframe`
 `from atune.optuna.samplers import TPESampler`. Importing the facade does not
 import Optuna.
 
-**atune when it can, Optuna when it must.** A study runs on atune's Rust
-optimizer whenever atune has what it asks for. A study that needs something
-atune lacks — a sampler you wrote yourself, an Optuna option with no atune
-equivalent such as `TPESampler(gamma=…)`, `BruteForceSampler`, a PostgreSQL or
-MySQL URL, Optuna's `JournalStorage`, or a database file Optuna wrote — runs on
-an installed Optuna instead, behind the same `Study` interface. The facade
-warns once per reason with `OptunaFallbackWarning` and names how to stay on
-atune. Without Optuna installed, the same study raises `NotImplementedError`
-with that advice. To make sure a script runs on atune or not at all, turn the
-fallback off:
+The facade uses atune when supported, and delegates unsupported samplers,
+options (for example `TPESampler(gamma=…)`), Optuna JournalStorage, server URLs,
+or Optuna-written databases to installed Optuna. It warns once per reason with
+`OptunaFallbackWarning`; without Optuna, it raises `NotImplementedError`.
+Disable fallback to require atune:
 
 ```python
 import atune.optuna as optuna
@@ -41,29 +32,29 @@ import atune.optuna as optuna
 optuna.set_fallback(False)  # a study atune cannot run now raises NotImplementedError
 ```
 
-Names the facade does not define are forwarded to Optuna, so
+Undefined facade names are forwarded to Optuna (for example
 `optuna.integration`, `optuna.artifacts`, `optuna.terminator` and imports such
-as `from atune.optuna.storages.journal import JournalFileBackend` resolve to
-Optuna's own objects. They need `atune[optuna]`, as do `visualization` and
-evaluator-based `importance`, which hand Optuna an in-memory snapshot of the
-study. Optuna's objects work with the facade's: `isinstance` accepts either,
+as `from atune.optuna.storages.journal import JournalFileBackend`). These need
+`atune[optuna]`, as do `visualization` and evaluator-based `importance`, which
+use an in-memory snapshot. Optuna and facade objects interoperate:
+`isinstance` accepts either,
 `TrialState` and `StudyDirection` compare equal to Optuna's, distributions
 compare equal across the two libraries, and an Optuna `TrialPruned` raised by
 an integration callback prunes the trial.
 
 {{ code_block("optuna_dropin", section="script", languages=["python"]) }}
 
-The script is
+The executable script is
 [`examples/python/optuna_dropin.py`](https://github.com/AndrejOrsula/atune/blob/main/examples/python/optuna_dropin.py),
 which `pytest examples/python` runs. The installed-wheel gate
-`crates/atune_py/tests/test_optuna_dropin.py` checks every Optuna 5.0.0
-export and parameter against the facade, runs one script under both modules,
-and pins each row below. `crates/atune_py/tests/test_optuna_corpus.py` runs
-fifteen patterns from Optuna's tutorial (conditional and loop-built spaces,
+`crates/atune_py/tests/test_optuna_dropin.py` checks Optuna 5.1.0 exports and
+parameters, runs a script under both modules, and pins the behavior below.
+`crates/atune_py/tests/test_optuna_corpus.py` runs fifteen Optuna tutorial
+patterns (conditional and loop-built spaces,
 batch ask-and-tell, define-and-run, Hyperband pruning, multi-objective,
 constraints, resuming from `sqlite:///`, enqueueing, callbacks and `stop`,
 `add_trial` and `FixedTrial`, importance and plots, study management, CMA-ES)
-unchanged under both modules: each one gives Optuna's result and stays on atune.
+under both modules; each matches Optuna and stays on atune.
 
 | Optuna behavior | Under `atune.optuna` | Check |
 |---|---|---|
@@ -86,17 +77,15 @@ unchanged under both modules: each one gives Optuna's result and stays on atune.
 | `logging.set_verbosity` | Remembered and applied to real Optuna when plots or importance delegate to it; atune prints no per-trial lines | [example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/optuna_dropin.py) |
 | `callbacks=`, `show_progress_bar=` | Optuna's `(study, frozen_trial)` shape; the progress bar uses tqdm when it is installed. With `n_jobs>1` either one warns and the study runs on one worker | [gate](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_py/tests/test_optuna_dropin.py) |
 
-Unknown attributes fall through to the wrapped atune objects, so
-`trial.replicate_seed` or `study.param_importance()` remain reachable, and
-`create_study` passes atune's own keywords (`n_seeds=`, `metric_names=`,
-`seed=`, …) through. An `atune.samplers` or `atune.schedulers` handle is
-accepted as `sampler=` or `pruner=`.
+Unknown attributes reach wrapped atune objects; `create_study` also passes
+atune keywords such as `n_seeds=`, `metric_names=`, and `seed=`. atune
+sampler and scheduler handles work as `sampler=` and `pruner=`.
 
 {{ code_block("optuna_dropin", section="differences", languages=["python"]) }}
 
 ## Port to atune's own API
 
-The rest of this page maps Optuna code onto `import atune` directly.
+The remaining sections map Optuna code to `import atune`.
 
 `Trial.report(value, step)` takes Optuna's argument order, but **raises
 `atune.Pruned` itself** when the scheduler stops a trial. Optuna's `report`
@@ -105,13 +94,11 @@ never raises `TrialPruned`. Let atune's exception propagate; a subsequent
 
 {{ code_block("migrate", section="pruning", languages=["python"]) }}
 
-Everything on this page is that snippet's file,
+The snippet comes from
 [`examples/python/migrate.py`](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py),
-which `pytest examples/python` runs in the documentation workflow (pushes to
-`main` and pull requests). Most claims below are calls in
-it and each refusal is caught there by type, so this page cannot drift from the
-binding without a red gate. It is the **source-level** half of migration; the
-storage-level half — moving a study you already have — is
+which `pytest examples/python` runs in the documentation workflow. Its caught
+refusals exercise the source-level migration; moving stored studies is covered
+by
 [Optuna interop](optuna-interop.md).
 
 ## Familiar names and the raising report
@@ -283,7 +270,7 @@ PED-ANOVA unless you pass `conditional=True` (Optuna 5's default evaluator);
 | `create_trial`, `study.add_trial(s)` | Terminal immutable history; atune distribution dicts, new destination numbers/timestamps. A pruned trial keeps explicit values; without them its value derives from the last intermediate. Failed values are absent. `add_trials` is sequential, not atomic | [surface example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
 | `MaxTrialsCallback(n_trials, states=…)` | Same count semantics, including existing history; `states=None` counts all, default counts complete. Callbacks require `n_jobs=1` | [surface example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
 | GP sampler; automatic selection; cost-aware search | `GpEi`, `Auto(search_space, n_trials=…, directions=…)`, `Carbs`. Declare `create_study(search_space=…)` for GP-EI, CMA-ES and population models; Auto carries its explicit space and selects once, and its opt-in `gp_cost_budget=` hands GP-EI's asks to TPE once a deterministic per-ask cost estimate exceeds it. Carbs requires performance and an explicitly returned positive minimize cost | [surface example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
-| Optional analysis dependencies | NumPy loads only for `trials_dataframe`; install `atune[dataframe]`. Optuna loads when the snapshot adapter is called or your code imports it | [optional example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
+| Optional analysis dependencies | The native `Study.trials_dataframe` uses NumPy from `atune[dataframe]`. The Optuna-compatible `Study.trials_dataframe` returns a pandas DataFrame and requires `pandas`. The snapshot adapter loads Optuna when called. | [optional example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
 | Optuna reading tools and plots | `atune.optuna.to_optuna_study(study)` returns an independent in-memory `optuna.Study`; install `atune[optuna]`, plus Plotly for plots. Nothing written to the snapshot flows back | [snapshot example](https://github.com/AndrejOrsula/atune/blob/main/examples/python/migrate.py) |
 | Lightning / Stable-Baselines3 / single-file training callbacks | Report metrics through `trial.report` and let pruning leave the objective; [CPU callback guide](training-callbacks.md) | [Lightning](https://github.com/AndrejOrsula/atune/blob/main/examples/python/lightning_callback.py), [Stable-Baselines3](https://github.com/AndrejOrsula/atune/blob/main/examples/python/sb3_callback.py), [single-file loop](https://github.com/AndrejOrsula/atune/blob/main/examples/python/cleanrl_loop.py) |
 

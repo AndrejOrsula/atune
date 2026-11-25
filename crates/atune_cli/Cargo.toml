@@ -12,35 +12,19 @@ keywords.workspace = true
 categories = ["command-line-utilities", "science"]
 
 [lib]
-# The command-line surface is a library: the documentation generator
-# applies `clap::CommandFactory` to `atune_cli::Cli` to write the CLI reference
-# page, which is impossible while the clap types are private to a binary.
-# Scraping recursive `--help` text and a hidden `--dump-docs` subcommand were the
-# rejected alternatives. Name and path are the defaults (`atune_cli`,
-# `src/lib.rs`); this section exists to say why the target does. It does not
-# collide with the facade library the way the binary does — the lib is
-# `atune_cli`, not `atune` — so it is documented normally.
+# The CLI is a library so the documentation generator can inspect its real
+# `clap::CommandFactory` surface.
 
 [[bin]]
 name = "atune"
 path = "src/main.rs"
-# The binary is named `atune`, the same as the facade *library*. Without this,
-# `cargo doc --workspace` warns about an output-filename collision
-# (rust-lang/cargo#6313); the binary has no useful rustdoc anyway.
+# The binary shares the facade's name; disable its colliding rustdoc output
+# (rust-lang/cargo#6313).
 doc = false
 
 [dependencies]
-# The workspace entry is `default-features = false` (see the root manifest), so
-# the binary opts back into what it needs: it is a native CLI and always wants
-# the OS facilities, plus the Optuna interop — `optuna-compat` for the
-# journal-file export/import writers and `optuna-rdb` (which implies `sqlite`) for
-# `atune export --optuna-rdb`, the Optuna RDB-sqlite database writer — and
-# `remote` for `atune serve` + the `atune://` storage spec. `importance` powers
-# `atune importance` and the report's importance section.
-# `diagnose` (which implies `importance`) powers `atune doctor`. `gp` and
-# `cmaes` are the GP-EI and CMA-ES samplers behind `--sampler gp|cmaes`;
-# they pull `faer` into the binary, which is host-only, so `atune_core`'s wasm
-# cleanliness is untouched.
+# Workspace dependencies default to no features, so the native CLI opts into
+# its OS, storage, Optuna, remote, analysis, and sampler features explicitly.
 atune = { workspace = true, features = [
     "system",
     "optuna-compat",
@@ -51,13 +35,10 @@ atune = { workspace = true, features = [
     "gp",
     "cmaes",
 ] }
-# Argument parsing. `derive` gives the declarative `#[derive(Parser)]` surface;
-# the crate is host-only (a CLI never targets `wasm32`), so it does not touch
-# `atune_core`'s wasm cleanliness.
+# Argument parsing for the host-only CLI.
 clap = { version = "4.6", features = ["derive"] }
 # `atune top` displays a live study view from storage; terminal UI dependencies are host-only.
 ratatui = "0.30"
-crossterm = "0.29"
 # The `--format json` output path. The workspace entry carries `float_roundtrip`
 # (see the root manifest), which does not affect the CLI's write side.
 serde_json = { workspace = true }

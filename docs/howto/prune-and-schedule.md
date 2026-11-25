@@ -1,117 +1,47 @@
 # Prune and schedule trials
 
-**Goal: stop trials that are clearly losing, and spend the saved budget on ones
-that are not.**
-
-Most tuning budget goes on configurations that were already behind after a tenth
-of their work. A *scheduler* reads a trial's intermediate reports and decides,
-while it is still running, whether to let it continue. atune calls the decision
-points reports and the deciders schedulers; Optuna calls the same idea pruning.
-
-You need two things: an objective that reports as it goes, and a scheduler
-attached to the study.
+A scheduler can stop a trial before it finishes by comparing intermediate reports with other trials. The objective must report as it runs, and the study must use a scheduler.
 
 ## Report intermediate values
 
-An objective that never reports cannot be pruned — there is nothing for the
-scheduler to look at. Reporting is one call per step against the curve being
-trained:
-
 {{ code_block("pruning", section="objective") }}
 
-In Rust the call is `ctx.report(step, &values)?` — it sits inside the study
-listing below — and when the scheduler says stop, that call returns the
-[pruned sentinel](../reference/errors.md#errortrialpruned) that `?`
-propagates. In Python the same moment is `trial.report(value, step)` raising
-`atune.Pruned`, as the listing above shows. Either way the objective returns
-early and the study records the trial as **pruned** with its last intermediate
-value as its objective value. That last detail matters more than it looks —
-see [the curve](#the-curve-must-improve-with-the-resource).
+Report a resource such as epoch, batch, fold, or simulated time. Steps must increase and mean the same thing for every trial. An objective that never reports cannot be pruned.
 
-The step you report at is a *resource*: an epoch, a batch, a fold, a simulated
-second. It must increase, and it must mean the same thing on every trial, because
-comparing it across trials is the whole mechanism.
+In Rust, `ctx.report(step, &values)?` propagates the pruned sentinel. In Python, `trial.report(value, step)` raises `atune.Pruned`. The trial ends as pruned, with its last intermediate value recorded as its objective value.
 
 ## Attach a scheduler
 
 {{ code_block("pruning", section="study") }}
 
-`AshaPruner::try_new(1, 27, 3)?` is asynchronous successive halving over a
-resource ladder from 1 to 27 with reduction factor 3: at each rung a trial must
-be in the top third of the trials that have reached that rung, or it stops.
-*Asynchronous* means a trial is judged against whoever has already arrived, so
-no worker waits for a cohort to fill.
+`AshaPruner::try_new(1, 27, 3)?` uses asynchronous successive halving: at each rung, a trial must rank in the top third of those already there. Other schedulers use different comparisons:
 
-The other schedulers differ in what they compare, not in how they attach:
-
-| Scheduler | Stops a trial when |
+| Scheduler | Decision |
 |---|---|
-| `MedianPruner` | it is worse than the running median at the same step |
-| `AshaPruner` | it falls outside the top fraction at a rung of the ladder |
-| `HyperbandPruner` | it loses within a bracket, across several ladder configurations |
-| `WilcoxonPruner` | a paired signed-rank test says it is behind the incumbent — for steps that are independent sub-evaluations, not a learning curve |
-| `Patient` | its wrapped scheduler says prune *and* it has not improved for a given number of reports |
+| `MedianPruner` | Compare with the running median at the same step |
+| `AshaPruner` | Keep the top fraction at each rung |
+| `HyperbandPruner` | Compare within one of several ladder brackets |
+| `WilcoxonPruner` | Paired signed-rank test against the incumbent; use independent sub-evaluations, not learning curves |
+| `Patient` | Prune only after no improvement for the configured reports |
 
-`Pbt` and `FreezeThaw` implement the same seam but do something else with it: they
-fork and revive trials rather than only stopping them. See
-[population-based training](population-based-training.md).
+`Pbt` and `FreezeThaw` fork or revive trials rather than just stopping them; see [Population-based training](population-based-training.md).
 
 ## The curve must improve with the resource
 
-This is the one thing that will silently ruin a pruning setup.
-
-A pruned trial's objective value is **its last intermediate report**. So if the
-metric you report gets *worse* as the resource grows — a loss reported as
-"accumulated so far", a score reported as a running total — then a trial killed at
-the first rung records a small number while one that ran to the end records a
-large one. The pruned trials look like the winners, and any sampler that learns
-from the study's history is being told to chase exactly what the pruner rejected.
-
-The fix is not a
-special case in the pruner. Report a metric that improves with the resource: a
-loss that decays, an accuracy that climbs. If your natural metric does not, report
-its best-so-far instead.
+A pruned trial's objective value is its last report. Report a metric that improves as resource grows, such as decreasing loss or increasing accuracy. If a cumulative loss or score gets worse over time, early-pruned trials can look better than completed ones and mislead the sampler. For metrics that do not improve naturally, report best-so-far.
 
 ## Check what actually happened
 
-Pruning is easy to configure and easy to configure into a no-op.
-
 {{ code_block("pruning", section="counts") }}
 
-The example prints those counts in its human-readable summary (the
-`trials : … complete, … pruned` line), and that count is what tells you
-whether the pruner ran at all.
-Zero pruned trials means the scheduler never fired — usually a ladder no trial
-reached, or reports at steps the ladder does not contain. Almost everything
-pruned usually means a ladder too aggressive for how noisy the curve is: use a
-gentler ladder, `MedianPruner`, or wrap the scheduler in `Patient`.
-
-From the command line, `atune trials` shows each trial's state, so pruned and
-complete trials are distinguishable without writing code — see the
-[CLI reference](../reference/cli.md).
+Check the complete/pruned counts. Zero pruned trials usually means no trial reached a rung or reports used different steps. If almost all trials are pruned, use a gentler ladder, `MedianPruner`, or `Patient`. The CLI's [trials command](../reference/cli.md) also shows trial states.
 
 ## What this costs you
 
-Pruning trades a correct answer for a cheaper one, and the trade is real.
-
-- **A pruned trial is a guess.** Successive halving assumes the ranking at a small
-  resource predicts the ranking at a large one. When that fails — and it fails for
-  configurations that need a warm-up before they look good — the pruner discards
-  the eventual winner.
-- **Pruning interacts with the sampler.** Every prune changes the history the
-  sampler fits its model to, so the same seed with a different ladder is a
-  different study. Expected, not a bug — but it makes the ladder part of your
-  configuration, and it belongs in whatever you record about a run.
-- **Parallel pruning is history-dependent.** Which trials have reached a rung
-  depends on the interleaving, so a study with a pruner and several workers is not
-  reproducible trial-for-trial the way a stateless-sampler study is.
-  [Determinism](../concepts/determinism.md) says exactly what still holds.
+Pruning can discard the eventual winner if early performance does not predict later performance, for example when a configuration needs warm-up. Each prune also changes the history seen by the sampler. With parallel workers, arrival order affects rung comparisons, so trial-for-trial reproducibility may not hold; see [Determinism](../concepts/determinism.md).
 
 ## Next
 
-- [Samplers and schedulers](../concepts/samplers-and-schedulers.md) — the seam,
-  and how the two interact.
-- [Population-based training](population-based-training.md) — a scheduler that
-  forks winners instead of stopping losers.
-- [Error reference](../reference/errors.md) — `TrialPruned` and `TrialPaused` are
-  `?`-able sentinels, not failures.
+- [Samplers and schedulers](../concepts/samplers-and-schedulers.md) — how the components interact.
+- [Population-based training](population-based-training.md) — fork promising trials.
+- [Errors](../reference/errors.md) — `TrialPruned` and `TrialPaused` are sentinels, not failures.

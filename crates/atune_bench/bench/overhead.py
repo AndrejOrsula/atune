@@ -14,7 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 
-PINS = {"optuna": "5.0.0", "rustuna": "0.1.1"}
+PINS = {"optuna": "5.1.0", "rustuna": "0.3.1"}
 BACKENDS = ("mem", "journal", "sqlite")
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -88,7 +88,7 @@ def make_storage(module, arm, backend, root):
                 module.storages.journal.JournalFileBackend(str(root / "study.journal"))
             )
         return module.storages.RDBStorage(f"sqlite:///{root / 'study.db'}")
-    # rustuna 0.1.1 ships these three direct storage types (no Optuna wrapper).
+    # rustuna 0.3.1 ships these three direct storage types (no Optuna wrapper).
     if backend == "mem":
         return module.storages.InMemoryStorage()
     if backend == "journal":

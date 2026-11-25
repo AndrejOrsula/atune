@@ -97,9 +97,6 @@ eframe = { version = "0.37", default-features = false, features = [
 # eframe's WebLogger API accepts this already-transitive logging type; keeping
 # it target-local avoids adding a logger to the wasm-clean model or native app.
 log = "0.4"
-# The `#[wasm_bindgen(start)]` entry point + the async `WebRunner::start` future.
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
 # Reaching the `#egui_canvas` element and turning panics into readable console
 # messages instead of an opaque `unreachable`.
 web-sys = { version = "0.3", features = [

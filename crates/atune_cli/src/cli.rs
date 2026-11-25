@@ -106,19 +106,15 @@ pub struct RunArgs {
     #[arg(long, value_name = "VALUE")]
     pub target_value: Option<f64>,
 
-    /// Evaluate each trial under this many tune seeds (a multi-seed fan).
+    /// Evaluate each trial with this many tune seeds.
     ///
-    /// `1` (the default) is single-seed: no fan, one evaluation per trial. `>=2`
-    /// turns a trial into `K` replicates of the same configuration, aggregated
-    /// (see `--aggregate`) into the objective the sampler ranks.
+    /// `1` (default) evaluates once. `K >= 2` repeats the same configuration
+    /// and aggregates its values (see `--aggregate`) for sampler ranking.
     ///
-    /// The seed protocol — `--seeds`, `--test-seeds`, `--aggregate`, `--pairing`
-    /// and `--std-lambda` — is **fixed when the study is created** and persisted
-    /// with it. On resume it is read back from the study: pass none of these
-    /// flags to reuse the stored protocol, and note that passing one that
-    /// *disagrees* with the stored protocol is a usage error (the study would
-    /// otherwise mix aggregate and raw objectives). Start a new study to change
-    /// the protocol.
+    /// The seed protocol (`--seeds`, `--test-seeds`, `--aggregate`, `--pairing`,
+    /// `--std-lambda`) is fixed and stored when the study is created. On resume,
+    /// omit these flags to reuse it; a supplied value that disagrees with the
+    /// stored protocol is an error. Start a new study to change the protocol.
     #[arg(long, value_name = "K", value_parser = clap::value_parser!(u32).range(1..))]
     pub seeds: Option<u32>,
 
@@ -161,10 +157,9 @@ pub struct RunArgs {
     /// Without it a child runs as long as it takes: there is no default
     /// deadline, so a child that hangs holds its slot until it is killed.
     ///
-    /// On Unix, timeout cleanup kills the child's process group and bounds pipe
-    /// draining. On other platforms, it kills only the direct child; a surviving
-    /// descendant holding stdout or stderr open can keep the run waiting
-    /// indefinitely while its pipe reader is joined.
+    /// On Unix, cleanup kills the child's process group and bounds pipe
+    /// draining. Elsewhere, only the direct child is killed; a descendant that
+    /// keeps stdout or stderr open can leave the run waiting indefinitely.
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<f64>,
 
@@ -433,13 +428,9 @@ pub struct ReportArgs {
 
 /// `atune importance` — rank a study's parameters by hyperparameter importance.
 ///
-/// The in-house **PED-ANOVA** evaluator:
-/// a closed-form, fully deterministic score over the study's completed trials
-/// answering "which hyperparameters mattered for reaching the good trials?".
-/// It reads the journal **read-only** (no create, no lock, exactly as
-/// `best`/`trials`/`report` do). The default output is the sum-to-one normalized
-/// importances (as Optuna's `get_param_importances`); `--raw` prints the
-/// un-normalized PED-ANOVA values instead.
+/// The deterministic, closed-form **PED-ANOVA** score ranks parameters by
+/// their effect on completed trials. Reads the journal read-only. By default,
+/// importances sum to one; `--raw` prints un-normalized values.
 #[derive(Debug, clap::Args)]
 pub struct ImportanceArgs {
     /// The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or
@@ -505,11 +496,9 @@ pub struct ServeArgs {
 
     /// How many workers may be connected at the same time.
     ///
-    /// Each connection costs one thread on the server, so this is the bound on
-    /// what a crowd of workers — or a stuck one that never disconnects — can
-    /// make the process hold. A worker that arrives when the limit is already
-    /// reached is refused immediately with an error naming the limit, rather
-    /// than queued or left waiting, and may retry once another disconnects.
+    /// Each connection uses one server thread. Workers beyond the limit are
+    /// refused immediately with an error naming the limit; they may retry after
+    /// another worker disconnects.
     #[arg(
         long,
         value_name = "N",
@@ -526,19 +515,14 @@ pub struct ServeArgs {
 /// `atune doctor` — read a study and report findings that likely cost you
 /// budget.
 ///
-/// A read-only advisor over a study's completed trials: which bound is
-/// crowded, which parameter never mattered, whether the scale is wrong,
-/// whether the configured sampler still fits the study's realised shape and
-/// budget. For a study with an open growth policy it also reports a stopped
-/// side and the brake that stopped it, while suppressing duplicate boundary
-/// advice for that side. It reads the journal **read-only** (no create, no
-/// lock), exactly as `best`/`trials`/`report`/`importance` do, and works
-/// unchanged on a define-by-run study or one with no declared space at all —
-/// including a study imported from an Optuna journal. Below 8 completed trials it
-/// reports that there are too few trials to say anything, rather than guessing
-/// from noise. Exits 0 when there is nothing to report and 3 when at least one
-/// finding is reported, so a nightly sweep can fail on a finding without
-/// parsing the output. See [reading a boundary
+/// Read completed trials and report budget findings: crowded bounds, inert
+/// parameters, poor scales, or sampler mismatch. For open growth policies, it
+/// reports stopped sides and reasons, suppressing duplicate boundary advice.
+/// Reads studies read-only and works with define-by-run studies or studies
+/// without a declared space, including those imported from Optuna. Studies
+/// with fewer than 8 completed trials have too little evidence for findings.
+/// Exits 0 with no findings and 3 when findings are reported, so scripts can
+/// gate on the exit code. See [reading a boundary
 /// finding](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/#reading-a-boundary-finding).
 #[derive(Debug, clap::Args)]
 pub struct DoctorArgs {
@@ -562,14 +546,10 @@ pub struct DoctorArgs {
 
     /// The sampler the study is actually configured with, if known.
     ///
-    /// A study's journal never records which sampler produced it — a sampler
-    /// is a runtime object a caller injects, not study-recorded data — so
-    /// this cannot be inferred from `--study` alone. Passing it enables the
-    /// two findings that compare against it (a sampler that no longer fits
-    /// the study, and too few trials for the configured sampler's model);
-    /// without it — or for a study created with a sampler this flag cannot
-    /// name (`Dehb`, `Carbs`, or a third-party one) — those two findings are
-    /// silently skipped rather than guessed.
+    /// The journal does not record its sampler, so this cannot be inferred from
+    /// `--study`. Set it to enable sampler-fit and minimum-trial findings. Both
+    /// are skipped if omitted or if the study uses an unnamed sampler such as
+    /// `Dehb`, `Carbs`, or a third-party sampler.
     #[arg(long)]
     pub sampler: Option<SamplerChoiceKind>,
 

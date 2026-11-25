@@ -1,6 +1,6 @@
 """Installed-wheel gate for the facade: ``import atune.optuna as optuna``.
 
-Runs beside ``test_optuna_adapter.py`` against Optuna 5.0.0. The facade must
+Runs beside ``test_optuna_adapter.py`` against Optuna 5.1.0. The facade must
 expose Optuna's names and keywords (checked against the real package), run a
 typical Optuna script unchanged, and run what atune lacks on Optuna itself.
 """
@@ -18,16 +18,15 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+import atune
 import atune.optuna as facade
 import optuna as real
 import pytest
 
-import atune
-
 
 @pytest.fixture(autouse=True)
 def pinned_wheel() -> None:
-    assert real.__version__ == "5.0.0", "the facade gate requires Optuna 5.0.0"
+    assert real.__version__ == "5.1.0", "the facade gate requires Optuna 5.1.0"
     assert "site-packages" in str(Path(atune.__file__).resolve())
     assert importlib.metadata.version("atune") == atune.__version__
     real.logging.set_verbosity(real.logging.WARNING)
@@ -43,7 +42,7 @@ def fallback_defaults() -> Any:
     facade.set_fallback(True)
 
 
-# Names Optuna 5.0.0 exports that the facade does not define itself; it forwards
+# Names Optuna 5.1.0 exports that the facade does not define itself; it forwards
 # them to an installed Optuna (private names are never forwarded).
 FORWARDED = {
     "": {"artifacts", "integration", "search_space", "version", "__version__"},
@@ -1027,7 +1026,7 @@ def test_categorical_internal_repr_is_the_choice_index(optuna: Any) -> None:
 
 @pytest.mark.parametrize("optuna", [real, facade], ids=["optuna", "facade"])
 def test_a_nan_categorical_choice_maps_to_its_index(optuna: Any) -> None:
-    """a NaN choice is found by index, as Optuna 5.0.0 finds it."""
+    """a NaN choice is found by index, as Optuna 5.1.0 finds it."""
     distribution = optuna.distributions.CategoricalDistribution(("a", math.nan, 2))
     assert distribution.to_internal_repr(math.nan) == 1
     assert distribution.to_internal_repr(2) == 2

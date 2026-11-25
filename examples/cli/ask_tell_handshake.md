@@ -1,15 +1,10 @@
 ## Let your own script drive the search
 
-`atune run` spawns your program. Sometimes that is the wrong way round: the thing
-that knows how to run the job is a Slurm submission, a Makefile, a CI job or a
-notebook — something that has to stay in charge itself. For those, atune turns
-inside out into two commands. `atune ask` samples one parameter and prints it;
-`atune tell` records the result. The journal and its small `.session` sidecar are
-the only things between them: no daemon, no socket, no server, nothing to keep
-running between the two calls.
-
-Which is also what makes it work across machines and across days. The value you
-were handed this morning belongs to a trial that is still open this afternoon.
+Use `ask` and `tell` when a script or scheduler must control execution. Call
+`ask` once per parameter with the same study path, evaluate the trial, then pass
+its objective to `tell`. This example uses `demo.atj` and the thermostat gains
+`kp` and `ki`. The journal and `.session` sidecar preserve the handoff between
+calls; no service stays running.
 
 ### Ask, work, tell
 
@@ -22,10 +17,9 @@ $ atune ask --study demo.atj --seed 11 kp 'uniform(0.05, 1.0)'
 
 ```
 
-That one command created the study (the file did not exist), created trial 0,
-sampled `kp` from the range it was given, and left the trial *running*. A second
-`ask` against the same study joins that same open trial rather than starting a
-new one, which is how a job with several knobs collects them one at a time:
+The first call creates the study and trial 0, then leaves it *running*. A second
+`ask` for `ki` joins that trial, so the job can collect its parameters one at a
+time:
 
 ```console
 $ atune ask --study demo.atj ki 'loguniform(1e-4, 1e-1)'
@@ -33,10 +27,8 @@ $ atune ask --study demo.atj ki 'loguniform(1e-4, 1e-1)'
 
 ```
 
-The two calls found each other through a session pointer — an atomic versioned
-record named after the journal, `demo.atj.session` — so no environment plumbing
-is needed for the common case of one worker working through one study. It holds
-the exact storage, study, trial, worker, owner epoch, and sampler identity:
+The atomic, versioned `demo.atj.session` pointer identifies the storage, study,
+trial, worker, owner epoch, and sampler. One worker needs no environment setup:
 
 ```console
 $ atune trials --study demo.atj
@@ -45,8 +37,7 @@ $ atune trials --study demo.atj
 
 ```
 
-Then your job does the work, which is the part atune has no opinion about, and
-reports the number it measured. `1.31` below stands for whatever came out of it:
+Run the job with the sampled values, then report its measured objective:
 
 ```console
 $ atune tell --study demo.atj 1.31
@@ -54,16 +45,13 @@ atune tell: trial#0 = 1.31
 
 ```
 
-`tell` completes the trial and clears the session pointer, so the next `ask`
-opens a fresh trial instead of adding a second value to a finished one. The
-pointer is a sibling file (`demo.atj.session`); the journal remains the durable
-study record.
+`tell` completes the trial and clears `demo.atj.session`; the journal remains
+the durable study record, and the next `ask` starts a new trial.
 
 ### Without `--study`
 
-`ask` and `tell` both read `$ATUNE_JOURNAL` when no `--study` is given, which
-keeps the study path out of every line of a script that only ever tunes one
-thing. Trial 1, this time with the path in the environment:
+Set `$ATUNE_JOURNAL` to use the same study without repeating `--study`. This
+starts trial 1:
 
 ```console
 $ ATUNE_JOURNAL=demo.atj atune ask kp 'uniform(0.05, 1.0)'
@@ -77,36 +65,28 @@ $ ATUNE_JOURNAL=demo.atj atune ask ki 'loguniform(1e-4, 1e-1)'
 
 ```
 
-Note what the two trials' values are, and are not. `ask` samples with `random`
-unless told otherwise. Each draw is a pure function of the trial's sampler
-seed, parameter name, and distribution; the sampler seed derives from the study
-seed and trial number. So trial 1 got the values above because it is trial 1 of
-a study seeded with `11` — not because of when it ran, or on which machine, or
-in what order relative to any other worker.
+By default, `ask` samples with `random`. Each draw depends only on the trial's
+sampler seed, parameter name, and distribution; the sampler seed derives from
+the study seed and trial number. The same trial therefore gets the same values
+across machines and call order.
 
-`--sampler tpe` works here too, and reads the study's finished trials the way
-`atune run` does. `--sampler gp` is accepted as well, but GP-EI models only a
-declared search space, so for closed specs like these, which declare none, it
-draws as `random` does. `tell` runs the same sampler/scheduler terminal callbacks and
-durable finalization outbox as the library. The scripted CLI exposes only
-samplers that persist no state between invocations — TPE re-derives everything
-from the study's recorded trials on each `ask` — and no report-driven
-scheduler; stateful or pruning
-composition uses `atune run` or the library rather than silently losing state.
-A standalone `ask --sampler cmaes` is therefore refused. A child of
-`atune run --sampler cmaes` can still `ask` for a parameter the run did not
-declare: CMA-ES draws that one independently, without touching its state.
+`--sampler tpe` rebuilds proposals from recorded trials on each `ask`. GP-EI
+needs a declared search space; without one, it draws as `random` does. `tell`
+runs sampler/scheduler terminal callbacks and durable finalization as the library
+does. The standalone CLI supports samplers that persist no per-call state and has
+no report-driven scheduler. Use `atune run` or the library for stateful samplers
+or pruning. Standalone `ask --sampler cmaes` is refused; a child of
+`atune run --sampler cmaes` can ask for undeclared parameters through independent
+draws, without changing CMA-ES state.
 
 ### Several workers
 
-The session pointer is one per study file: it is a convenience for one worker at
-a time, not a concurrent worker allocator. Two standalone `ask`s that race to
-start a trial cannot both own it: the later one retires the trial it claimed and
-fails with "rerun to join it", and the rerun joins the first one's trial. Use
-`atune run --parallel …` or the library for concurrent workers. Each child of `atune run` inherits a complete
-fenced handoff (`ATUNE_STUDY`, `ATUNE_TRIAL`, `ATUNE_TRIAL_WORKER`,
-`ATUNE_TRIAL_EPOCH`, and `ATUNE_SAMPLER`), so nested `ask`/`tell` can mutate only
-that exact owner epoch. A numeric `ATUNE_TRIAL` alone is deliberately refused.
+`demo.atj.session` coordinates one worker at a time. For concurrent workers, use
+`atune run --parallel …` or the library. If standalone `ask`s race, the later
+claim is retired with "rerun to join it"; the rerun joins the first trial. Each
+`atune run` child inherits a fenced handoff (`ATUNE_STUDY`, `ATUNE_TRIAL`,
+`ATUNE_TRIAL_WORKER`, `ATUNE_TRIAL_EPOCH`, `ATUNE_SAMPLER`) that limits nested
+`ask`/`tell` to that owner epoch. A numeric `ATUNE_TRIAL` alone is refused.
 
 For this standalone second trial, the durable pointer is still the owner:
 
@@ -122,9 +102,8 @@ wants sampled values from the environment rather than its argument list can ask
 
 ### When there is no trial to tell
 
-Telling twice is the mistake this shape invites, and it is refused rather than
-recorded against whatever trial happens to be open. There is no session pointer
-any more — the `tell` above consumed it — and no complete inherited handoff:
+A second `tell` has no current trial and is refused unless the command inherits
+a complete owner handoff:
 
 ```console
 $ atune tell --study demo.atj 0.5
@@ -135,9 +114,7 @@ atune: no current trial: run `atune ask` first or inherit its complete owner han
 
 ### Two trials, one study
 
-The result is an ordinary study. Nothing about it records that it was filled in
-by hand rather than by `atune run`, so everything that reads a study reads this
-one:
+The completed trials form an ordinary study, readable with the usual commands:
 
 ```console
 $ atune trials --study demo.atj

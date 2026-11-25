@@ -48,7 +48,7 @@ def _archive(tmp_path: Path, *, include_symlink: bool = False) -> tuple[Path, st
     return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
 
 
-# Clang 22 prints this on every invocation on a runner with GCC 11 and GCC 12
+# Clang 23 prints this on every invocation on a runner with GCC 11 and GCC 12
 # installed but libstdc++ headers for 11 only.
 GCC_INSTALL_WARNING = (
     "clang: warning: future releases of the clang compiler will prefer GCC "
@@ -66,14 +66,14 @@ def _toolchain(
     resource = tmp_path / "llvm resource"
     runtime = resource / "lib" / "x86_64-unknown-linux-gnu" / "libclang_rt.asan.so"
     runtime.parent.mkdir(parents=True)
-    runtime.write_bytes(b"fake LLVM 22 ASan runtime identity\n")
+    runtime.write_bytes(b"fake LLVM 23 ASan runtime identity\n")
     compiler = _executable(
         tools / "clang",
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         + (f"printf '%s\\n' \"{GCC_INSTALL_WARNING}\" >&2\n" if stderr_warning else "")
         + 'case "${1:-}" in\n'
-        "  --version) printf 'clang version 22.1.8 (seam test)\\n' ;;\n"
+        "  --version) printf 'clang version 23.1.6 (seam test)\\n' ;;\n"
         "  -dumpmachine) printf 'x86_64-unknown-linux-gnu\\n' ;;\n"
         "  -print-resource-dir) printf '%s\\n' \"$FAKE_RESOURCE_DIR\" ;;\n"
         "  -print-file-name=*) printf '%s\\n' \"$FAKE_ASAN_RUNTIME\" ;;\n"
@@ -700,7 +700,7 @@ def test_builder_rejects_non_llvm22_before_build(tmp_path: Path) -> None:
     )
 
     assert result.returncode != 0
-    assert "not LLVM/Clang 22" in result.stderr
+    assert "not LLVM/Clang 23" in result.stderr
     assert not configure_marker.exists()
 
 
@@ -709,7 +709,7 @@ def test_builder_rejects_mismatched_cxx_major_before_build(tmp_path: Path) -> No
     compiler, cxx, compiler_env = _toolchain(tmp_path)
     cxx.write_text(
         cxx.read_text(encoding="utf-8").replace(
-            "clang version 22.1.8", "clang version 21.1.8"
+            "clang version 23.1.6", "clang version 22.1.8"
         ),
         encoding="utf-8",
     )
@@ -724,12 +724,12 @@ def test_builder_rejects_mismatched_cxx_major_before_build(tmp_path: Path) -> No
     )
 
     assert result.returncode != 0
-    assert "C++ compiler is not LLVM/Clang 22" in result.stderr
+    assert "C++ compiler is not LLVM/Clang 23" in result.stderr
     output = tmp_path / "runtime output"
     cc_version = (output / "logs" / "compiler.version").read_text(encoding="utf-8")
     cxx_version = (output / "logs" / "cxx.version").read_text(encoding="utf-8")
-    assert "clang version 22.1.8" in cc_version
-    assert "clang version 21.1.8" in cxx_version
+    assert "clang version 23.1.6" in cc_version
+    assert "clang version 22.1.8" in cxx_version
     assert not configure_marker.exists()
     assert not (output / "source" / "Python-3.10.22" / "configure").exists()
     metadata = dict(

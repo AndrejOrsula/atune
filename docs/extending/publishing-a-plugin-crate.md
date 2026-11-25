@@ -13,9 +13,8 @@ depend on, what its manifest should declare, and what a user does to reach it.
     work today.
 
 The release-staging rehearsal builds `atune_plugin_example` against an extracted
-`atune_core` archive alone, with default features off. Its evidence records the commit and source-tree hash, the consumer
-lockfile, archive hashes, and the resolved feature set: proof of the staged
-bytes, not a crates.io receipt.
+`atune_core` archive with default features off. Its receipt records the source,
+lockfile, archive hashes, and resolved features; it is not a crates.io release.
 
 ## Depend on the traits, not on the world
 
@@ -26,11 +25,9 @@ There are two crates you could point at, and the choice is not a matter of taste
 | `atune_core` | You need the traits and the model, which is the normal case for a sampler, a scheduler or a storage backend | Seven required direct dependencies (plus `rustix` on Unix under `system`), and a crate that compiles to `wasm32` |
 | `atune` (the facade) | You need something the facade owns — a feature-gated backend, or one of the heavier algorithms to build on | The facade's feature graph, resolved in your users' builds as well as yours |
 
-The reason the first row is the default is the same reason `cmaes`, `gp`, `carbs`
-and `sqlite` are facade features rather than core modules: **`atune_core` is
-`wasm32`-clean, and a CI gate checks it with default features off.** A plugin that
-depends only on the core inherits that property; one that depends on the facade
-hands the decision to whatever the facade's features pull in.
+`atune_core` is wasm32-clean and CI checks it with default features off. A plugin
+that depends on core can preserve that property; a facade dependency brings its
+selected feature graph into the consumer's build.
 
 Two manifest details follow from it. Set `default-features = false` on an
 `atune_core` dependency and opt back into what you need, so you do not force the
@@ -88,10 +85,9 @@ same line a built-in occupies, because the builder takes an `Arc<dyn Sampler>`,
 implementation came from. There is no registry to enrol in, no plugin directory to
 drop a file into, and no dynamic loading anywhere in the system.
 
-That is a deliberate trade, and it is worth being explicit about both halves.
-Compiled registration means a plugin is type-checked, versioned and reproducible
-like any other dependency; the price is that plugins are a **Rust-side**
-extension mechanism: Python cannot select a third-party sampler
+Compiled registration type-checks and versions a plugin like any other
+dependency. Plugins are a **Rust-side** extension mechanism: Python cannot select
+a third-party sampler
 ([Write a sampler](sampler.md)), and CLI storage specs cannot name a
 third-party backend ([Write a storage backend](storage.md)).
 
