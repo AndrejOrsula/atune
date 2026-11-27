@@ -44,7 +44,7 @@ pub(crate) const fn direction_sign(direction: Direction) -> f64 {
 ///
 /// Build one with [`Mabc::new_with_ucb`] and hand it to
 /// [`crate::online::OnlineTunerBuilder::policy`]. The exact selection rule is
-/// pinned by the module's exact golden.
+/// checked against the module's exact expected output.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mabc {
     pub(super) window: u32,

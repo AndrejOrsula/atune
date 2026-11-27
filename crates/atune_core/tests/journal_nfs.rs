@@ -470,8 +470,9 @@ fn nfs_worker_child() {
             process::exit(3);
         }
     };
-    for _ in 0..per {
-        if storage.create_trial(StudyId::new(0), None).is_err() {
+    for attempt in 1..=per {
+        if let Err(err) = storage.create_trial(StudyId::new(0), None) {
+            eprintln!("nfs worker {worker}: create_trial attempt {attempt}/{per} failed: {err}");
             process::exit(2);
         }
     }
@@ -575,7 +576,7 @@ fn nfs_real_filesystem_contention() {
     let children: Vec<Child> = (1..=WORKERS)
         .map(|w| {
             Command::new(&exe)
-                .args(["--exact", "nfs_worker_child", "--quiet"])
+                .args(["--exact", "nfs_worker_child", "--quiet", "--nocapture"])
                 .env("ATUNE_NFS_ROLE", "number")
                 .env("ATUNE_NFS_PATH", &path)
                 .env("ATUNE_NFS_WORKER", w.to_string())

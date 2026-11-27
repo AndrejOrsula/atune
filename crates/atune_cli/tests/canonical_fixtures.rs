@@ -298,7 +298,7 @@ fn cli_multi_fixture_keeps_the_feasible_front_across_read_surfaces() {
     );
     let html = fs::read_to_string(&report_path).expect("read multi HTML report");
     assert!(html.contains("<h2>Pareto front (2)</h2>"), "{html}");
-    assert!(!html.contains("No feasible trial; showing the least-violating front."));
+    assert!(!html.contains("No feasible trial. The least-violating front is shown."));
     let one = html
         .find("<tr><td><code>1</code></td><td><code>[1, 10]</code>")
         .expect("HTML front trial #1");

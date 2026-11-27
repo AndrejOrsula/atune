@@ -1,23 +1,18 @@
-//! Optuna journal-file interop — a GUI with zero GUI code.
+//! Import and export Optuna journal files.
 //!
 //! The `optuna-compat` feature ([interoperate with
-//! Optuna](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/)) is a two-way bridge to
-//! Optuna's **journal file**: the append-only op-code log that
+//! Optuna](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/)) reads and writes
+//! Optuna's **journal file**, an append-only op-code log that
 //! [`optuna.storages.JournalStorage`](https://optuna.readthedocs.io) reads and
 //! writes.
 //!
-//! - [`export_study`] is the **writer** half: it turns an atune study
-//!   into an Optuna journal file, so an existing `optuna-dashboard` (or
-//!   `optuna.load_study`, the whole Optuna viz stack) opens an atune study
-//!   directly — the first real study is viewable without atune shipping a single
-//!   line of dashboard code.
-//! - The **reader** half is [the `import_journal`
-//!   function](crate::optuna_compat::import_journal): it replays an Optuna
-//!   journal op log into an atune [storage backend](crate::Storage) with the
-//!   additive atomic-import capability, so a
-//!   study produced by `optuna.optimize` (or `study.add_trial`) can be read,
-//!   resumed and tuned by atune (`atune import`). Backends without that
-//!  capability are rejected before mutation. It closes.
+//! - [`export_study`] writes an atune study as an Optuna journal. Existing tools
+//!   such as `optuna-dashboard` and `optuna.load_study` can then read it.
+//! - [`import_journal`] replays an Optuna
+//!   journal into an atune [storage backend](crate::Storage) that supports
+//!   atomic import. Studies created with `optuna.optimize` or
+//!   `study.add_trial` can then be read, resumed, and tuned in atune. Backends
+//!   without atomic import support are rejected before mutation.
 //!
 //! ```no_run
 //! use atune::optuna_compat;
@@ -30,12 +25,9 @@
 //! # }
 //! ```
 //!
-//! The other writer — the RDB-sqlite writer `export_study_rdb` (`atune export
-//! --optuna-rdb`) — ships behind the `optuna-rdb` feature (`= ["optuna-compat",
-//! "sqlite"]`): it writes Optuna's *relational* on-disk form (the `sqlite:///…`
-//! `RDBStorage` database) instead of the journal, mirrored from Optuna 5.0.0's
-//! own schema. Its exact
-//! mapping lives on the (feature-gated) `rdb` module.
+//! The `optuna-rdb` feature (implies `optuna-compat` and `sqlite`) adds
+//! `export_study_rdb` (`atune export --optuna-rdb`). It writes the `SQLite`
+//! `RDBStorage` format using Optuna 5.0.0's schema; its mapping is in `rdb`.
 //!
 //! # The op log this writes
 //!
@@ -73,18 +65,20 @@
 //! | `Cat` | `CategoricalDistribution` of the typed payloads; labels when two payloads are equal in Python |
 //! | `Bool` | `CategoricalDistribution([false, true])` |
 //!
-//! **Trial states** — `Waiting→WAITING`, `Running→RUNNING`, `Complete→COMPLETE`,
-//! `Pruned→PRUNED`, `Failed→FAIL`. atune's `Paused` has no Optuna equivalent and
-//! maps to `RUNNING` (it carries partial results a dashboard should show). A
-//! **pruned** trial's value is its last intermediate value — atune's
-//! [`FrozenTrial::objective_value`](atune_core::trial::FrozenTrial::objective_value)
-//! already applies that rule, which is also exactly what Optuna's `tell` does.
+//! **Trial states** map as follows: `Waiting→WAITING`, `Running→RUNNING`,
+//! `Complete→COMPLETE`, `Pruned→PRUNED`, and `Failed→FAIL`. A `Paused` trial
+//! maps to `RUNNING`, since Optuna has no paused state. If a completed or
+//! pruned trial has a `NaN` objective, it is exported as `FAIL` with no
+//! objective value; `atune:original_state` records its atune state.
+//!
+//! A pruned trial exports its recorded objective vector when it has one.
+//! Otherwise it uses the last intermediate value, matching Optuna's `tell`
+//! behavior when no objective value was recorded.
 //!
 //! **Intermediate values** are keyed by step. Optuna stores one float per step,
-//! so a single-objective curve maps exactly; for a multi-objective study only the
-//! first objective's curve is written to `intermediate_values` (Optuna has no
-//! multi-objective intermediates), and nothing is lost that the aggregate value
-//! does not already carry.
+//! so a single-objective curve maps exactly. For a multi-objective study only
+//! objective 0's curve is written to `intermediate_values`; Optuna has no
+//! multi-objective intermediate values, so later objectives' curves are lost.
 //!
 //! **Timestamps** use UTC-aware journal strings ending in `+00:00`, with six
 //! fractional digits. RDB stores naive UTC; Optuna 5 loads both as local naive
@@ -115,7 +109,13 @@
 //! # What cannot round-trip losslessly (reported honestly)
 //!
 //! - **`Paused`** collapses to `RUNNING` (Optuna has no paused state).
+//! - **A `NaN` objective** changes a completed or pruned trial to `FAIL` and
+//!   removes its objective value. `atune:original_state` records the original
+//!   atune state.
 //! - **Multi-objective intermediate values** keep only objective 0's curve.
+//! - **A pruned trial with recorded values** uses those values on export. Optuna
+//!   `tell` uses the last intermediate instead, so this atune case has no direct
+//!   Optuna equivalent.
 //! - **A stepped distribution's `high`** may be adjusted differently by atune and
 //!   by Optuna when the range is not an exact multiple of the step (each snaps to
 //!   its own grid); grid-aligned ranges agree.

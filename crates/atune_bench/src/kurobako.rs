@@ -27,13 +27,14 @@
 //!      (see *Learning* below).
 //!    - [`DropSolverCast`](SolverMessage::DropSolverCast) — drop the session.
 //!
-//! # Learning: this adapter is a driver, not a seam oracle
+//! <a id="learning-this-adapter-is-a-driver-not-a-seam-oracle"></a>
 //!
-//! [`crate::harness`] drives the [`Sampler`] seam
-//! and *deliberately* stops at `suggest`/`record`, because a seam oracle should
-//! measure the seam. This module is not that: it is a **driver**, standing where
-//! [`Study`](atune_core::study::Study) stands in a real run, so it owes the
-//! sampler the same callbacks the real loop makes.
+//! # Learning: this adapter drives a protocol session
+//!
+//! [`crate::harness`] tests the [`Sampler`] seam by calling `suggest` and
+//! `record`. This module drives a protocol session as
+//! [`Study`](atune_core::study::Study) would in a real run, so it also calls the
+//! sampler's usual callbacks.
 //!
 //! The load-bearing one is
 //! [`after_trial`](atune_core::sampler::Sampler::after_trial). It is the *only*
@@ -1018,7 +1019,7 @@ impl Session {
     /// on stderr, because a result read without knowing it happened is a result
     /// read wrong.
     ///
-    /// The retry can only run once (`substituted` gates it), so a sampler that
+    /// The `substituted` flag permits one retry, so a sampler that
     /// exhausted *and* a `Random` that somehow failed produce an error, never a
     /// loop.
     fn suggest_or_substitute(&mut self, number: u64) -> Result<Assignment, String> {

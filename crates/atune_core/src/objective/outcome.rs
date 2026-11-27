@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-/// What an objective returns: one value per study direction.
+/// The values an objective returns, in study-direction order.
 ///
-/// Multi-objective from day one — a single-objective study simply has one
-/// value.
+/// A single-objective study returns one value. A multi-objective study returns
+/// one value for each direction.
 ///
 /// ```
 /// use atune_core::objective::Outcome;

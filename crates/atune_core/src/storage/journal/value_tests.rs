@@ -114,9 +114,9 @@ fn pruned_values_survive_live_replay_and_handle_sync() {
     }
 }
 
-/// Compares `actual` with a checked-in golden. Repository text files end in
-/// one newline (the end-of-file hook enforces it); a snapshot is written
-/// without one, so the golden carries it in addition to the written bytes.
+/// Compares `actual` with a checked-in byte fixture. Repository text files end
+/// in one newline (the end-of-file hook enforces it); a snapshot is written
+/// without one, so the fixture includes that newline beyond the snapshot bytes.
 fn golden(path: &Path, name: &str, actual: &[u8]) {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/goldens")
@@ -140,6 +140,13 @@ fn golden(path: &Path, name: &str, actual: &[u8]) {
 fn valueless_pruning_keeps_v7_stream_snapshot_and_compaction_bytes() {
     let dir = tests::temp_dir("v7-pruning-golden");
     let path = dir.join("study.atj");
+    let fixture = include_str!("../../../tests/goldens/journal_pruned_v7.jsonl");
+    let header = fixture.split_inclusive('\n').next().unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(header).unwrap();
+    assert_eq!(metadata["format"], 7);
+    assert_eq!(metadata["atune"], "0.1.0");
+    // The snapshot and compacted journal include a hash of the original header.
+    test_support::write_v6(&path, header.as_bytes());
     let options = JournalOptions::new()
         .clock(Arc::new(ManualClock::new(1000)))
         .snapshot_every(None);
@@ -163,6 +170,16 @@ fn valueless_pruning_keeps_v7_stream_snapshot_and_compaction_bytes() {
         &test_support::virtual_bytes(&path),
     );
     assert_eq!(storage.get_trial(TrialId::new(0)).unwrap().values, None);
+}
+
+#[test]
+fn a_new_journal_records_the_current_package_version() {
+    let dir = tests::temp_dir("current-package-version");
+    let path = dir.join("study.atj");
+    let _storage = JournalStorage::try_new(&path).unwrap();
+    let journal = fs::read_to_string(path).unwrap();
+    let header: serde_json::Value = serde_json::from_str(journal.lines().next().unwrap()).unwrap();
+    assert_eq!(header["atune"], env!("CARGO_PKG_VERSION"));
 }
 
 #[test]

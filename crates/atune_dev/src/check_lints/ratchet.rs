@@ -1,6 +1,7 @@
 //! Source suppression ceilings. They only go down as suppressions are removed.
 
 use crate::error::Error;
+use crate::rust_source;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
@@ -409,7 +410,9 @@ impl<'ast> Visit<'ast> for Counter {
         self.attr(attr);
     }
     fn visit_item(&mut self, item: &'ast Item) {
-        self.with_attrs(item_attrs(item), |this| visit::visit_item(this, item));
+        self.with_attrs(rust_source::item_attributes(item), |this| {
+            visit::visit_item(this, item);
+        });
     }
     fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
         let attrs: &[Attribute] = match item {
@@ -443,26 +446,6 @@ impl<'ast> Visit<'ast> for Counter {
     }
 }
 
-fn item_attrs(item: &Item) -> &[Attribute] {
-    match item {
-        Item::Const(x) => &x.attrs,
-        Item::Enum(x) => &x.attrs,
-        Item::ExternCrate(x) => &x.attrs,
-        Item::Fn(x) => &x.attrs,
-        Item::ForeignMod(x) => &x.attrs,
-        Item::Impl(x) => &x.attrs,
-        Item::Macro(x) => &x.attrs,
-        Item::Mod(x) => &x.attrs,
-        Item::Static(x) => &x.attrs,
-        Item::Struct(x) => &x.attrs,
-        Item::Trait(x) => &x.attrs,
-        Item::TraitAlias(x) => &x.attrs,
-        Item::Type(x) => &x.attrs,
-        Item::Union(x) => &x.attrs,
-        Item::Use(x) => &x.attrs,
-        _ => &[],
-    }
-}
 fn count_file(file: &syn::File, test_file: bool) -> Result<Counts, String> {
     let mut counter = Counter {
         counts: Counts::default(),

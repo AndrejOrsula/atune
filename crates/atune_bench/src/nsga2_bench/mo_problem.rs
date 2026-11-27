@@ -21,7 +21,7 @@ const FRONT_SAMPLES: usize = 1024;
 ///
 /// Each step shrinks the bracket by a third, so `40` takes a bracket of
 /// `2/1023 ≈ 2·10⁻³` down to about `10⁻¹⁰` of the curve's parameter — far below
-/// anything this oracle asserts on, for 80 extra objective evaluations.
+/// any measurement target, for 80 extra objective evaluations.
 const REFINEMENTS: usize = 40;
 
 /// About how many true-front points
@@ -97,7 +97,7 @@ pub struct MoProblem {
     n_objectives: usize,
     /// Everything known about the true Pareto front.
     front: TrueFront,
-    /// The hypervolume reference point this oracle measures against.
+    /// The hypervolume reference point used for measurement.
     reference: Vec<f64>,
 }
 
@@ -138,7 +138,7 @@ impl MoProblem {
         matches!(self.kind, Kind::ConstrEx)
     }
 
-    /// The **fixed** hypervolume reference point this oracle measures against.
+    /// The **fixed** hypervolume reference point used for measurement.
     ///
     /// Fixed, and a property of the problem rather than of a run, because a
     /// reference recomputed from each run's own nadir makes two runs'
@@ -162,7 +162,7 @@ impl MoProblem {
     /// reaches the front scores exactly zero, which can make a margin look total
     /// when it merely means "the loser scored nothing"; under this one every
     /// evaluated point encloses volume, so the comparison is a ratio of two
-    /// positive numbers. Measured at the oracle's budget the ranking is the same
+    /// positive numbers. At the benchmark budget the ranking is the same
     /// either way — NSGA-II beats random search on `0.969` (ZDT1) and `1.000`
     /// (ZDT2) of 64 seeds under this generous reference, against `0.953` /
     /// `0.969` under the tight one — so the headline does not depend on the
@@ -491,7 +491,7 @@ impl MoProblem {
     /// Three objectives are not two: the crowding distance sums over one more
     /// axis, the hypervolume switches from the `O(N log N)` staircase sweep to
     /// the `O(N² log N)` dimension sweep, and a front is a surface rather than a
-    /// curve. A two-objective-only oracle would leave all of that unmeasured.
+    /// curve. A test with only two objectives would leave all of that unmeasured.
     ///
     /// # Errors
     ///
@@ -600,7 +600,7 @@ pub(super) fn fraction(i: usize, n: usize) -> f64 {
     exact_count(i) / count(n)
 }
 
-/// Everything the oracle knows about a problem's true Pareto front: a fine
+/// Reference data for a problem's true Pareto front: a fine
 /// discretization to scan, the parametrization to refine against, and the coarse
 /// target set IGD measures coverage over.
 ///

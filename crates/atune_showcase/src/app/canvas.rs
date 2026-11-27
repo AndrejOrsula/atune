@@ -428,23 +428,13 @@ impl Session {
                 "Gap to the minimum".to_owned(),
                 format!(
                     "value − {}, log scale; line = best so far",
-                    Self::chart_reference(problem)
+                    gap_reference(problem).1
                 ),
             ),
             ChartKind::Params => (
                 "Where each trial looked".to_owned(),
                 Self::chart_params(problem),
             ),
-        }
-    }
-
-    fn chart_reference(problem: &Problem) -> &'static str {
-        if problem.is_learner() {
-            "0, the lower bound"
-        } else if problem.optimum_is_known() {
-            "the global minimum"
-        } else {
-            "the grid's lowest value"
         }
     }
 
@@ -662,8 +652,23 @@ impl Session {
     }
 }
 
+/// Names the value a run's gap is measured to, as the gap chip's label and
+/// as the gap chart's reference phrase: the lower bound 0 for a learner, the
+/// global minimum where it is known, and otherwise the grid's lowest value.
+pub(crate) fn gap_reference(problem: &Problem) -> (&'static str, &'static str) {
+    if problem.is_learner() {
+        ("Gap to lower bound", "0, the lower bound")
+    } else if problem.optimum_is_known() {
+        ("Gap to minimum", "the global minimum")
+    } else {
+        ("Gap to grid minimum", "the grid's lowest value")
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use egui::{Color32, Context, RawInput, Rect, Shape, TextureOptions};
 
     use super::super::ModelPicture;
@@ -672,7 +677,26 @@ mod tests {
     use super::Session;
     use crate::belief::ModelMap;
     use crate::controller::{Controller, RunConfig, SamplerChoice, SchedulerChoice};
+    use crate::landscape::Landscape;
     use crate::problem::Problem;
+
+    /// The gap chip and the gap chart name one reference value per problem.
+    #[test]
+    fn gap_reference_names_the_problem_s_reference_value() {
+        assert_eq!(
+            super::gap_reference(&Problem::Cartpole),
+            ("Gap to lower bound", "0, the lower bound")
+        );
+        assert_eq!(
+            super::gap_reference(&Problem::Ackley),
+            ("Gap to minimum", "the global minimum")
+        );
+        let custom = Problem::Custom(Arc::new(Landscape::parse("x+y").unwrap()));
+        assert_eq!(
+            super::gap_reference(&custom),
+            ("Gap to grid minimum", "the grid's lowest value")
+        );
+    }
 
     fn session_with_trial() -> Session {
         let config = RunConfig::new_with_demo(

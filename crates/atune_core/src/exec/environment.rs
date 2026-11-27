@@ -200,45 +200,46 @@ fn environment_keys_equal(left: &str, right: &str) -> bool {
     }
 }
 
-/// The environment variable naming the child's study.
+/// The child's study name.
 pub const ENV_STUDY: &str = "ATUNE_STUDY";
 
-/// The environment variable naming the child's trial (its storage-global id).
+/// The child's storage-global trial id.
 pub const ENV_TRIAL: &str = "ATUNE_TRIAL";
 
-/// The environment variable carrying the child's lifecycle owner id.
+/// The child's lifecycle owner id.
 ///
 /// Together with [`ENV_TRIAL_EPOCH`], this lets a child continue only the
 /// exact operation handed to it. Storage revalidates both values on every
 /// mutation; a trial id alone is not an ownership capability.
 pub const ENV_TRIAL_WORKER: &str = "ATUNE_TRIAL_WORKER";
 
-/// The environment variable carrying the child's lifecycle ownership epoch.
+/// The child's lifecycle ownership epoch.
 ///
 /// A reclaim advances this value, so a delayed child cannot report or finish
 /// work after a successor has taken ownership.
 pub const ENV_TRIAL_EPOCH: &str = "ATUNE_TRIAL_EPOCH";
 
-/// The environment variable naming the child's per-study trial number.
+/// The child's per-study trial number.
 pub const ENV_TRIAL_NUMBER: &str = "ATUNE_TRIAL_NUMBER";
 
-/// The environment variable carrying the child's per-trial objective seed.
+/// The child's per-trial objective seed.
 pub const ENV_SEED: &str = "ATUNE_SEED";
 
-/// The environment variable carrying a **checkpoint reference** for the child
-/// to resume from.
+/// Checkpoint reference for the child to restore.
 ///
-/// Set only for a forked or resumed trial ([population-based
-/// training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)): it is
-/// the parent's — or, on a resume, the trial's own — latest checkpoint
-/// reference, a run-directory path or artifact id the child restores from (e.g.
-/// oniro's `run_training_resume`). atune never reads what it points at; it is a
-/// reference hand-off. Absent for an ordinary trial, so a program that never
-/// forks or resumes never sees it.
+/// Set for a fork or [`ShrinkPerturb`](crate::scheduler::RestartMode::ShrinkPerturb)
+/// restart when its donor has a checkpoint, or for a resumed trial when it has
+/// a checkpoint ([population-based
+/// training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)).
+/// A fork or restart gets its donor's latest reference; a resumed trial gets
+/// its own latest reference. The value is a run-directory path, artifact id, or
+/// another reference the child can restore from, such as oniro's
+/// `run_training_resume`. atune passes the reference without reading its
+/// contents. [`Fresh`](crate::scheduler::RestartMode::Fresh) restarts and
+/// ordinary trials do not receive this variable.
 pub const ENV_CHECKPOINT: &str = "ATUNE_CHECKPOINT";
 
-/// The environment variable naming a restart child's restart mode: `fresh` or
-/// `shrink_perturb`.
+/// Restart child's mode: `fresh` or `shrink_perturb`.
 ///
 /// Set only for the first run of a
 /// [restart](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)
@@ -249,21 +250,18 @@ pub const ENV_CHECKPOINT: &str = "ATUNE_CHECKPOINT";
 /// for every other trial, plain forks and resumes included.
 pub const ENV_RESTART_MODE: &str = "ATUNE_RESTART_MODE";
 
-/// The environment variable carrying a restart child's restart seed, for its
-/// re-initialization or perturbation noise.
+/// Seed for a restart child's re-initialization or perturbation noise.
 ///
 /// Set with [`ENV_RESTART_MODE`]; derived from the study seed and the child's
 /// trial number, so it is reproducible.
 pub const ENV_RESTART_SEED: &str = "ATUNE_RESTART_SEED";
 
-/// The environment variable carrying a shrink-and-perturb child's shrink
-/// factor, in `(0, 1]`.
+/// Shrink factor for a shrink-and-perturb child, in `(0, 1]`.
 ///
 /// Set only when [`ENV_RESTART_MODE`] is `shrink_perturb`.
 pub const ENV_RESTART_SHRINK: &str = "ATUNE_RESTART_SHRINK";
 
-/// The environment variable carrying a shrink-and-perturb child's noise scale,
-/// finite and non-negative.
+/// Noise scale for a shrink-and-perturb child; finite and non-negative.
 ///
 /// Set only when [`ENV_RESTART_MODE`] is `shrink_perturb`.
 pub const ENV_RESTART_NOISE: &str = "ATUNE_RESTART_NOISE";
@@ -293,8 +291,8 @@ fn restart_env(ctx: &TrialCtx<'_>) -> Vec<(&'static str, String)> {
     vars
 }
 
-/// The environment variable naming the final-stage estimand a held-out
-/// evaluation computes: `checkpoint` or `recipe`.
+/// Final-stage estimand computed by a held-out evaluation: `checkpoint` or
+/// `recipe`.
 ///
 /// Set only during
 /// [`Study::evaluate_checkpoints`](crate::study::Study::evaluate_checkpoints),
@@ -305,8 +303,8 @@ fn restart_env(ctx: &TrialCtx<'_>) -> Vec<(&'static str, String)> {
 /// [`reevaluate`](crate::study::Study::reevaluate) replay.
 pub const ENV_EVALUATE: &str = "ATUNE_EVALUATE";
 
-/// The environment variable carrying the recipe a recipe-replay evaluation
-/// follows, as single-line `atune.recipe` version-1 JSON.
+/// Recipe for a recipe-replay evaluation, as single-line `atune.recipe`
+/// version-1 JSON.
 ///
 /// Set only when [`ENV_EVALUATE`] is `recipe`; the bytes are those the
 /// estimate record stores as its source.

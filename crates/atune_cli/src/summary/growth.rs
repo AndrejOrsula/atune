@@ -66,8 +66,8 @@ fn render_growth_decision(decision: &GrowthDecision) -> String {
     let side = growth_side(decision.side);
     let verdict = growth_verdict(decision.reason, &decision.live);
     format!(
-        "after {} trial(s): `{}` {side} bound {verdict}",
-        decision.completed, decision.name,
+        "`{}` {side} bound {verdict} (completed trials: {})",
+        decision.name, decision.completed,
     )
 }
 
@@ -82,11 +82,11 @@ fn growth_verdict(reason: GrowthReason, live: &Distribution) -> String {
     match reason {
         GrowthReason::Crowding => format!("grew to {live}"),
         GrowthReason::VetoRolledBack => format!("rolled back to {live}"),
-        GrowthReason::VetoFrozen => "froze (failures in the added region)".to_owned(),
-        GrowthReason::LimitReached => format!("stopped at the limit, {live}"),
+        GrowthReason::VetoFrozen => "froze after failures in the added region".to_owned(),
+        GrowthReason::LimitReached => format!("stopped at the limit ({live})"),
         GrowthReason::CapReached => "stopped (expansion cap)".to_owned(),
         GrowthReason::SignBarrier => "stopped at zero".to_owned(),
-        GrowthReason::NotRepresentable => "stopped (not representable)".to_owned(),
+        GrowthReason::NotRepresentable => "stopped: next range is not representable".to_owned(),
         _ => "stopped (unknown growth reason)".to_owned(),
     }
 }
@@ -145,7 +145,7 @@ mod tests {
         );
         assert_eq!(
             growth_verdict(GrowthReason::VetoFrozen, &live),
-            "froze (failures in the added region)"
+            "froze after failures in the added region"
         );
         assert_eq!(
             growth_verdict(GrowthReason::CapReached, &live),
@@ -157,7 +157,7 @@ mod tests {
         );
         assert_eq!(
             growth_verdict(GrowthReason::NotRepresentable, &live),
-            "stopped (not representable)"
+            "stopped: next range is not representable"
         );
     }
 }

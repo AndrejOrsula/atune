@@ -13,29 +13,16 @@ categories.workspace = true
 
 [features]
 default = ["system"]
-# OS facilities: the system clock, thread-parallel `optimize` and the
-# filesystem-backed journal. NOT called `std` on purpose — this crate always links
-# `std`; what this flag gates is the *operating system* surface that
-# `wasm32-unknown-unknown` does not have. On a Unix host it also pulls `rustix`,
-# which gives the subprocess executor a safe process-group kill for the
-# `--timeout` path (no `unsafe`, no `pre_exec`); a non-Unix build and every
-# `--no-default-features` build, wasm included, never see it.
-# --
-# The wasm gate is
-# `cargo check -p atune_core --target wasm32-unknown-unknown --no-default-features`.
-# `dep:rustix` is target-gated to Unix below, which is what makes the sentence
-# above true.
+# Enables OS facilities: the system clock, parallel `optimize`, and journal
+# storage. Disabling it keeps the crate compatible with `wasm32-unknown-unknown`.
 system = ["dep:rustix"]
 # Exports the storage conformance suite so other crates and out-of-tree
 # storage backends can run it against their own implementations.
 conformance = []
 
 [dependencies]
-# The FDLIBM `erf`/`erfc` (sub-ULP) behind the one shared standard-normal
-# toolkit, `special`: TPE, the Wilcoxon pruner and the facade's
-# GP, CMA-ES margin and PED-ANOVA all evaluate `Φ` and `ln Φ` through it. Pure
-# Rust, no dependencies, wasm-clean; the facade used it before the merge, so
-# the lockfile gains no package.
+# Shared standard-normal functions (`erf`/`erfc`) used by TPE, Wilcoxon,
+# GP, CMA-ES and PED-ANOVA. Pure Rust, dependency-free and wasm-compatible.
 libm = "0.2"
 rand.workspace = true
 rand_chacha.workspace = true
@@ -44,39 +31,21 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
-# Unix-only, and only when `system` enables it (see the `system` feature above).
-# The subprocess executor puts each child in its own process group and, on a
-# normal exit or timeout, SIGKILLs the whole group through
-# `rustix::process::kill_process_group` — a safe wrapper, so
-# `#![forbid(unsafe_code)]` is upheld. Unix readers also use `event::poll` and a
-# cancellation socket so their threads can be joined rather than detached.
-# Process groups do not exist the same way off Unix, so this is genuinely
-# Unix-scoped OS code.
+# Unix-only support for process-group cleanup and cancellable subprocess readers.
+# Requires `system`; process-group signalling uses a safe wrapper.
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, optional = true, features = ["event", "std"] }
 
 [dev-dependencies]
-# Tests only: the property/model tests in `tests/property_storage.rs` and
-# `tests/property_journal.rs`. They generate arbitrary *legal* `Storage` call
-# sequences and arbitrary faults (truncations, single-byte corruptions) against
-# the journal's on-disk byte format, which is externally shaped input and
-# therefore the one place in this crate where a hand-written case list is a
-# sample rather than a proof. A dev-dependency adds nothing to the shipped
-# dependency graph.
+# Tests storage call sequences and journal corruption cases with property
+# generation.
 proptest.workspace = true
 
-# Tests only: `exec::spacedeck`'s run-envelope test pins spacedeck's own run-envelope
-# fixtures by SHA-256. The version is the one `atune_cli` already locks, so the
-# lockfile gains no package.
+# Tests pin the spacedeck run-envelope fixtures by SHA-256.
 sha2 = "0.11.1"
 
-# Tests only: `tests/exec_signals.rs` installs a `SIGUSR1` handler through the
-# safe `signal_hook::flag::register` (no `unsafe` in the test, which the
-# workspace forbids) and signals its own threads while a subprocess trial runs,
-# proving the executor's `poll`/`waitid` waits survive `EINTR`. The default
-# `SIGUSR1` action terminates the process, so a handler is required. Unix-only,
-# like the signals. Test-only 0.4, beside the 0.3 that `crossterm` pulls (a
-# features are not needed.
+# Tests that subprocess polling survives `EINTR` from `SIGUSR1`, using a safe
+# handler. Unix-only; default `iterator` and `channel` features are unused.
 [target.'cfg(unix)'.dev-dependencies]
 signal-hook = { version = "0.4.6", default-features = false }
 
@@ -84,7 +53,7 @@ signal-hook = { version = "0.4.6", default-features = false }
 workspace = true
 
 [package.metadata.docs.rs]
-# Build docs with every feature (notably `conformance`) so the feature-gated
-# storage conformance suite — the "write your own Storage" guide — appears.
+# Build docs with every feature so the storage conformance suite, including its
+# "write your own Storage" guide, appears.
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

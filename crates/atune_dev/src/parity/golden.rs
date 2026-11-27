@@ -1,4 +1,4 @@
-//! Rust-arm golden comparison and blessing.
+//! Rust example output comparison and saved-result updates.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -11,20 +11,18 @@ use crate::error::{Error, Result};
 use std::env::consts;
 use std::fs;
 
-/// Where the committed Rust-arm goldens live, relative to the repository root.
+/// Where saved Rust example output lives, relative to the repository root.
 const GOLDEN_DIR: &str = "crates/atune_dev/goldens/parity";
 
-/// The environment variable that rewrites the goldens.
+/// The environment variable that updates saved Rust output.
 pub(super) const BLESS: &str = "ATUNE_BLESS_PARITY";
 
-/// Whether this run rewrites the goldens, from the values of [`BLESS`] and
-/// `CI`.
+/// Whether this run updates saved Rust output, based on [`BLESS`] and `CI`.
 ///
 /// # Errors
 ///
 /// [`Error::unclassifiable`] when [`BLESS`] is set to anything but `1`, or is
-/// `1` under CI: a leaked or mistyped variable must not turn the golden gate
-/// into a pass that compares nothing.
+/// `1` under CI: an unexpected value must not skip the output comparison.
 pub(super) fn blessing(bless: Option<&OsStr>, ci: Option<&OsStr>) -> Result<bool> {
     match (bless, ci) {
         (None, _) => Ok(false),
@@ -34,13 +32,13 @@ pub(super) fn blessing(bless: Option<&OsStr>, ci: Option<&OsStr>) -> Result<bool
         )),
         (Some(_), Some(_)) => Err(Error::unclassifiable(
             "check-parity",
-            format!("{BLESS}=1 rewrites the committed goldens; CI compares and never blesses"),
+            format!("{BLESS}=1 updates saved Rust output; CI only compares it"),
         )),
         (Some(_), None) => Ok(true),
     }
 }
 
-/// Compares one Rust arm against its committed golden.
+/// Compares Rust example output with its saved result.
 pub(super) fn check_against_golden(root: &Path, pair: &Pair, blessing: bool) -> Result<()> {
     let stdout = runner::run_rust_arm(root, pair)?;
     let parsed = Block::parse(&stdout, &runner::rust_origin(pair))?;
@@ -61,7 +59,7 @@ fn bless_golden(pair: &Pair, path: &Path, relative: &str, rendered: &str) -> Res
     }
     fs::write(path, golden_text(pair, rendered))
         .map_err(|source| Error::io(Path::new(relative), source))?;
-    println!("blessed {relative}");
+    println!("saved Rust output to {relative}");
     Ok(())
 }
 
@@ -76,7 +74,7 @@ fn compare_golden(
         Error::arm(
             runner::rust_origin(pair),
             format!(
-                "cannot read the golden {relative}: {source}. Create it deliberately with \
+                "cannot read the saved Rust output {relative}: {source}. Create it with \
                  `{BLESS}=1 cargo dev check-parity --rust-golden`"
             ),
         )
@@ -86,41 +84,34 @@ fn compare_golden(
         return Ok(());
     }
 
-    // Report through the same comparator, so a golden mismatch reads exactly
-    // like a cross-language mismatch: first differing key, both values, bits.
+    // Use the same comparator as cross-language checks: first differing key,
+    // both values, and their bits.
     let left = Side {
-        label: format!("the golden {relative}"),
+        label: format!("saved Rust output {relative}"),
         block: Block::parse(&expected, relative)?,
     };
     let right = Side {
-        label: "the Rust arm".to_owned(),
+        label: "the Rust example".to_owned(),
         block: parsed,
     };
     block::compare(&pair.name, &left, &right, pair.compare)
 }
 
-/// Renders a golden file: the pinning comment, then the block.
+/// Renders a saved result file: its platform notes followed by the block.
 fn golden_text(pair: &Pair, rendered: &str) -> String {
     format!(
-        "# Golden parity block for `{name}`, from the Rust arm.\n\
+        "# Saved Rust parity output for `{name}`.\n\
          #\n\
-         # PLATFORM-PINNED, as a rule rather than a measurement per file. Any float\n\
-         # field an example computes through a libm routine — `cos`, `ln`, `exp`,\n\
-         # `sqrt` — carries the bits this machine's libm produced, and another\n\
-         # platform's may differ; that would be a fact about the C library rather\n\
-         # than about atune.\n\
-         # Some examples touch no transcendental at all and their goldens are in\n\
-         # fact portable, but which is which is not something this file can know,\n\
-         # so every golden is treated as pinned. Every `rust.yml` job is\n\
-         # `ubuntu-latest`, which is what makes one golden per arm correct here.\n\
+         # Floats from libm functions such as `cos`, `ln`, `exp`, and `sqrt` can\n\
+         # differ across platforms. All files are pinned, even when an example\n\
+         # does not use libm. Rust CI uses `ubuntu-latest`, so one file per example\n\
+         # matches the current test matrix.\n\
          #\n\
-         # The libm is named, not just the OS. `linux/x86_64` cannot distinguish the\n\
-         # glibc a developer blessed on from the one `ubuntu-latest` runs, and glibc\n\
-         # picks `__cos_fma`/`__exp_fma` by CPU ifunc, so two machines with the same\n\
-         # version can still differ by a ULP. If the parity gate ever reddens on a\n\
-         # float bit, this line is the first thing to compare.\n\
-         # Blessed on: {os}/{arch}, {libm}\n\
-         # Regenerate deliberately: {BLESS}=1 cargo dev check-parity --rust-golden\n\
+         # glibc can pick `__cos_fma` or `__exp_fma` based on the CPU, so matching\n\
+         # OS and glibc versions may still produce different float bits. Check this\n\
+         # line when parity fails on a float.\n\
+         # Saved on: {os}/{arch}, {libm}\n\
+         # Refresh with: {BLESS}=1 cargo dev check-parity --rust-golden\n\
          {rendered}",
         name = pair.name,
         os = consts::OS,
@@ -149,7 +140,7 @@ fn libm_identity() -> String {
         .unwrap_or_else(|| "unknown libm".to_owned())
 }
 
-/// Drops a golden's leading `#` comment lines.
+/// Drops leading `#` comment lines from a saved result file.
 fn strip_header_comments(text: &str) -> String {
     let body: Vec<&str> = text
         .lines()
@@ -188,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_explicit_one_outside_ci_blesses() {
+    fn only_an_explicit_one_outside_ci_updates_saved_output() {
         let one = Some(OsStr::new("1"));
         assert!(!super::blessing(None, None).unwrap());
         assert!(!super::blessing(None, one).unwrap());
@@ -196,26 +187,26 @@ mod tests {
         for leaked in ["0", "", "true", "yes"] {
             assert!(
                 super::blessing(Some(OsStr::new(leaked)), None).is_err(),
-                "{leaked:?} must not bless"
+                "{leaked:?} must not update saved output"
             );
         }
         assert!(
             super::blessing(one, Some(OsStr::new("true"))).is_err(),
-            "CI never blesses"
+            "CI never updates saved output"
         );
     }
 
     #[test]
-    fn blessing_creates_parent_and_writes_pinned_golden_block() {
-        let temp = TempDir::new("golden-bless");
+    fn output_update_creates_parent_and_writes_pinned_block() {
+        let temp = TempDir::new("saved-result-write");
         let relative = "nested/rastrigin.txt";
         let path = temp.join(relative);
 
         super::bless_golden(&pair(), &path, relative, BLOCK).unwrap();
 
         let written = fs::read_to_string(path).unwrap();
-        assert!(written.starts_with("# Golden parity block for `rastrigin`, from the Rust arm.\n"));
-        assert!(written.contains("# Blessed on: "), "{written}");
+        assert!(written.starts_with("# Saved Rust parity output for `rastrigin`.\n"));
+        assert!(written.contains("# Saved on: "), "{written}");
         assert!(written.ends_with(BLOCK), "{written}");
     }
 
@@ -244,13 +235,13 @@ mod tests {
         assert_eq!(mismatch.key, "best.value");
         assert_eq!(mismatch.left, "1.5  (bits 0x3ff8000000000000)");
         assert_eq!(mismatch.right, "2.5  (bits 0x4004000000000000)");
-        assert_eq!(mismatch.left_label, "the golden rastrigin.txt");
-        assert_eq!(mismatch.right_label, "the Rust arm");
+        assert_eq!(mismatch.left_label, "saved Rust output rastrigin.txt");
+        assert_eq!(mismatch.right_label, "the Rust example");
     }
 
     #[test]
-    fn missing_golden_explains_the_deliberate_bless_command() {
-        let temp = TempDir::new("golden-missing");
+    fn missing_saved_output_shows_the_update_command() {
+        let temp = TempDir::new("saved-result-missing");
         let error = super::compare_golden(
             &pair(),
             &temp.join("missing.txt"),
@@ -260,11 +251,11 @@ mod tests {
         )
         .unwrap_err();
         let Error::Arm { origin, detail } = error else {
-            panic!("expected an arm error, got {error:?}");
+            panic!("expected an example error, got {error:?}");
         };
         assert_eq!(origin, "cargo run -p atune --example rastrigin");
         assert!(
-            detail.contains("cannot read the golden missing.txt"),
+            detail.contains("cannot read the saved Rust output missing.txt"),
             "{detail}"
         );
         assert!(
@@ -274,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn rust_arm_matches_its_committed_golden() {
+    fn rust_example_matches_saved_output() {
         let root = generated_doc::repo_root();
         super::check_against_golden(root, &pair(), false).unwrap();
     }

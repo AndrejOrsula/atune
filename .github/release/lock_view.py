@@ -2,7 +2,7 @@
 
 ``pip-audit --no-deps -r <lock>`` skips every line whose environment marker
 is false for the interpreter pip-audit itself runs on, so one run audits one
-Python's slice of a universal lock and never sees the other forks. This
+Python's slice of a universal lock and never sees the other forks.  This
 script evaluates each entry's marker for a given ``python_full_version`` (the
 running platform supplies every other marker variable, as it does for
 pip-audit) and writes the entries that version installs, markers removed and

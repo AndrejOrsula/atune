@@ -1,4 +1,4 @@
-//! The PBT oracle's driver: prove [`Pbt`] discovers a hyperparameter
+//! The PBT benchmark checks whether [`Pbt`] discovers a hyperparameter
 //! **schedule** on a nonstationary problem and beats the best fixed
 //! hyperparameter and random search at a matched budget.
 //!
@@ -100,7 +100,7 @@ pub struct ScheduleProblem {
     pub penalty: f64,
     /// The amplitude of the seeded per-segment noise (RL curves are noisy, and it
     /// makes the reward a genuine function of the seed). Kept well below the
-    /// margins the oracle asserts.
+    /// margins the regression test checks.
     pub noise: f64,
     /// The low end of the learning-rate search range.
     pub lr_low: f64,
@@ -109,7 +109,7 @@ pub struct ScheduleProblem {
 }
 
 impl Default for ScheduleProblem {
-    /// The tuned default the oracle uses (see the module docs).
+    /// The tuned default used in the benchmark (see the module docs).
     fn default() -> Self {
         Self {
             segments: 6,
@@ -632,7 +632,7 @@ fn unit_noise(seed: u64, segment: u64) -> f64 {
     2.0_f64.mul_add(unit, -1.0)
 }
 
-/// Builds the tuned PBT scheduler the oracle uses over [`ScheduleProblem`].
+/// Builds the tuned PBT scheduler used over [`ScheduleProblem`].
 ///
 /// Ranks every segment interval (`interval = 1`); a wide exploit fraction so the
 /// population deepens through the schedule, an explore that perturbs by the
@@ -816,7 +816,7 @@ mod tests {
         );
     }
 
-    /// A smoke run so the driver is exercised in the unit suite too; the real
+    /// A small run so the driver is exercised in the unit suite too; the real
     /// assertions live in `tests/pbt_oracle.rs`.
     #[test]
     fn a_pbt_run_produces_a_report() {
@@ -825,7 +825,7 @@ mod tests {
         assert_eq!(report.members.len(), 90);
         assert!(report.forks > 0, "PBT must fork");
         let random = super::random_search_best(&problem, 90, 7);
-        // Loose smoke bound; the sharp margins are asserted in the oracle test.
+        // Loose bound; the sharp margins are asserted in the regression test.
         assert!(report.best_progress.is_finite());
         assert!(random.is_finite());
     }

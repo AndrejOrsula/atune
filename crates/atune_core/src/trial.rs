@@ -1,8 +1,7 @@
-//! Trials: state, snapshots, handles and deltas.
+//! Trial states, snapshots, records, and deltas.
 //!
-//! A trial is one evaluation of one configuration. Its life is a small state
-//! machine — the guide walks it in [Studies and
-//! trials](https://andrejorsula.github.io/atune/latest/concepts/study-and-trial/):
+//! A trial evaluates one configuration. Its lifecycle is shown in the
+//! [studies and trials guide](https://andrejorsula.github.io/atune/latest/concepts/study-and-trial/):
 //!
 //! ```text
 //! Waiting ──ask──► Running ──tell──► Complete
@@ -11,16 +10,10 @@
 //!                    └──panic/err──► Failed { error, retries }
 //! ```
 //!
-//! Three rules matter beyond the diagram:
-//!
-//! - **Finished trials are immutable.** `Complete`, `Pruned` and `Failed` are
-//!   terminal; storage rejects writes to them.
-//! - **A pruned trial adopts its last intermediate value** as its objective
-//!   value ([`FrozenTrial::objective_value`]). ASHA's correctness depends on
-//!   it.
-//! - **Failed trials are invisible to samplers** but their record, parameters
-//!   and error text survive. Losing them (as some prior art does) throws away
-//!   the most interesting data a tuning run produces.
+//! Storage rejects changes to finished trials (`Complete`, `Pruned`, and
+//! `Failed`). A pruned trial uses its last intermediate value as its objective
+//! value ([`FrozenTrial::objective_value`]). Samplers skip failed trials, but
+//! their records, parameters, and error text remain available.
 
 use crate::attrs::UserAttrs;
 use crate::error::Result;
@@ -84,8 +77,8 @@ impl TrialState {
 
     /// `true` if a worker is expected to be making progress on the trial.
     ///
-    /// `Paused` counts as *active but not progressing*: it is not finished and
-    /// it still owns its checkpoint, so it is not `is_active`.
+    /// `Paused` is resumable and keeps its checkpoint, but this method returns
+    /// `false` because only a running trial counts as active.
     #[must_use]
     pub const fn is_active(self) -> bool {
         matches!(self, Self::Running)
@@ -151,15 +144,13 @@ impl From<Intermediate> for (u64, Vec<f64>) {
 
 /// The immutable snapshot of a trial.
 ///
-/// This is what storage hands to samplers, schedulers and the study view. It
-/// is a value: cloning one and holding it while other workers advance the
-/// study is safe and is the intended usage.
+/// Storage gives this snapshot to samplers, schedulers, and the study view.
+/// It can be cloned and held safely while other workers advance the study.
 ///
-/// Objective values are a `Vec<f64>` from day one — [multi-objective is not a
-/// later bolt-on](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/)
-/// — and neither are intermediate
-/// values, which are keyed by the study's declared
-/// [`ResourceUnit`](crate::study::ResourceUnit).
+/// Objective values are `Vec<f64>` for both single- and multi-objective
+/// studies. Intermediate values use the study's declared
+/// [`ResourceUnit`](crate::study::ResourceUnit). See the
+/// [multi-objective guide](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrozenTrial {
@@ -217,17 +208,16 @@ pub struct FrozenTrial {
     /// identity also stamps it at creation, so a freshly created trial names the
     /// process that created it rather than reading `None`.
     ///
-    /// **It is not a cross-backend invariant**, because that identity belongs to
-    /// the *handle* rather than to the history:
+    /// A trial's worker can differ by backend because worker identity belongs
+    /// to its handle, not to trial history:
     /// [`JournalStorage`](crate::storage::JournalStorage) takes it from
     /// [`JournalOptions::worker`](crate::storage::JournalOptions::worker) and
     /// `atune::storage::SqliteStorage` from `SqliteOptions::worker`, while
     /// [`MemStorage`](crate::storage::MemStorage) has no identity at all — every
     /// handle to it is the same process — so it stamps only the claim, and a
-    /// trial it created but never leased stays `None`. One sequence of
-    /// operations replayed against two backends may therefore differ here
-    /// legitimately, which is why the differential suites blank the field before
-    /// comparing records.
+    /// trial it created but never leased stays `None`. Replaying the same
+    /// operations against two backends may produce different values here, so
+    /// differential tests clear this field before comparing records.
     pub worker: Option<WorkerId>,
     /// The trial this one was forked from, copied verbatim from the
     /// [`TrialTemplate`] it was created with.

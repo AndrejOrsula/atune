@@ -1,5 +1,3 @@
-//! Journal storage constructors, operations, and storage trait implementations.
-
 use super::group_commit::{Job, Queued, Writers};
 use super::lock::FileLock;
 use super::log::Log;
@@ -187,12 +185,11 @@ pub(super) struct Inner {
 /// take the in-process mutex but never the file lock: they catch up on the
 /// tail they have not read yet, which is how a worker learns what the other
 /// workers did. (Because a write holds the mutex across acquiring the file
-/// lock, an in-process read can wait behind a concurrent writer — up to that
+/// lock, an in-process read can wait behind a concurrent writer, up to that
 /// writer's lock-acquisition time — but it never contends for the file lock
-/// itself.) A [`Cursor`] is therefore
-/// durable and portable — it is a study-local sequence number derived from the
-/// log, identical in every process that replays the same file, not a memory
-/// offset that resets when a worker restarts.
+/// itself.) A [`Cursor`] is durable and portable. It is a study-local sequence
+/// number derived from the log, so every process replaying the same file gets
+/// the same value. It is not a memory offset that resets when a worker restarts.
 ///
 /// ```
 /// use atune_core::study::StudyConfig;
@@ -309,12 +306,10 @@ impl JournalStorage {
 
     /// Opens the journal at `path` for **read-only** queries.
     ///
-    /// This is the path a pure reader — `atune best`, `atune trials`, any
-    /// command that only inspects a study — should take. Unlike
-    /// [`try_new`](Self::try_new) it **neither creates the file nor takes the append
-    /// lock**, so it will not leave an empty journal behind on a mistyped path
-    /// and it succeeds in a directory the process cannot write (where taking the
-    /// `.lock` would fail with a permission error).
+    /// Use this for read-only commands such as `atune best` and `atune trials`.
+    /// It does not create a file or take the append lock, so a mistyped path
+    /// does not leave an empty journal behind. It also works in directories the
+    /// process cannot write, where acquiring `.lock` would fail.
     ///
     /// The returned handle serves every *read* of the [`Storage`] trait —
     /// [`study_config`](Storage::study_config), [`sync`](Storage::sync),
@@ -513,28 +508,27 @@ impl JournalStorage {
         outcome
     }
 
-    /// Fails over every trial of `study` whose heartbeat has gone quiet.
+    /// Checks `study` for trials that may be failed over.
     ///
-    /// A `Running` trial whose last heartbeat is older than the grace period
-    /// ([`JournalOptions::stale_after_millis`], by default twice the heartbeat
-    /// interval) belongs to a worker that is not coming back: the node was
-    /// preempted, the job hit its wall clock, somebody `kill -9`ed it. Any
-    /// worker may take it over — that is what "workers coordinate only through
-    /// storage" means when a worker dies.
+    /// This handle uses the default two-observation policy. Its first call
+    /// records each complete lease observation. A later call on the same
+    /// handle can fail a trial only if its lease is unchanged and at least the
+    /// grace has elapsed on the caller-supplied monotonic clock. The grace is
+    /// [`JournalOptions::stale_after_millis`], or twice the heartbeat interval
+    /// by default. A zero grace still requires a second call; it only removes
+    /// the wait between observations. This method does not expose exclusive
+    /// owner mode, which is available through the shared helper and a
+    /// [`FailoverPolicy`] only when the caller truly owns the study exclusively.
     ///
-    /// The trial is failed with an explanatory message, and — if
-    /// [`JournalOptions::requeue_on_failover`] is on — its parameters are
-    /// re-enqueued as a fresh trial, so the configuration is still evaluated.
-    /// A trial that never heartbeat at all is judged on its creation time,
-    /// because "started long ago and never said anything" is the same evidence
-    /// as "said something long ago".
+    /// A won fail-over marks the lifecycle-managed trial failed. When
+    /// [`JournalOptions::requeue_on_failover`] is enabled, its configuration is
+    /// also enqueued as a fresh trial. The heartbeat timestamp is part of the
+    /// lease observation, but the sweeper does not compare it with its clock.
     ///
-    /// The shared core-side mechanism is kept out of any one backend: its
-    /// implementation uses the public [`TrialLifecycleStorage`] capability to
-    /// observe and conditionally fail the exact owner epoch. This handle keeps
-    /// the unchanged-observation proof across calls; `now_millis` therefore
-    /// must come from one monotonic sweeper clock. Owner heartbeat wall-clock
-    /// values are not compared with it.
+    /// Keep `now_millis` on one monotonic clock across calls. The commit checks
+    /// the observed owner epoch atomically; a renewal or terminal write wins
+    /// the race intact. The shared helper requires the optional
+    /// [`TrialLifecycleStorage`] capability.
     ///
     /// # Races
     ///
@@ -546,7 +540,8 @@ impl JournalStorage {
     /// # Errors
     ///
     /// [`Error::NotFound`] if the study does not exist; [`Error::Storage`] on
-    /// a backend fault.
+    /// a backend fault; [`Error::Unsupported`] if running trials lack lifecycle
+    /// ownership required for fail-over.
     pub fn fail_over_stale(&self, study: StudyId, now_millis: u64) -> Result<Vec<FailedOver>> {
         self.ensure_writable()?;
         storage::fail_over_stale(self, study, now_millis, &self.failover_policy)
@@ -743,7 +738,7 @@ impl JournalStorage {
     }
 
     /// Runs several mutations in order and publishes the records they plan
-    /// together, one extent and one sync per group (group commit).
+    /// together, one extent and one sync per group.
     ///
     /// The result is that of [`mutate`](Self::mutate) once per plan, in
     /// order, stopping at the first error. A plan is run again when its

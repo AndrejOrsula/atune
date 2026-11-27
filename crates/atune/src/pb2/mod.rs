@@ -1,29 +1,17 @@
-//! PB2 — Population-Based Bandit, the first **facade** [`Scheduler`](atune_core::scheduler::Scheduler).
-//!
-//! PB2 (Parker-Holder et al. 2020) is a time-varying **GP-bandit** variant of
-//! [`Pbt`](atune_core::scheduler::Pbt). It keeps PBT's whole population skeleton —
-//! at a fixed interval an **underperformer** exploits a **top performer** (copies
-//! its checkpoint via a [`Decision::Fork`](atune_core::scheduler::Decision::Fork)) and **explores** (perturbs the copied
-//! *scalar* hyperparameters) — and replaces exactly one thing: PBT's **random**
-//! multiplicative perturbation becomes the perturbation that **maximizes a
-//! time-varying GP-UCB acquisition**. Where PBT flips a coin (×0.8 or ×1.2), PB2
-//! fits a Gaussian process to the population's `(time, hyperparameter) →
-//! improvement` history and *chooses* the next hyperparameter by trading its
-//! modelled payoff against its uncertainty — so it needs far fewer wasted
-//! wrong-direction perturbations to track a moving optimum.
+//! PB2 (Parker-Holder et al. 2020) is a [`Scheduler`](atune_core::scheduler::Scheduler)
+//! that extends [`Pbt`](atune_core::scheduler::Pbt) with time-varying GP-UCB.
+//! At each interval, an underperformer forks from a top performer and changes
+//! scalar hyperparameters. Unlike PBT's random perturbations, PB2 fits a
+//! Gaussian process to the population's time, hyperparameters, and improvement
+//! history. It balances predicted improvement against uncertainty to adapt as
+//! the best settings change during training.
 //!
 //! # Why a bespoke GP, and where PB2 lives
 //!
-//! In the **facade**, behind the `pb2` feature (which implies `gp`), never in
-//! `atune_core` — exactly like [`GpEi`](crate::gp::GpEi) and
-//! [`Cmaes`](crate::cmaes::Cmaes), and for the same reason: the GP's Cholesky
-//! pulls [`faer`], the heaviest edge in the graph, and `atune_core` must stay tiny
-//! and `wasm32`-clean in **every** feature combination, preserving the
-//! browser-compatible core dependency set.
-//! PB2 reuses the `gp` feature's `faer` Cholesky but needs its own
-//! [`TvGp`]: [`GpEi`](crate::gp::GpEi)'s GP is hard-wired to a
-//! *stationary* Matérn kernel and cannot express the temporal forgetting factor a
-//! non-stationary bandit needs.
+//! The `pb2` feature enables this scheduler and implies `gp`. PB2 reuses GP's
+//! Cholesky implementation but has its own [`TvGp`] model: GP-EI's stationary
+//! Matérn kernel cannot model the temporal forgetting a non-stationary bandit
+//! needs.
 //!
 //! # The model — what `t`, `θ` and `y` are (following `pb2.py`)
 //!
@@ -68,23 +56,21 @@
 //!
 //! # Determinism
 //!
-//! PB2 is **stateless-by-recomputation** ([`state`](atune_core::scheduler::Scheduler::state) is `None`):
-//! it refits the whole [`TvGp`] from the ask-time [`StudyView`](atune_core::study::StudyView) on every
-//! decision. The GP fit is a closed form (median-heuristic lengthscale, an `ε`
-//! grid maximized by marginal likelihood — no optimizer, no seed), and the only
-//! randomness is the exploit's parent choice and acquisition candidate set, both
-//! drawn from a [`ChaCha8Rng`](rand_chacha::ChaCha8Rng) seeded from the reporting
-//! trial's derived seed and the step (`seed_for(..., Stream::Scheduler)`, never
-//! ambient entropy — the [determinism
-//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
-//! So, like every
-//! history-dependent scheduler: **single-worker + fixed seed → reproducible
-//! bit-for-bit**; **parallel → replayable, not pre-determined**.
+//! PB2 stores no scheduler state; it refits [`TvGp`] from the ask-time
+//! [`StudyView`](atune_core::study::StudyView) for each decision. The fit uses a
+//! median-heuristic lengthscale and selects `ε` from a grid by marginal
+//! likelihood. It needs no optimizer or random seed. Randomness comes from the
+//! exploit's parent choice and candidate set, using a
+//! [`ChaCha8Rng`](rand_chacha::ChaCha8Rng) seeded from the reporting trial and
+//! step with `seed_for(..., Stream::Scheduler)`. See the [determinism
+//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
+//! With a fixed seed, single-worker runs are reproducible bit for bit. Parallel
+//! runs are replayable, but their trajectories are not predetermined.
 //!
 //! # Opt-in model fixes
 //!
-//! Six settings, all off by default so default seeded output is unchanged,
-//! carry the in-run controller's model fixes to trial-level populations:
+//! These six settings are off by default, so default seeded output is unchanged.
+//! They apply model fixes from the in-run controller to trial-level populations:
 //! [`with_estimated_noise`](Pb2::with_estimated_noise),
 //! [`with_round_time`](Pb2::with_round_time),
 //! [`with_segments`](Pb2::with_segments),

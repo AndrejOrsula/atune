@@ -1,10 +1,9 @@
-//! Non-mutating study observation.
+//! Read a study without opening a writable handle.
 //!
-//! [`StudyReader`] is the read-side counterpart to [`StudyBuilder`]. It owns
-//! only storage snapshots and pending finalization records: it never restores
-//! sampler or scheduler state, runs outbox recovery, or exposes a mutating
-//! operation. Writable resume remains the responsibility of
-//! [`StudyBuilder::load`](super::StudyBuilder::load).
+//! [`StudyReader`] reads storage snapshots and pending finalization records.
+//! It does not restore sampler or scheduler state or run outbox recovery. Use
+//! [`StudyBuilder::load`](super::StudyBuilder::load) to resume a study for
+//! writing.
 
 use crate::attrs::UserAttrs;
 use crate::error::{Error, Result};
@@ -20,11 +19,10 @@ use std::sync::Arc;
 
 /// A read-only snapshot of one study.
 ///
-/// Construction performs only `study_config` and one storage snapshot request.
-/// In particular, it does not construct a sampler or scheduler and never
-/// invokes finalization recovery. Call
-/// [`refresh`](Self::refresh) to replace the in-memory observation with a new
-/// read; the backing storage remains untouched.
+/// Construction reads `study_config` and requests a storage snapshot. It does
+/// not construct a sampler or scheduler or run finalization recovery. Call
+/// [`refresh`](Self::refresh) to read a new snapshot. This does not change the
+/// backing storage.
 #[derive(Clone)]
 pub struct StudyReader {
     storage: Arc<dyn Storage>,

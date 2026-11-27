@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 /// Everything a study is created from.
 ///
-/// The seed is part of the configuration, not of the runtime: reproducing a
-/// study means reading this back from storage and running again.
+/// The seed is persisted with the configuration. Read it from storage to
+/// reproduce a study.
 ///
 /// ```
 /// use atune_core::study::{Direction, StudyConfig};
@@ -96,15 +96,12 @@ impl StudyConfig {
 
     /// Attaches the multi-seed [`SeedProtocol`].
     ///
-    /// The protocol is a **persisted property of the study**, exactly like the
-    /// seed and the directions: a study created with a fan (or a tune/test seed
-    /// split) records it here, so a later resume — even a plain one that passes
-    /// no seed flags — evaluates its trials under the *same* protocol rather than
-    /// silently reverting to single-seed draws and mixing two objective
-    /// semantics in one study ([multi-seed
-    /// protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)). The default
-    /// is [`SeedProtocol::new`] (single-seed, no fan), which serializes to
-    /// nothing and leaves a non-RL study's on-disk form unchanged.
+    /// The protocol is persisted with the study, like its seed and directions.
+    /// A resumed study uses the same fan or tune/test seed split, even when the
+    /// caller passes no seed options ([multi-seed
+    /// protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)).
+    /// The default, [`SeedProtocol::new`], uses one seed and no fan. It serializes
+    /// to nothing, leaving a non-RL study's stored form unchanged.
     #[must_use]
     pub const fn with_seed_protocol(mut self, protocol: SeedProtocol) -> Self {
         self.seed_protocol = protocol;
@@ -272,7 +269,7 @@ struct StudyConfigRepr {
     /// single-seed default — exactly the fan-free behaviour, so old studies are
     /// unaffected. `skip_serializing_if` so the default serializes to *nothing*:
     /// a study that never sets a protocol is written byte-for-byte as before,
-    /// keeping the on-disk goldens unchanged.
+    /// keeping the saved journal bytes unchanged.
     #[serde(default, skip_serializing_if = "SeedProtocol::is_single_seed_default")]
     seed_protocol: SeedProtocol,
     /// Missing means legacy or direct-storage creation; consumers must fail

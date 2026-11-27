@@ -83,10 +83,11 @@ pub(super) fn poisoned_lock(name: &str) -> Error {
 /// `Conflict`, `Incompatible { param }`) and non-finite floats are preserved
 /// across the wire.
 ///
-/// **Threat model** ([add workers](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/)):
-/// the protocol has no authentication, TLS, or encryption. Loopback is the safe
-/// default. A non-loopback deployment needs a private VPN plus firewall,
-/// cloud/network ACLs, or an mTLS proxy; network reachability is not identity.
+/// The protocol provides no authentication, TLS, or encryption ([add
+/// workers](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/)).
+/// Loopback is the default. Protect non-loopback deployments with a private VPN
+/// and firewall, cloud/network ACLs, or an mTLS proxy. Network reachability does
+/// not verify identity.
 #[derive(Debug)]
 pub struct RemoteStorage {
     // Declared before `_server` so that, on drop, the client disconnects first

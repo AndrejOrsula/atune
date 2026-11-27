@@ -269,7 +269,7 @@ pub struct WilcoxonPruner {
     alpha: f64,
     /// Minimum paired reports before a prune may fire.
     min_pairs: usize,
-    /// Which objective dimension to gate on.
+    /// Objective dimension used for comparison.
     obj: usize,
     /// Per-trial `(step, value)` history — transient live-run bookkeeping.
     tracked: Mutex<BTreeMap<TrialId, Vec<(u64, f64)>>>,
@@ -324,7 +324,7 @@ impl WilcoxonPruner {
         self
     }
 
-    /// Selects which objective dimension to gate on (default `0`).
+    /// Selects the objective dimension used for comparison (default `0`).
     #[must_use]
     pub fn with_objective(mut self, objective_index: usize) -> Self {
         self.obj = objective_index;
@@ -374,7 +374,6 @@ impl Scheduler for WilcoxonPruner {
             return Ok(Decision::Continue);
         };
 
-        // Pair the candidate's reports against the incumbent's at the same steps.
         let mut candidate_samples = Vec::new();
         let mut incumbent_samples = Vec::new();
         for &(reported_step, candidate_value) in &history {

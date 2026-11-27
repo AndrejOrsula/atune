@@ -1,47 +1,29 @@
 # Error reference
 
-Every way an atune call can fail, with the message it produces.
-
-There is one error type. `atune_core::Error` is re-exported as `atune::Error`,
-`atune::Result<T>` is `Result<T, Error>`, and every fallible operation returns
-one — the library never panics to report a failure. Two variants are not
-failures at all: `TrialPruned` and `TrialPaused` are the `?`-able sentinels a
-scheduler uses to stop an objective early, and a trial that ends with one is
-recorded as pruned or paused rather than failed.
-
-The `atune` binary turns any of these into a message on standard error and a
-non-zero exit status; the values in `Message` below are what you see there.
-
-This page is generated from `crates/atune_core/src/error.rs` — the variants, their
-`#[error(…)]` messages and their doc comments. A message is a compile-time
-template, so the generator reads the enum's source rather than the running code:
-that is the only way to publish `unknown parameter {0}` instead of one example of
-it. Types and method signatures are deliberately absent, because that is what the
-Rust API reference is for.
-
-**Generated file.** Do not edit between the pragmas below — run
-`cargo dev generate-all --mode write` instead. Everything outside them is
-hand-written and is never touched.
+The Rust library returns `atune::Result<T>`, an alias for `Result<T, atune::Error>`.
+A scheduler can stop an objective with `TrialPruned` or `TrialPaused`. The trial
+is recorded as pruned or paused. The CLI prints errors to standard error and
+returns a nonzero exit status.
 
 <!-- Begin auto-generated errors -->
 
-`atune_core::Error` — re-exported as `atune::Error` — has 20 variants, declared in `crates/atune_core/src/error.rs`. The enum is `#[non_exhaustive]`: matching on it needs a wildcard arm, and a new variant is not a breaking change.
+`atune_core::Error` (re-exported as `atune::Error`) has 20 variants, declared in `crates/atune_core/src/error.rs`. It is `#[non_exhaustive]`, so matches need a wildcard arm. Adding a variant is not a breaking change.
 
 ### `Error::TrialPruned`
 
 **Message:** `trial pruned`
 
-The trial was pruned by the scheduler; the objective should stop.
+The scheduler pruned the trial; propagate this with `?` to stop the objective and record the trial as pruned.
 
-This is the `?`-able sentinel described in the module documentation. It signals a *decision*, not an error: the trial's last intermediate value becomes its objective value (see `FrozenTrial::objective_value`).
+The trial's last intermediate report becomes its objective value. If it has no report, it has no objective value.
 
 ### `Error::TrialPaused`
 
 **Message:** `trial paused`
 
-The trial was paused by the scheduler; the objective should stop, but the trial is **not finished** and may be resumed later.
+The scheduler paused the trial; propagate this with `?` to stop the objective and record a resumable paused trial.
 
-The `?`-able sibling of `TrialPruned`, returned by `TrialCtx::report` / `TrialCtx::should_stop` when a scheduler answers `Decision::Pause`. A trial that ends its evaluation this way is recorded as `TrialState::Paused` — it keeps its checkpoint reference and can be woken again with `Command::ResumeTrial` — rather than as a failure or a terminal prune.
+Returned by `TrialCtx::report` / `TrialCtx::should_stop` when a scheduler answers `Decision::Pause`. A trial that ends its evaluation this way is recorded as `TrialState::Paused` — it keeps its checkpoint reference and can be woken again with `Command::ResumeTrial` — rather than as a failure or a terminal prune.
 
 ### `Error::Incompatible`
 
@@ -55,8 +37,8 @@ For persisted state, `param` names the state (for example `sampler state`) rathe
 
 **Fields**
 
-- `param` — The parameter name, or the persisted state's name.
-- `reason` — Why the two distributions cannot describe the same parameter, or why the persisted data cannot be adopted.
+- `param`: The parameter name, or the persisted state's name.
+- `reason`: Why the two distributions cannot describe the same parameter, or why the persisted data cannot be adopted.
 
 ### `Error::UnknownParam`
 
@@ -72,8 +54,8 @@ A value falls outside the support of its distribution.
 
 **Fields**
 
-- `param` — The parameter name.
-- `detail` — What was expected and what was seen.
+- `param`: The parameter name.
+- `detail`: What was expected and what was seen.
 
 ### `Error::InvalidSpace`
 
@@ -117,8 +99,8 @@ This is distinct from `Backpressure`: the operation is too large for its configu
 
 **Fields**
 
-- `resource` — The bounded resource that rejected the operation.
-- `limit` — The configured finite limit.
+- `resource`: The bounded resource that rejected the operation.
+- `limit`: The configured finite limit.
 
 ### `Error::Unsupported`
 
@@ -172,8 +154,8 @@ Raised when a trial on the path names a parent the study does not contain, or is
 
 **Fields**
 
-- `trial` — The per-study number of the trial whose provenance is incomplete.
-- `reason` — What is missing.
+- `trial`: The per-study number of the trial whose provenance is incomplete.
+- `reason`: What is missing.
 
 ### `Error::Sampler`
 
@@ -195,6 +177,6 @@ The user's objective function failed.
 
 The original error is preserved as the source of the chain so that a failed trial's record keeps the real cause.
 
-Keeps the underlying error as its `source`, so the whole cause chain survives.
+Keeps the underlying error as `source`, preserving the cause chain.
 
 <!-- End auto-generated errors -->

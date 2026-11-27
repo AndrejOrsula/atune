@@ -10,12 +10,13 @@ repository.workspace = true
 readme = "README.md" # relative to this package, not the workspace root
 keywords.workspace = true
 categories.workspace = true
-# The sampler-quality oracle and kurobako adapter are host-only.
+# Internal tooling: the sampler-quality oracle and the kurobako adapter are not
+# a public API surface and are never released to crates.io.
 publish = false
 
 [features]
-# The normal host test gate exercises the real storage arm. Sampler-only users
-# can still disable defaults to keep system/SQLite out of their feature graph.
+# Default host tests exercise the real storage arm. Sampler-only users can
+# disable defaults to keep system/SQLite out of their feature graph.
 default = ["overhead"]
 overhead = ["atune/system", "atune/sqlite", "dep:tempfile"]
 
@@ -25,69 +26,39 @@ path = "src/bin/atune_overhead.rs"
 required-features = ["overhead"]
 doc = false
 
-# The kurobako solver adapter: a program that speaks kurobako's newline-delimited
-# JSON solver protocol on stdin/stdout, so `kurobako ... solver command
-# atune-solver ...` can drive atune as a solver.
+# Kurobako's newline-delimited JSON solver adapter on stdin/stdout.
 [[bin]]
 name = "atune-solver"
 path = "src/bin/atune_solver.rs"
-# Cargo sanitizes a hyphenated bin name to `atune_solver` for rustdoc, which
-# would collide with nothing here — but the bin carries no useful rustdoc, and
-# `cargo doc --workspace` runs with `-D warnings`, so keep it out entirely.
+# No useful rustdoc; omit from workspace rustdoc.
 doc = false
 
-# The human-facing curve printer: runs each sampler on each standard problem for
-# a fixed budget and prints the best-value curves (the `cargo bench`-style entry
-# point). This is what a person reads; the regression test is what CI enforces.
+# Prints best-value curves for each sampler on the standard problems.
 [[bin]]
 name = "atune-bench"
 path = "src/bin/atune_bench.rs"
-# Sanitizes to `atune_bench`, which WOULD collide with this crate's own library
-# target under `cargo doc`; suppress it (rust-lang/cargo#6313).
+# Suppress rustdoc output that collides with the library target
+# (rust-lang/cargo#6313).
 doc = false
 
-# The multi-objective measurement harness: every ZDT/DTLZ problem x every
-# multi-objective arm x a seed block, with paired win rates and Wilcoxon
-# signed-rank p-values. A measurement, never a gate.
+# Measures multi-objective arms on ZDT/DTLZ problems with paired win rates and
+# Wilcoxon signed-rank p-values. The suite reports results without verdicts.
 [[bin]]
 name = "atune-mo-suite"
 path = "src/bin/atune_mo_suite.rs"
 doc = false
 
 [dependencies]
-# Without `overhead`, the workspace's `default-features = false` entry keeps
-# `atune_core` WITHOUT `system`: the harness lives entirely at the sampler seam
-# (samplers, `StudyView`, the transform layer) and needs no OS facilities, and
-# the solver adapter's only OS surface is std stdin/stdout, which is always
-# available. The explicit `overhead` feature above enables OS facilities for
-# the separate storage arm; without it this dependency remains system-free.
+# The sampler harness needs no OS facilities. `overhead` enables `system` for
+# the separate storage arm.
 atune_core = { workspace = true }
-# The CMA-ES benchmark oracle uses the facade's optional `cmaes` feature.
-
-# The oracle accesses it through `atune`.
-# PED-ANOVA evaluator, whose ranking the `fanova` cross-check validates. `gp`
-# adds the GP-EI sampler, whose logEI/erfcx/posterior goldens and beats-random
-# oracle live in `tests/gp_oracle.rs`. `pb2` adds the Population-Based Bandit
-# scheduler, whose TV-kernel/TV-GP/UCB goldens and the beats-random-PBT ablation
-# live in `tests/pb2_oracle.rs`. `carbs` adds the cost-aware CARBS sampler,
-# whose EI/log-cost/baseline-GP goldens and the beats-cost-blind ablation live
-# in `tests/carbs_oracle.rs`. The workspace entry is `default-features = false`,
-# so only the explicit `overhead` feature adds system/SQLite to these oracles.
-# `diagnose` powers the open-range benchmark (`tests/open_range.rs`): the
-# manual diagnose → widen → warm-start loop is driven through the real
-# `Diagnosis::compute` and the paste-ready `Try:` line, exactly as a user
-# would run it.
+# Enables the facade algorithms exercised by the benchmark oracles. `diagnose`
+# powers the open-range workflow test; `overhead` alone adds system/SQLite.
 atune = { workspace = true, features = ["cmaes", "diagnose", "gp", "importance", "pb2", "carbs"] }
-# The forest-fANOVA oracle cross-checks importance rankings against an
-# in-house PED-ANOVA is cross-checked against for ranking agreement. This is the
-# one place the `fanova` crate appears — a bench-only oracle, never a runtime
-# dependency (the design deliberately re-implements PED-ANOVA rather than depend
-# on it). Heavy transitive deps (`rand` 0.10 + `rayon`) are acceptable here:
-# The sampler-quality oracle and kurobako adapter are host-only.
+# Independent forest-fANOVA estimator for the PED-ANOVA ranking cross-check.
+# Bench-only; it is not a runtime dependency.
 fanova = "0.3.0"
-# The pinned RNG (`docs/concepts/determinism.md`), for the covariance-free CMA-ES
-# ablation the oracle's regression sentinel runs (`isotropic_es`). Same
-# workspace pins the samplers use; nothing here ever seeds from ambient entropy.
+# Pinned RNG for the covariance-free CMA-ES oracle; no ambient entropy.
 rand = { workspace = true }
 rand_chacha = { workspace = true }
 serde = { workspace = true }
@@ -96,8 +67,7 @@ serde_json = { workspace = true }
 tempfile = { version = "3.27.0", optional = true }
 
 [dev-dependencies]
-# The `atune-mo-suite` report-writer tests write into a temporary directory
-# whatever features are on, so tests do not depend on the `overhead` feature.
+# Report-writer tests use a temporary directory with any feature selection.
 tempfile = "3.27.0"
 
 [lints]

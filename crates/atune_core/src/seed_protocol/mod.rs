@@ -1,13 +1,11 @@
-//! The multi-seed protocol: trials as fans of replicates (RL headline #1).
+//! Multi-seed evaluation runs each trial as a fan of replicates.
 //!
-//! The ICML-2023 finding — reinforcement-learning configurations *overfit their
-//! tuning seeds*, sometimes catastrophically — is a type here, not a footnote
-//! ([use a multi-seed evaluation
-//! protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)).
-//! A [`SeedProtocol`] turns one trial into a
-//! **fan of replicates**: the same configuration evaluated under *k* seeds. The
-//! per-seed values are stored as sub-results and never lost; the sampler sees
-//! their [`Aggregate`] as the trial's objective.
+//! The ICML-2023 study found that reinforcement-learning configurations can
+//! *overfit their tuning seeds*. This module provides a [multi-seed evaluation
+//! protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/).
+//! A [`SeedProtocol`] evaluates one configuration under *k* seeds. It stores
+//! each seed's result as a sub-result and gives the sampler their
+//! [`Aggregate`] as the trial objective.
 //!
 //! ```
 //! use atune_core::seed_protocol::{Aggregate, Pairing, SeedProtocol};
@@ -29,16 +27,16 @@
 //! # The three moving parts
 //!
 //! - **The fan width** ([`SeedProtocol::tune_seeds`]) — `k` replicates per
-//!   trial. The default is `1` (OFF): a single-seed study behaves exactly as it
-//!   did before this protocol existed. `k >= 2` turns on the fan.
+//!   trial. The default is `1`, which keeps evaluation single-seed. Values of
+//!   `k >= 2` enable replicates.
 //! - **The pairing** ([`Pairing`]) — [`Paired`](Pairing::Paired) is common
 //!   random numbers: replicate *j* draws the *same* seed in every trial, so two
-//!   configurations are compared under identical randomness (variance
-//!   reduction, offered by nobody mainstream). [`Independent`](Pairing::Independent)
+//!   configurations are compared under identical randomness.
+//!   [`Independent`](Pairing::Independent)
 //!   folds the trial number in too, so every replicate of every trial is a
 //!   fresh draw.
-//! - **The aggregate** ([`Aggregate`]) — how the *k* per-seed values collapse
-//!   into the one number the sampler ranks: [`Mean`](Aggregate::Mean),
+//! - **The aggregate** ([`Aggregate`]) combines the *k* per-seed values into
+//!   the number the sampler ranks: [`Mean`](Aggregate::Mean),
 //!   [`Median`](Aggregate::Median), [`Iqm`](Aggregate::Iqm) (the `rliable`
 //!   lesson: robust to outlier seeds) or [`MeanMinusStd`](Aggregate::MeanMinusStd)
 //!   (risk-averse).
@@ -46,7 +44,7 @@
 //! # The seed formulas (the load-bearing determinism detail)
 //!
 //! Every replicate seed is a pure function of the study seed and the pairing,
-//! built from the frozen [`crate::seed::seed_for`] mixing function so it inherits the
+//! built from the stable [`crate::seed::seed_for`] mixing function and follows the
 //! [determinism
 //! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/):
 //!
@@ -55,10 +53,9 @@
 //! | [`Paired`](Pairing::Paired) | <code>seed_for(study_seed, [PAIRED_TRIAL_SLOT], Replicate(j))</code> | <code>seed_for(study_seed, PAIRED_TRIAL_SLOT, Replicate([TEST_REPLICATE_OFFSET] + j))</code> |
 //! | [`Independent`](Pairing::Independent) | `seed_for(study_seed, trial_number, Replicate(j))` | `seed_for(study_seed, trial_number, Replicate(TEST_REPLICATE_OFFSET + j))` |
 //!
-//! The paired row does **not** contain the trial number — that is the whole
-//! point: replicate *j* of trial *i* and of trial *i + 1* draw the *identical*
-//! seed, which is common random numbers. The tune and test streams never
-//! collide because the test replicate index is shifted by
+//! The paired formula omits the trial number, so replicate *j* uses the same
+//! seed across trials. The tune and test streams do not collide because the
+//! test replicate index is shifted by
 //! [`TEST_REPLICATE_OFFSET`].
 
 mod aggregate;

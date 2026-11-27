@@ -25,12 +25,16 @@ const fn terminal_state(outcome: &TerminalOutcome) -> TrialState {
 impl Study {
     /// Completes a trial with its objective values.
     ///
-    /// Values and the terminal state are committed atomically under the
-    /// context's owner/epoch fence. A stale worker therefore cannot complete a
-    /// trial after another worker has reclaimed it.
+    /// The context's owner and epoch fence commits the values and terminal
+    /// state atomically. A worker cannot complete a trial after another worker
+    /// has reclaimed it.
     ///
-    /// This and the other terminal `tell_*` methods consume the context, so
-    /// the handle of a finished or suspended trial cannot stay usable.
+    /// After the commit, sampler, scheduler, and observer callbacks process a
+    /// durable finalization record. Recovery may run these callbacks again, so
+    /// make external effects idempotent.
+    ///
+    /// This method and the other terminal `tell_*` methods consume the context.
+    /// The context cannot be reused after the trial finishes or pauses.
     ///
     /// # Errors
     ///
@@ -58,12 +62,11 @@ impl Study {
 
     /// Records a trial as pruned.
     ///
-    /// **No values are written.** A pruned trial's objective value *is* its
-    /// last intermediate report
+    /// A pruned trial stores no new objective values. Its objective value is
+    /// its last intermediate report
     /// ([`FrozenTrial::objective_value`](crate::trial::FrozenTrial::objective_value)),
-    /// and writing a copy of it would only create a second source of truth
-    /// that could disagree. A trial pruned before its first report therefore
-    /// has no objective value at all, which is the honest answer.
+    /// Writing a copy could create a second value that disagrees. A trial
+    /// pruned before its first report has no objective value.
     ///
     /// # Errors
     ///
@@ -344,7 +347,6 @@ impl Study {
         let token = ctx.commit_owner_token()?;
         let retry = self.retry_for_attempt(ctx);
         let operation = self.trial_operation(trial)?;
-        // Join the renewer before the fenced pause commit (see the owned path).
         ctx.stop_lease();
         if let Err(error) = ctx.fenced_mutate(FencedMutation::Pause) {
             if matches!(error, Error::LeaseLost) {
@@ -539,8 +541,6 @@ impl Study {
             )),
         }
     }
-
-    // ----------------------------------------------------------------- private
 
     /// Restarts the renewer a failed terminal or pause call joined while the
     /// trial is still `Running` under `ctx`'s owner token.
@@ -1104,7 +1104,7 @@ impl Study {
         // sampler/scheduler state. This closes the restart window in which an
         // older handle could restore a stale seam while another drainer runs.
         self.restore_seam_state_owned(admission)?;
-        // Callbacks a traversal error interrupts still commit.
+        // Callbacks interrupted by a traversal error still commit.
         let mut group = DrainGroup::default();
         let walked = self.walk_outbox_pages(&mut group, admission);
         let finished = self.finish_group(&mut group, admission);
@@ -1383,7 +1383,8 @@ impl Study {
         // Fan visibility: for a fanned study, hand the scheduler (and the
         // sampler) the finishing trial's per-seed replicates through the
         // otherwise-empty `FrozenTrial::replicates`, so a fan-aware decision can
-        // read the per-seed samples at trial end. Gated on `fans()`, so a
+        // read the per-seed samples at trial end. Used only when `fans()` is
+        // enabled, so a
         // single-seed study pays nothing and sees the identical empty-replicates
         // snapshot it always did.
         if self.protocol.fans()
@@ -1395,7 +1396,7 @@ impl Study {
         // trial's constraint values live in a typed blob because the frozen
         // `Storage` seam cannot write them onto the record, so the loop copies
         // them onto the finishing trial for `after_trial` — which is how
-        // `Nsga2` ranks feasibility-first. Gated on the flag, so a study that
+        // `Nsga2` ranks feasibility-first. Used only when the flag is set, so a study that
         // never records a constraint pays nothing and sees the identical
         // empty-constraints snapshot it always did.
         if let Some(values) = self.trial_constraints(trial)? {

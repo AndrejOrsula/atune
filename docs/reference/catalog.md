@@ -1,33 +1,16 @@
 # Sampler, scheduler and storage catalog
 
-Every sampler, scheduler and storage backend atune ships, with the feature that
-gates it.
+A sampler chooses what to try. An optional scheduler manages running trials.
+Storage keeps the results. Each study uses one sampler and one storage backend.
+You can also [write your own sampler](../extending/sampler.md).
 
-Three seams, three tables. A study takes one sampler (which chooses the next
-point), at most one scheduler (which decides whether a running trial continues)
-and one storage backend (which holds the trials). Each is a trait you can also
-implement yourself; the extending guide covers that side of it.
-
-An entry marked **always** is there in a default build. Anything else needs its
-feature turned on:
+Entries marked **always** need no extra feature. Enable other features in your
+dependency declaration.
 
 ```toml
 [dependencies]
 atune = { version = "0.1", features = ["gp", "sqlite"] }
 ```
-
-This page is generated from the facade's own module re-export lists —
-`atune::sampler`, `atune::scheduler`, `atune::storage` — narrowed to the types that
-implement the seam's trait, with each description taken from that type's own
-rustdoc summary. A new sampler appears here because it appears in the facade. And
-if the two disagree, the generator **fails** instead of publishing a table: the
-paths in the *Path* column are the lists it reads, so a type that implements the
-trait without being re-exported from them is a bug in the facade rather than a row
-to leave out.
-
-**Generated file.** Do not edit between the pragmas below — run
-`cargo dev generate-all --mode write` instead. Everything outside them is
-hand-written and is never touched.
 
 <!-- Begin auto-generated catalog -->
 
@@ -66,12 +49,12 @@ A scheduler decides whether a trial continues, is pruned or paused, or forks. Th
 
 ## Storage backends
 
-Choose a backend for its deployment needs. All pass the same conformance suite.
+Use memory for one process, SQLite for durable local studies, JournalStorage to share across processes, or RemoteStorage with `atune serve`.
 
 | Type | Path | Feature | What it does |
 |---|---|---|---|
 | `JournalStorage` | `atune::storage::JournalStorage` | `system` | A resumable study shared between processes without a server. |
-| `MemStorage` | `atune::storage::MemStorage` | always | The reference in-memory `crate::storage::Storage` backend: `RwLock`-guarded, copy-on-write reads. |
+| `MemStorage` | `atune::storage::MemStorage` | always | The reference in-memory `crate::storage::Storage` backend, with `RwLock`-guarded state and copy-on-write reads. |
 | `RemoteStorage` | `atune::storage::RemoteStorage` | `remote` | A network `atune_core::storage::Storage` that talks to an `atune serve` process. |
 | `SqliteStorage` | `atune::storage::SqliteStorage` | `sqlite` | A `atune_core::storage::Storage` backend over a single `SQLite` database. |
 

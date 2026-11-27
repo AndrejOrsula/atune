@@ -1,112 +1,18 @@
-"""Macros for the atune documentation site.
+"""MkDocs macros for code examples and API links.
 
-Loaded by `mkdocs-macros-plugin` (`plugins.macros.module_name` in
-`mkdocs.yml`). It provides the macros every code-carrying page in the guide is
-built from:
+`code_block` builds tabs from files under `examples/`; CI compiles and runs
+those files. `code_header` builds a tab heading and optional API links. `api`
+links symbols to their reference pages.
 
-* `code_block(name, ...)` — a Material content-tab group, one tab per language,
-  each tab pulling a **real file** out of `examples/` through
-  `pymdownx.snippets`.
-* `code_header(language, ...)` — just the `=== "Label"` header line, for a page
-  that needs to assemble a tab group by hand, optionally followed by the
-  reference links for the symbols that tab demonstrates.
-* `api(symbol, ...)` — one Markdown link to a symbol's reference page, for
-  prose.
+The generated `docs/api_links.yml` map covers Rust, Python, and CLI symbols.
+A symbol must match exactly one section unless `lang=` selects one. Rust links
+follow the map's release policy. Python and CLI links are page-relative so
+MkDocs can validate their targets and anchors.
 
-Why a macro at all: a hand-written Markdown page may not contain code. Every
-code block on the site is therefore a call into this file, resolving to a path
-under `examples/` that CI compiles and runs. A page cannot show code that
-does not work, because a page cannot show code.
-
-Design shape borrowed from polars, with atune's fail-closed rules
-bolted on.
-
-## The API-link map
-
-The API-link rule, in one sentence: "Prose never spells a reference URL; it names a symbol,
-and `api_links.yml` resolves it." `docs/api_links.yml` is generated from the
-live API of all three surfaces by `cargo dev generate-all --mode write`, and
-`--mode check` fails on an identifier the API no longer carries. This
-module is the consuming half. Two rules of it are worth stating, because both
-were tempting to do the easy way:
-
-* **The language is never inferred from the spelling.** `atune::Study`,
-  `atune.Study` and `atune run` differ only by separator *today*, which is an
-  accident and not a contract. A symbol is looked up in all three sections of
-  the map and must hit **exactly one**; `lang=` restricts the search for a name
-  that two sections genuinely spell the same way.
-* **A Rust link's shape is policy, applied — not an answer, written down.** The
-  map's `policy.rust_released` / `policy.rust_unreleased` templates and its two
-  crate lists decide it, against `$ATUNE_DOCS_VERSION` (a published crate
-  on a released version goes to docs.rs, everything else to that version's own
-  `/api/rust/`, which exists for every version so the `publish = false` crates
-  have a reference at all). Nothing is released today, so every Rust link
-  resolves self-hosted — publishing `atune 0.1` changes which branch of
-  `_rust_url` runs, not a line of this file and not a word of any page.
-
-Python and CLI targets are pages **inside this site**, so they are emitted
-*page-relative* rather than absolute. That is deliberate: a relative Markdown
-link is one mkdocs' own resolver follows, which puts every Python and CLI link
-in the map under `validation.links.not_found` and `validation.links.anchors`
-(both `warn`, and `strict: true` promotes them) on every single build.
-
-## Failure policy
-
-The whole point of the mechanism is that a tab cannot lie. `pymdownx.snippets`
-with `check_paths: true` already fails the build on a **missing file**, and — in
-the pinned version, measured — on a `:section` suffix naming a region the file
-does not contain. It cannot see the four failures below, so this module checks
-them first and raises `MacroError` (which `on_error_fail: true` turns into a
-failed build). The region check overlaps with `pymdownx`'s and is kept anyway:
-it names the example, the language and the marker, and it fires before the page
-renders rather than during it.
-
-1. **No language of an example exists at all.** `code_block("rastigrin")` — a
-   typo — would otherwise render an empty tab group: a heading, then nothing.
-   Fail, naming the paths that were looked for.
-2. **A file exists but is empty.** An empty tab is indistinguishable from a
-   feature that takes no code. Fail.
-3. **A region exists but is empty**, or its markers are the wrong way round.
-   This is the one nothing else sees: `pymdownx.snippets` finds the region,
-   emits the nothing that is inside it, and the tab renders as a heading over an
-   empty code box. It is one edit away at any time — moving code out of a region
-   and leaving the markers behind is the ordinary way to reach it. The unknown-
-   region case is checked here too, for the message rather than the coverage.
-4. **A language that was asked for by name is missing.** `languages=["python"]`
-   is an assertion by the page author; breaking it is an error.
-
-The one failure that is *not* an error is a language the caller did not name
-explicitly being absent: a missing Python arm must degrade to a Rust-only tab
-group rather than to a fabricated one. That degradation is logged (at INFO, so `mkdocs build -v` shows it) rather than being wholly
-invisible — a deleted example should leave a trace even though it may not stop
-the build. It is not logged at WARNING because `--strict` promotes a warning to
-a failure, and most pages legitimately have no CLI arm: `examples/cli/` exists
-but carries three `trycmd` cases, not one per example, so a WARNING here
-would fail the build on the *normal* shape of a two-tab page.
-
-The link resolver adds five more, and **none of them degrades**. A symbol
-rendered as a plain code span when the map cannot resolve it would defeat the
-map's only purpose, which is that a page cannot name a symbol the API no longer
-has:
-
-5. **The map is unusable** — `docs/api_links.yml` absent, not a mapping, a
-   `schema:` this module does not resolve, or a missing `policy:` key or
-   symbol section. Every message names the file and `cargo dev generate-all
-   --mode write`, because "the map is broken" without the command is a dead end.
-6. **A symbol is in none of the three sections.** A rename is the common case,
-   so the message offers the closest keys in the map: the fix is nearly always
-   one of them.
-7. **A symbol is in more than one section**, which no `lang=` narrowed down.
-   Guessing the language from the punctuation is what the first rule of "The
-   API-link map" above forbids, so this asks the page's author instead.
-8. **A Rust path's crate is on neither `policy` list.** The generator reads both
-   lists from the workspace manifests and refuses to emit a path outside them,
-   so this can only mean the map and this resolver disagree about the map's
-   shape.
-9. **No page is being rendered**, so the `../` prefix of a page-relative link
-   cannot be computed. There is no such call in normal operation; a link with a
-   guessed prefix would resolve from some pages and 404 from others, which is
-   worse than a failed build.
+Missing example files, empty files or regions, reversed markers, and explicitly
+requested languages fail the build. An absent optional language is logged and
+omitted. API map and lookup errors also fail the build with a repair command or
+closest symbol names where useful.
 """
 
 from __future__ import annotations
@@ -144,7 +50,7 @@ SECTION_NAME = re.compile(r"^[a-z][-_0-9a-z]*$")
 #: contain `/` or `.` cannot climb out of it.
 EXAMPLE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
-#: The generated API-link map: every symbol a page may name, valued by
+#: The generated link map: every symbol a page may name, valued by
 #: where its reference lives. Not hand-written and not hand-checkable.
 API_LINKS = REPO_ROOT / "docs" / "api_links.yml"
 
@@ -291,7 +197,7 @@ def define_env(env) -> None:  # noqa: ANN001 - the plugin's own hook signature
 def api(symbol: str, text: str | None = None, lang: str | None = None) -> str:
     """Return one Markdown link to `symbol`'s reference page.
 
-    The prose-facing half of the API-link rule: a page names a symbol and
+    A page names a symbol and
     `docs/api_links.yml` resolves it. A symbol the map does not carry fails the
     build, which is the whole point — the map is generated from the live API, so
     a name that is not in it is a name that no longer exists.
@@ -312,17 +218,12 @@ def api(symbol: str, text: str | None = None, lang: str | None = None) -> str:
         mid-sentence: `` [`atune::Study`](https://…/dev/api/rust/…) ``.
     """
     if not isinstance(symbol, str) or not symbol:
-        msg = (
-            f"api({symbol!r}): a symbol is a key of docs/api_links.yml, spelled as a "
-            "non-empty string. Anything else is a page-authoring mistake, and letting "
-            "it through produces a `TypeError` three frames down with no page in it."
-        )
+        msg = f"api({symbol!r}): expected a non-empty string symbol key from docs/api_links.yml."
         raise MacroError(msg)
     if text is not None and "]" in text:
         msg = (
-            f"api({symbol!r}, text={text!r}): link text containing `]` closes the "
-            "Markdown link early, so the rest of the text and the URL render as "
-            "literal characters. Rewrite the text, or escape the bracket."
+            f"api({symbol!r}, text={text!r}): `]` closes the Markdown link early; "
+            "escape the bracket."
         )
         raise MacroError(msg)
     return f"[{text if text else _default_label(symbol)}]({_api_url(symbol, lang)})"
@@ -367,7 +268,7 @@ def code_header(
 
         code_header("rust", api_functions=["atune::Study", "atune::Tpe"])
 
-        '=== "Rust"\\n\\n [`atune::Study`](…) · [`atune::Tpe`](…)'
+        '=== "Rust"\\n\\n    [`atune::Study`](…) · [`atune::Tpe`](…)'
 
     The indent is what lands the row *inside* the Material content tab instead
     of ending it. There is no trailing newline, exactly as for the bare header:
@@ -422,19 +323,15 @@ def code_block(
     """
     if not EXAMPLE_NAME.match(name):
         msg = (
-            f"code_block({name!r}): an example name is the shared stem of its files "
-            "under examples/, so it must match [a-z0-9][a-z0-9_-]*. Anything else is "
-            "either a typo or an attempt to reach outside examples/, and a page may "
-            "only publish code that the example gates cover."
+            f"code_block({name!r}): example names must match "
+            "[a-z0-9][a-z0-9_-]* and name a file under examples/."
         )
         raise MacroError(msg)
 
     if section is not None and not SECTION_NAME.match(section):
         msg = (
-            f"code_block({name!r}, section={section!r}): a snippet region name must "
-            "match pymdownx.snippets' own grammar, [a-z][-_0-9a-z]*. A name outside "
-            "it can never match a `--8<-- [start:...]` marker, so the include would "
-            "quietly produce nothing."
+            f"code_block({name!r}, section={section!r}): region names must match "
+            "pymdownx.snippets' own grammar, [a-z][-_0-9a-z]*."
         )
         raise MacroError(msg)
 
@@ -457,9 +354,8 @@ def code_block(
             if required:
                 msg = (
                     f"code_block({name!r}, languages={languages!r}): "
-                    f"{relative} does not exist. The page named this language "
-                    "explicitly, so the arm is required; drop it from `languages` "
-                    "to let the tab group degrade to the arms that do exist."
+                    f"{relative} does not exist, but the page requires this language. "
+                    "Remove it from `languages` to make the arm optional."
                 )
                 raise MacroError(msg)
             _log.info(
@@ -475,9 +371,7 @@ def code_block(
     if not blocks:
         msg = (
             f"code_block({name!r}): no example file exists for any language. "
-            f"Looked for: {', '.join(looked_for)}. An example that exists in no "
-            "language renders as an empty tab group, so this is an error rather "
-            "than a degradation."
+            f"Looked for: {', '.join(looked_for)}."
         )
         raise MacroError(msg)
 
@@ -502,11 +396,7 @@ def _check_readable(path: Path, relative: str, name: str, section: str | None) -
     """
     text = path.read_text(encoding="utf-8")
     if not text.strip():
-        msg = (
-            f"code_block({name!r}): {relative} is empty. An empty tab reads as "
-            "'this needs no code', which is a claim no example should make by "
-            "accident."
-        )
+        msg = f"code_block({name!r}): {relative} is empty."
         raise MacroError(msg)
 
     if section is None:
@@ -519,9 +409,7 @@ def _check_readable(path: Path, relative: str, name: str, section: str | None) -
         if len(found) != 1:
             msg = (
                 f"code_block({name!r}, section={section!r}): {relative} contains "
-                f"{len(found)} `--8<-- [{kind}:{section}]` markers, expected exactly 1. "
-                "pymdownx.snippets emits nothing for a region it cannot delimit, so "
-                "this would have rendered an empty code fence."
+                f"{len(found)} `--8<-- [{kind}:{section}]` markers; expected exactly 1."
             )
             raise MacroError(msg)
         bounds[kind] = marker.search(text)  # type: ignore[assignment]
@@ -541,7 +429,7 @@ def _check_readable(path: Path, relative: str, name: str, section: str | None) -
 
     # Sliced between the marker *lines*, not between the matches: a marker sits
     # behind a comment leader (`// --8<-- [end:core]`), so slicing from match to
-    # match leaves that leader inside the body and `"//".strip` is truthy. Lines
+    # match leaves that leader inside the body and `"//".strip()` is truthy. Lines
     # strictly between the two markers is also exactly what pymdownx extracts.
     opened = text.find("\n", bounds["start"].end())
     opened = len(text) if opened == -1 else opened + 1
@@ -550,9 +438,7 @@ def _check_readable(path: Path, relative: str, name: str, section: str | None) -
     if not text[opened:closed].strip():
         msg = (
             f"code_block({name!r}, section={section!r}): {relative} delimits that "
-            "region but there is nothing inside it. An empty tab reads as 'this "
-            "needs no code', which is a claim no example should make by accident — "
-            "the same rule the whole-file check above applies."
+            "region but there is nothing inside it."
         )
         raise MacroError(msg)
 
@@ -605,10 +491,11 @@ def _load_api_map() -> dict:
     """
     if not API_LINKS.is_file():
         msg = (
-f"docs/api_links.yml does not exist ({API_LINKS}). This map is generated; "
-            f"run `{REGENERATE}` to recreate it. Documentation pages name API symbols, "
-            "and this map supplies their links. Without it, links cannot be checked, "
-            "so the macro reports an error instead of rendering an unchecked symbol."
+            f"docs/api_links.yml does not exist ({API_LINKS}). It is generated, not "
+            f"written: run `{REGENERATE}`. A page names a symbol and the map resolves "
+            "it; with no map a link cannot "
+            "be checked at all, so this is an error rather than a symbol rendered as "
+            "plain code."
         )
         raise MacroError(msg)
 
@@ -624,17 +511,19 @@ f"docs/api_links.yml does not exist ({API_LINKS}). This map is generated; "
     if schema != API_SCHEMA:
         msg = (
             f"docs/api_links.yml says `schema: {schema!r}`, but docs/_build/macros.py "
-            f"expects schema {API_SCHEMA}. Regenerate the map with `{REGENERATE}`. "
-            f"If it already says `{API_SCHEMA}`, update this resolver."
+            f"resolves schema {API_SCHEMA}. The two halves of the link-map mechanism "
+            "are out of step: run "
+            f"`{REGENERATE}`, and if the file already says something else, this "
+            "resolver is what needs updating."
         )
         raise MacroError(msg)
 
     policy = loaded.get("policy")
     if not isinstance(policy, dict):
         msg = (
-"docs/api_links.yml has no `policy:` mapping. It needs Rust-link URL templates "
-            "and the published and unpublished crate lists. "
-            f"Regenerate the map with `{REGENERATE}`."
+            "docs/api_links.yml has no `policy:` mapping, which is where the Rust-link "
+            "rule lives as data — the URL templates and the two crate lists. Nothing "
+            f"can be resolved without it: run `{REGENERATE}`."
         )
         raise MacroError(msg)
     missing = [key for key in POLICY_KEYS if key not in policy]
@@ -708,34 +597,26 @@ def _lookup(api_map: dict, symbol: str, lang: str | None) -> tuple[str, str]:
         )
         msg = (
             f"api({symbol!r}): no such symbol in docs/api_links.yml. Searched: "
-            f"{', '.join(searched)}.{suggestion} The map is generated from the live API, "
-            "so a symbol that is not in it does not exist: fix the name, or run "
-            f"`{REGENERATE}` if the API itself changed."
+            f"{', '.join(searched)}.{suggestion} Fix the name or run `{REGENERATE}` "
+            "if the API changed."
         )
         raise MacroError(msg)
 
     matched = ", ".join(name for name, _ in hits)
     msg = (
-        f"api({symbol!r}): ambiguous — docs/api_links.yml carries that exact key in "
-        f"{matched}. Pass lang= (one of {', '.join(API_SECTIONS)}) to say which "
-        "reference the page means. The language is deliberately not inferred from a "
-        "symbol's punctuation: that the three surfaces spell names differently today "
-        "is an accident, not a contract."
+        f"api({symbol!r}): ambiguous key in {matched}. Pass lang= to select one "
+        f"reference section ({', '.join(API_SECTIONS)})."
     )
     raise MacroError(msg)
 
 
 def _rust_url(policy: dict, symbol: str, path: str) -> str:
-    """The Rust-link rule, applied to one symbol.
+    """Resolve one Rust symbol to its reference page.
 
     Published crate **and** released version -> docs.rs, where a Rust reader
     goes by reflex. Everything else -> this site's own `/api/rust/` for the
     version being built, which exists for every version precisely so the
     `publish = false` crates have a reference at all.
-
-    Nothing is released today, so every link takes the second branch. That is an
-    answer, and it is nowhere in this function: publishing `atune 0.1` changes
-    which branch runs.
 
     Both branches compose a template with data from the map and nothing else —
     `site_base` for the self-hosted branch rather than the live `site_url`,
@@ -761,7 +642,7 @@ def _rust_url(policy: dict, symbol: str, path: str) -> str:
             f"api({symbol!r}): docs/api_links.yml maps it into crate {crate!r} (from "
             f"the path {path!r}), which is on neither `policy.published_crates` nor "
             "`policy.unpublished_crates`. The generator reads both lists from the "
-            "workspace manifests and refuses to emit a path outside them, so this can "
+            "crate manifests and refuses to emit a path outside them, so this can "
             f"only mean the map and this resolver disagree: run `{REGENERATE}`."
         )
         raise MacroError(msg)
@@ -851,7 +732,7 @@ def _check_site_base(policy: dict) -> str:
     if not base:
         msg = (
             "docs/api_links.yml's `policy` carries no `site_base`, which is where the "
-            "published site's address now lives. The map predates that "
+            "published site's address lives. The map predates that policy; "
             f"decision: run `{REGENERATE}`."
         )
         raise MacroError(msg)
@@ -866,8 +747,7 @@ def _check_site_base(policy: dict) -> str:
         )
         raise MacroError(msg)
     # Both sides end in exactly one slash before the comparison, so the prefix can
-    # only match whole path segments. Without that, `…/atune` is a prefix of
-    # `…/atune-internal` and the check waves through a different site.
+    # only match whole path segments.
     if not _with_slash(site_url).startswith(_with_slash(base)):
         msg = (
             f"docs/api_links.yml's `policy.site_base` is {base!r}, but mkdocs.yml's "

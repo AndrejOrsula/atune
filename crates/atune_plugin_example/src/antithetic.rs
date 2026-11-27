@@ -1,9 +1,3 @@
-//! [`Antithetic`]: an out-of-tree sampler, uniform random search with its
-//! draws mirrored in pairs.
-//!
-//! The crate documentation explains why it reads its predecessor's recorded
-//! value back, and what that costs.
-
 use atune_core::error::Result;
 use atune_core::sampler::Sampler;
 use atune_core::seed;
@@ -16,13 +10,12 @@ const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
 
 /// Uniform sampling with antithetic pairs: trial `2k + 1` mirrors trial `2k`.
 ///
-/// History-dependent — see the crate documentation for why it cannot be
-/// stateless — and persists nothing. Construct it with [`Antithetic::new`].
+/// The sampler reads trial history and persists no separate state. Construct it
+/// with [`Antithetic::new`].
 ///
-/// A unit struct, and that is the point: everything it needs is either handed to
-/// it per trial or already recorded in the study. A sampler holding interior
-/// mutability would owe the determinism contract an explanation, and would have to
-/// persist that state through [`Sampler::state`] to survive a resume.
+/// The sampler needs only per-trial inputs and values already recorded in the
+/// study. A sampler with interior mutability would need to explain how that state
+/// preserves determinism and persist it through [`Sampler::state`] across resumes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Antithetic;
 
@@ -37,18 +30,16 @@ impl Antithetic {
 
 /// Draws one parameter: the whole sampler, in one function.
 ///
-/// An even trial draws uniformly from its own seed. An odd trial mirrors what its
-/// predecessor *recorded*, and falls back to its own draw when there is nothing to
-/// mirror — a predecessor that failed or was pruned, or is still running under
-/// another worker: only a completed trial's value is mirrored. The fallback is a uniform draw rather
-/// than an error on purpose: an unpaired trial is a worse sample, not a broken
-/// study.
+/// An even trial draws uniformly from its own seed. An odd trial mirrors the
+/// value recorded by its predecessor. If that trial failed, was pruned, is
+/// still running on another worker, or has no recorded value for this parameter,
+/// the sampler draws uniformly from the odd trial's seed instead. A missing pair
+/// produces a sample and does not fail the study.
 ///
 /// # Errors
 ///
-/// Whatever [`Distribution::from_unit`] or [`Distribution::to_unit`] reports for a
-/// malformed distribution, propagated verbatim — a sampler has no better answer
-/// than the distribution's own.
+/// Errors from [`Distribution::from_unit`] or [`Distribution::to_unit`] for a
+/// malformed distribution, propagated unchanged.
 fn draw(
     study: &StudyView,
     trial: &TrialMeta,
@@ -70,12 +61,12 @@ fn draw(
 
 /// The unit coordinate a completed trial recorded for one parameter.
 ///
-/// `Ok(None)` when that trial has not completed or recorded no such parameter,
-/// which is the case an odd trial must handle rather than assume away.
+/// Returns `Ok(None)` if the trial has not completed or recorded this parameter.
+/// An odd trial uses its own draw in that case.
 ///
 /// # Errors
 ///
-/// Whatever [`Distribution::to_unit`] reports for a value outside its support.
+/// Errors from [`Distribution::to_unit`] when the value is outside its support.
 fn recorded_unit(
     study: &StudyView,
     number: u64,
@@ -95,10 +86,10 @@ fn recorded_unit(
 
 /// The largest `f64` strictly below 1.0.
 ///
-/// `from_unit` takes `[0, 1)`, and mirroring `u = 0.0` produces exactly `1.0`,
-/// which is outside it. Clamping to the neighbour of 1 keeps the mirror inside the
-/// contract and costs one representable step out of 2^53 — as against rejecting
-/// the draw, which would make one trial in 2^53 fail for arithmetic reasons.
+/// `from_unit` takes `[0, 1)`. Mirroring `u = 0.0` produces `1.0`, outside that
+/// range, so the result is clamped to the largest representable value below 1.
+/// This avoids rejecting the draw, which could make one trial in 2^53 fail for
+/// this arithmetic edge.
 const ONE_BELOW: f64 = 1.0 - f64::EPSILON / 2.0;
 
 /// A seed's top 53 bits as a fraction in `[0, 1)`.

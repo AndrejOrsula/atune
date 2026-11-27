@@ -1,10 +1,10 @@
 //! The sampler-driving engine, at the seam and nothing above it.
 //!
-//! Both deliverables of the sampler-quality gate reduce to the same loop: hand
+//! The sampler regression checks reduce to the same loop: hand
 //! a [`Sampler`] a growing history and ask it for the next point. This module
 //! is that loop, expressed as three primitives — [`suggest`] (one sampler
 //! decision), [`record`] (fold one observation into the history), and
-//! [`optimize`] (the sequential oracle that composes them into a best-value
+//! [`optimize`] (the sequential run that composes them into a best-value
 //! curve).
 //!
 //! # Why drive the sampler seam directly, not the `Study` loop
@@ -14,7 +14,7 @@
 //! across the kurobako adapter's message boundary would need a self-referential
 //! handle. Driving the [`Sampler`] seam against a
 //! hand-maintained [`StudyView`] avoids that
-//! entirely and is *exactly* the translation the gate is specified as — "ask →
+//! entirely and follows the same "ask →
 //! sampler suggest, tell → observe" — while still using the real samplers, the
 //! real transform layer, the real history/visibility model and the real
 //! trial-number seed derivation. Nothing here re-implements a sampler.
@@ -101,7 +101,7 @@ pub fn record(
 /// Runs `sampler` on `problem` for `budget` trials and returns the best-value
 /// curve.
 ///
-/// The sequential oracle: each trial is completed and folded into the history
+/// A sequential run: each trial is completed and folded into the history
 /// before the next is asked, so the sampler always sees the full record of what
 /// came before — which is the standard, single-worker benchmark protocol. The
 /// returned [`Curve`] has one entry per trial: the best objective seen so far.
@@ -166,8 +166,8 @@ mod tests {
 
     #[test]
     fn a_run_is_a_pure_function_of_seed_and_budget() {
-        // Same inputs, twice, byte-identical — the determinism promise the gate
-        // relies on. Covers every sampler, including the learning one.
+        // Same inputs produce byte-identical curves, as the regression test
+        // checks. Covers every sampler, including the learning one.
         for kind in SamplerKind::ALL {
             let a = super::optimize(&*kind.build(), &Problem::new_with_sphere(3), 7, 48).unwrap();
             let b = super::optimize(&*kind.build(), &Problem::new_with_sphere(3), 7, 48).unwrap();

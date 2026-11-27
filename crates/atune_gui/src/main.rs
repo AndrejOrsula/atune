@@ -1,12 +1,13 @@
 //! The native `atune_gui` binary: a thin shell over [`atune_gui::run_native`].
 //!
-//! Usage: `atune_gui [STUDY]`, where `STUDY` is an optional storage spec
-//! (`study.atj`, `study.db`, `atune://host:port`, `:memory:`); with no argument
-//! it opens the bundled deterministic demo. The remote `atune://` observer has
-//! no authentication or TLS: use loopback or a private VPN with firewall and
-//! cloud/network ACLs, or put an mTLS-authenticated proxy in front when those
-//! protections are required. On `wasm32` the browser entry is the library's
-//! `start`, so this binary's `main` is an empty stub there.
+//! Run `atune_gui [STUDY]`. `STUDY` is an optional storage spec
+//! (`study.atj`, `study.db`, `atune://host:port`, or `:memory:`). Without it,
+//! the viewer opens the bundled deterministic demo. The remote `atune://`
+//! observer has no authentication or TLS. Use loopback or a private VPN with
+//! firewall and cloud/network ACLs, or put an mTLS-authenticated proxy in front
+//! when those protections are required. On `wasm32`, the library's `start`
+//! function is the browser entry point and this binary's `main` is an empty
+//! stub.
 #[cfg(not(target_arch = "wasm32"))]
 use std::io;
 use std::{env, error};

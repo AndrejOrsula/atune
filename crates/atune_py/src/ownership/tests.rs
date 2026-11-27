@@ -54,13 +54,14 @@ const FAULT_TERMINAL_AND_REPLAY: u8 = 2;
 /// variant's rendered message must never be logged. Injecting both shapes
 /// at once gives the privacy assertions something concrete to hunt for
 /// instead of asserting the absence of nothing in particular.
-const LEAKY_BACKEND_MESSAGE: &str = "atune://worker.invalid:7777 lost while writing /tmp/study.atj";
+const LEAKY_BACKEND_MESSAGE: &str =
+    "atune://tuning-host.internal:7777 lost while writing /var/lib/atune/study.atj";
 
 /// The substrings that must never appear anywhere in an emitted event.
 const FORBIDDEN_FRAGMENTS: [&str; 5] = [
     "atune://",
-    "worker.invalid",
-    "/tmp",
+    "tuning-host",
+    "/var/lib/atune",
     ".atj",
     LEAKY_BACKEND_MESSAGE,
 ];

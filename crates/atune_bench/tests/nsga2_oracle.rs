@@ -21,9 +21,9 @@
 //! [`MoProblem::try_new_with_constr_ex`]; population [`POPULATION`] = 16; budget
 //! [`BUDGET`] = 480 trials (30 generations), [`DTLZ2_BUDGET`] = 384 for the
 //! costlier three-objective fixture. Every number below was measured over
-//! **256 seeds** in `--release`; the gate runs [`SEEDS`] = `0..32`, and each
+//! **256 seeds** in `--release`; the test runs [`SEEDS`] = `0..32`, and each
 //! threshold sits below the *worst rate any prefix `0..n ≥ 32` shows* over that
-//! sweep, so widening the seed set cannot flip a gate.
+//! sweep, so widening the seed set cannot flip a test.
 //!
 //! | Claim | ZDT1 | ZDT2 | CONSTR | DTLZ2 |
 //! |---|---|---|---|---|
@@ -56,7 +56,7 @@
 //!
 //! # The honest results, recorded rather than hidden
 //!
-//! 1. **On the three-objective DTLZ2 at a gate-sized budget, uniform random
+//! 1. **On the three-objective DTLZ2 at a test-sized budget, uniform random
 //!    search wins the front indicators.** Its archive front's hypervolume is
 //!    `1.60×` NSGA-II's (median) and its IGD `1.70×` better. The reason is
 //!    visible in the two runs: a study's reported front is the non-dominated set
@@ -68,12 +68,12 @@
 //!    metric that describes the **searcher** rather than the archive: the last
 //!    quarter of its trials sits `1.29×` closer to the true front. This mirrors
 //!    the DEHB oracle's finding that full-budget TPE beats DEHB on cheap
-//!    synthetic surfaces: the unflattering result is recorded and the gate
+//!    synthetic surfaces: the unflattering result is recorded and the test
 //!    asserts the property that *is* robust.
 //! 2. **The spread of an archive front does not separate NSGA-II from random
 //!    search** (0.535 on ZDT1, 0.453 on ZDT2) — uniform random search is
 //!    extremely *diverse*; what it is not is *converged*. Diversity therefore
-//!    earns its gate against the ablation
+//!    is checked against the ablation
 //!    ([`the_crowding_blind_ablation_loses_the_diversity_margin`]), where it is
 //!    the only moving part, and against an absolute floor. Reading a
 //!    NSGA-II-beats-random claim into a spread number would have been the easy
@@ -102,7 +102,7 @@
 //!
 //! Widen [`SEEDS`] to `0..256` and re-run in `--release` (the whole sweep is
 //! about 75 s). The "worst prefix" statistic is `min over n ≥ 32 of rate(0..n)`,
-//! which is what "widening [`SEEDS`] cannot flip this gate" has to mean.
+//! which is what "widening [`SEEDS`] cannot flip this test" has to mean.
 
 #![expect(
     clippy::unwrap_used,
@@ -120,7 +120,7 @@ mod support;
 ///
 /// A margin that holds for one seed is not a result, and neither is one that
 /// holds for eight (`docs/project/contributing.md#numerical-validation`). Thresholds come from a
-/// 256-seed sweep; the gate runs an eighth of it.
+/// 256-seed sweep; the test runs an eighth of it.
 const SEEDS: Range<u64> = 0..32;
 
 /// The matched trial budget on the two-objective fixtures.
@@ -146,10 +146,10 @@ const DTLZ2_BUDGET: u64 = 384;
 ///
 /// The canonical ZDT1/ZDT2 use `n = 30`, which the literature solves with a
 /// population of 100 over 250 generations — 25 000 evaluations, three orders of
-/// magnitude past what a unit-test gate can spend. `n = 3` keeps the problem's
+/// magnitude past what a unit test can spend. `n = 3` keeps the problem's
 /// *shape* exactly (one position variable `x₀` spanning the front, a distance
 /// term `g` that must be driven to 1, a front that is convex for ZDT1 and
-/// concave for ZDT2) at a budget the gate can afford, and the oracle states the
+/// concave for ZDT2) at a budget the test can afford, and the oracle states the
 /// instance it measured rather than implying the canonical one.
 const ZDT_DIM: usize = 3;
 
@@ -189,7 +189,7 @@ const TAIL_RATE: f64 = 0.85;
 /// prefix `0.839`). `0.62` sits below both. It is deliberately far below
 /// [`HV_RATE`]: the ablation is not a weak searcher — it keeps elitism,
 /// non-dominated sorting and every operator — so the margin crowding distance
-/// buys over it is real but modest, and the gate says so rather than borrowing
+/// buys over it is real but modest, and the test says so rather than borrowing
 /// the headline's confidence.
 const ABLATION_SPREAD_RATE: f64 = 0.62;
 
@@ -222,7 +222,7 @@ const MIN_SPREAD: f64 = 0.4;
 /// over 256 seeds has a long left tail — ZDT1 measures min **5** (seed 144,
 /// well inside the `0..64` range this file's own "Reproducing a row"
 /// instructions point a reader at), 1st percentile 15, median 72 — so the old
-/// per-seed `smallest >= 8` was a gate a wider sweep turns red with no
+/// per-seed `smallest >= 8` would fail under a wider sweep with no
 /// regression (`docs/project/contributing.md#numerical-validation`). CONSTR's minimum is 60.
 const RICH_FRONT: usize = 8;
 
@@ -265,7 +265,7 @@ const DTLZ2_MIN_SPREAD: f64 = 0.80;
 /// measured rate either way.
 ///
 /// Stated as a *rate* and not a count so that widening the seed set cannot flip
-/// a gate on its own (`docs/project/contributing.md#numerical-validation`).
+/// an assertion on its own (`docs/project/contributing.md#numerical-validation`).
 fn assert_win_rate(wins: usize, n: usize, min_rate: f64, claim: &str) {
     let rate = wins as f64 / n as f64;
     assert!(
@@ -344,8 +344,7 @@ fn sizes(reports: &[MoReport]) -> Vec<f64> {
 /// coverage, convergence, population convergence and front size.
 ///
 /// Takes sweeps the caller has already run, so a test that needs the same two
-/// sweeps for another claim pays for them once — the gate's wall time is the
-/// slowest single test.
+/// sweeps for another claim pays for them once; wall time is the slower sweep.
 fn assert_beats_random(problem: &MoProblem, evolved: &[MoReport], random: &[MoReport]) {
     let n = seed_count();
     let name = problem.name();
@@ -568,10 +567,10 @@ fn the_reported_front_is_spread_across_the_true_front() {
 /// same operators, same elitism, same RNG stream, one line different — loses the
 /// diversity margin *and* the coverage that follows from it.
 ///
-/// This is what makes the diversity axis a gate rather than a description. A
+/// The diversity assertion checks this behavior directly. A
 /// hypervolume-only oracle cannot see the difference reliably (0.875 / 0.953 of
 /// seeds here, but the ablation still converges), and a spread-versus-random
-/// gate would never fail because random search is diverse. Only the paired
+/// test would never fail because random search is diverse. Only the paired
 /// ablation isolates the mechanism.
 ///
 /// Measured over 64 seeds:
@@ -599,7 +598,7 @@ fn the_crowding_blind_ablation_loses_the_diversity_margin() {
 /// (`0.949`), IGD `0.938` (`0.932`), medians `0.957` against `0.753`.
 ///
 /// A separate test rather than a second loop iteration so the two fixtures run
-/// on two cores; the gate's wall time is the slowest single test.
+/// on two cores; runtime is set by the slower test.
 #[test]
 fn the_crowding_blind_ablation_also_loses_on_the_constrained_front() {
     assert_ablation_loses(&MoProblem::try_new_with_constr_ex().unwrap(), BUDGET);
@@ -667,7 +666,7 @@ fn assert_ablation_loses(problem: &MoProblem, budget: u64) {
 /// hypervolume switches from the `O(N log N)` staircase sweep to the
 /// `O(N² log N)` dimension sweep. This test drives all of that end to end.
 ///
-/// What it asserts is the claim that survives at a gate-sized budget: the
+/// What it asserts is the claim that survives at a test-sized budget: the
 /// **population** converges toward the front faster than uniform random search
 /// (`0.879` of 256 seeds, worst prefix `0.874`, median `1.29×` closer), and the
 /// study returns a large, fully-spread three-objective front.
@@ -712,7 +711,7 @@ fn a_three_objective_front_is_a_surface_and_the_population_converges() {
     // `0.156` and the front size's is `78`, against a population of 16). The
     // spread is not: its minimum is `0.854` at seed 41 — *inside* the `0..64`
     // range this file tells a reader to reproduce with — so the per-seed
-    // `> 0.9` it used to carry was a gate a wider sweep turns red with no
+    // `> 0.9` it used to carry would fail under a wider sweep with no
     // regression at all. It is a rate at `DTLZ2_SPREAD` plus a per-seed floor
     // below the measured minimum (`docs/project/contributing.md#numerical-validation`).
     let mut spread_wins = 0;
@@ -859,8 +858,8 @@ fn constraints_are_feasibility_first() {
 /// Pinned three ways: two runs of the same `(searcher, problem, budget,
 /// population, seed)` are equal *in every trial's objective vector*, a different
 /// seed moves the run, and the hypervolume of seed 0 matches a recorded
-/// constant. The last one is a trip-wire rather than an algorithm golden — the
-/// exact goldens that pin NSGA-II's arithmetic live with the sampler — so if it
+/// constant. The last one is a trip-wire rather than an algorithm saved value — the
+/// exact reference values that pin NSGA-II's arithmetic live with the sampler — so if it
 /// moves, the search trajectory moved, and that must be a deliberate change
 /// rather than a surprise.
 #[test]

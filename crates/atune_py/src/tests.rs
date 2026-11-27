@@ -1,10 +1,12 @@
-//! Embedded-Python tests — the crate's normal-gate coverage of the FFI.
+//! Embedded-Python tests cover the FFI in the crate's regular test run.
 //!
 //! Each test initializes the interpreter with [`crate::init_python`] (which
 //! registers `atune` via `append_to_inittab!`, so `import atune` exercises the
 //! real module) and runs a Python objective as a code string, the way a user
 //! would. Extension-module is off in this build, so libpython is linked and the
 //! interpreter runs in-process.
+// The checked-in stubs are generated from the live module by `atune_dev`.
+
 #![allow(clippy::float_cmp, reason = "tests assert exact values")]
 
 mod analysis;

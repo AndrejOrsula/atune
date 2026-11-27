@@ -7,15 +7,15 @@ site_name: atune
 # `docs/api_links.yml` derives its site-base policy from this value.
 site_url: https://andrejorsula.github.io/atune/
 site_description: >-
-  Rust-native hyperparameter optimization built for reinforcement learning:
-  typed search spaces, deterministic seeded runs, a Python package and a CLI.
+  Rust-native hyperparameter optimization for reinforcement learning, with typed
+  search spaces, deterministic seeded runs, Python, and a CLI.
 site_author: Andrej Orsula
 repo_url: https://github.com/AndrejOrsula/atune
 repo_name: AndrejOrsula/atune
 # Enables the per-page edit link.
 edit_uri: edit/main/docs/
 
-# The documentation build runs `mkdocs build --strict`.
+# Check 14 runs `mkdocs build --strict`.
 strict: true
 
 # Allow-list Markdown and the exact hashed Material assets; exclude build inputs
@@ -69,7 +69,7 @@ theme:
         icon: material/weather-sunny
         name: Switch to light mode
   features:
-    # Load-bearing: a language tab chosen once applies on every page.
+    # A language tab chosen once applies on every page.
     # Requires `pymdownx.tabbed` with `alternate_style: true`.
     - content.tabs.link
     # Every code block on this site is a real, runnable file; copying it is the
@@ -118,7 +118,7 @@ plugins:
             # A reference is read by name. Alphabetical also makes the page
             # independent of whatever order the `pystub` generator emits.
             members_order: alphabetical
-  # versioned with mike.
+  # Version the site with mike.
   - mike:
       # Keep canonical links on the shared latest page across versions.
       canonical_version: latest

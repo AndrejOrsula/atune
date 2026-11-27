@@ -242,6 +242,26 @@ fn assert_no_replay(
     assert_eq!(outbox.completed_effects, [] as [OutboxEffectKey; 0]);
 }
 
+fn assert_rejected_page_without_replay(
+    inner: &Arc<MemStorage>,
+    study: StudyId,
+    source: TrialId,
+    pages: Vec<Result<OutboxPage>>,
+    expected_trials: usize,
+) {
+    let (storage, calls) = ScriptedStorage::new(Arc::clone(inner), pages);
+    assert!(matches!(
+        storage::fail_over_stale(
+            &storage,
+            study,
+            0,
+            &FailoverPolicy::new(1, WorkerId::new(99)),
+        ),
+        Err(Error::Conflict(_))
+    ));
+    assert_no_replay(inner, source, &calls, expected_trials);
+}
+
 #[test]
 fn page_only_backend_does_not_require_legacy_outbox_listing() {
     let inner = Arc::new(MemStorage::new());
@@ -507,19 +527,13 @@ fn horizon_change_between_pages_is_rejected_before_replay() {
     );
     let first_page = OutboxPage::new(vec![first.clone()], Some(first.cursor), valid.horizon, true);
     let second_page = OutboxPage::new(vec![second], None, valid.horizon + 1, false);
-    let (storage, calls) =
-        ScriptedStorage::new(Arc::clone(&inner), vec![Ok(first_page), Ok(second_page)]);
-
-    assert!(matches!(
-        storage::fail_over_stale(
-            &storage,
-            study,
-            0,
-            &FailoverPolicy::new(1, WorkerId::new(99)),
-        ),
-        Err(Error::Conflict(_))
-    ));
-    assert_no_replay(&inner, source_a, &calls, 2);
+    assert_rejected_page_without_replay(
+        &inner,
+        study,
+        source_a,
+        vec![Ok(first_page), Ok(second_page)],
+        2,
+    );
     assert!(
         inner
             .trial_lifecycle()
@@ -538,21 +552,13 @@ fn reverse_page_order_is_rejected_before_replay() {
     let (_, _) = failed_replacement(&inner, study, 2);
     let mut valid = first_page(&inner, study);
     valid.items.reverse();
-    let (storage, calls) = ScriptedStorage::new(
-        Arc::clone(&inner),
+    assert_rejected_page_without_replay(
+        &inner,
+        study,
+        source,
         vec![Ok(OutboxPage::new(valid.items, None, valid.horizon, false))],
+        2,
     );
-
-    assert!(matches!(
-        storage::fail_over_stale(
-            &storage,
-            study,
-            0,
-            &FailoverPolicy::new(1, WorkerId::new(99)),
-        ),
-        Err(Error::Conflict(_))
-    ));
-    assert_no_replay(&inner, source, &calls, 2);
 }
 
 #[test]
@@ -575,26 +581,18 @@ fn cursor_tampering_is_rejected_before_replay() {
         ),
         item.record,
     );
-    let (storage, calls) = ScriptedStorage::new(
-        Arc::clone(&inner),
+    assert_rejected_page_without_replay(
+        &inner,
+        study,
+        source,
         vec![Ok(OutboxPage::new(
             vec![tampered],
             None,
             valid.horizon,
             false,
         ))],
+        1,
     );
-
-    assert!(matches!(
-        storage::fail_over_stale(
-            &storage,
-            study,
-            0,
-            &FailoverPolicy::new(1, WorkerId::new(99)),
-        ),
-        Err(Error::Conflict(_))
-    ));
-    assert_no_replay(&inner, source, &calls, 1);
 }
 
 #[test]
@@ -613,26 +611,18 @@ fn cursor_terminal_sequence_tampering_is_rejected_before_replay() {
         ),
         item.record,
     );
-    let (storage, calls) = ScriptedStorage::new(
-        Arc::clone(&inner),
+    assert_rejected_page_without_replay(
+        &inner,
+        study,
+        source,
         vec![Ok(OutboxPage::new(
             vec![tampered],
             None,
             valid.horizon,
             false,
         ))],
+        1,
     );
-
-    assert!(matches!(
-        storage::fail_over_stale(
-            &storage,
-            study,
-            0,
-            &FailoverPolicy::new(1, WorkerId::new(99)),
-        ),
-        Err(Error::Conflict(_))
-    ));
-    assert_no_replay(&inner, source, &calls, 1);
 }
 
 #[test]

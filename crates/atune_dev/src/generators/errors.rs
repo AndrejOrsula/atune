@@ -15,7 +15,7 @@
 //! registry the code already keeps, the same way `atune_derive` reads a struct.
 //!
 //! Fail-closed, like every generator: a variant whose message is not a literal template, or
-//! that is gated by a `#[cfg]` this generator has no rule for, stops the run.
+//! that is conditional on a `#[cfg]` this generator cannot display, stops the run.
 
 use crate::error::{Error, Result};
 use crate::generated_doc::GeneratedDoc;
@@ -82,12 +82,12 @@ fn render_enum(declaration: &ItemEnum) -> Result<String> {
 
     let _ = writeln!(
         out,
-        "`atune_core::Error` — re-exported as `atune::Error` — has {} variants, \
-         declared in `{SOURCE}`.{}\n",
+        "`atune_core::Error` (re-exported as `atune::Error`) has {} variants, declared in \
+         `{SOURCE}`.{}\n",
         declaration.variants.len(),
         if exhaustive {
-            " The enum is `#[non_exhaustive]`: matching on it needs a wildcard arm, and a new \
-             variant is not a breaking change."
+            " It is `#[non_exhaustive]`, so matches need a wildcard arm. Adding a variant is \
+             not a breaking change."
         } else {
             ""
         }
@@ -112,7 +112,7 @@ fn render_variant(out: &mut String, variant: &Variant) -> Result<()> {
         Message::Transparent => {
             let _ = writeln!(
                 out,
-                "**Message:** the wrapped error's own, forwarded unchanged \
+                "**Message:** forwards the wrapped error's message unchanged \
                  (`#[error(transparent)]`).\n"
             );
         }
@@ -162,7 +162,7 @@ fn render_documented_fields(out: &mut String, documented: &[(String, Vec<String>
     for (name, docs) in documented {
         match docs.first() {
             Some(summary) => {
-                let _ = writeln!(out, "- `{name}` — {summary}");
+                let _ = writeln!(out, "- `{name}`: {summary}");
             }
             None => {
                 let _ = writeln!(out, "- `{name}`");
@@ -186,7 +186,7 @@ fn render_source(out: &mut String, fields: &Fields) {
     if wraps {
         let _ = writeln!(
             out,
-            "Keeps the underlying error as its `source`, so the whole cause chain survives.\n"
+            "Keeps the underlying error as `source`, preserving the cause chain.\n"
         );
     }
 }
@@ -246,17 +246,15 @@ fn message(variant: &Variant) -> Result<Message> {
 
 /// Refuses a variant whose presence depends on a `cfg`.
 ///
-/// No variant is conditional today. When one is, its gate belongs on the page —
-/// and deciding how to say it is a documentation decision, not something this
-/// generator should improvise by dropping the gate and publishing the variant as
-/// though it were always there.
+/// Conditional variants are not documented yet. If one is added, first decide
+/// how the reference should describe its condition.
 fn reject_conditional(variant: &Variant) -> Result<()> {
     if variant.attrs.iter().any(|attr| attr.path().is_ident("cfg")) {
         return Err(Error::unclassifiable(
             GENERATOR,
             format!(
-                "`{}::{}` is behind a `#[cfg]`; teach the `errors` generator how to show a gated \
-                 variant before adding one",
+                "`{}::{}` has a `#[cfg]`; teach the `errors` generator how to show conditional \
+                 variants before adding one",
                 ENUM, variant.ident
             ),
         ));

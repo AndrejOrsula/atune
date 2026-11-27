@@ -8,12 +8,10 @@
 # Maturin's mixed-package layout ships this file beside the runtime module
 # and `py.typed`.
 
-"""The `atune` Python module.
+"""Tune hyperparameters from Python. Start with `create_study`.
 
-Rust-native, RL-first hyperparameter optimization: typed search spaces,
-deterministic seeded runs, pruning schedulers and a multi-seed protocol for
-reinforcement learning. Start with `create_study`; the samplers live in
-`atune.samplers` and the pruning/scheduling policies in `atune.schedulers`.
+Use `atune.samplers` to choose parameters and `atune.schedulers` to stop or
+pause trials. For reinforcement learning, evaluate a trial across several seeds.
 """
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -37,13 +35,12 @@ class AtuneError(Exception):
     """Base class for every error raised by the atune bindings."""
 
 class FrozenTrial:
-    """An immutable snapshot of a finished (or in-flight) trial, as Python sees it.
+    """An immutable snapshot of a finished or in-flight trial.
 
-    Mirrors `atune_facade::trial::FrozenTrial`. Categoricals cross the storage
-    boundary by **label**, never by index (see [Search
-    spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)); reading one back
-    resolves that label to a Python scalar of the type it was suggested as, under
-    the rule `params` documents.
+    Wraps `atune_facade::trial::FrozenTrial`. A categorical parameter stores an
+    index into its labelled choices. Reading it returns the selected choice's
+    typed Python value; see `params` and [Search
+    spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/).
     """
 
     @property
@@ -76,11 +73,11 @@ class FrozenTrial:
 
     @property
     def datetime_start(self) -> datetime.datetime | None:
-        """When the trial was created, as a timezone-aware UTC `datetime.datetime`.
+        """The creation time of a trial that started, as a timezone-aware UTC
+        `datetime.datetime`, or `None` if it did not start.
 
-        Optuna's `datetime_start`. `None` for a trial that has not started —
-        a `waiting` trial created by
-        `enqueue` and never claimed has no start time.
+        Optuna's `datetime_start`. Returns `None` for an unclaimed `waiting`
+        trial and for a `failed` trial that has no worker and no heartbeat.
 
         The value is **aware**, with `tzinfo=datetime.timezone.utc`: core records
         an unambiguous epoch instant, and a naive value would invite reading it as
@@ -97,8 +94,8 @@ class FrozenTrial:
         trial, and holding exactly the parameters `params`
         holds.
 
-        Each value is **atune's own** description dict rather than a distribution
-        object: a `"kind"` naming the shape, plus what that shape carries.
+        Each value is an atune description dict with a `"kind"` field and the
+        fields for that distribution.
 
         ```python
         {"lr":  {"kind": "float", "low": 1e-05, "high": 0.1, "log": True, "step": None},
@@ -110,13 +107,13 @@ class FrozenTrial:
         `choices` entries carry the exact tagged scalar types `params` gives
         them; labels are never parsed to guess a type.
 
-        **This is not Optuna's shape.** Optuna returns
-        `dict[str, BaseDistribution]` — `FloatDistribution`/`IntDistribution`/
-        `CategoricalDistribution` objects with attribute access (`dist.low`),
-        `single()`, `to_external_repr()` and pickling. atune has no Python
-        distribution classes and does not invent them here, so code that reaches
-        for an attribute needs `dist["low"]` instead. The keys, the parameter names
-        and the meaning of each bound are the same.
+        Optuna returns `dict[str, BaseDistribution]` with
+        `FloatDistribution`, `IntDistribution`, and `CategoricalDistribution`
+        objects. These objects support attribute access such as `dist.low`,
+        `single()`, `to_external_repr()`, and pickling. atune has no Python
+        distribution classes, so access bounds by key, for example
+        `dist["low"]`. The keys, parameter names, and bounds have the same
+        meanings as in Optuna.
         """
 
     @property
@@ -140,23 +137,17 @@ class FrozenTrial:
     def intermediate_values(self) -> dict[int, float] | dict[int, list[float]]:
         """The intermediate reports as a `dict[step, value]`.
 
-        Optuna's spelling, and the one to reach for when you want to look a step
-        up (`trial.intermediate_values[10]`) or ask which steps were reported
-        (`.keys()`). `intermediates` is the same
-        data as an ordered `list[tuple[step, value]]`, kept because it preserves
-        **report order** — which a dict built from it does not promise beyond
-        insertion order — and because it is the shape the rest of this binding's
-        reports use.
+        This uses Optuna's name and supports lookups such as
+        `trial.intermediate_values[10]` and `.keys()`.
+        `intermediates` returns the same reports as
+        an ordered `list[tuple[step, value]]`, preserving report order.
 
-        A step reported twice keeps its **last** value here, as any dict build
-        would; the list keeps both.
+        Reporting a step again replaces its value in place. Both views contain
+        one entry per step.
 
-        For a multi-objective trial (any report carrying more than one value) each
-        value is a `list[float]`, exactly as in `intermediates`: the shape is
-        chosen once per trial, so the dict is `dict[int, float]` or
-        `dict[int, list[float]]` and never a mixture. Taking a single component
-        instead would keep the annotation shorter by silently dropping the other
-        objectives, which is the trade this binding does not make.
+        For multi-objective trials, each value is a `list[float]`. The shape is
+        consistent within a trial: either `dict[int, float]` or
+        `dict[int, list[float]]`.
         """
 
     @property
@@ -167,10 +158,9 @@ class FrozenTrial:
         multi-objective one (any report carrying more than one value) each entry
         is `(int, list[float])`, so the list has a single, consistent shape.
 
-        This is the **report-order** view, and the shape the rest of this
-        binding's reports use;
-        `intermediate_values` is the same data
-        as the `dict[step, value]` Optuna calls by that name.
+        Entries follow report order. Other binding reports use this list shape.
+        `intermediate_values` exposes the
+        same data as Optuna's `dict[step, value]`.
         """
 
     @property
@@ -184,35 +174,35 @@ class FrozenTrial:
 
     @property
     def number(self) -> int:
-        """The per-study trial number — the determinism key."""
+        """The per-study trial number, used as a determinism key.
+
+        Detached records returned by `atune.create_trial` keep number `-1`,
+        including after they are added to a study.
+        """
 
     @property
     def params(self) -> dict[str, float | int | bool | str]:
-        """The sampled parameters as a dict.
+        """Sampled parameters as a dict.
 
-        A parameter reads back as the type it was suggested as: `suggest_float`
-        gives a `float`, `suggest_int` an `int`, `suggest_bool` a `bool`, and
-        `suggest_categorical("n", [16, 32, 64])` the `int` `32` — the same object
-        type the objective received — so `Model(**best_trial.params)` is safe.
+        Each value keeps the type used to suggest it: `suggest_float` returns a
+        `float`, `suggest_int` an `int`, `suggest_bool` a `bool`, and
+        `suggest_categorical("n", [16, 32, 64])` the integer `32`. This lets you
+        pass parameters directly to `Model(**best_trial.params)`.
 
-        A categorical stores a stable label plus a tagged scalar payload. Reads
-        use that payload without parsing the label, so mixed scalar lists retain
-        each entry's type and numeric-looking strings remain strings. Old
-        untagged string arrays remain readable as strings; their original source
-        types cannot be recovered.
+        Categoricals store a stable label and a tagged scalar payload. Reads use
+        the payload, so mixed scalar lists keep each value's type and
+        numeric-looking strings remain strings. Older untagged string arrays are
+        read as strings because their original types cannot be recovered.
         """
 
     @property
     def state(self) -> TrialState:
-        """The trial's life-cycle state, as an `atune.TrialState`
-        member.
+        """The trial state as an `atune.TrialState` member.
 
-        Each member **is** the lowercase string this accessor has always returned
-        (`waiting`/`running`/`paused`/`complete`/`pruned`/`failed`), because
-        `TrialState` subclasses `str` — so `trial.state == "complete"` and
-        `trial.state == atune.TrialState.COMPLETE` are both true, and code written
-        either way keeps working. Returning the member rather than a bare string
-        is what makes the Optuna reading work at all.
+        Members subclass `str` and contain the lowercase state names
+        (`waiting`, `running`, `paused`, `complete`, `pruned`, and `failed`).
+        Both `trial.state == "complete"` and
+        `trial.state == atune.TrialState.COMPLETE` are true.
         """
 
     @property
@@ -221,13 +211,19 @@ class FrozenTrial:
 
     @property
     def value(self) -> float | None:
-        """The single objective value, or `None` if the trial has none yet or is
-        multi-objective (use `values`).
+        """The single objective value for a complete or pruned trial. A pruned
+        trial uses its recorded values, or its last intermediate when none were
+        recorded. Returns `None` for other states, when no value is available, or
+        when the objective vector does not have exactly one value. Use
+        `values` for multiple objectives.
         """
 
     @property
     def values(self) -> list[float] | None:
-        """Every objective value, or `None` if the trial has none yet."""
+        """Recorded objective values for a complete or pruned trial, or `None` for
+        other states or when no value is available. A pruned trial uses its last
+        intermediate when it has no recorded values.
+        """
 
 class LedgerEntry:
     """One trial's line of a `ResourceLedger`, an entry of
@@ -396,10 +392,10 @@ class OptunaImportReport:
         """Trials reconstructed across all studies."""
 
 class OutcomeUncertainError(AtuneError):
-    """Raised when a mutation was submitted but whether it committed is unknown. Do not retry it blindly, which can apply it twice: read the study's durable state first and resubmit only what is missing."""
+    """The mutation was submitted, but atune cannot tell whether it committed. Read durable study state before retrying to avoid applying it twice."""
 
 class Paused(AtuneError):
-    """Raised when a scheduler pauses the running trial; the trial is resumable, not finished."""
+    """A scheduler paused the running trial. The trial can resume later."""
 
 class PbtLite:
     """The deterministic scalar-perturbation policy for `OnlineTuner`."""
@@ -407,7 +403,7 @@ class PbtLite:
     def __init__(self, period: int, down: float = ..., up: float = ...) -> None: ...
 
 class Pruned(AtuneError):
-    """Raised when a scheduler prunes the running trial. See [Prune and schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)."""
+    """A scheduler pruned the running trial. See [Prune and schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)."""
 
 class ReevalEntry:
     """One configuration's tune-vs-test comparison, an entry of a `ReevalReport`."""
@@ -467,33 +463,33 @@ class ResourceLedger:
         """
 
 class RetryableError(AtuneError):
-    """Raised when a concurrent worker won a race or the trial's lease was lost. Re-read state and retry: the error is transient, though replaying an arbitrary operation is not guaranteed safe."""
+    """A concurrent worker won a race or the trial's lease expired. Read current state before retrying; replaying an operation may not be safe."""
 
 class Study:
     """A Python-callable study handle."""
 
     def add_trial(self, trial: FrozenTrial) -> None:
-        """Adds terminal history without re-evaluation. Source distributions,
-        parameters, intermediates, JSON attributes, and canonical constraints
-        are preserved; destination numbering and timestamps are new. Only
-        complete, pruned, and failed trials are accepted. Existing queued
-        configurations stay queued; sampler/scheduler hooks are not invoked.
+        """Adds terminal trial history without evaluating an objective. The
+        destination keeps each trial's distributions, parameters, intermediate
+        values, JSON attributes, and canonical constraints, then assigns new
+        numbers and timestamps. Only complete, pruned, and failed trials are
+        accepted. Queued configurations stay queued; sampler and scheduler hooks
+        do not run.
         """
 
     def add_trials(self, trials: Iterable[FrozenTrial]) -> None:
-        """Adds terminal trials in iterable order. Like Optuna, this is not an
-        atomic batch: a later invalid entry leaves earlier additions committed.
-        A failed backend reconstruction leaves a diagnosable failed record.
+        """Adds terminal trials in iterable order. This is not an atomic batch: if a
+        later entry is invalid, earlier additions remain committed. A failed
+        backend reconstruction leaves a failed record with diagnostic details.
         """
 
     def ask(self) -> Trial:
         """Asks for the next trial (one outstanding at a time).
 
-        The sequential, **single-evaluation** path: one `ask`/`tell` round-trip is
-        exactly one objective evaluation, with no multi-seed fan and no PBT forks
-        (as in Optuna's ask/tell). Use `optimize` when a study
-        configured with `n_seeds > 1` or a forking scheduler must materialize its
-        fan or its population.
+        One `ask`/`tell` round-trip runs one objective evaluation. It does not
+        create multi-seed fans or PBT forks, matching Optuna's ask/tell flow. Use
+        `optimize` to run a study with `n_seeds > 1` or a
+        forking scheduler.
 
         Errors if a previous trial has not been told yet.
         """
@@ -780,7 +776,7 @@ class Study:
     def param_importance(self, objective: int = 0, *, normalize: bool = True, conditional: bool = False) -> dict[str, float]:
         """Hyperparameter importance as a `dict[str, float]`, most important first.
 
-        The in-house **PED-ANOVA** evaluator: a closed-form, fully
+        The **PED-ANOVA** evaluator: a closed-form, fully
         deterministic score over the study's completed trials answering "which
         hyperparameters mattered for reaching the good trials?". `objective`
         selects the objective for a multi-objective study (`0` = the usual
@@ -869,10 +865,11 @@ class Study:
         `optimize(callbacks=…)` callback.
 
         Like everything else on this handle it is a `n_jobs == 1` facility: live
-        operations are owner-thread-bound, so a worker thread cannot touch the
-        study at all (that is true of `study.best_value` in an objective today,
-        and is not new here). The flag *itself* is read by every worker, so a stop raised on the
-        sequential path ends the run whatever the worker count of the next one.
+        operations are restricted to the thread that created the handle, so a
+        worker thread cannot touch the study at all (that is true of
+        `study.best_value` in an objective today, and is not new here). The flag
+        *itself* is read by every worker, so a stop raised on the sequential path
+        ends the run whatever the worker count of the next one.
 
         ```python
         def objective(trial):
@@ -899,24 +896,18 @@ class Study:
     def tell(self, trial: Trial, values: float | Sequence[float] | None = None, *, state: Literal["complete", "pruned", "failed"] | TrialState | None = None) -> None:
         """Tells the outstanding trial its terminal state.
 
-        The default (`state=None`, or the explicit `state="complete"`)
-        **completes** the trial with `values` (a float or a sequence of floats).
-        `state="pruned"` records it
-        `pruned` — no values are written,
-        its last intermediate becomes its objective. `state="failed"` records it
-        `failed`, with `values` (if given)
-        used as the failure message string. This lets an ask/tell caller record a
-        prune or a failure, which the `optimize` path did implicitly through raised
-        sentinels.
+        By default (`state=None`) or with `state="complete"`, completes the trial
+        with `values`, a float or sequence of floats. `state="pruned"` marks it
+        `pruned`; no values are written,
+        and its last intermediate value becomes its objective. `state="failed"`
+        marks it `failed`, using `values`
+        as the failure message when provided. Manual ask/tell callers can record
+        these states directly.
 
-        A default (`state=None`) or explicit `state="complete"` completion is
-        **not** unconditionally recorded
-        `Complete`: the trial's context is consulted first, and a scheduler
-        decision is authoritative even on the manual path (the same rule core's
-        `run_trial` follows). If a scheduler
-        pruned or paused the trial through `Trial.report`,
-        the trial is recorded pruned/paused however the objective's `values` were
-        computed. This path is single-evaluation — it never materializes a fan.
+        Before completing the trial, `tell` checks its context for a scheduler
+        decision. If `Trial.report` pruned or paused it,
+        that state takes precedence over `values`. This path runs one evaluation
+        and does not materialize a fan.
 
         `trial` must be the exact live handle returned by the outstanding
         `ask`; passing another study's or an expired handle is an
@@ -933,35 +924,34 @@ class Study:
         """
 
     def trials_dataframe(self) -> dict[str, numpy.typing.NDArray[Any] | list[Any]]:
-        """The study's trials as a `dict[str, numpy.ndarray]`, one entry per column.
+        """The study's trials as a `dict[str, numpy.ndarray]` with one entry per
+        column.
 
-        Columns, all of equal length (the number of trials, in
-        `trials` order): `"number"` (int64), `"state"` (an object
-        column of `atune.TrialState` members, which are the lowercase state
-        strings), `"value"` (float64, `NaN` where a trial has none)
-        for a single-objective study or `"values_0".."values_{m-1}"` for a
-        multi-objective one. A multi-objective trial whose value vector does not
-        have exactly one entry per direction is treated as missing, so every
-        `values_*` column contains `NaN` for that trial. There is also one
-        `"param_<name>"` per distinct parameter —
-        float64 (`NaN` for a trial missing it) for numeric parameters, `0.0`/`1.0`
-        for booleans, and an object column for categoricals whose entries carry
-        the same recorded type `FrozenTrial.params` gives them
-        (`bool`/`int`/`float`/`str`), or `None` where a trial did not suggest the
-        parameter.
+        Every column has one row per trial, ordered as in
+        `trials`. `"number"` is int64; `"state"` is an object
+        column of `atune.TrialState` members, whose values are lowercase state
+        strings. Single-objective studies have a float64 `"value"` column, with
+        `NaN` when a trial has no value. Multi-objective studies have
+        `"values_0"` through `"values_{m-1}"`. A value vector with the wrong
+        number of entries is treated as missing, so those columns contain `NaN`
+        for that trial.
 
-        A dict of columns rather than a `pandas.DataFrame`, because atune does not
-        depend on pandas — but the dict *is* a `DataFrame` constructor argument, so
-        if you have pandas the frame is one line away:
+        Each distinct parameter gets a `"param_<name>"` column. Numeric columns
+        use float64 and `NaN` when a trial lacks the parameter. Boolean columns
+        use `0.0` and `1.0`. Categorical columns contain the recorded Python type
+        from `FrozenTrial.params` (`bool`, `int`, `float`, or `str`), or `None`
+        when the parameter is absent.
+
+        Returns a dict of columns and does not require pandas. Pass it directly
+        to the `DataFrame` constructor if pandas is installed:
 
         ```python
         import pandas as pd
         df = pd.DataFrame(study.trials_dataframe())
         ```
 
-        The columns arrive flat, so there is no `multi_index=` to pass; group them
-        yourself with `df.columns.str.split("_", n=1, expand=True)` if you want
-        Optuna's two-level frame.
+        Columns are flat. To group them into Optuna's two-level format, use
+        `df.columns.str.split("_", n=1, expand=True)`.
         """
 
     @property
@@ -984,7 +974,7 @@ class StudyDirection(str, Enum):
 class Trial:
     """The handle a Python objective receives for the trial under evaluation.
 
-    Every method borrows the underlying `TrialCtx` through the guarded owner,
+    Every method borrows the underlying `TrialCtx` through its guarded context,
     which raises `AtuneError` after the trial has ended or from another thread.
     """
 
@@ -1007,26 +997,17 @@ class Trial:
 
     @property
     def number(self) -> int:
-        """The per-study trial number — the determinism key, and the identity Optuna
-        objectives use constantly (checkpoint directories, run names, log lines).
-
-        Stable: it is assigned when the trial is created, is what every derived
-        seed comes from, and matches the `number` the finished
-        `FrozenTrial` carries. Numbering is
-        per-study and continues across a resume, so the first trial of a reopened
-        study is not `0`.
+        """The trial number within its study is the key used to derive its sampler
+        seed from the study seed. Numbers continue across resumes and equal
+        `FrozenTrial.number` when finished.
         """
 
     @property
     def params(self) -> dict[str, float | int | bool | str]:
-        """The parameters this trial has suggested **so far**, as a dict.
+        """Parameters suggested so far, as a dict.
 
-        A mid-objective read, so it grows as the objective calls `suggest_*`: a
-        parameter not yet suggested is simply absent. Once the trial finishes, the
-        same dict is what `FrozenTrial.params`
-        returns — and a categorical resolves through the very same helper, so
-        `trial.params["opt"]` and `best_trial.params["opt"]` can never disagree
-        about a choice's recorded scalar type.
+        Contains parameters suggested so far. When the trial finishes,
+        `FrozenTrial.params` returns the same values.
         """
 
     @property
@@ -1076,24 +1057,14 @@ class Trial:
     def report(self, value: float, step: int) -> None:
         """Reports an intermediate `value` at resource `step`.
 
-        **`(value, step)`, exactly as Optuna spells it** — so a migrated
-        objective needs no edit, which is the whole point. Rust's
-        `TrialCtx::report` keeps `(step, value)`: the two languages differ on
-        purpose, each matching what its own callers already write, and the paired
-        examples show both forms side by side.
-
-        `step` is keyword-or-positional but **must be given**. That is the one
-        mitigation available for the direction this flip cannot make safe: code
-        written against atune's older `report(step, value)` still type-checks
-        when *both* arguments are integral — a reward total, a token count, a
-        count of correct predictions — and would silently record the pair
-        swapped. Nothing in the call can distinguish the two, so the honest
-        statement is that it is undetectable and every pre-flip `report` call
-        must be read once by a human (see [Migrate from
+        Python takes `(value, step)`, matching Optuna. Rust
+        `TrialCtx::report` takes `(step, value)`. Update older atune Python calls
+        from `report(step, value)`. Two integers can be accepted in the wrong
+        order (see [Migrate from
         Optuna](https://andrejorsula.github.io/atune/latest/howto/migrate-from-optuna/)).
 
-        Raises `atune.Pruned` (or `atune.Paused`) when the scheduler decides to
-        stop the trial — the sentinel is meant to propagate out of the objective
+        Raises `atune.Pruned` or `atune.Paused` when the scheduler stops the
+        trial. Let the exception propagate out of the objective
         (see [Prune and
         schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)).
         """
@@ -1123,40 +1094,32 @@ class Trial:
         """
 
     def set_constraint(self, key: str, value: Any) -> None:
-        """Sets one named constraint (`<= 0` feasible). Values are float-castable
-        and must be finite. A repeated key warns and retains its first value.
-        Declared key sets must agree across the study. The vector is committed
-        when evaluation finishes or `tell` runs, in numeric-then-lexical key
-        order matching Optuna import. Infinities are refused unlike Optuna.
+        """Sets a named constraint; values `<= 0` are feasible. Values are converted
+        with Python's `float()` and must be finite. Repeating a key warns and
+        keeps its first value. All trials in a study must use the same keys.
+        At evaluation finish or `tell`, atune commits one ordered vector.
+        Numeric keys sort by value, with lexical order breaking ties. Other keys
+        sort lexically. Infinities are refused too.
         """
 
     def set_user_attr(self, key: str, value: JSONValue) -> None:
         """Inserts or replaces one JSON-compatible user attribute on this trial.
 
-        The live `TrialCtx` performs the write, so core's ownership fence and
-        reserved `atune:` namespace remain authoritative for both ask/tell and
-        objective-created trials.
+        Values must be JSON-compatible. Keys in atune's reserved `atune:`
+        namespace cannot be written.
         """
 
     def should_prune(self) -> bool:
-        """Optuna's name for `should_stop`, accepted so a
-        migrated objective needs no edit.
-
-        Identical in every respect, including answering `True` for a *paused*
-        trial — atune's schedulers can pause as well as prune, which is why
-        `should_stop` is the canonical spelling.
+        """Optuna-compatible alias for `should_stop`. Returns
+        `True` for paused trials too.
         """
 
     def should_stop(self) -> bool:
         """Whether the trial should stop now (pruned or paused).
 
-        Returns a bool rather than raising, so it reads naturally in an `if`.
-
-        `should_prune()` is the same method under Optuna's name, so
-        `if trial.should_prune(): raise atune.TrialPruned()` — Optuna's idiom,
-        verbatim — works here. The canonical name is atune's `should_stop`,
-        because a scheduler may also *pause* a trial (resumable, checkpoint kept)
-        and this answers `True` for that too.
+        Returns `True` when a scheduler prunes or pauses the trial. The
+        Optuna-compatible `should_prune()` alias also returns `True` for paused
+        trials.
         """
 
     def suggest_bool(self, name: str) -> bool:
@@ -1165,18 +1128,17 @@ class Trial:
     def suggest_categorical(self, name: str, choices: Sequence[_T]) -> _T:
         """Suggests one of `choices`, returning the **original** chosen object.
 
-        Choices store a stable `str(x)` label plus an exact bool/int/finite-float/
-        string payload; the returned value remains `choices[index]`, so a caller
-        gets back exactly the Python object it passed in. Empty, unsupported,
-        non-finite, and duplicate-label choice lists are rejected before write.
+        Choices store a stable `str(x)` label and a bool, int, finite float, or
+        string payload. The method returns `choices[index]`, preserving the
+        original Python object. Empty lists, unsupported or non-finite values, and
+        duplicate labels raise before the choice is written.
         """
 
     def suggest_float(self, name: str, low: float, high: float, *, log: bool = False, step: float | None = None) -> float:
         """Suggests a float in `[low, high]`.
 
-        `log=True` samples uniformly in the logarithm; `step` discretizes onto a
-        grid anchored at `low`. A log-and-step combination is rejected by the
-        core, faithfully surfaced as `AtuneError`.
+        `log=True` samples uniformly on a logarithmic scale. `step` restricts
+        values to a grid starting at `low`; it cannot be combined with `log=True`.
         """
 
     def suggest_int(self, name: str, low: int, high: int, *, log: bool = False, step: int = 1) -> int:
@@ -1187,28 +1149,25 @@ class Trial:
         """
 
     def suggest_open_float(self, name: str, low: float | None = None, high: float | None = None, *, log: bool = False, around: float | None = None, times: float | None = None, plus: float | None = None, sides: str | None = None, limit: tuple[float | None, float | None] | None = None) -> float:
-        """Suggests a float whose range **may exceed the seed you pass** — the
-        define-by-run declaration of an open parameter. Exactly one seed form
-        must be given:
+        """Suggests an open float parameter. Its range can grow beyond the seed.
+        Provide exactly one seed form:
 
         - `(low, high)`, with `log=True` for a logarithmic seed; or
         - `around=` with exactly one of `times=` (multiplicative, log-scaled)
           or `plus=` (additive, linear).
 
-        `sides` restricts growth to `"up"` or `"down"` (both by default), and
-        `limit=(low, high)` caps growth per side — pass `None` for an
+        `sides` restricts growth to `"up"` or `"down"` (both by default).
+        `limit=(low, high)` caps growth per side. Pass `None` for an
         unbounded side, e.g. `limit=(None, 1.0)`.
 
-        The first call for `name` registers the policy write-once; a later
-        call must pass an equal one. On a replay the recorded value is
-        returned unchanged. The value is drawn from the live range: the seed
-        on first use, then the widened range once growth has moved it.
+        The first call for `name` registers the policy. Later calls must pass an
+        equal policy. Replays return the recorded value unchanged. The first call
+        samples from the seed range; after growth, sampling uses the widened range.
         """
 
     def suggest_open_int(self, name: str, low: int | None = None, high: int | None = None, *, log: bool = False, around: int | None = None, times: float | None = None, plus: float | None = None, sides: str | None = None, limit: tuple[float | None, float | None] | None = None) -> int:
-        """Suggests an integer whose range **may exceed the seed you pass** —
-        `suggest_open_float`'s integer twin,
-        with the same seed union, write-once registration and replay rules.
+        """Suggests an open integer parameter with the same seed forms, registration,
+        growth, and replay rules as `suggest_open_float`.
         """
 
     @property
@@ -1250,68 +1209,73 @@ def MaxTrialsCallback(n_trials: int, states: Sequence[str | TrialState] | None =
     """
 
 def create_study(direction: str | Sequence[str] | None = None, *, directions: str | Sequence[str] | None = None, search_space: dict[str, dict[str, Any]] | None = None, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, storage: str | None = None, seed: int = 0, name: str | None = None, study_name: str | None = None, metric_names: Sequence[str] | None = None, load_if_exists: bool = False, n_seeds: int = 1, n_test_seeds: int = 0, aggregate: str = "mean", pairing: str = "paired", risk_lambda: float = 1.0, fan_sync_steps: Sequence[int] | None = None, target_value: float | None = None, resource_unit: str | None = None, journal_max_records: int | None = None, journal_max_bytes: int | None = None) -> Study:
-    """Creates a study. Defaults: minimize, in-memory storage, seed `0`, uniform
-    random sampling, no pruning, and one tuning seed.
+    """Creates a study. Defaults are name `"study"`, direction `"minimize"`,
+    in-memory storage, seed `0`, uniform random sampling, no pruning, and one
+    tuning seed.
 
-    `direction` accepts `"minimize"`, `"maximize"`, or a list for multiple
-    objectives; `metric_names` optionally names them. `search_space` is a dict
-    of atune distribution descriptions (the shape returned by
-    `FrozenTrial.distributions`). Population and GP samplers need it to sample
-    jointly; otherwise they use their independent fallback. `Auto` carries its
-    declared space into the study.
+    Set `direction` to `"minimize"`, `"maximize"`, or a list of directions for
+    multiple objectives. `metric_names` optionally names the objectives.
+    `search_space` takes atune distribution descriptions in the same shape as
+    `FrozenTrial.distributions`. Population and GP samplers use it for joint
+    sampling and fall back to independent sampling when it is absent. `Auto`
+    supplies its declared space automatically.
 
     Pass sampler and scheduler handles from `atune.samplers` and
     `atune.schedulers`. `storage` accepts `":memory:"`, a `*.atj` journal, a
-    `SQLite` file (`*.db`), or `atune://host:port` (plaintext TCP, without
-    authentication or TLS). Journal caps `journal_max_records` and
+    `SQLite` file (`*.db`), or `atune://host:port`. Remote storage uses plaintext
+    TCP without authentication or TLS. Journal caps `journal_max_records` and
     `journal_max_bytes` are positive integers, defaulting to 1,048,576 records
-    and 128 MiB. They apply only to journals, are not stored, and must be passed
-    again when reopening a journal that has grown beyond the defaults. Caps
-    apply between compactions.
-    Passing either cap for another storage spec raises.
-    `seed` roots all derived sampler seeds; see the
+    and 128 MiB. Caps apply only to journals, are not stored, and must be passed
+    again when reopening a journal that has grown beyond the defaults. They apply
+    between compactions. Passing either cap for another storage spec raises.
+    `seed` determines all derived sampler seeds; see the
     [determinism guide](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
 
     The [multi-seed protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)
-    uses `n_seeds` tuning replicates, `n_test_seeds` held-out seeds for
-    `Study.reevaluate`, `aggregate` (`"mean"`,
-    `"median"`, `"iqm"`, or `"mean_minus_std"` with `risk_lambda`), and
-    `pairing` (`"paired"` or `"independent"`). Defaults are one tuning seed, no
-    held-out seeds, mean aggregation, paired seeds, and `risk_lambda=1.0`.
+    uses `n_seeds` tuning replicates and `n_test_seeds` held-out seeds for
+    `Study.reevaluate`. Choose `aggregate` from `"mean"`, `"median"`, `"iqm"`,
+    or `"mean_minus_std"` with `risk_lambda`; `pairing` accepts `"paired"` or
+    `"independent"`. Defaults are one tuning seed, no held-out seeds, mean
+    aggregation, paired seeds, and `risk_lambda=1.0`.
     `resource_unit` labels `Trial.report` steps: `"steps"` (default),
     `"episodes"`, `"walltime"` (milliseconds, exposed as `"walltime_ms"`), or
     any non-empty custom name. It is stored with the study; reopening with a
     different unit raises. `Study.optimize(max_resource=...)` uses this unit.
 
-    `fan_sync_steps` and `target_value` belong to the handle, not stored study
-    state; pass them again to `load_study`. Positive `fan_sync_steps` require
-    `n_seeds >= 2` and make a fan wait at each listed step before scheduler
-    decisions. Objectives must save a
-    checkpoint before reporting and propagate `atune.Paused`, then resume from
+    `fan_sync_steps` and `target_value` belong to the handle and are not stored
+    with the study, so pass them again to `load_study`. Positive `fan_sync_steps`
+    require `n_seeds >= 2` and make a fan wait at each listed step before
+    scheduler decisions. For synced fans, objectives must record a checkpoint
+    before reporting and let `atune.Paused` propagate. Resume from
     `trial.parent_checkpoint` and `trial.parent_step`. A target ends `optimize`
     and prevents `ask` once a feasible best result meets or passes it in the
     study direction; it requires one objective.
 
-    Each storage spec holds one study. An occupied storage raises unless
-    `load_if_exists=True`, which reopens it and verifies `name`; `load_study`
-    reopens without creating. The aliases `directions`, `pruner`, and
-    `study_name` correspond to `direction`, `scheduler`, and `name`. Supplying
-    both names for one setting raises; use the atune names in new code.
+    Each storage spec holds one study. Creating another in occupied storage
+    raises unless `load_if_exists=True`, which reopens the study and checks its
+    name. If neither `name` nor `study_name` is provided, the expected name
+    defaults to `"study"` and must match.
+    `load_study` reopens without creating. Optuna aliases
+    `directions`, `pruner`, and `study_name` correspond to `direction`,
+    `scheduler`, and `name`. Passing both names for one setting raises. New code
+    should use atune's names.
     """
 
 def create_trial(*, state: str | TrialState = "complete", value: float | None = None, values: Sequence[float] | None = None, params: dict[str, float | int | bool | str] | None = None, distributions: dict[str, dict[str, Any]] | None = None, user_attrs: dict[str, JSONValue] | None = None, intermediate_values: dict[int, float] | None = None, constraints: dict[str, Any] | None = None) -> FrozenTrial:
-    """Creates immutable terminal history without evaluating an objective.
+    """Creates an immutable terminal trial record without running an objective.
 
-    `value` and `values` are mutually exclusive. Complete trials require a
-    nonempty, non-NaN objective vector. `params` and `distributions` must have
-    identical keys; distributions use atune description dicts, not Optuna
-    objects. Named `constraints` are finite and use numeric-then-lexical order.
-    Only complete, pruned, and failed states are supported. A pruned trial
-    keeps explicit values, checked as a complete trial's are; without
-    them its value is derived from the last intermediate. A failed record
-    refuses values. User attributes are JSON-compatible; there is no
-    `system_attrs` junk drawer. The detached number is -1; adding assigns new
-    destination numbers and timestamps. The returned object stays immutable.
+    Pass either `value` or `values`, not both. Complete trials require a
+    nonempty objective vector without NaN. `params` and `distributions` must have
+    identical keys, and distributions use atune description dicts rather than
+    Optuna objects. Named `constraints` must be finite and are ordered
+    numerically, then lexically.
+
+    Supported states are complete, pruned, and failed. A pruned trial may keep
+    explicit values, validated as for a complete trial; otherwise its
+    value comes from the last intermediate. Failed records cannot have values.
+    User attributes must be JSON-compatible; there is no `system_attrs` field.
+    The detached trial number is -1. Adding it assigns a destination number and
+    timestamp, and the returned record remains immutable.
     """
 
 def import_optuna_journal(path: str | PathLike[str], storage: str, *, max_source_bytes: int | None = None, max_line_bytes: int | None = None, max_operations: int | None = None, max_model_entries: int | None = None, journal_max_records: int | None = None, journal_max_bytes: int | None = None) -> OptunaImportReport:
@@ -1341,40 +1305,30 @@ def import_optuna_journal(path: str | PathLike[str], storage: str, *, max_source
 def load_study(storage: str, *, name: str | None = None, study_name: str | None = None, sampler: samplers.Sampler | None = None, scheduler: schedulers.Scheduler | None = None, pruner: schedulers.Scheduler | None = None, fan_sync_steps: Sequence[int] | None = None, target_value: float | None = None, journal_max_records: int | None = None, journal_max_bytes: int | None = None) -> Study:
     """Loads the one study `storage` holds.
 
-    The reopen half of the one-study-per-storage-spec model: `storage` is a spec
-    string `create_study` would accept (a `*.atj` journal, a `*.db` `SQLite`
-    file or an `atune://host:port` server), it holds exactly one study, and this
-    returns a handle over it. The trial numbering, the seed, the direction, the
-    metric names and the multi-seed protocol all come back **out of storage**, so
-    a resumed study cannot silently disagree with the one it continues:
+    `storage` accepts the same specs as `create_study`: a `*.atj` journal, a
+    `*.db` `SQLite` file, or an `atune://host:port` server. Each spec holds one
+    study. This function returns a handle to it. Trial numbering, seed,
+    direction, metric names, and the multi-seed protocol are restored from
+    storage:
 
     ```python
     study = atune.load_study("study.atj")
     study.optimize(objective, n_trials=20)   # trials 20..39, not 0..19
     ```
 
-    Which is also why the recorded knobs are **not** accepted here.
-    `direction`, `metric_names`, `seed` and the multi-seed arguments are part of
-    the stored configuration; a `load_study(direction=...)` could only either be
-    ignored or contradict the study on disk, and both are worse than not offering
-    it. `fan_sync_steps=`, `target_value=`, `journal_max_records=` and
-    `journal_max_bytes=` are accepted as `create_study` accepts them, because
-    the study does not record them. `sampler=` and
-    `scheduler=` *are* accepted, and default exactly as
-    `create_study`'s do (uniform `Random`, prune nothing), because a sampler is
-    a live object rather than something the study records — its persisted
-    *state* is restored regardless, so a `Tpe` handed to a loaded study continues
-    its model rather than restarting it.
+    Stored settings such as `direction`, `metric_names`, `seed`, and the
+    multi-seed arguments are not accepted here. `fan_sync_steps`, `target_value`,
+    `journal_max_records`, and `journal_max_bytes` are accepted because the study
+    does not store them. `sampler` and `scheduler` are also accepted. Their
+    defaults match `create_study`: uniform `Random` sampling and no pruning.
+    The sampler is a live object, while its saved state is restored from storage;
+    for example, a supplied `Tpe` continues its stored model.
 
-    `name` is optional. When supplied, the storage catalog resolves it; when no
-    exact named match exists, the one-study fallback still loads the sole study
-    so the compatibility check can report the stored and requested names. Omit
-    it to load whatever the catalog says is the sole study.
+    `name` is optional. When supplied, the catalog looks for an exact match. If
+    none exists, the one-study fallback loads the sole study so the compatibility
+    check can report both names. Omit `name` to load the catalog's sole study.
 
-    `study_name=` is accepted for `name=` and `pruner=` for `scheduler=`, exactly
-    as `create_study` accepts them and with the same rule: the canonical names
-    are atune's, the Optuna spellings are accepted so a migrated script needs no
-    edit, and passing both spellings of one argument raises. The two entry points
-    take the same keywords deliberately — a `study_name=` that worked on one and
-    not the other would be worse than not offering it at all.
+    `study_name` aliases `name`, and `pruner` aliases `scheduler`, matching
+    `create_study`. These Optuna spellings ease migration; passing both an alias
+    and its atune name raises. Both functions accept the same aliases.
     """

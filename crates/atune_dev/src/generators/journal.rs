@@ -1,27 +1,7 @@
-//! The `journal` generator: `docs/reference/journal-format.md` from the record
-//! types and the committed byte golden.
-//!
-//! The on-disk format has two registries, and this page is both of them:
-//!
-//! - **the types.** `crates/atune_core/src/storage/journal/record.rs` declares
-//!   `Header`, `OpRecord` and the `Op` enum, one variant per mutating `Storage`
-//!   method plus compaction's `base`. Their serde attributes *are* the wire names — `#[serde(tag = "kind",
-//!   rename_all = "kebab-case")]` is why a report line says
-//!   `"kind":"report"` — so the generator reads the attributes rather than a table
-//!   of names somebody kept in step by hand. A `syn` parse for the same reason the
-//!   `errors` generator needs one: a serde attribute is compile-time, and nothing
-//!   at run time can hand back the *rule* rather than one instance of its result.
-//! - **the bytes.** `crates/atune_core/tests/goldens/journal_full_study_v{N}.jsonl`
-//!   is a whole study's journal, byte-pinned by a test that replays it back to the
-//!   study that produced it. It is the worked example, quoted verbatim: a
-//!   hand-written sample would be a fourth copy of the format, and the one thing a
-//!   reader wants from a format reference is a file they can trust byte for byte.
-//!
-//! Two fail-closed checks tie the two together. The golden's own header must carry
-//! the `DEFAULT_FORMAT_VERSION` the code writes without pruned values — a page cannot show a v1 file as an
-//! example of a v2 format — and every `kind` in the golden must be a variant the
-//! enum declares, so the example can never contain a line the table above it does
-//! not explain.
+//! Builds `docs/reference/journal-format.md` from the record definitions and a
+//! committed full-study journal sample. It reads serde attributes for wire names
+//! and quotes the sample's exact bytes. Before rendering, it checks the sample's
+//! format version and operation names against the source definitions.
 
 use crate::error::{Error, Result};
 use crate::generated_doc::GeneratedDoc;
@@ -39,10 +19,10 @@ const GENERATOR: &str = "journal";
 /// The file that owns the record format.
 const SOURCE: &str = "crates/atune_core/src/storage/journal/record.rs";
 
-/// The directory the byte goldens live in.
+/// Directory containing the saved journal samples.
 const GOLDENS: &str = "crates/atune_core/tests/goldens";
 
-/// The command that regenerates the golden, for the page to cite.
+/// Command that refreshes the saved sample, for the page to cite.
 const BLESS: &str = "ATUNE_BLESS_JOURNAL_GOLDEN=1 cargo test -p atune_core --test journal_goldens";
 
 /// Generates the journal-format reference page.
@@ -146,48 +126,46 @@ fn render_envelope(
     let _ = writeln!(out, "## The file\n");
     let _ = writeln!(
         out,
-        "Since v6, a journal publishes a header and bounded head at the canonical path. Operations retain \
-         [JSON Lines](https://jsonlines.org) encoding inside immutable extents in `<journal>.d/`. \
-         Each writer exclusively creates its own append-only data file. The head names the tip \
-         extent and totals; each extent names its predecessor. Readers walk only published \
-         back-pointers and apply forward. A raw data-file `grep` can include unpublished records.\n"
+        "Since v6, the journal header and bounded head live at the canonical path. Operations use \
+         [JSON Lines](https://jsonlines.org) in immutable extents under `<journal>.d/`. Each writer \
+         creates its own append-only data file. The head records the latest extent and totals; each \
+         extent points to its predecessor. Readers follow these links and apply records in order. \
+         Searching a raw data file may find unpublished records.\n"
     );
     let _ = writeln!(
         out,
         "This build reads through **format version {version}** (`FORMAT_VERSION` in `{SOURCE}`) and \
-         writes **format version {default_version}** by default (`DEFAULT_FORMAT_VERSION`). A journal \
-         whose header names a *higher* version is refused rather than guessed at; a lower one still \
-         opens read-only. Writable v1-v5 opens migrate once under the lease; stop all older handles \
-         before upgrading writers. Logical offsets remain positions in the virtual header-and-operation \
-         stream. Failed or uncertain appends seal the data file; missing or short committed extents \
-         are corruption. Ordinary appends write one extent plus a bounded head, committed through the \
-         generation-bound ticket rename. New-file data and both directories are synced before the \
-         first referencing head.\n"
+         writes **format version {default_version}** by default (`DEFAULT_FORMAT_VERSION`). It refuses \
+         a higher version and opens lower versions read-only. Writable v1-v5 journals migrate once \
+         under a lease; stop older handles before upgrading writers. Logical offsets count positions \
+         in the virtual header-and-operation stream. Failed or uncertain appends seal the data file. \
+         Missing or short committed extents mean corruption. Each append writes an extent and bounded \
+         head, committed by a generation-bound ticket rename. New data and both directories are synced \
+         before the first head points to them.\n"
     );
     let _ = writeln!(
         out,
-        "A writable v7/v8 handle compacts online. When the next record would exceed the \
-         journal's record or byte cap, and the compacted image fits half the byte cap, the writer \
-         publishes, under its lease, a header whose `compaction` generation is one higher and one \
-         extent in a new data file: a `base` record holding the whole state as record 1, then the \
-         pending record as record 2. It then deletes the data files it listed before creating that \
-         one; the head's counted totals restart at the base. `JournalStorage::compact` does the \
-         same on demand. A reader that sees the generation rise rewinds and replays from the base. \
-         Without value-bearing pruning, a v6 journal keeps its header until compaction, and builds before v7 refuse \
-         a compacted or newly created v7 journal.\n"
+        "Writable v7/v8 handles compact when the next record would exceed the record or byte cap, \
+         if the compacted image fits within half the byte cap. Under its lease, the writer increases \
+         the header's `compaction` generation and writes a new extent file: a `base` record with the \
+         full state as record 1, followed by the pending record as record 2. Before creating that \
+         file, it deletes the data files listed in the old head. The head's totals restart at the base. \
+         `JournalStorage::compact` does this on demand. \
+         Readers rewind and replay from the base when the generation increases. A v6 journal without \
+         value-bearing pruning keeps its header until compaction. Builds before v7 refuse compacted or \
+         newly created v7 journals.\n"
     );
 
     let _ = writeln!(
         out,
-        "Journal v8 adds value-bearing pruning. The first pruned terminal retaining objectives \
-         publishes its v8 header and records in one fenced rename, reframing the unchanged operation \
-         prefix once. v8-capable handles follow that version change; v7 readers refuse it with \
-         `Incompatible`. Other histories keep v7 output byte for byte. A `lifecycle-terminal` \
-         pruned outcome omits `values` in v7 and carries a JSON-safe objective vector only in v8. \
-         Compaction bases retain v8 after the upgrade. Snapshots containing pruned values use \
-         snapshot format 8 instead of 5; their journal-only outbox terminal encodes \
-         `{{\"PrunedValues\":[...]}}` while legacy valueless pruning remains `\"Pruned\"`. \
-         Both trial and outbox pruned vectors use the journal float encoding.\n"
+        "In v8, the first pruned terminal that keeps objectives writes the v8 header and records in \
+         one fenced rename, while reframing the unchanged operation prefix once. Handles that support \
+         v8 follow the version change; v7 readers return `Incompatible`. Other histories keep writing \
+         v7 bytes. A pruned `lifecycle-terminal` omits `values` in v7 and stores a JSON-safe objective \
+         vector in v8. Compaction bases keep v8 after the upgrade. Snapshots with pruned values use \
+         snapshot format 8 instead of 5. Their journal-only outbox terminal stores \
+         `{{\"PrunedValues\":[...]}}`; legacy pruning without values stays `\"Pruned\"`. Trial and \
+         outbox pruned vectors use the journal's float encoding.\n"
     );
 
     let _ = writeln!(out, "### The header line\n");
@@ -225,14 +203,14 @@ fn render_extent_layout(out: &mut String) -> Result<()> {
     }
     let _ = writeln!(
         out,
-        "Head and extent metadata lines are capped at 2,048 bytes including their newline. \
-        Extent payloads retain the configured journal and per-record admission caps. \
-        FNV-1a detects accidental corruption and torn writes; it is not authentication.\n"
+        "Head and extent metadata lines may be at most 2,048 bytes, including the newline. Extent \
+        payloads follow the configured journal and per-record size limits. FNV-1a detects accidental \
+        corruption and torn writes; it does not authenticate data.\n"
     );
     Ok(())
 }
 
-/// Writes one struct's fields as a definition list of code spans.
+/// Writes each struct field and its summary as a definition list.
 fn render_fields(out: &mut String, fields: &Fields) -> Result<()> {
     for field in fields {
         let Some(name) = field.ident.as_ref() else {
@@ -247,7 +225,7 @@ fn render_fields(out: &mut String, fields: &Fields) -> Result<()> {
                 format!("`{name}` in {SOURCE} has no doc comment, so the page cannot describe it"),
             )
         })?;
-        let _ = writeln!(out, "- `{name}` — {summary}");
+        let _ = writeln!(out, "- `{name}`: {summary}");
     }
     out.push('\n');
     Ok(())
@@ -258,10 +236,9 @@ fn render_operations(out: &mut String, operations: &[Operation]) {
     let _ = writeln!(out, "## The operations\n");
     let _ = writeln!(
         out,
-        "There is exactly one variant per mutating `Storage` method, and the kebab-case `kind` is \
-         that method's name; the one other, `base`, only compaction writes. A state-machine audit \
-         must follow the published head; raw data files can include unpublished operations. {} of \
-         them:\n",
+        "Each mutating `Storage` method has one variant whose kebab-case `kind` matches its name. \
+         Compaction also writes `base`. To audit the state machine, follow the published head; \
+         raw data files can include unpublished operations. There are {} operations:\n",
         operations.len()
     );
     for operation in operations {
@@ -273,7 +250,7 @@ fn render_operations(out: &mut String, operations: &[Operation]) {
         for (name, summary) in &operation.fields {
             match summary {
                 Some(summary) => {
-                    let _ = writeln!(out, "- `{name}` — {summary}");
+                    let _ = writeln!(out, "- `{name}`: {summary}");
                 }
                 None => {
                     let _ = writeln!(out, "- `{name}`");
@@ -307,7 +284,7 @@ fn render_floats(out: &mut String, parsed: &SourceFile) -> Result<()> {
     Ok(())
 }
 
-/// Quotes the committed byte golden, and checks it against the types above.
+/// Quotes the committed sample and checks its version and operations.
 fn render_golden(out: &mut String, version: u64, operations: &[Operation]) -> Result<()> {
     let path = format!("{GOLDENS}/journal_full_study_v{version}.jsonl");
     let golden = fs::read_to_string(generated_doc::repo_root().join(&path))
@@ -327,11 +304,10 @@ fn render_golden(out: &mut String, version: u64, operations: &[Operation]) -> Re
     let _ = writeln!(out, "## A whole study, byte for byte\n");
     let _ = writeln!(
         out,
-        "`{path}` — the journal of a {}-trial study, committed and compared byte for byte by \
-         `crates/atune_core/tests/journal_goldens.rs`, which also replays it back into the study \
-         that produced it. Regenerate it deliberately with `{BLESS}`; the only normalised values are \
-         the writer's `atune` version and fixed-width writer filename. Extent bytes, checksums, \
-         offsets, lengths, and back-pointers remain pinned.\n",
+        "`{path}` is the journal for a {}-trial study. `crates/atune_core/tests/journal_goldens.rs` \
+         compares its bytes and replays it into the study that produced it. Regenerate it with \
+         `{BLESS}`. Only the writer's `atune` version and fixed-width writer filename are normalized; \
+         extent bytes, checksums, offsets, lengths, and back-pointers must match.\n",
         operation_lines
             .iter()
             .filter(|line| operation_kind(line).as_deref() == Some("create-trial"))
@@ -599,7 +575,7 @@ mod tests {
 
     #[test]
     fn a_blobs_kind_is_never_read_as_the_records_kind() {
-        // The one line of the golden that carries two `kind` fields.
+        // The sample line that carries two `kind` fields.
         let line = r#"{"record":"op","seq":1,"op":{"kind":"put-state","blob":{"kind":"tpe"}}}"#;
         assert_eq!(super::operation_kind(line).unwrap(), "put-state");
     }
@@ -630,7 +606,10 @@ mod tests {
                 "{tag} missing"
             );
         }
-        assert!(rendered.contains("\"record\":\"header\""), "the golden");
+        assert!(
+            rendered.contains("\"record\":\"header\""),
+            "the saved sample"
+        );
         assert!(rendered.contains("\"Infinity\""), "the non-finite floats");
     }
 }

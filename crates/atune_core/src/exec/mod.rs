@@ -1,35 +1,27 @@
-//! The subprocess executor: run any program, in any language, as a trial.
+//! Run a program as a trial in a child process. The program can be a shell
+//! script, Python trainer, or compiled binary. The executor passes sampled
+//! parameters to the child and reads its objective result using the
+//! [result protocol](https://andrejorsula.github.io/atune/latest/howto/tune-any-program/).
+//! This gives languages other than Rust an objective interface. It is also used
+//! by oniro, whose process-global RNG cannot share an address space with other
+//! trials.
 //!
-//! An [`InProcess` objective](crate::objective) is a Rust closure the study
-//! loop calls on a thread. A [`Subprocess`] objective is a **child process**
-//! the study loop launches, feeds a trial's sampled parameters, and reads a
-//! result back from ([tune any
-//! program](https://andrejorsula.github.io/atune/latest/howto/tune-any-program/)). It is the any-language path
-//! — the program can be a shell script, a Python trainer, a compiled binary —
-//! and it is the path oniro drives today, because a process-global RNG cannot
-//! share an address space with other trials.
+//! For each trial, the executor gets a context from the
+//! [ask/tell](crate::study::Study) loop, suggests the declared parameters
+//! through that context, starts the child, and returns its result to the study.
+//! It implements [`Objective`](crate::objective::Objective), so the study's
+//! parallelism, retry, budget, panic isolation, and resume behavior also apply.
 //!
-//! The executor sits *above* [ask/tell](crate::study::Study): for each trial it
-//! asks the study for a context, suggests the declared parameters through it
-//! (so trial *n* still gets the sampler's decision for *n*, and nothing else),
-//! spawns the program with those values, reads the objective from the child's
-//! output, and tells the result back. Because that is all it does, it is an
-//! ordinary [`Objective`](crate::objective::Objective) and rides the existing loop — parallelism, retries,
-//! budgets, panic isolation and resume are inherited unchanged, not
-//! reimplemented (see *Determinism and resume* below).
+//! The `system` feature enables this module because process spawning requires
+//! an operating system. It is unavailable on `wasm32-unknown-unknown`.
 //!
-//! This whole module lives behind the `system` feature: spawning a child is
-//! operating-system code, absent on `wasm32-unknown-unknown`. It is a reusable
-//! `atune_core` piece rather than a CLI-private helper, because oniro drives
-//! the same executor.
-//!
-//! [`SpacedeckExecutor`] is the placement variant: it invokes spacedeck's
-//! machine-readable `run` command for one selected target, passes trial
-//! parameters and identity through spacedeck's explicit `--env` passthrough,
-//! and maps the single host result's payload exit code and stdout back to the
-//! ordinary objective result protocol. It never treats spacedeck's aggregate
-//! process exit code as the trainer's exit code. [`ENV_SPACEDECK_CLI`] may
-//! name the spacedeck executable; the default is `spacedeck` on `PATH`.
+//! [`SpacedeckExecutor`] runs a command through spacedeck's machine-readable
+//! `run` command on one selected target. It passes trial parameters and
+//! identity through spacedeck's `--env` passthrough. The adapter maps the
+//! selected host's payload exit code and stdout to the objective result
+//! protocol; spacedeck's aggregate process exit code is separate.
+//! [`ENV_SPACEDECK_CLI`] can name the spacedeck executable. By default it is
+//! `spacedeck` on `PATH`.
 //!
 //! ```no_run
 //! use atune_core::exec::{CommandTemplate, Subprocess};
@@ -77,10 +69,12 @@
 //!   [`export_params`](Subprocess::export_params) each sampled parameter is
 //!   *also* exported as `<prefix><name>` (default prefix [`DEFAULT_PARAM_PREFIX`]),
 //!   so a program that prefers to read its configuration from the environment
-//!   can, without an `atune ask` round trip. A **forked or resumed** trial is
-//!   additionally given [`ENV_CHECKPOINT`], the checkpoint *reference* to restore
-//!   from (e.g. oniro's `run_training_resume` run-dir) — a reference hand-off,
-//!   never bytes.
+//!   can, without an `atune ask` round trip. A checkpoint-inheriting fork or
+//!   restart, or a resumed trial, is also given [`ENV_CHECKPOINT`] with the
+//!   reference to restore (for example, oniro's `run_training_resume` run
+//!   directory). atune passes the reference, never checkpoint bytes. A
+//!   [`RestartMode::Fresh`](crate::scheduler::RestartMode::Fresh) restart has
+//!   no checkpoint reference.
 //!
 //! # The result protocol
 //!
@@ -110,7 +104,7 @@
 //!
 //! A [`timeout`](Subprocess::timeout) kills a child that overruns its deadline
 //! and records the trial `Failed`. There is no default deadline, and a zero
-//! timeout is none.
+//! timeout is unbounded.
 //!
 //! # Trust and security model
 //!

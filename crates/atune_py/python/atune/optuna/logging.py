@@ -1,13 +1,12 @@
-"""Optuna's ``optuna.logging`` controls, kept so scripts that call them run.
+"""These controls keep calls to ``optuna.logging`` working.
 
-atune does not log trial results through Python ``logging``; the Rust core
-emits ``tracing`` events and binaries decide what to print. The verbosity set
-here is remembered and returned by :func:`get_verbosity`, and is applied to a
-real Optuna installation when the facade delegates plots or importance to it,
-so ``set_verbosity(WARNING)`` also quiets those calls. The handler and
-propagation switches are remembered and applied the same way, since atune
-installs no handler of its own. :func:`get_logger` returns a standard library
-logger.
+The Rust core emits ``tracing`` events for trial results; it does not use
+Python ``logging``. Binaries decide what to print. The facade remembers the
+verbosity set here, returns it from :func:`get_verbosity`, and applies it to
+real Optuna when delegated plot or importance functions run. The handler and
+propagation switches are remembered and applied to those calls too. atune
+does not install a logging handler. :func:`get_logger` returns a standard
+library logger.
 """
 
 from __future__ import annotations
@@ -56,7 +55,7 @@ def get_verbosity() -> int:
 
 
 def set_verbosity(verbosity: int) -> None:
-    """Remember ``verbosity`` for delegated Optuna calls; atune itself prints no trial lines."""
+    """Remember ``verbosity`` for delegated Optuna calls. atune does not print trial lines."""
     global _verbosity, _explicit
     _verbosity = int(verbosity)
     _explicit = True

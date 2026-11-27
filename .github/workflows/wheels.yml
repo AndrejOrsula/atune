@@ -1,29 +1,15 @@
 name: Wheels
 
-# Builds the `atune` Python wheels (crate `atune_py`). Not part of the
-# per-push gate — the embedded-Python Rust tests in `rust.yml` already exercise
-# the bindings on every push. This workflow builds the distributable artifacts,
-# so it runs on demand and on a published release.
-#
-# The primary artifact is a single **abi3-py310** wheel per platform: one
-# wheel covers GIL-enabled CPython >= 3.10 because `pyo3`'s `abi3-py310` feature
-# links only the stable ABI. The manifest does not use PyO3's deprecated
-# `extension-module` feature, so the gate's embedded tests link libpython;
-# maturin sets `PYO3_BUILD_EXTENSION_MODULE` for the wheel build instead
-# (`crates/atune_py/pyproject.toml`).
-#
-# Free-threaded CPython is intentionally absent. The abi3-py310 wheel is the
-# supported release artifact; a version-specific free-threaded build needs a
-# separate native install proof before it can enter a release matrix.
+# Build one abi3-py310 wheel per native platform. It supports GIL-enabled
+# CPython >= 3.10 through PyO3's stable ABI. Free-threaded CPython needs a
+# separate native install proof before it can join the release matrix.
 
 on:
   workflow_dispatch:
   release:
     types: [published]
 
-# One run per ref at a time, and a running build is never cancelled: a second
-# run for the same ref waits instead of racing the first. GitHub keeps one
-# pending run per group, so a third arrival replaces the pending one.
+# Serialize same-ref runs without cancelling an active build.
 concurrency:
   group: "${{ github.workflow }} @ ${{ github.ref }}"
   cancel-in-progress: false
@@ -41,37 +27,28 @@ env:
   ARTIFACT_RETENTION_DAYS: "30"
 
 jobs:
-  # -------------------------------------------------------------------------
-  # The real deliverable: one abi3-py310 wheel per platform + arch.
-  # -------------------------------------------------------------------------
   abi3-wheels:
     name: abi3 wheel (${{ matrix.platform.os }} ${{ matrix.platform.arch }})
     runs-on: ${{ matrix.platform.runner }}
-    # A bound, because the default is GitHub's six hours: a hung job holds a
-    # runner and reports nothing until then. Generous against the observed cost,
-    # so it fires on a hang rather than on a slow runner.
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         platform:
-          # Native labels preserve the supported matrix even when a platform
-          # runner is unavailable. Linux manylinux builds additionally require
-          # the Docker-capable `docker-build` label and prove Docker below.
-          - { runner: [self-hosted, Linux, X64, docker-build], os: linux, arch: x86_64, target: x86_64-unknown-linux-gnu, manylinux: "2_17", python: "3.10.22" }
-          - { runner: [self-hosted, Linux, ARM64, docker-build], os: linux, arch: aarch64, target: aarch64-unknown-linux-gnu, manylinux: "2_17", python: "3.10.22" }
-          - { runner: [self-hosted, macOS, X64], os: macos, arch: x86_64, target: x86_64-apple-darwin, manylinux: "", python: "3.10.22" }
-          # setup-python has no macOS arm64 asset after 3.10.11 (none for
-          # 3.10.12 through 3.10.22), and 3.10.11 still exercises the
-          # abi3-py310 floor.
-          - { runner: [self-hosted, macOS, ARM64], os: macos, arch: aarch64, target: aarch64-apple-darwin, manylinux: "", python: "3.10.11" }
-          # The final CPython 3.10 Windows installer is likewise 3.10.11.
-          - { runner: [self-hosted, Windows, X64], os: windows, arch: x64, target: x86_64-pc-windows-msvc, manylinux: "", python: "3.10.11" }
+          # Linux wheels use the manylinux2014 baseline on native hosted CPUs.
+          - { runner: ubuntu-24.04, os: linux, arch: x86_64, target: x86_64-unknown-linux-gnu, manylinux: "2_17", python: "3.10.22", python_arch: x64 }
+          - { runner: ubuntu-24.04-arm, os: linux, arch: aarch64, target: aarch64-unknown-linux-gnu, manylinux: "2_17", python: "3.10.22", python_arch: arm64 }
+          - { runner: macos-15-intel, os: macos, arch: x86_64, target: x86_64-apple-darwin, manylinux: "", python: "3.10.22", python_arch: x64 }
+          # Python 3.10.11 is setup-python's last macOS arm64 build; it still
+          # exercises the abi3-py310 floor.
+          - { runner: macos-15, os: macos, arch: aarch64, target: aarch64-apple-darwin, manylinux: "", python: "3.10.11", python_arch: arm64 }
+          # Python 3.10.11 is the final CPython 3.10 Windows installer.
+          - { runner: windows-2022, os: windows, arch: x64, target: x86_64-pc-windows-msvc, manylinux: "", python: "3.10.11", python_arch: x64 }
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: verify Docker for Linux manylinux builds
+      - name: verify Docker for Linux manylinux2014 builds
         if: matrix.platform.os == 'linux'
         shell: bash
         run: |
@@ -81,13 +58,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.platform.python }}
+          architecture: ${{ matrix.platform.python_arch }}
 
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
-
-      # maturin-action runs `cargo metadata` on the host even when it builds
-      # inside the manylinux container, so the host needs the toolchain too.
+      # maturin invokes host cargo metadata, so install the toolchain on the host.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -99,8 +72,7 @@ jobs:
           command: build
           maturin-version: v${{ env.MATURIN_VERSION }}
           rust-toolchain: ${{ env.RUST_VERSION }}
-          # `--release` for the artifact; `--manifest-path` because the crate is
-          # not at the repo root. The abi3 feature comes from the crate manifest.
+          # Build the release artifact from the crate manifest.
           args: --release --locked --out dist --manifest-path ${{ env.MANIFEST }}
           target: ${{ matrix.platform.target }}
           manylinux: ${{ matrix.platform.manylinux }}
@@ -169,40 +141,32 @@ jobs:
         if: matrix.platform.os == 'linux'
         run: auditwheel show dist/*.whl
 
-      # Test the artifact a user receives, in a fresh environment, before it
-      # enters the release artifact set. The committed hash lock supplies the
-      # native runtime; the wheel is installed without resolving dependencies.
+      # Install the wheel without dependency resolution; the hash lock supplies
+      # its native runtime in a clean environment.
       - name: install and import the wheel
         shell: bash
         run: |
           set -euxo pipefail
           wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' dist '*.whl')"
-          python -m venv --clear --without-pip "$RUNNER_TEMP/atune-wheel-smoke"
-          smoke_python="$RUNNER_TEMP/atune-wheel-smoke/bin/python"
+          python -m venv --clear --without-pip "$RUNNER_TEMP/atune-wheel-check"
+          wheel_python="$RUNNER_TEMP/atune-wheel-check/bin/python"
           if [ "$RUNNER_OS" = Windows ]; then
-            smoke_python="$RUNNER_TEMP/atune-wheel-smoke/Scripts/python.exe"
+            wheel_python="$RUNNER_TEMP/atune-wheel-check/Scripts/python.exe"
           fi
-          # `_temp` outlives jobs on these runners, so `--clear` drops a venv a
-          # cancelled job left behind; a bare `venv` would hide ensurepip's output.
-          "$smoke_python" -m ensurepip --upgrade --default-pip
-          "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+          "$wheel_python" -m ensurepip --upgrade --default-pip
+          "$wheel_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r .github/release/python-runtime-requirements.txt
-          "$smoke_python" -m pip install --disable-pip-version-check --no-deps "$wheel"
-          "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
+          "$wheel_python" -m pip install --disable-pip-version-check --no-deps "$wheel"
+          "$wheel_python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
+          PYTHONPATH='' "$wheel_python" .github/release/check_installed_wheel_identity.py "$wheel"
 
-      # pyright-python runs the first `node` on PATH, and a self-hosted runner's
-      # system Node can predate pyright's syntax; no `cache` input, so no Actions
-      # storage.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26.13.1"
           package-manager-cache: false
 
-      # The consumer fixture in crates/atune_py/tests/typing must resolve
-      # `atune` from the installed wheel. Pyright's `reportMissingModuleSource`
-      # is off there because the native extension registers the runtime
-      # submodules without Python source; their `.pyi` files are still checked.
-      # `--no-deps` keeps the fixture lock's Python 3.10 NumPy pin.
+      # The fixture checks the wheel's stubs; the extension registers runtime
+      # submodules without Python source.
       - name: type-check the installed wheel
         shell: bash
         run: |
@@ -216,8 +180,6 @@ jobs:
             typing_python="$typing_venv/Scripts/python.exe"
             typing_pyright="$typing_venv/Scripts/pyright.exe"
           fi
-          # `_temp` outlives jobs on these runners, so `--clear` drops a venv a
-          # cancelled job left behind; a bare `venv` would hide ensurepip's output.
           "$typing_python" -m ensurepip --upgrade --default-pip
           "$typing_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r crates/atune_py/tests/typing/requirements.txt
@@ -264,30 +226,17 @@ jobs:
             PYTHONPATH='' "$typing_pyright" --project pyrightconfig.json
           )
 
-      # only a release event hands files over through Actions storage;
-      # a manual run keeps them on this runner.
-      - name: retain the wheel on this runner
-        if: github.event_name != 'release'
-        shell: bash
-        run: bash .github/release/retain_outputs.sh wheel dist/*
-
-      - if: github.event_name == 'release'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-abi3-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
           path: dist
           if-no-files-found: error
+          overwrite: true
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
 
-  # -------------------------------------------------------------------------
-  # The source distribution.
-  # -------------------------------------------------------------------------
   sdist:
     name: sdist
-    runs-on: [self-hosted, Linux]
-    # A bound, because the default is GitHub's six hours: a hung job holds a
-    # runner and reports nothing until then. Generous against the observed cost,
-    # so it fires on a hang rather than on a slow runner.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -303,12 +252,7 @@ jobs:
       - name: verify release Python lock freshness
         run: python3 .github/release/check_python_locks.py
 
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
-
-      # maturin-action runs `cargo metadata` on the host even when it builds
-      # inside the manylinux container, so the host needs the toolchain too.
+      # maturin invokes host cargo metadata, so install the toolchain on the host.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -321,9 +265,6 @@ jobs:
           rust-toolchain: ${{ env.RUST_VERSION }}
           args: --out dist --manifest-path ${{ env.MANIFEST }}
 
-      # pyright-python runs the first `node` on PATH, and a self-hosted runner's
-      # system Node can predate pyright's syntax; no `cache` input, so no Actions
-      # storage.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26.13.1"
@@ -370,34 +311,32 @@ jobs:
               raise SystemExit(f"sdist missing typing members: {missing}")
           print(f"validated sdist filename and typing members: {archive.name}")
           PY
-          python -m venv --clear --without-pip "$RUNNER_TEMP/atune-sdist-smoke"
-          smoke_python="$RUNNER_TEMP/atune-sdist-smoke/bin/python"
-          smoke_pyright="$RUNNER_TEMP/atune-sdist-smoke/bin/pyright"
+          python -m venv --clear --without-pip "$RUNNER_TEMP/atune-sdist-check"
+          sdist_python="$RUNNER_TEMP/atune-sdist-check/bin/python"
+          sdist_pyright="$RUNNER_TEMP/atune-sdist-check/bin/pyright"
           if [ "$RUNNER_OS" = Windows ]; then
-            smoke_python="$RUNNER_TEMP/atune-sdist-smoke/Scripts/python.exe"
-            smoke_pyright="$RUNNER_TEMP/atune-sdist-smoke/Scripts/pyright.exe"
+            sdist_python="$RUNNER_TEMP/atune-sdist-check/Scripts/python.exe"
+            sdist_pyright="$RUNNER_TEMP/atune-sdist-check/Scripts/pyright.exe"
           fi
-          # `_temp` outlives jobs on these runners, so `--clear` drops a venv a
-          # cancelled job left behind; a bare `venv` would hide ensurepip's output.
-          "$smoke_python" -m ensurepip --upgrade --default-pip
-          "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+          "$sdist_python" -m ensurepip --upgrade --default-pip
+          "$sdist_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r .github/release/python-runtime-requirements.txt
-          "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+          "$sdist_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r crates/atune_py/tests/typing/requirements.txt
           constraints="$GITHUB_WORKSPACE/.github/release/python-build-constraints.txt"
           compat_constraints="$GITHUB_WORKSPACE/.github/release/python-build-constraints-compat.txt"
           builder_wheels="$RUNNER_TEMP/atune-sdist-builder-wheels"
           mkdir -p "$builder_wheels"
-          "$smoke_python" -m pip download --disable-pip-version-check \
+          "$sdist_python" -m pip download --disable-pip-version-check \
             --require-hashes --only-binary=:all: --dest "$builder_wheels" \
             -r .github/release/python-build-constraints.txt
-          pip_version="$("$smoke_python" -m pip --version)"
+          pip_version="$("$sdist_python" -m pip --version)"
           case "$pip_version" in
             "pip $PIP_VERSION "*) ;;
             *) echo "unexpected pip version: $pip_version"; exit 1 ;;
           esac
           PIP_BUILD_CONSTRAINT="$compat_constraints" PIP_CONSTRAINT="$compat_constraints" \
-          PIP_FIND_LINKS="$builder_wheels" PIP_NO_INDEX=1 "$smoke_python" -m pip install --disable-pip-version-check \
+          PIP_FIND_LINKS="$builder_wheels" PIP_NO_INDEX=1 "$sdist_python" -m pip install --disable-pip-version-check \
             --no-deps "$sdist"
           sdist_sha256="$(python -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$sdist")"
           constraint_sha256="$(python -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$constraints")"
@@ -410,11 +349,12 @@ jobs:
             echo "PIP_CONSTRAINT=$compat_constraints"
             echo "constraint_sha256=$constraint_sha256; compat_constraint_sha256=$compat_constraint_sha256; effect=isolated PEP 517 maturin==$MATURIN_VERSION"
           } >> "$GITHUB_STEP_SUMMARY"
-          "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
+          "$sdist_python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
+          PYTHONPATH='' "$sdist_python" .github/release/check_installed_wheel_identity.py "$sdist"
           fixture="$(mktemp -d "$RUNNER_TEMP/atune-sdist-typing-fixture.XXXXXX")"
           cp crates/atune_py/tests/typing/consumer.py crates/atune_py/tests/typing/mypy.ini \
             crates/atune_py/tests/typing/pyrightconfig.json "$fixture/"
-          "$smoke_python" - "$fixture/pyrightconfig.json" "$RUNNER_TEMP/atune-sdist-smoke" <<'PY'
+          "$sdist_python" - "$fixture/pyrightconfig.json" "$RUNNER_TEMP/atune-sdist-check" <<'PY'
           import json
           import sys
           from pathlib import Path
@@ -430,21 +370,14 @@ jobs:
           PY
           (
             cd "$fixture"
-            PYTHONPATH='' "$smoke_python" -m mypy --config-file mypy.ini .
-            PYTHONPATH='' "$smoke_pyright" --project pyrightconfig.json
+            PYTHONPATH='' "$sdist_python" -m mypy --config-file mypy.ini .
+            PYTHONPATH='' "$sdist_pyright" --project pyrightconfig.json
           )
 
-      # only a release event hands files over through Actions storage;
-      # a manual run keeps them on this runner.
-      - name: retain the sdist on this runner
-        if: github.event_name != 'release'
-        shell: bash
-        run: bash .github/release/retain_outputs.sh sdist dist/*
-
-      - if: github.event_name == 'release'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sdist
           path: dist
           if-no-files-found: error
+          overwrite: true
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}

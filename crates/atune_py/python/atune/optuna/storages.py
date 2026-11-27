@@ -1,11 +1,12 @@
-"""Optuna storage names mapped to atune specs or real Optuna.
+"""Optuna storage names mapped to atune storage specs or real Optuna.
 
-Atune specs hold one study and include ``":memory:"``, ``*.atj`` journals,
-``*.db`` SQLite files, and ``atune://host:port``. ``None`` creates an in-memory
-study; :class:`InMemoryStorage` can hold multiple named studies. SQLite URLs
-select atune's schema unless the file is an Optuna database or an unsupported
-SQLAlchemy option requires fallback. Optuna journals, storage objects and
-server URLs use installed Optuna. See :func:`atune.optuna.set_fallback`.
+An atune storage spec holds one study. Supported specs include ``":memory:"``,
+``*.atj`` journal paths, ``*.db`` SQLite files, and ``atune://host:port``.
+``None`` creates an in-memory study, while :class:`InMemoryStorage` can hold
+multiple named studies. SQLite URLs use atune's schema unless the file already
+has an Optuna database or an unsupported SQLAlchemy option requires fallback.
+Optuna journal files, storage objects and server URLs use installed Optuna.
+See :func:`atune.optuna.set_fallback`.
 """
 
 from __future__ import annotations

@@ -41,46 +41,28 @@ use core::str;
 ///
 /// # Version history
 ///
-/// - **v1**: the base op log — the nine mutation records, the versioned
-///   header, non-finite floats as strings.
-/// - **v2**: the multi-seed protocol. The record grammar is *unchanged* —
-///   a replicate fan rides on the existing `put-state` op as a typed blob on the
-///   trial's scope, and the snapshot's trial mirror gains an optional
-///   `replicates` field. A **v1 journal still opens** under this reader
-///   ([`read_header`](super::log::Log) accepts any format `<= FORMAT_VERSION`),
-///   and every one of its trials reads back as a single implicit replicate (an
-///   empty fan). The version is bumped so that a file this build produced —
-///   which *may* contain fan blobs an older build would not understand — is
-///   marked as such and refused by that older build.
-/// - **v3**: the trial-lifecycle capability. Lifecycle reservation,
-///   ownership, lease observations and fenced mutations are new tagged ops;
-///   the version bump makes a v2 reader reject them from the header rather
-///   than guessing at an unknown operation. v1 and v2 journals remain
-///   readable because replay accepts every older format.
-/// - **v4**: terminal/failover intent, callback-phase advances,
-///   effect completion, idempotent replacement creation and finalized trial
-///   state are durable tagged ops. v1-v3 journals remain readable because
-///   every v4-only field is optional on older records and the new variants are
-///   never emitted while replaying an older file.
-/// - **v5**: study and trial user attributes are durable raw ops, fenced
-///   user-attribute mutations are durable lifecycle payloads, and snapshots
-///   mirror both attribute maps. v1-v4 records and snapshots remain readable;
-///   omitted maps default to empty and omitted ops simply never apply.
-/// - **v6**: bounded generation-fenced heads point into immutable append-only
-///   per-writer data files; extents chain by back-pointers. Writable legacy
-///   journals migrate once after all older handles stop. Virtual offsets stay
-///   in the header-and-operation stream; unreferenced tails never replay.
-/// - **v7**: online compaction. A compacted journal's header carries a
-///   [`Compaction`] and its stream starts over at one [`Op::Base`] record, so
-///   the record and byte caps count the live journal, not its lifetime. The
-///   framing is v6's. A v6 journal keeps its header until its first
-///   compaction, so older builds read it until then; new journals and
-///   migrated v1-v5 journals are v7.
-/// - **v8**: pruned terminals can carry optional objective values.
-///   Only value-bearing pruning raises the header, atomically with its first
-///   records. Other journals retain v7 output. v8 compaction bases and snapshot
-///   format 8 preserve both trial and outbox values; v7 readers refuse the
-///   journal header. All older journals remain readable.
+/// Older files remain readable. Readers reject headers newer than their supported version.
+///
+/// - **v1** records nine mutations. The header carries a version and non-finite
+///   floats are stored as strings.
+/// - **v2** stores replicate fans as trial-scoped `put-state` blobs and adds an
+///   optional `replicates` snapshot field. A v1 trial reads as one implicit replicate.
+/// - **v3** adds tagged operations for trial reservation, ownership, lease
+///   observations, and fenced mutations.
+/// - **v4** persists terminal and failover intent, callback phases, completed
+///   effects, replacement creation, and finalized state. New fields are optional
+///   when replaying earlier records.
+/// - **v5** persists study and trial user attributes in raw and fenced operations
+///   and snapshots. Older snapshots default to empty attribute maps.
+/// - **v6** uses generation-fenced heads and linked extents in append-only files.
+///   Migration waits for legacy handles to close. Replay follows virtual offsets
+///   through referenced extents and ignores unreferenced tails.
+/// - **v7** adds online compaction. A [`Compaction`] header and one [`Op::Base`]
+///   record reset the record and byte counts. A v6 file keeps its header until its
+///   first compaction. New journals and migrated v1–v5 journals use v7.
+/// - **v8** preserves optional objective values on pruned trials in the journal,
+///   outbox, compaction bases, and snapshots. The first value-bearing prune
+///   atomically raises the header. Other writes continue to use v7.
 pub(super) const FORMAT_VERSION: u32 = 8;
 
 /// Ordinary journals retain the v7 grammar and bytes.
@@ -263,7 +245,7 @@ pub(super) enum FencedMutationOp {
     },
     /// Pause the running trial.
     Pause,
-    /// Pause the running trial and replace both study seam states atomically.
+    /// Pause the running trial and replace sampler and scheduler state atomically.
     PauseWithState {
         /// The sampler state to persist with the pause, if any.
         sampler_state: Option<StateBlob>,
@@ -695,10 +677,10 @@ pub(super) enum Op {
         key: OutboxKeyRepr,
         /// The phase being committed.
         phase: OutboxPhase,
-        /// Replacement sampler seam state, if supplied.
+        /// Replacement sampler state, if supplied.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sampler_state: Option<StateBlob>,
-        /// Replacement scheduler seam state, if supplied.
+        /// Replacement scheduler state, if supplied.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scheduler_state: Option<StateBlob>,
         /// Effects discovered at this callback boundary.

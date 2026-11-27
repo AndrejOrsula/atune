@@ -1,4 +1,4 @@
-//! The CMA-ES oracle's driver: prove [`Cmaes`] earns its slot as the
+//! The CMA-ES benchmark checks whether [`Cmaes`] earns its place as the
 //! continuous black-box optimizer — and prove it where the *covariance* is what
 //! does the earning.
 //!
@@ -44,8 +44,8 @@
 //! # How the claims are stated
 //!
 //! Win-**rates** over a seed set, with thresholds taken from a measured 64-seed
-//! sweep, never per-seed universals (`docs/project/contributing.md#numerical-validation`) — the DEHB
-//! oracle once asserted a ~94 %-true property as universal. Structural
+//! sweep, never per-seed universals (`docs/project/contributing.md#numerical-validation`). An earlier DEHB
+//! test treated a property true on about 94% of seeds as universal. Structural
 //! properties of the fixtures (the condition number, the orthogonality of the
 //! rotation, the location of the optimum) stay hard assertions, because those
 //! really are universal.
@@ -523,13 +523,13 @@ pub fn rayleigh(cov: &[Vec<f64>], direction: &[f64]) -> f64 {
 
 /// Which searcher a [`run`] drives.
 ///
-/// The three from the sampler-quality gate ([`SamplerKind`]) plus the two
+/// The three from the sampler regression suite ([`SamplerKind`]) plus the two
 /// CMA-ES-specific ones: the real [`Cmaes`] and the covariance-free ablation
 /// ([`IsotropicEs`]) its regression sentinel measures against.
 ///
 /// Sobol, TPE and CMA-ES run their **earlier defaults** (each promoted
 /// setting's `with_*(false)`: sorted-name QMC, univariate TPE, and CMA-ES
-/// without Optuna initialization). Those are the configurations the oracle's
+/// without Optuna initialization). Those are the configurations the
 /// measured table and floors were taken on, and the ones the rotation argument
 /// needs: the default TPE is multivariate, so it *can* represent a rotated
 /// valley, and the ablation mirrors the earlier CMA-ES initialization.
@@ -615,7 +615,7 @@ impl Searcher {
     }
 }
 
-/// CMA-ES as the oracle measures it: the earlier default, without Optuna
+/// CMA-ES as this benchmark measures it: the earlier default, without Optuna
 /// initialization.
 fn earlier_cmaes() -> Cmaes {
     Cmaes::new().with_optuna_init(false)

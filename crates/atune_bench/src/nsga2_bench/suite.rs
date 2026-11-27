@@ -1,6 +1,6 @@
 //! The extended ZDT/DTLZ suite: ZDT3, ZDT4, ZDT6 and DTLZ1, DTLZ3–DTLZ7.
 //!
-//! Each problem is a [`MoProblem`] like the four oracle fixtures — a boxed
+//! Each problem is a [`MoProblem`] like the four reference fixtures — a boxed
 //! continuous domain, an analytic true front, a fixed hypervolume reference —
 //! so [`run`](super::run) and every [`MoReport`](super::MoReport) metric work on
 //! it unchanged. What this module adds is the per-problem knowledge:
@@ -17,7 +17,7 @@
 //! | [`MoProblem::try_new_with_dtlz6`] | 3 | the same quarter circle | DTLZ5 with the hard `g = Σ xᵢ^0.1` |
 //! | [`MoProblem::try_new_with_dtlz7`] | 3 | four **disconnected** patches | a disconnected surface front |
 //!
-//! The formulae are in-house from the original papers: E. Zitzler,
+//! The formulae follow the original papers: E. Zitzler,
 //! K. Deb and L. Thiele, "Comparison of Multiobjective Evolutionary
 //! Algorithms: Empirical Results", *Evolutionary Computation* 8(2), 2000 (ZDT);
 //! and K. Deb, L. Thiele, M. Laumanns and E. Zitzler, "Scalable Test Problems

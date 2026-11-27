@@ -1,4 +1,3 @@
-//! The reference in-memory [`crate::storage::Storage`] backend — see [`MemStorage`].
 use super::model::{Inner, StudyEntry, TrialEntry};
 use crate::attrs::{self, UserAttrs};
 use crate::clock::{Clock, ManualClock};
@@ -19,14 +18,12 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-/// The reference in-memory [`crate::storage::Storage`] backend:
-/// `RwLock`-guarded, copy-on-write reads.
+/// The reference in-memory [`crate::storage::Storage`] backend, with
+/// `RwLock`-guarded state and copy-on-write reads.
 ///
-/// This is the default backend, the one tests use, the one a `wasm32` build
-/// uses, and — because it is the simplest thing that can uphold every
-/// invariant the seam states — the **oracle** the journal, sqlite and remote
-/// backends are compared against through the shared conformance suite
-/// (`atune_core`'s `conformance` feature).
+/// This is the default backend and the one used by tests and `wasm32` builds.
+/// The shared conformance suite also uses it as a reference when checking
+/// journal, `SQLite`, and remote backends (`atune_core`'s `conformance` feature).
 ///
 /// `Send + Sync` and usable from any number of threads (and from `wasm32`,
 /// where there is only one). Nothing is persisted: dropping the value drops
@@ -34,14 +31,12 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 ///
 /// # Model
 ///
-/// One `RwLock` around one struct, copy-on-write reads: every read clones the
-/// snapshot it returns, so a caller may hold a [`crate::trial::FrozenTrial`]
-/// for as long as it likes while other workers advance the study. Writes take the write lock,
-/// *validate the whole operation before mutating anything*, and then bump the
-/// study's sequence number exactly once. That ordering is what makes
-/// [`write_params`](crate::storage::Storage::write_params) atomic and what
-/// makes [`sync`](crate::storage::Storage::sync) observe either all of a write
-/// or none of it.
+/// One `RwLock` guards the state. Reads clone their snapshots, so a caller may
+/// hold a [`crate::trial::FrozenTrial`] while other workers advance the study.
+/// Writes take the write lock, validate the whole operation, then increment
+/// the study's sequence number once. [`write_params`](crate::storage::Storage::write_params)
+/// is atomic, and [`sync`](crate::storage::Storage::sync) observes either all
+/// of a write or none of it.
 ///
 /// # Time
 ///
@@ -49,10 +44,10 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 /// ([`heartbeat`](crate::storage::Storage::heartbeat)) is stored verbatim; the
 /// two the trait has no parameter for (`created_at_millis`,
 /// `finished_at_millis`) come from
-/// a [`Clock`] injected at construction. [`MemStorage::new`] injects a
-/// [`crate::clock::ManualClock`] frozen at `0`, so the default backend is fully
-/// deterministic and `wasm32`-clean; [`MemStorage::new_with_clock`] takes a real
-/// one.
+/// a [`Clock`] injected at construction. [`MemStorage::new`] uses a
+/// [`crate::clock::ManualClock`] frozen at `0`, so the default backend is
+/// deterministic and works on `wasm32`. [`MemStorage::new_with_clock`] accepts
+/// another clock.
 ///
 /// ```
 /// use atune_core::study::StudyConfig;
@@ -379,7 +374,7 @@ impl Storage for MemStorage {
         if let Some(template) = template {
             // The fixed parameters of an enqueued (or forked) trial are known
             // before sampling. Their distributions are not, so they are not
-            // recorded here and do not participate in the compatibility gate
+            // recorded here and are not checked for distribution compatibility
             // until a `write_params` supplies them.
             trial.params = template.fixed;
             // The fork reference is recorded verbatim and not resolved: storage
@@ -507,12 +502,8 @@ impl Storage for MemStorage {
     fn report(&self, trial: TrialId, step: u64, values: &[f64]) -> Result<()> {
         let mut guard = self.write()?;
         guard.write_trial(trial, "report", |record, _study| {
-            // A repeated step **overwrites in place**: reports are a map from
-            // step to values, presented in acceptance order. Re-reporting a
-            // step therefore never grows the vector and never moves an earlier
-            // step behind a later one, so `last_intermediate()` keeps meaning
-            // "the most advanced report accepted so far" — which is what the
-            // pruned-trial objective rule rests on.
+            // Preserve accepted order while replacing repeated steps in place;
+            // pruned trials use the latest accepted report.
             if let Some(slot) = record
                 .intermediates
                 .iter_mut()
@@ -547,8 +538,6 @@ impl Storage for MemStorage {
     fn set_error(&self, trial: TrialId, message: &str) -> Result<()> {
         let mut guard = self.write()?;
         guard.write_trial(trial, "set_error", |record, _study| {
-            // Verbatim, and replacing rather than appending: the last thing
-            // that went wrong is what the record should say.
             record.error = Some(message.to_owned());
             Ok(())
         })
@@ -557,7 +546,6 @@ impl Storage for MemStorage {
     fn heartbeat(&self, trial: TrialId, now_millis: u64) -> Result<()> {
         let mut guard = self.write()?;
         guard.write_trial(trial, "heartbeat", |record, _study| {
-            // Verbatim: storage never substitutes a clock reading of its own.
             record.heartbeat_millis = Some(now_millis);
             Ok(())
         })

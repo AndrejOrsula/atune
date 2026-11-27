@@ -1,25 +1,21 @@
-"""A kurobako *solver* adapter for Optuna, used as the reference arm of atune's
-benchmark suite.
+"""Optuna solver adapter used as a reference arm in atune's benchmark suite.
 
-kurobako ships its own Optuna solver recipe (`kurobako solver optuna`), but the
-`kurobako` PyPI package that recipe embeds is from 2021 and calls Optuna's
-private `Study._log_completed_trial(frozen_trial)`. That method gained two
-required arguments in Optuna 4, so the bundled bridge dies on the first `tell`
-against a current Optuna:
+kurobako ships an Optuna solver recipe (`kurobako solver optuna`). Its bundled
+`kurobako` PyPI package dates from 2021 and calls Optuna's private
+`Study._log_completed_trial(frozen_trial)`. Optuna 4 added two required
+arguments to that method, so the bundled bridge fails on its first `tell`:
 
-    TypeError: Study._log_completed_trial missing 2 required positional
+    TypeError: Study._log_completed_trial() missing 2 required positional
     arguments: 'number' and 'params'
 
-Everything *else* in the bundled bridge is public Optuna API (`study.ask`,
-`study.tell`, `trial.suggest_*`) and is the reference translation of kurobako's
-parameter domains — exactly the code the comparison should be running. So this
-script keeps that bridge verbatim and neutralizes the single stale call, which
-is a logging side effect and nothing more.
+The rest of the bundled bridge uses public Optuna APIs (`study.ask`,
+`study.tell`, `trial.suggest_*`) to translate kurobako parameter domains. This
+script keeps that bridge and disables the stale logging call. The call only
+logs completed trials, so disabling it does not change optimization behavior.
 
-The point of the arm is a like-for-like comparison: the same kurobako harness,
-the same problems, the same budget, and the same per-study random seed drive
-both Optuna and atune's `atune-solver`, so a difference in the resulting curve
-is a difference between the optimizers.
+Both Optuna and atune's `atune-solver` use the same kurobako harness, problems,
+budget, and per-study random seed. Differences in their curves therefore come
+from the optimizers.
 
 Usage (from a Python environment with `optuna`, `kurobako` and, for the CMA-ES
 arm, `cmaes` installed):

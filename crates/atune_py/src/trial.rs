@@ -2,7 +2,7 @@
 //!
 //! Parked ask/tell contexts are owned by [`crate::ownership::ParkedTrial`].
 //! Objective-stack contexts use the same operation surface through a guarded
-//! pointer, but their core study loop remains the owner and performs the
+//! pointer, but their core study loop retains the context and performs the
 //! terminal transition. This module only exposes Python methods and delegates
 //! context lifetime/thread decisions to the private ownership module.
 
@@ -26,7 +26,7 @@ use atune_facade::Study;
 
 /// The handle a Python objective receives for the trial under evaluation.
 ///
-/// Every method borrows the underlying `TrialCtx` through the guarded owner,
+/// Every method borrows the underlying `TrialCtx` through its guarded context,
 /// which raises `AtuneError` after the trial has ended or from another thread.
 #[prelude::pyclass(name = "Trial", module = "atune")]
 #[derive(Debug)]
@@ -333,27 +333,18 @@ impl Drop for Trial {
 
 #[pymethods]
 impl Trial {
-    /// The per-study trial number — the determinism key, and the identity Optuna
-    /// objectives use constantly (checkpoint directories, run names, log lines).
-    ///
-    /// Stable: it is assigned when the trial is created, is what every derived
-    /// seed comes from, and matches the `number` the finished
-    /// [`FrozenTrial`](crate::frozen::FrozenTrial) carries. Numbering is
-    /// per-study and continues across a resume, so the first trial of a reopened
-    /// study is not `0`.
+    /// The trial number within its study is the key used to derive its sampler
+    /// seed from the study seed. Numbers continue across resumes and equal
+    /// [`FrozenTrial.number`](crate::frozen::FrozenTrial::number) when finished.
     #[getter]
     fn number(&self) -> PyResult<u64> {
         self.with_ctx(|ctx| Ok(ctx.meta().number.get()))
     }
 
-    /// The parameters this trial has suggested **so far**, as a dict.
+    /// Parameters suggested so far, as a dict.
     ///
-    /// A mid-objective read, so it grows as the objective calls `suggest_*`: a
-    /// parameter not yet suggested is simply absent. Once the trial finishes, the
-    /// same dict is what [`FrozenTrial.params`](crate::frozen::FrozenTrial)
-    /// returns — and a categorical resolves through the very same helper, so
-    /// `trial.params["opt"]` and `best_trial.params["opt"]` can never disagree
-    /// about a choice's recorded scalar type.
+    /// Contains parameters suggested so far. When the trial finishes,
+    /// [`FrozenTrial.params`](crate::frozen::FrozenTrial) returns the same values.
     #[getter]
     fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.with_ctx(|ctx| dto::params_dict(py, ctx))
@@ -374,9 +365,8 @@ impl Trial {
 
     /// Inserts or replaces one JSON-compatible user attribute on this trial.
     ///
-    /// The live `TrialCtx` performs the write, so core's ownership fence and
-    /// reserved `atune:` namespace remain authoritative for both ask/tell and
-    /// objective-created trials.
+    /// Values must be JSON-compatible. Keys in atune's reserved `atune:`
+    /// namespace cannot be written.
     fn set_user_attr(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
         if key == constraints::KEYS_ATTR {
             return Err(AtuneError::new_err(
@@ -391,11 +381,12 @@ impl Trial {
         })
     }
 
-    /// Sets one named constraint (`<= 0` feasible). Values are float-castable
-    /// and must be finite. A repeated key warns and retains its first value.
-    /// Declared key sets must agree across the study. The vector is committed
-    /// when evaluation finishes or `tell` runs, in numeric-then-lexical key
-    /// order matching Optuna import. Infinities are refused unlike Optuna.
+    /// Sets a named constraint; values `<= 0` are feasible. Values are converted
+    /// with Python's `float()` and must be finite. Repeating a key warns and
+    /// keeps its first value. All trials in a study must use the same keys.
+    /// At evaluation finish or `tell`, atune commits one ordered vector.
+    /// Numeric keys sort by value, with lexical order breaking ties. Other keys
+    /// sort lexically. Infinities are refused too.
     fn set_constraint(&self, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let duplicate = self.with_ctx(|_| {
             let value = constraints::finite_float(value)?;
@@ -426,9 +417,8 @@ impl Trial {
 
     /// Suggests a float in `[low, high]`.
     ///
-    /// `log=True` samples uniformly in the logarithm; `step` discretizes onto a
-    /// grid anchored at `low`. A log-and-step combination is rejected by the
-    /// core, faithfully surfaced as `AtuneError`.
+    /// `log=True` samples uniformly on a logarithmic scale. `step` restricts
+    /// values to a grid starting at `low`; it cannot be combined with `log=True`.
     #[pyo3(signature = (name, low, high, *, log=false, step=None))]
     fn suggest_float(
         &self,
@@ -475,22 +465,20 @@ impl Trial {
         })
     }
 
-    /// Suggests a float whose range **may exceed the seed you pass** — the
-    /// define-by-run declaration of an open parameter. Exactly one seed form
-    /// must be given:
+    /// Suggests an open float parameter. Its range can grow beyond the seed.
+    /// Provide exactly one seed form:
     ///
     /// - `(low, high)`, with `log=True` for a logarithmic seed; or
     /// - `around=` with exactly one of `times=` (multiplicative, log-scaled)
     ///   or `plus=` (additive, linear).
     ///
-    /// `sides` restricts growth to `"up"` or `"down"` (both by default), and
-    /// `limit=(low, high)` caps growth per side — pass `None` for an
+    /// `sides` restricts growth to `"up"` or `"down"` (both by default).
+    /// `limit=(low, high)` caps growth per side. Pass `None` for an
     /// unbounded side, e.g. `limit=(None, 1.0)`.
     ///
-    /// The first call for `name` registers the policy write-once; a later
-    /// call must pass an equal one. On a replay the recorded value is
-    /// returned unchanged. The value is drawn from the live range: the seed
-    /// on first use, then the widened range once growth has moved it.
+    /// The first call for `name` registers the policy. Later calls must pass an
+    /// equal policy. Replays return the recorded value unchanged. The first call
+    /// samples from the seed range; after growth, sampling uses the widened range.
     #[pyo3(signature = (name, low=None, high=None, *, log=false, around=None, times=None, plus=None, sides=None, limit=None))]
     #[expect(
         clippy::too_many_arguments,
@@ -516,9 +504,8 @@ impl Trial {
         })
     }
 
-    /// Suggests an integer whose range **may exceed the seed you pass** —
-    /// [`suggest_open_float`](Trial::suggest_open_float)'s integer twin,
-    /// with the same seed union, write-once registration and replay rules.
+    /// Suggests an open integer parameter with the same seed forms, registration,
+    /// growth, and replay rules as [`suggest_open_float`](Trial::suggest_open_float).
     #[pyo3(signature = (name, low=None, high=None, *, log=false, around=None, times=None, plus=None, sides=None, limit=None))]
     #[expect(
         clippy::too_many_arguments,
@@ -546,10 +533,10 @@ impl Trial {
 
     /// Suggests one of `choices`, returning the **original** chosen object.
     ///
-    /// Choices store a stable `str(x)` label plus an exact bool/int/finite-float/
-    /// string payload; the returned value remains `choices[index]`, so a caller
-    /// gets back exactly the Python object it passed in. Empty, unsupported,
-    /// non-finite, and duplicate-label choice lists are rejected before write.
+    /// Choices store a stable `str(x)` label and a bool, int, finite float, or
+    /// string payload. The method returns `choices[index]`, preserving the
+    /// original Python object. Empty lists, unsupported or non-finite values, and
+    /// duplicate labels raise before the choice is written.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "pyo3 extracts the choice list into an owned Vec"
@@ -611,24 +598,14 @@ impl Trial {
 
     /// Reports an intermediate `value` at resource `step`.
     ///
-    /// **`(value, step)`, exactly as Optuna spells it** — so a migrated
-    /// objective needs no edit, which is the whole point. Rust's
-    /// `TrialCtx::report` keeps `(step, value)`: the two languages differ on
-    /// purpose, each matching what its own callers already write, and the paired
-    /// examples show both forms side by side.
-    ///
-    /// `step` is keyword-or-positional but **must be given**. That is the one
-    /// mitigation available for the direction this flip cannot make safe: code
-    /// written against atune's older `report(step, value)` still type-checks
-    /// when *both* arguments are integral — a reward total, a token count, a
-    /// count of correct predictions — and would silently record the pair
-    /// swapped. Nothing in the call can distinguish the two, so the honest
-    /// statement is that it is undetectable and every pre-flip `report` call
-    /// must be read once by a human (see [Migrate from
+    /// Python takes `(value, step)`, matching Optuna. Rust
+    /// `TrialCtx::report` takes `(step, value)`. Update older atune Python calls
+    /// from `report(step, value)`. Two integers can be accepted in the wrong
+    /// order (see [Migrate from
     /// Optuna](https://andrejorsula.github.io/atune/latest/howto/migrate-from-optuna/)).
     ///
-    /// Raises `atune.Pruned` (or `atune.Paused`) when the scheduler decides to
-    /// stop the trial — the sentinel is meant to propagate out of the objective
+    /// Raises `atune.Pruned` or `atune.Paused` when the scheduler stops the
+    /// trial. Let the exception propagate out of the objective
     /// (see [Prune and
     /// schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)).
     fn report(&self, py: Python<'_>, value: f64, step: u64) -> PyResult<()> {
@@ -639,13 +616,9 @@ impl Trial {
 
     /// Whether the trial should stop now (pruned or paused).
     ///
-    /// Returns a bool rather than raising, so it reads naturally in an `if`.
-    ///
-    /// `should_prune()` is the same method under Optuna's name, so
-    /// `if trial.should_prune(): raise atune.TrialPruned()` — Optuna's idiom,
-    /// verbatim — works here. The canonical name is atune's `should_stop`,
-    /// because a scheduler may also *pause* a trial (resumable, checkpoint kept)
-    /// and this answers `True` for that too.
+    /// Returns `True` when a scheduler prunes or pauses the trial. The
+    /// Optuna-compatible `should_prune()` alias also returns `True` for paused
+    /// trials.
     fn should_stop(&self) -> PyResult<bool> {
         self.with_ctx(|ctx| match ctx.should_stop() {
             Ok(()) => Ok(false),
@@ -654,12 +627,8 @@ impl Trial {
         })
     }
 
-    /// Optuna's name for [`should_stop`](Trial::should_stop), accepted so a
-    /// migrated objective needs no edit.
-    ///
-    /// Identical in every respect, including answering `True` for a *paused*
-    /// trial — atune's schedulers can pause as well as prune, which is why
-    /// `should_stop` is the canonical spelling.
+    /// Optuna-compatible alias for [`should_stop`](Trial::should_stop). Returns
+    /// `True` for paused trials too.
     #[pyo3(name = "should_prune")]
     fn should_prune(&self) -> PyResult<bool> {
         self.should_stop()

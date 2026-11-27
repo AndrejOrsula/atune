@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 /// evicts oldest entries until both policy bounds hold. Map, allocator, and
 /// response-container overhead is separate. An evicted operation is not a
 /// cache miss: a replay is refused with a typed unavailable result rather than
-/// re-executing a mutation. Durable receipts are intentionally deferred, so
+/// re-executing a mutation. Persisting replay records is deferred, so
 /// restart-safe replay is not promised.
 #[derive(Debug, Clone)]
 pub(super) struct ReplayEntry {

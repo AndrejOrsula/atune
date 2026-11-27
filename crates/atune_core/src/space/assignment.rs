@@ -31,7 +31,7 @@ use std::collections::btree_map::{IntoIter, Iter, Keys, Values};
 pub struct Assignment(BTreeMap<String, ParamValue>);
 
 impl Assignment {
-    /// An empty assignment.
+    /// Creates an empty assignment.
     #[must_use]
     pub const fn new() -> Self {
         Self(BTreeMap::new())
@@ -54,7 +54,7 @@ impl Assignment {
         self.0.remove(name)
     }
 
-    /// `true` if `name` is bound.
+    /// Whether `name` is bound.
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
         self.0.contains_key(name)
@@ -66,7 +66,7 @@ impl Assignment {
         self.0.len()
     }
 
-    /// `true` if nothing is bound.
+    /// Whether no parameters are bound.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()

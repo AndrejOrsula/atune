@@ -1,11 +1,8 @@
 """Copy atune history into an in-memory Optuna study for read-only tools.
 
-Install ``atune[optuna]`` to use this adapter. Importing this module does not
-load Optuna; only :func:`to_optuna_study` needs the optional dependency.
-
-The package ``atune.optuna`` re-exports :func:`to_optuna_study` beside its
-Optuna-compatible facade. This file stays self-contained, because the
-stub generator loads it alone as ``atune.optuna`` to validate the export.
+Install ``atune[optuna]`` to call :func:`to_optuna_study`; importing this
+module does not load Optuna. The package re-exports the function from
+``atune.optuna``.
 """
 
 from __future__ import annotations
@@ -17,33 +14,29 @@ if _TYPE_CHECKING:
     from typing import Any
 
     import optuna
-
     from atune import Study
 
 __all__ = ["to_optuna_study"]
 
 
 def to_optuna_study(study: Study) -> optuna.Study:
-    """Return an independent snapshot suitable for Optuna's reading interface.
+    """Return an independent in-memory copy for Optuna reading tools.
 
-    The copy uses ``InMemoryStorage``. atune storage remains the source of
-    truth; changing or optimizing the copy never writes back. Stop concurrent
-    writers before copying if study attributes and trials must describe one
-    instant. Reading a live study does not lock its writers.
+    Changes, including optimization, never write back to atune. Concurrent
+    writers are not locked, so stop them before copying if attributes and trials
+    must represent one instant.
 
-    Matches the journal/RDB converters: paused trials become RUNNING,
-    categorical choices and parameters keep their bool, int, float or str
-    type (a choice set with two values Python counts as equal uses its stored
-    string labels instead), boolean distributions stay boolean categoricals, constraints use the
-    ``constraints`` system attribute, and multi-objective intermediate reports
-    retain objective zero. Per-trial ranges, trial numbers, objective values,
-    directions and JSON user attributes are preserved. A NaN objective becomes
-    FAIL with the RDB converter's degradation attributes.
+    Paused trials become ``RUNNING``. Parameter and choice types are preserved,
+    except equal Python choices (such as ``1`` and ``True``), which use labels.
+    Booleans remain categorical. Constraints use the ``constraints`` system
+    attribute. Multi-objective intermediate reports keep objective zero. Trial
+    ranges, numbers, values, directions and JSON user attributes are copied;
+    NaN objectives become ``FAIL`` with diagnostic attributes. Optuna assigns
+    fresh timestamps.
 
-    Optuna assigns fresh timestamps. Worker, retry, checkpoint, lineage and
-    per-seed payloads are outside this Python reading snapshot. Wide integer
-    parameters share Optuna's float representation limitation above 2**53.
-    This adapter promises no Optuna optimization or storage interoperability.
+    Worker, retry, checkpoint, lineage and per-seed data are omitted. Optuna's
+    float representation limits integer parameters above 2**53. The copy cannot
+    run Optuna optimization or interoperate with Optuna storage.
 
     Args:
         study: An atune study, read through its public Python accessors, or
@@ -124,11 +117,10 @@ def _optuna_distribution(
 def _trial_distributions(
     target: Any, trial: Any, params: dict[str, Any]
 ) -> dict[str, Any]:
-    """The trial's Optuna distributions; ``params`` switch to labels where needed.
+    """Build Optuna distributions, using labels for equal Python choices.
 
-    Typed payloads, as the converters write them, unless two choices
-    compare equal in Python (`1`, `True`, `1.0`), where Optuna's
-    `choices.index` would confuse them: then labels.
+    Optuna's ``choices.index`` cannot distinguish choices such as ``1``,
+    ``True`` and ``1.0``; stored labels keep their parameters distinct.
     """
     distributions: dict[str, Any] = {}
     descriptions = trial.distributions

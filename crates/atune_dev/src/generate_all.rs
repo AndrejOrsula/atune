@@ -10,13 +10,9 @@ use crate::{generated_doc, generators};
 
 /// Every generated page, in the order they are processed.
 ///
-/// The first three are the original reference pages, the next four are the
-/// Python stubs, and the five after them came later. **All twelve need nothing
-/// but the workspace.** `api-links` was once recorded as needing a built wheel
-/// and therefore waiting for `docs.yml`; measured, it does not — the Python half
-/// of its map is the live module's own symbol set, which `append_to_inittab!`
-/// delivers in-process exactly as it does for `pystub`. So `--mode check` covers
-/// all twelve in the fast per-push gate.
+/// All twelve pages need only the workspace. `api-links` reads the live Python
+/// module in-process, so it needs no built wheel. `--mode check` covers every
+/// page in the per-push workflow.
 ///
 /// `api-links` is processed last on purpose: it reads the same live module the
 /// Python stubs do, and running after them means a `--mode write` cannot leave
@@ -43,9 +39,7 @@ pub fn generators() -> Vec<Box<dyn GeneratedDoc>> {
 ///
 /// # Errors
 ///
-/// Every failure, not just the first: a developer fixing drift wants the whole
-/// list, and a gate that stops at the first difference makes the second one look
-/// like a new regression.
+/// Returns every failure so one run shows all pages that need attention.
 pub fn run(mode: Mode) -> Result<(), Vec<Error>> {
     let mut failures: Vec<Error> = Vec::new();
     let mut updated = 0_usize;

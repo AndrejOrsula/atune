@@ -36,7 +36,7 @@
 //! migrate it: `version_info.schema_version = 12` / `library_version = '5.0.0'`,
 //! and `alembic_version.version_num = 'v3.2.0.a'` — again copied from Optuna
 //! 5.0.0's own output. Optuna 5.1.0's loader accepts this schema and baseline
-//! stamp; the real-Optuna interop gate verifies that read path. Bump these only
+//! stamp; the real-Optuna interoperability test checks that read path. Bump these only
 //! against a freshly dumped newer Optuna and a deliberate compatibility change.
 //!
 //! # The exact mapping
@@ -108,6 +108,8 @@
 //!   the `atune:original_state` / `atune:objective_not_finite` user attrs (see
 //!   [`super::mapping::nan_objective_degrade`]). A `NaN` **intermediate** is not lossy: it uses
 //!   Optuna's native `NAN` variant and loads back as `nan`.
+// Optuna interop uses converters only.
+
 mod encoding;
 mod export;
 mod schema;

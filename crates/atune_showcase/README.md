@@ -1,7 +1,7 @@
 # atune_showcase — the live browser demo
 
-Unpublished crate behind the docs site's `/<version>/demo/`. A seeded study
-tunes CartPole or minimizes a two-dimensional test function in the browser:
+Unpublished browser demo at `/<version>/demo/`. Choose CartPole, a test
+function, or a custom formula:
 
 | Problem | Box | Best value |
 |---|---|---|
@@ -12,77 +12,65 @@ tunes CartPole or minimizes a two-dimensional test function in the browser:
 | Himmelblau | [−5, 5]² | 0 at four points |
 | Custom | [−5, 5]² | not known; the page reports the lowest point of a 129 × 129 grid |
 
-The custom `x`, `y` formula can be typed or drawn as Gaussian valleys and hills;
-the share link carries it in the `f` query key.
+Enter a formula in `x` and `y`, or draw Gaussian valleys and hills. Share links
+store the formula in the `f` query key.
 
-Nine samplers (all but NSGA-III) support the listed schedulers. Visitors set
-seed, budget (at least 4), and speed; defaults are seed 42 and 100 trials.
-GP-EI and CARBS cap fitted history at 512 completed trials; Grid caps its
-lattice at 1024 × 1024. The page shows sampled points, model predictions,
-sampler-specific views, trial values and parameters, and the CartPole policy.
-Settings are shareable by query string. The page describes runs; it does not
-rank samplers.
+Nine samplers (all but NSGA-III) support the listed schedulers. Set seed,
+budget (at least 4), and speed; defaults are seed 42 and 100 trials. GP-EI and
+CARBS fit up to 512 completed trials; Grid's lattice is at most 1024 × 1024.
+The page shows sampled points, predictions, trial values and parameters, and the
+CartPole policy. Settings can be shared by query string. Runs are not ranked.
 
-The model map's GP fit, raster sampling, and exact hover predictions run in a
-Web Worker. Generation-tagged replies discard stale work; only one map and one
-hover query run at a time. `data-model-source` and `data-model-points` expose
-the active path and history size; `data-model-hover` exposes the tooltip's last
-drawn reading (Rust `{:?}` form, empty while absent or pending). Native runs,
-tests, and worker failures use the synchronous inline fallback.
+The model map runs GP fitting, raster sampling, and hover prediction in a Web
+Worker. Native runs, tests, and worker failures use the synchronous fallback.
+`data-model-source` reports `worker` or `inline`; `data-model-points` reports
+the fitted trial count, `0` below the fit minimum, and an empty value when the
+map is off or not ready for the current run. The pointer maps into the problem
+box with clamping. `data-model-hover` is the last exact mean and deviation,
+separated by a space and formatted with Rust `{:?}`; it is empty when the
+pointer leaves the plot or the answer is pending. Only one fit or hover request
+is outstanding, and replies for a stale generation, map, or pointer position
+are discarded.
 
-The page shares the portfolio's look through its demo kit v1
-(<https://andrejorsula.github.io/demo-kit/v1/>): `demo-kit/` holds
-byte-identical copies of the kit's `theme.js` and `tokens.css`, which Trunk
-copies beside the page. The page's chrome takes the kit's tokens, and
-`app::apply_kit` copies them into egui. Both follow `window.demoTheme()`: an
-embedding portfolio page's scheme, else a `#light` or `#dark` fragment, else
-the scheme last chosen with the header's toggle or the portfolio's switcher
-(`localStorage` key `theme`), else dark; the system preference is not
-consulted. The toggle switches the page and the canvas live, and hides when the
-demo is embedded. The kit's font resolves against the portfolio host the demo is
-served from; the canvas draws its text in the same Inter (4.000 Regular, the
-portfolio's own `Inter-Regular.otf`, under the SIL Open Font License 1.1 in
-`fonts/OFL-Inter.txt`) through `app::install_fonts`, with egui's bundled fonts
-behind it for the glyphs Inter lacks, and exposes the font its frames used as
-the canvas's `data-canvas-font`. The favicon is the portfolio's `/img/favicon.svg`, and the `demo-home` links
-back to the portfolio hide when the demo is embedded. Refresh the copies from
-the portfolio's `static/demo-kit/v1/` only when the kit changes.
+The page uses the portfolio's [demo kit v1](https://andrejorsula.github.io/demo-kit/v1/).
+`demo-kit/` contains vendored copies of its `theme.js` and `tokens.css`. The
+deployed kit documents the shared behavior; keep these local assets compatible
+with that v1 contract when refreshing them.
+Theme selection follows `window.demoTheme()`: embedding page, `#light` or
+`#dark` fragment, saved `theme` choice, then dark. It ignores the system
+preference. The header toggle updates the page and canvas live and hides when
+embedded.
 
-Without a scheduler, a test-function trial evaluates `f(x, y)` once. With one
-(or with DEHB, which assigns fidelities), a trial is a simulated nine-step
-training run whose loss falls from the function's ceiling to exactly `f(x, y)`
-with seeded noise (`training`), so pruners can stop it, PBT and PB2 can fork it
-from a checkpoint, and Freeze-thaw can pause and resume it. Every step is
-integer hashing and basic float arithmetic, so the curves replay identically in
-the browser. Cost-aware CARBS uses two minimized objectives; ASHA continues
-those multi-objective trials through all nine steps and does not prune them.
+The canvas bundles Inter Regular 4.000 from the Inter Project, under the SIL
+Open Font License 1.1 (`fonts/OFL-Inter.txt`); egui fonts provide missing
+glyphs. The page chrome loads Inter from the demo-kit host. The page uses the
+portfolio's `/img/favicon.svg`; its `demo-home` links hide when embedded.
+
+Without a scheduler, each test-function trial evaluates `f(x, y)` once.
+Schedulers and DEHB run a nine-step synthetic training trial with seeded noise
+that ends at `f(x, y)`. Pruners can stop it, PBT and PB2 can fork it, and
+Freeze-thaw can pause and resume it. Cost-aware CARBS uses two minimized
+objectives. ASHA runs those trials through all nine steps without pruning.
 
 ## CartPole
 
-The default problem trains a linear policy for Gymnasium's CartPole-v1
-with Augmented Random Search. Each trial varies log10 step size (`x`) and
-log10 noise (`y`), and minimizes mean episode shortfall over nine training
-epochs. Zero is a lower bound: it requires all evaluation episodes to balance
-for all 500 steps from the first epoch. The implementation details and
-determinism constraints live in [`environment.rs`](src/cartpole/environment.rs)
-and [`training.rs`](src/cartpole/training.rs).
+The default problem trains a linear Gymnasium CartPole-v1 policy with
+Augmented Random Search. Trials vary log10 step size (`x`) and log10 noise (`y`),
+minimizing mean episode shortfall over nine epochs. Zero is a lower bound: all
+evaluation episodes must balance for 500 steps from the first epoch. See
+[`environment.rs`](src/cartpole/environment.rs) and
+[`training.rs`](src/cartpole/training.rs) for implementation and determinism
+details.
 
-The `atune_showcase` binary is the page entry point (`data-bin` in
-`index.html`); `atune_showcase_model` is its dedicated browser worker, with a
-harmless informational entry point natively. The default binary remains
-`atune_showcase`. Natively it runs all 486 problem, sampler and scheduler
-combinations (CartPole, the four functions, and the custom function with its
-default formula) to completion, in about 75 s for a release build on a busy
-32-thread host, and prints
-one `run=function/sampler/scheduler`
-summary line each, with the sequence digest the page exposes as `data-digest`;
-`--trials` also prints every trial, tab-separated, as the page's table formats
-it; `--seed N` and `--budget N` change the run as the page's fields do, and
-`--run function/sampler/scheduler` (repeatable) selects runs. The page reads the
-same slugs from its `function`, `sampler` and `scheduler` query keys, and the
-rest of its settings from `f`, `seed`, `trials`, `pace`, `map`, `chart` and
-`contours`. Without a `function` key it runs `cartpole`; a link with explicit
-keys opens the same run as before.
+`atune_showcase` is the page entry point (`data-bin` in `index.html`);
+`atune_showcase_model` is the browser worker. Native runs print all 486
+problem/sampler/scheduler combinations as `run=function/sampler/scheduler`.
+Each line includes the sequence digest exposed as `data-digest`. `--trials`
+also prints the tab-separated trial rows used by the page.
+`--seed N`, `--budget N`, and repeatable `--run function/sampler/scheduler`
+select the run. The page reads `function`, `sampler`, and `scheduler` plus
+`f`, `seed`, `trials`, `pace`, `map`, `chart`, and `contours` from its query;
+without `function`, it opens CartPole.
 
 ## Build and serve
 
@@ -90,64 +78,79 @@ keys opens the same run as before.
 $ cd crates/atune_showcase && trunk serve
 ```
 
-serves the live demo at `http://127.0.0.1:8081/`. Trunk builds with the
-workspace's `wasm-release` profile (`opt-level = "z"`, LTO) and runs
-`wasm-opt -Oz`. Trunk also builds the worker link (`data-type="worker"`,
-`data-loader-shim`), emitting `atune_showcase_model_loader.js`,
-`atune_showcase_model.js` and `atune_showcase_model_bg.wasm` beside the page.
-Serve these files from the same origin; the worker URL is relative to the
-page, including under versioned paths with `--public-url ./`. The shell waits
-for the worker's readiness message before sending jobs. Construction,
-protocol and worker errors select the inline fallback without a console error.
-The published `/demo/` tree also carries the fixture gallery in
-its `gallery/` child; build it the way CI does:
+serves the demo at `http://127.0.0.1:8081/`. Serve the worker from the same
+origin; its relative URL also works under versioned paths with `--public-url ./`.
+The page waits for the worker's readiness message and falls back inline on
+construction, protocol, or worker errors.
 
-```console
-$ (cd crates/atune_showcase && trunk build index.html --release --locked --dist "$OUT" --public-url ./)
-$ (cd crates/atune_gui && trunk build index.html --release --locked --dist "$OUT/gallery" --public-url ./)
-$ bash crates/atune_showcase/scripts/check_demo_tree.sh "$OUT"
+The `/demo/` tree also contains the gallery. Build the showcase first because
+`trunk build --dist` empties its destination. From the repository root:
+
+```sh
+OUT="$(mktemp -d)"
+trap 'rm -rf "$OUT"' EXIT
+(cd crates/atune_showcase && trunk build index.html --release --locked --dist "$OUT" --public-url ./)
+(cd crates/atune_gui && trunk build index.html --release --locked --dist "$OUT/gallery" --public-url ./)
+bash crates/atune_showcase/scripts/check_demo_tree.sh "$OUT"
 ```
 
-The root build must come first, because `trunk build --dist` empties its
-destination. For a published tree, CI also sets `RUSTFLAGS` to remap the
-home, toolchain and checkout prefixes out of panic locations, and fails if one
-survives (the `docs.yml` "the wasm demo" step). A request carrying one of the gallery's query keys (`view`,
-`study`, `trial`, `param`) is forwarded to `gallery/` with its query and
-fragment, so links made before the split still open the viewer.
+Requests with gallery query keys (`view`, `study`, `trial`, `param`) go to
+`gallery/` with their query and fragment, so existing links still open the viewer.
 
 ## Browser check
 
-`scripts/browser_check.py` serves an assembled tree under a versioned path and
-drives headless Chrome through the gallery harness's `cdp_capture.py` client.
-It checks that a cross-section of runs (`RUNS`, CartPole under no scheduler,
-pruners, PBT and Freeze-thaw included, and `CONFIGURED_RUNS` with seed 7 and
-324 trials) list the host's trials exactly as the page's table formats them;
-the default CartPole page (its copy, its landscape trained in the page, its
-policy panel in every layout, a capture mid-run and done, and the in-page time
-per training run); Pause, Resume, Reset and every setting's effect on the run;
-the custom
-formula's typing, links and brush; the share link and query fallbacks; legacy
-gallery forwarding and the portfolio embed; keyboard reach and the 320 px and
-390 px layouts; the dark, reduced-motion page; and the demo kit (its assets, the canvas's Inter, dark by default over a light system, the header toggle's live, saved switch that drops a fragment, a `#dark` fragment over a saved choice, an embedding page's scheme over both with the toggle hidden, the portfolio links, the status wording, and the page's description and Open Graph tags); a startup whose WebGL2 renderer, wasm-bindgen glue or WebAssembly module fails, which must end in the kit's failure wording with the app's controls disabled and, embedded, post the startup error; and the model worker, including
-a copy of the site without the worker's loader whose in-frame fallback must
-finish the map and hover the worker's exact reading. The scenario functions are
-the authority. Chrome may pick a host GPU despite the requested SwiftShader
-flags, so `report.json` records each run's WebGL2 renderer.
+`scripts/browser_check.py` serves the assembled tree from loopback under a
+versioned path and drives headless Chrome with `cdp_capture.py`. Its scenarios
+define coverage. It checks:
 
-```console
-$ cargo run -p atune_showcase -- --trials > host.txt
-$ cargo run -p atune_showcase -- --trials --seed 7 --budget 324 \
-    --run cartpole/tpe/asha --run rastrigin/tpe/none \
-    --run rosenbrock/grid/none --run himmelblau/gp/asha \
-    --run ackley/cmaes/none > configured.txt
-$ python3 crates/atune_showcase/scripts/browser_check.py --site "$OUT" \
-    --host host.txt --configured configured.txt --out evidence
+- A cross-section of runs (`RUNS`, including CartPole without a scheduler,
+  pruners, PBT, and Freeze-thaw) and `CONFIGURED_RUNS` with seed 7 and 324
+  trials. Each run must list the host's trials as formatted by the page's table.
+- The default CartPole page: its copy, landscape trained in the page, policy
+  panel in every layout, captures during and after a run, and in-page time per
+  training run.
+- Pause, Resume, Reset, and each setting's effect on the run; custom formula
+  typing, links, and brush; the share link, its query fallbacks, and the copy
+  button's clipboard write.
+- Legacy gallery forwarding, the portfolio embed, keyboard reach, Tab out of
+  a focused canvas, initially disabled controls, and canvas focus release when
+  the page signals readiness.
+- The 320 px and 390 px layouts; dark mode and reduced motion.
+- The demo kit assets, canvas Inter font, dark default over a light system,
+  the header toggle changing theme live, saving its choice, and removing a
+  fragment; a `#dark` fragment taking precedence over a saved choice; and an
+  embedding page's scheme taking precedence over both, with the toggle hidden.
+  It also checks portfolio links, status wording, the page description, and
+  Open Graph tags.
+- Startup failures when WebGL2, wasm-bindgen glue, or the WebAssembly module is
+  unavailable. The app must show the kit's failure wording and disable its
+  controls; an embedded page must also receive the startup error.
+- The model worker and a copy of the site served without its loader. The
+  in-frame fallback must finish the map and return the worker's exact hover
+  reading.
+
+The browser check starts Chrome with SwiftShader flags, which request a
+software renderer but do not guarantee one. `report.json` records the WebGL2
+renderer used for each run.
+
+```sh
+OUT="$(mktemp -d)"
+trap 'rm -rf "$OUT"' EXIT
+mkdir -p "$OUT/site"
+(cd crates/atune_showcase && trunk build index.html --release --locked --dist "$OUT/site" --public-url ./)
+(cd crates/atune_gui && trunk build index.html --release --locked --dist "$OUT/site/gallery" --public-url ./)
+bash crates/atune_showcase/scripts/check_demo_tree.sh "$OUT/site"
+cargo run -p atune_showcase -- --trials > "$OUT/host.txt"
+cargo run -p atune_showcase -- --trials --seed 7 --budget 324 --run cartpole/tpe/asha --run rastrigin/tpe/none \
+    --run rosenbrock/grid/none --run himmelblau/gp/asha --run ackley/cmaes/none > "$OUT/configured.txt"
+python3 crates/atune_showcase/scripts/browser_check.py --site "$OUT/site" \
+    --host "$OUT/host.txt" --configured "$OUT/configured.txt" --out "$OUT/evidence"
 ```
 
-Bit-exactness is per platform for samplers that use transcendental functions
-(`docs/concepts/determinism.md`): only the unscheduled Rastrigin Random and
-CartPole Random digests must equal the host's; the other runs match the host to
-the displayed precision and repeat bit for bit within the browser build. The
-test functions take `cos` and `exp` from the pure-Rust `libm` crate on both
-targets, because glibc's `cos` and the wasm build's differ in the last bit at
-some points (trial 97 of the default Rastrigin Random run).
+For samplers that use transcendental functions, bit-exactness is per platform
+(`docs/concepts/determinism.md`). Only the unscheduled Rastrigin Random and
+CartPole Random digests must match the host. Other runs must match host values
+to the displayed precision and repeat bit for bit within the browser build.
+Both targets use pure-Rust `libm` for the test functions' `cos` and `exp`:
+glibc's `cos` and the wasm build's differ in the last bit at some points, such
+as trial 97 of the default Rastrigin Random run.

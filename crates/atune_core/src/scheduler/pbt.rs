@@ -1,14 +1,11 @@
-//! PBT — population-based training.
+//! Population-based training (PBT).
 //!
-//! [`Pbt`] is the first scheduler with **fork rights**
-//! (*a population is just N concurrent trials plus a scheduler with fork
-//! rights*): at a fixed interval each trial that
-//! reports is ranked against the population, and an underperformer **exploits** a top
-//! performer (copies its parameters and checkpoint via a [`Decision::Fork`]) and
-//! **explores** (perturbs the copied **scalar** hyperparameters). The whole
-//! public contract — the algorithm, the checkpoint contract the objective must
-//! honour, the execution model and its one honestly-reported seam limitation, the
-//! single-seed scope, and the determinism statement — lives on the [`Pbt`] type.
+//! At each configured interval, [`Pbt`] ranks the reporting trial against the
+//! population. An underperformer exploits a top performer by copying its
+//! parameters and checkpoint with [`Decision::Fork`], then explores by
+//! perturbing copied scalar hyperparameters. The [`Pbt`] type documents the
+//! algorithm, checkpoint requirements, execution model, seam limitation,
+//! single-seed scope, and determinism.
 // Design provenance:
 // the scheduler and execution models — `docs/extending/scheduler.md`, `docs/extending/objective-and-executor.md`.
 
@@ -47,8 +44,7 @@ pub const DEFAULT_PERTURB_UP: f64 = 1.2;
 /// How [`Pbt`] ranks a reporter against population members that reported
 /// exactly the same value at the same interval.
 ///
-/// The default, [`Strict`](TieBreak::Strict), is the historical behavior and
-/// changing it needs a version decision.
+/// The default, [`Strict`](TieBreak::Strict), is the historical behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum TieBreak {
@@ -325,7 +321,7 @@ fn clamp_i64(value: i64, dist: Option<&Distribution>) -> i64 {
 /// Exploit is only *real* if there is a checkpoint to copy. A PBT objective is
 /// therefore expected to
 /// [`record_checkpoint`](crate::objective::TrialCtx::record_checkpoint) at each
-/// interval (an specialized workloads-dir path, an artifact id — `atune` stores the
+/// interval (an oniro run-dir path, an artifact id — `atune` stores the
 /// reference, never the bytes). A forked child then
 /// receives that reference through
 /// [`parent_checkpoint`](crate::objective::TrialCtx::parent_checkpoint) — for a
@@ -463,8 +459,8 @@ impl Pbt {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidSpace`] if `interval` is `0` — an interval of zero would
-    /// gate every trial before it has run, exactly as a rung at step 0 does
+    /// [`Error::InvalidSpace`] if `interval` is `0`: zero would compare every
+    /// trial before it has run, as a rung at step 0 does
     /// ([`RungLadder::try_new`](crate::scheduler::RungLadder::try_new)).
     pub fn try_new(interval: u64) -> Result<Self> {
         if interval == 0 {
@@ -707,7 +703,7 @@ impl Pbt {
     ) -> Result<Decision> {
         let [direction] = view.directions() else {
             // Successive-halving-style single-objective ranking; a multi-objective
-            // study is never forked rather than gate on one dimension.
+            // study is never forked rather than compare one dimension.
             return Ok(Decision::Continue);
         };
         let direction = *direction;
@@ -1654,7 +1650,7 @@ mod tests {
 
     #[test]
     fn a_zero_interval_is_rejected() {
-        let _ = Pbt::try_new(0).expect_err("an interval of 0 gates before any run");
+        let _ = Pbt::try_new(0).expect_err("an interval of 0 compares trials before they run");
         Pbt::try_new(1).expect("an interval of 1 is valid");
     }
 

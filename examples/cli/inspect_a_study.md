@@ -1,7 +1,7 @@
 ## Read a study after the fact
 
-From this directory, run `atune best --study thermostat.atj` to print the
-best completed trial and its parameter values:
+Run `atune best --study thermostat.atj` to print the best completed trial and
+its parameter values:
 
 ```console
 $ atune best --study thermostat.atj
@@ -11,9 +11,9 @@ best trial #11: f = 1.277267
 
 ```
 
-`best` selects the lowest objective among completed trials. Failed and pruned
-trials are excluded. If no trial completed, atune reports that; a completed trial
-without an objective cannot be ranked.
+`best` returns the lowest objective among completed trials, excluding failed
+and pruned trials. Atune reports if no trial completed or the best has no
+objective.
 
 ### Every trial, not just the winner
 
@@ -41,7 +41,9 @@ $ atune trials --study thermostat.atj
 Trials 0–9 are random startup trials; TPE proposes trials 10 and 11. Trial 11
 has the lowest objective in this run.
 
-### For a script, not a screen
+<a id="for-a-script-not-a-screen"></a>
+
+### JSON output
 
 Add `--format json` for machine-readable output:
 
@@ -71,7 +73,9 @@ trial's message and is otherwise `null`.
 Use `number` as the study's deterministic trial index. `id` identifies a trial
 within its storage backend, is unique across studies there, and may have gaps.
 
-### Which knob mattered
+<a id="which-knob-mattered"></a>
+
+### Parameter importance
 
 ```console
 $ atune importance --study thermostat.atj
@@ -86,7 +90,9 @@ the scores to sum to one; `--raw` omits normalisation. Interpret them within thi
 study: twelve trials and narrow parameter ranges can hide effects. Here `ki` is
 most important, consistent with poor results at trials 1 and 4.
 
-### A report you can send to someone
+<a id="a-report-you-can-send-to-someone"></a>
+
+### HTML report
 
 ```console
 $ atune report --study thermostat.atj --out report.html
@@ -103,7 +109,9 @@ $ atune report --study thermostat.atj
 
 ```
 
-### While it is still running
+<a id="while-it-is-still-running"></a>
+
+### Live view
 
 Run `atune top --study thermostat.atj` for a read-only live view; it refreshes
 every second. Set `--interval MS` to change the refresh period.

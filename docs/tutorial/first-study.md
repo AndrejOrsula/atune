@@ -1,32 +1,28 @@
 # Your first study
 
-Run the Rastrigin example from a clone: Rust needs Cargo; Python needs the
-wheel built as shown in [Install](install.md). The study writes no file and
-opens no socket.
+Run the Rust or Python example from a source checkout. Rust needs Cargo; Python
+needs the wheel from [Install](install.md). To tune another program, use the
+[CLI guide](../howto/tune-any-program.md). This study writes no file or opens a
+socket.
 
 ## The problem
 
-Rastrigin is a multimodal function with a global minimum of 0 at the origin.
-This example searches two dimensions for 256 trials. Its runtime depends on
-your machine and build profile.
-
-The objective below comes directly from the example; the listing and the full
-program stay in sync:
+Rastrigin has many local minima and a global minimum of 0 at the origin. The
+study searches two dimensions for 256 trials.
 
 {{ code_block("rastrigin", section="objective") }}
 
 ## The study
 
-A study runs an objective over trials, each evaluating one configuration. This
-example uses a fixed seed, minimizes the objective, and suggests two values
-without declaring the search space separately:
+The study minimizes the objective with a fixed seed. Its two parameters are
+suggested in the objective, without a separate search-space declaration:
 
 {{ code_block("rastrigin", section="study") }}
 
-Both programs run 256 trials with seed 42 and four workers. Rust sets the
-budget on the study; Python passes it to `optimize`. Rust's float range is
-inclusive and takes an explicit `Scale`; Python takes `low` and `high`, with
-linear scale by default. See [Search spaces](../concepts/search-spaces.md).
+Both examples run 256 trials with seed 42 and four workers. Rust sets the
+budget and inclusive float bounds with an explicit `Scale`; Python passes the
+budget to `optimize` and uses `low` and `high`, which are linear by default. See
+[Search spaces](../concepts/search-spaces.md).
 
 ## Run it
 
@@ -36,17 +32,17 @@ From the repository root:
 cargo run -p atune --example rastrigin
 ```
 
-For Python, activate the virtual environment from [Install](install.md), then
-run `maturin develop --release -m crates/atune_py/Cargo.toml` and:
+For Python, activate the environment from [Install](install.md), build with
+`maturin develop --release -m crates/atune_py/Cargo.toml`, then run:
 
 ```sh
 python examples/python/rastrigin.py
 ```
 
 Both print best trial `#151`, value `1.865055`, and an `atune-parity/1` block.
-The seed gives the same trial across runs and worker counts. This random
-baseline does not reach the global minimum; change the sampler to search more
-efficiently within the same budget. See [samplers and schedulers](../concepts/samplers-and-schedulers.md).
+This seed gives the same result at any worker count, though the random search
+misses the global minimum. Compare another sampler at the same budget in
+[Samplers and schedulers](../concepts/samplers-and-schedulers.md).
 
 ## Reading the result
 
@@ -55,13 +51,16 @@ completed); `single_objective_value()` returns a value only for a
 single-objective study. Python's `best_trial` is `FrozenTrial | None`, with
 `best.value` and `best.params` holding the result.
 
-## The same answer, in both languages
+<a id="the-same-answer-in-both-languages"></a>
+
+## Compare the Rust and Python output
 
 {{ code_block("rastrigin", section="parity") }}
 
 `cargo dev check-parity` compares the Rust and Python blocks field by field,
-including float bits. See the [parity gate](../project/contributing.md#the-parity-gate)
-and [Determinism](../concepts/determinism.md).
+including float bits. See the
+[parity check details](../project/contributing.md#the-parity-gate) and
+[Determinism](../concepts/determinism.md).
 
 ## What to change next
 
@@ -76,10 +75,5 @@ and [Determinism](../concepts/determinism.md).
 
 ## Where to go next
 
-| If you want to | Go to |
-|---|---|
-| Tune a noisy workload | **[Tuning an RL agent](tuning-an-rl-agent.md)** |
-| Learn the study and trial model | [Studies and trials](../concepts/study-and-trial.md) |
-| Understand search spaces | [Search spaces](../concepts/search-spaces.md) |
-| Learn seeded repeatability | [Determinism](../concepts/determinism.md) |
-| Look up a method | [Python API](../api/python.md), [Rust API](../api/rust.md) |
+Try [tuning an RL agent](tuning-an-rl-agent.md), read about [studies and trials](../concepts/study-and-trial.md),
+or look up a method in the [Python](../api/python.md) or [Rust](../api/rust.md) reference.

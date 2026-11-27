@@ -308,7 +308,7 @@ impl FreezeThaw {
 
     /// Evicts from the store every curve the ask-time view now carries itself —
     /// the bound that keeps a paused-but-never-thawed trial from leaking its
-    /// points for the life of the study (FIX C).
+    /// points for the life of the study.
     ///
     /// A trial that has left the running/waiting set — paused, completed, pruned
     /// or failed — appears in the view with its curve (`occupies_population` /
@@ -400,7 +400,7 @@ impl FreezeThaw {
     fn decide_pause(&self, view: &StudyView, reporter: TrialId, step: u64) -> Result<Decision> {
         let [direction] = view.directions() else {
             // Single objective only: a multi-objective study is never paused
-            // rather than gate on one dimension (ASHA's rule).
+            // rather than compare one dimension (ASHA's rule).
             return Ok(Decision::Continue);
         };
         let direction = *direction;
@@ -554,7 +554,7 @@ impl Scheduler for FreezeThaw {
         }
         let decision = self.decide_pause(study, trial.id, step)?;
         // Bound the store: any trial the view now carries itself is redundant here
-        // (FIX C). The reporter is exempt — its just-recorded point is not yet in
+        // The reporter is exempt — its just-recorded point is not yet in
         // any view.
         self.prune_settled(study, trial.id)?;
         Ok(decision)
@@ -570,7 +570,7 @@ impl Scheduler for FreezeThaw {
     fn on_trial_end(&self, study: &StudyView, trial: &FrozenTrial) -> Result<Vec<Command>> {
         // A finished trial's curve is available from the view now, so the store
         // no longer needs it — evict to bound growth. Sweep every other settled
-        // trial too (FIX C), so a paused-but-never-thawed trial cannot accumulate
+        // trial too, so a paused-but-never-thawed trial cannot accumulate
         // its curve for the life of the study.
         self.lock()?.curves.remove(&trial.id.get());
         self.prune_settled(study, trial.id)?;
@@ -585,7 +585,7 @@ impl Scheduler for FreezeThaw {
     /// trigger ([`on_trial_end`](Scheduler::on_trial_end) fires only on a finish,
     /// and a slot here was freed by a **pause**), so without this a genuinely
     /// promising frozen trial is stranded and the budget is burned on fresh trials
-    /// that also freeze (FIX B). The decision is the identical `decide_resume` the
+    /// that also freeze. The decision is the identical `decide_resume` the
     /// terminal [`on_trial_end`](Scheduler::on_trial_end) path uses — the best
     /// acquisition `ĉ + κ·σ̂` among the paused trials, resumed only if it can still
     /// beat the incumbent — so the two paths never disagree.

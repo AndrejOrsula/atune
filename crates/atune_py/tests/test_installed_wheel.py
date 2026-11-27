@@ -48,6 +48,55 @@ for _ancestor in _wheel_package.parents:
 """
 
 
+_GC_RUNTIME_PREFLIGHT = """
+def _wheel_gc_runtime():
+    gil_disabled = bool(_wheel_sysconfig.get_config_var("Py_GIL_DISABLED"))
+    is_cpython = _wheel_sys.implementation.name == "cpython"
+    pinned_normal = (
+        is_cpython and _wheel_sys.version_info[:3] == (3, 10, 22) and not gil_disabled
+    )
+    pinned_free = (
+        is_cpython
+        and _wheel_sys.version_info[:3] == (3, 14, 0)
+        and _wheel_sys.version_info.releaselevel == "candidate"
+        and _wheel_sys.version_info.serial == 3
+        and gil_disabled
+    )
+    runtime = {"version": _wheel_sys.version, "gil_disabled": gil_disabled}
+    return runtime, pinned_normal, pinned_free
+
+
+def _wheel_assert_gc_timing(
+    observation, *, is_pinned_normal, is_pinned_free, require_armed=False
+):
+    assert observation is not None, "nested Trial operation was not observed"
+    if require_armed:
+        assert observation["window_armed"] is True
+    if is_pinned_normal:
+        assert observation["kind"] == "atune_error", observation
+        assert observation["message"] == (
+            "this trial is already in use on this thread: a Trial method was "
+            "re-entered from inside another one (usually a `__del__` run by the "
+            "garbage collector during a Trial call). Move the work out of the "
+            "finalizer, or call `gc.disable()` around the objective."
+        )
+        return "during_parked_frame"
+    if is_pinned_free:
+        assert observation["kind"] == "success", observation
+        return "post_getter_safe_point"
+
+    assert observation["kind"] == "success" or (
+        observation["kind"] == "atune_error"
+        and "already in use on this thread" in observation["message"]
+    ), observation
+    return (
+        "observed_reentrant_error"
+        if observation["kind"] == "atune_error"
+        else "observed_post_getter_success"
+    )
+"""
+
+
 def _test_python() -> str:
     """Select the interpreter whose site-packages contain the wheel."""
 
@@ -77,6 +126,7 @@ def _run_installed(
     tmp_path: Path,
     *,
     timeout_seconds: int = _SUBPROCESS_TIMEOUT_SECONDS,
+    extra_preflight: str = "",
 ) -> dict[str, Any]:
     """Run one public-API scenario in an isolated installed-wheel process."""
 
@@ -91,7 +141,7 @@ def _run_installed(
             _test_python(),
             "-I",
             "-c",
-            _INSTALLED_WHEEL_PREFLIGHT + textwrap.dedent(script),
+            _INSTALLED_WHEEL_PREFLIGHT + extra_preflight + textwrap.dedent(script),
         ],
         cwd=tmp_path,
         env=env,
@@ -331,25 +381,11 @@ def test_installed_wheel_gc_callback_close_observes_runtime_timing_and_terminali
 import gc
 import json
 from pathlib import Path
-import sys
-import sysconfig
 
 import atune
 
-gil_disabled = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
-is_cpython = sys.implementation.name == "cpython"
-is_pinned_normal = (
-    is_cpython and sys.version_info[:3] == (3, 10, 22) and not gil_disabled
-)
-is_pinned_free = (
-    is_cpython
-    and sys.version_info[:3] == (3, 14, 0)
-    and sys.version_info.releaselevel == "candidate"
-    and sys.version_info.serial == 3
-    and gil_disabled
-)
+runtime, is_pinned_normal, is_pinned_free = _wheel_gc_runtime()
 needs_safe_point = not is_pinned_normal
-runtime = {"version": sys.version, "gil_disabled": gil_disabled}
 
 storage = str((Path.cwd() / "gc-callback.db").resolve())
 study = atune.create_study(direction="minimize", seed=7, storage=storage)
@@ -429,33 +465,11 @@ finally:
 
 assert state["fired"], "GC callback did not run in the bounded Trial.params probe"
 assert state["callback_errors"] == [], state["callback_errors"]
-if is_pinned_normal:
-    assert state["nested"] is not None, "nested Trial operation was not observed"
-    assert state["nested"]["kind"] == "atune_error", state["nested"]
-    assert state["nested"]["message"] == (
-        "this trial is already in use on this thread: a Trial method was "
-        "re-entered from inside another one (usually a `__del__` run by the "
-        "garbage collector during a Trial call). Move the work out of the "
-        "finalizer, or call `gc.disable()` around the objective."
-    )
-    observed_timing = "during_parked_frame"
-elif is_pinned_free:
-    assert state["nested"] == {"kind": "success"}, state["nested"]
-    observed_timing = "post_getter_safe_point"
-else:
-    assert state["nested"] is not None, "nested Trial operation was not observed"
-    assert (
-        state["nested"]["kind"] == "success"
-        or (
-            state["nested"]["kind"] == "atune_error"
-            and "already in use on this thread" in state["nested"]["message"]
-        )
-    ), state["nested"]
-    observed_timing = (
-        "observed_reentrant_error"
-        if state["nested"]["kind"] == "atune_error"
-        else "observed_post_getter_success"
-    )
+observed_timing = _wheel_assert_gc_timing(
+    state["nested"],
+    is_pinned_normal=is_pinned_normal,
+    is_pinned_free=is_pinned_free,
+)
 assert expired is not None and "no longer active" in expired, expired
 reopened = atune.load_study(storage)
 assert [item.state for item in reopened.trials] == ["failed"]
@@ -470,10 +484,12 @@ print(json.dumps({
 """,
         tmp_path,
         timeout_seconds=8,
+        extra_preflight=_GC_RUNTIME_PREFLIGHT,
     )
     assert result["callback_fired"] is True
     assert "no longer active" in result["expired"]
     assert result["states"] == ["failed"]
+    assert set(result["runtime"]) == {"version", "gil_disabled"}
 
 
 def test_installed_wheel_unreachable_cycle_gc_observes_runtime_timing_and_terminalizes(
@@ -484,25 +500,11 @@ def test_installed_wheel_unreachable_cycle_gc_observes_runtime_timing_and_termin
 import gc
 import json
 from pathlib import Path
-import sys
-import sysconfig
 
 import atune
 
-gil_disabled = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
-is_cpython = sys.implementation.name == "cpython"
-is_pinned_normal = (
-    is_cpython and sys.version_info[:3] == (3, 10, 22) and not gil_disabled
-)
-is_pinned_free = (
-    is_cpython
-    and sys.version_info[:3] == (3, 14, 0)
-    and sys.version_info.releaselevel == "candidate"
-    and sys.version_info.serial == 3
-    and gil_disabled
-)
+runtime, is_pinned_normal, is_pinned_free = _wheel_gc_runtime()
 needs_safe_point = not is_pinned_normal
-runtime = {"version": sys.version, "gil_disabled": gil_disabled}
 
 storage = str((Path.cwd() / "gc-cycle.db").resolve())
 study = atune.create_study(direction="minimize", seed=7, storage=storage)
@@ -581,33 +583,12 @@ finally:
 assert destroyed == ["collected"], "unreachable cycle was not collected"
 assert callback_errors == [], callback_errors
 assert finalizer_nested is not None, "finalizer nested Trial operation was not observed"
-if is_pinned_normal:
-    assert finalizer_nested["kind"] == "atune_error", finalizer_nested
-    assert finalizer_nested["message"] == (
-        "this trial is already in use on this thread: a Trial method was "
-        "re-entered from inside another one (usually a `__del__` run by the "
-        "garbage collector during a Trial call). Move the work out of the "
-        "finalizer, or call `gc.disable()` around the objective."
-    )
-    assert finalizer_nested["window_armed"] is True
-    observed_timing = "during_parked_frame"
-elif is_pinned_free:
-    assert finalizer_nested["kind"] == "success", finalizer_nested
-    assert finalizer_nested["window_armed"] is True
-    observed_timing = "post_getter_safe_point"
-else:
-    assert (
-        finalizer_nested["kind"] == "success"
-        or (
-            finalizer_nested["kind"] == "atune_error"
-            and "already in use on this thread" in finalizer_nested["message"]
-        )
-    ), finalizer_nested
-    observed_timing = (
-        "observed_reentrant_error"
-        if finalizer_nested["kind"] == "atune_error"
-        else "observed_post_getter_success"
-    )
+observed_timing = _wheel_assert_gc_timing(
+    finalizer_nested,
+    is_pinned_normal=is_pinned_normal,
+    is_pinned_free=is_pinned_free,
+    require_armed=True,
+)
 assert expired is not None and "no longer active" in expired, expired
 reopened = atune.load_study(storage)
 assert [item.state for item in reopened.trials] == ["failed"]
@@ -622,10 +603,12 @@ print(json.dumps({
 """,
         tmp_path,
         timeout_seconds=8,
+        extra_preflight=_GC_RUNTIME_PREFLIGHT,
     )
     assert result["cycle_collected"] is True
     assert "no longer active" in result["expired"]
     assert result["states"] == ["failed"]
+    assert set(result["runtime"]) == {"version", "gil_disabled"}
 
 
 def test_installed_wheel_reachable_study_survives_repeated_params_and_tell(
@@ -966,10 +949,19 @@ print(json.dumps({"checked": 3}))
 @pytest.mark.parametrize("real_optuna", [False, True])
 def test_installed_wheel_optuna_pruned_lazy(tmp_path: Path, real_optuna: bool) -> None:
     if real_optuna:
-        pytest.importorskip(
-            "optuna",
-            reason="real Optuna check uses the pinned optional interop environment",
+        availability = _run_installed(
+            """
+import importlib.util
+import json
+print(json.dumps({"available": importlib.util.find_spec("optuna") is not None}))
+""",
+            tmp_path,
         )
+        assert isinstance(availability.get("available"), bool), availability
+        if not availability["available"]:
+            pytest.skip(
+                "real Optuna check requires Optuna in the installed-wheel interpreter"
+            )
     result = _run_installed(
         r"""
 import json, sys
@@ -1401,99 +1393,121 @@ print(json.dumps({
 def test_installed_wheel_thread_owned_handles_share_one_journal(
     tmp_path: Path,
 ) -> None:
-    # Each thread opens its own handle on one journal-backed study and runs
-    # ask/tell rounds, with reads in between, concurrently with the others.
-    # Handles never cross threads. The reads release the GIL, while `ask` and
-    # `tell` keep it: two handles that recover finalizations at once can lose
-    # the study-wide claim race with "trial lease lost", as worker processes
-    # sharing a journal already can, and this test catches a release that
-    # brings that race into one process. A free-threaded runtime has no GIL to
-    # serialize the handles, so there the race is expected.
     result = _run_installed(
         r"""
+from contextlib import nullcontext
 import json
 import sysconfig
 import threading
+import time
 
 import atune
 
 WORKERS = 4
 ROUNDS = 5
 PATH = "shared.atj"
-
+free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 atune.create_study(direction="minimize", storage=PATH, name="shared", seed=0)
+load_lock = threading.Lock()
 start = threading.Barrier(WORKERS)
-guard = threading.Lock()
-errors = []
-reads = [0] * WORKERS
+errors = [None] * WORKERS
+lost_ask = [False] * WORKERS
+work = [[] for _ in range(WORKERS)]
+
+
+def live_owner(error):
+    return type(error) is atune.AtuneError and str(error) in {
+        "backpressure: study finalization ownership changed during recovery grace",
+        "backpressure: study finalization ownership changed during recovery acquisition",
+    }
+
+
+def lost_lease(error):
+    return type(error) is atune.RetryableError and str(error) == "trial lease lost"
+
+
+def ask(study):
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            return study.ask()
+        except atune.AtuneError as error:
+            # A confirmed live owner blocked this ask before it reserved work.
+            if not free_threaded or not live_owner(error) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
 
 
 def worker(index):
     try:
-        study = atune.load_study(PATH, name="shared")
+        with load_lock if free_threaded else nullcontext():
+            study = atune.load_study(PATH, name="shared")
+            # Reserve one trial per free-threaded handle before their concurrent tells.
+            first_trial = study.ask() if free_threaded else None
         start.wait(timeout=60)
         for round_index in range(ROUNDS):
-            trial = study.ask()
+            try:
+                trial = first_trial if first_trial is not None else ask(study)
+                first_trial = None
+            except atune.RetryableError as error:
+                if not free_threaded or not lost_lease(error):
+                    raise
+                lost_ask[index] = True
+                return
+            number = trial.number
             trial.suggest_float("x", 0.0, 1.0)
-            study.tell(trial, float(index * 100 + round_index))
+            value = float(index * 100 + round_index)
+            try:
+                study.tell(trial, value)
+            except atune.AtuneError as error:
+                if not free_threaded or not (live_owner(error) or lost_lease(error)):
+                    raise
+                # The terminal write may have committed. Verify it at readback.
             assert study.best_trial is not None
             assert len(study.trials) >= round_index + 1
-            assert study.get_trials(states=["complete"])
+            complete = {(t.number, t.value) for t in study.get_trials(states=["complete"])}
+            assert (number, value) in complete, (number, value, complete)
             assert isinstance(study.user_attrs, dict)
-            reads[index] += 1
+            work[index].append((number, value))
         study.set_user_attr(f"worker_{index}", index)
     except BaseException as error:
+        errors[index] = repr(error)
         start.abort()
-        with guard:
-            errors.append(f"worker {index}: {error!r}")
 
 
-threads = [threading.Thread(target=worker, args=(index,)) for index in range(WORKERS)]
+threads = [threading.Thread(target=worker, args=(i,)) for i in range(WORKERS)]
 for thread in threads:
     thread.start()
 for thread in threads:
     thread.join()
 final = atune.load_study(PATH, name="shared")
-trials = final.trials
 print(json.dumps({
-    "free_threaded": bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
-    "errors": errors,
-    "reads": reads,
-    "numbers": sorted(trial.number for trial in trials),
-    "states": sorted({trial.state for trial in trials}),
-    "values": sorted(trial.value for trial in trials),
-    "best_value": final.best_value,
-    "user_attrs": final.user_attrs,
+    "free_threaded": free_threaded, "errors": errors, "lost_ask": lost_ask,
+    "work": work, "attrs": final.user_attrs, "best": final.best_value,
+    "trials": sorted((t.number, t.value, t.state) for t in final.trials),
 }))
 """,
         tmp_path,
         timeout_seconds=120,
     )
-    # Only the named race may xfail: a worker that loses the finalization
-    # claim aborts the barrier, so the others can fail with BrokenBarrierError,
-    # and every other error is a real failure.
-    raced = [error for error in result["errors"] if "trial lease lost" in error]
-    collateral = [error for error in result["errors"] if "BrokenBarrierError" in error]
-    if (
-        result["free_threaded"]
-        and raced
-        and len(raced) + len(collateral) == len(result["errors"])
-    ):
-        pytest.xfail(
-            "handles that recover finalizations at once race for the study's "
-            f"finalization claim, and no GIL serializes them: {result['errors']}"
-        )
-    assert result["errors"] == []
-    assert result["reads"] == [5, 5, 5, 5]
-    assert result["numbers"] == list(range(20))
-    assert result["states"] == ["complete"]
-    assert result["values"] == sorted(
-        float(worker * 100 + round_index)
-        for worker in range(4)
-        for round_index in range(5)
-    )
-    assert result["best_value"] == 0.0
-    assert result["user_attrs"] == {f"worker_{index}": index for index in range(4)}
+    assert result["errors"] == [None] * 4, result
+    expected = sorted(pair for worker in result["work"] for pair in worker)
+    assert result["trials"] == [
+        [number, value, "complete"] for number, value in expected
+    ]
+    assert [number for number, _ in expected] == list(range(len(expected)))
+    finished = {}
+    for index, worker in enumerate(result["work"]):
+        if result["lost_ask"][index]:
+            assert result["free_threaded"] and 0 < len(worker) < 5, result
+        else:
+            assert len(worker) == 5, result
+            finished[f"worker_{index}"] = index
+        assert [value for _, value in worker] == [
+            index * 100 + i for i in range(len(worker))
+        ]
+    assert finished and result["attrs"] == finished
+    assert result["best"] == min(value for _, value in expected)
 
 
 def test_installed_wheel_storage_wait_lets_other_threads_run(tmp_path: Path) -> None:

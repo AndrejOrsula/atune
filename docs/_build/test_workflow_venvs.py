@@ -1,8 +1,4 @@
-"""Workflow venvs start empty, on the interpreter the job installed.
-
-`_temp` outlives jobs on the self-hosted runners, and so does the account's uv
-data, with the managed Pythons in it.
-"""
+"""Workflow venvs start empty, on the interpreter the job installed."""
 
 from __future__ import annotations
 
@@ -38,12 +34,7 @@ def test_fixed_path_venvs_are_cleared() -> None:
 
 
 def test_uv_venvs_use_the_interpreter_setup_python_installed() -> None:
-    """Given only a version, uv prefers a managed CPython of that version.
-
-    On a self-hosted runner sharing an account's uv data that is another build:
-    pyo3 then pairs setup-python's `libpython` with its standard library, and
-    the embedded interpreter cannot import `math`.
-    """
+    """Keep uv and PyO3 on the exact CPython selected by setup-python."""
     seen = 0
     for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
         for interpreter in UV_VENV.findall(path.read_text(encoding="utf-8")):

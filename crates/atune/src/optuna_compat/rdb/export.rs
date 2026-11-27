@@ -631,7 +631,7 @@ mod tests {
         drop(conn);
     }
 
-    /// Requires the same pinned interpreter as the CLI round-trip gate.
+    /// Requires the same pinned interpreter as the CLI round-trip test.
     fn pinned_python() -> OsString {
         let python = env::var_os("ATUNE_OPTUNA_PYTHON").unwrap_or_else(|| "python3".into());
         let output = Command::new(&python)
@@ -647,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Optuna 5.1.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+    #[ignore = "requires Optuna 5.1.0; set ATUNE_OPTUNA_PYTHON"]
     fn real_optuna_loads_the_export() {
         let (_dir, path) = temp_db("optuna");
         let study = single_objective();
@@ -777,9 +777,9 @@ print(json.dumps({
     }
 
     #[test]
-    #[ignore = "requires Optuna 5.1.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+    #[ignore = "requires Optuna 5.1.0; set ATUNE_OPTUNA_PYTHON"]
     fn real_optuna_loads_the_nan_exports() {
-        // The true oracle for FIX A + FIX B: before the fix, `get_trials()` on
+        // Regression check for FIX A + FIX B: before the fix, `get_trials()` on
         // either NaN export raised `AssertionError` and the whole study was
         // unloadable. Now it must succeed, reading the NaN intermediate as `nan`.
         let (_dir, path) = temp_db("optuna_nan");

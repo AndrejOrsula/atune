@@ -1,5 +1,4 @@
-//! Implements [`Sampler`] and runs a study with it, including a check of its
-//! determinism guarantee.
+//! Implement a deterministic [`Sampler`] and use it in a study.
 //!
 //! Run it with:
 //!
@@ -9,26 +8,23 @@
 //!
 //! # The sampler
 //!
-//! [`Stratified`] splits each parameter into `k` equal strata. Trial *n* uses
-//! stratum *n* mod *k*, with a seeded jitter inside it, so each stratum is
-//! visited evenly rather than left to chance.
+//! [`Stratified`] splits each parameter into `k` equal ranges. Trial *n* draws a
+//! seeded value from range *n* mod *k*, visiting each range evenly.
 //!
-//! # This example is Rust-only, on purpose
+//! # Rust-only example
 //!
-//! There is no Python twin: Python cannot implement this Rust trait, so
-//! `examples/parity.toml` marks the file `unpaired`. `cargo dev run-examples`
-//! still executes it, and its assertions check the behavior directly.
+//! Python cannot implement this Rust trait, so `examples/parity.toml` marks it
+//! `unpaired`. `cargo dev run-examples` still checks its assertions.
 //!
-//! # Three things the trait asks of an implementation
+//! # Implementing the trait
 //!
-//! 1. **Derive each draw by name.** The framework's [`sampler_seed`] depends on
-//!    study seed and trial number. Mixing it with the parameter name via
-//!    [`seed::seed_for_name`] makes each value independent of worker, iteration
-//!    order, and other parameters, as in [`atune::Random`].
-//! 2. **Avoid a shared per-trial stream.** Adding or reordering a parameter must
-//!    not change existing values and invalidate the study's history.
-//! 3. **Draw in `[0, 1)`.** [`Distribution::from_unit`] handles scaling, steps,
-//!    rounding, and categories, so the sampler works for every parameter type.
+//! 1. Use [`sampler_seed`] and [`seed::seed_for_name`] to seed each parameter,
+//!    as [`atune::Random`] does. Draws then ignore worker count and parameter
+//!    order.
+//! 2. Keep each parameter's draws independent so adding or reordering fields
+//!    preserves existing values.
+//! 3. Draw in `[0, 1)`; [`Distribution::from_unit`] handles scaling, steps,
+//!    rounding, and categories.
 //!
 //! [`sampler_seed`]: atune::trial::TrialMeta::sampler_seed
 //! [`seed::seed_for_name`]: atune::atune_core::seed::seed_for_name
@@ -46,10 +42,7 @@ const STUDY: &str = "custom_sampler";
 
 const TRIALS: u64 = 64;
 
-/// How many strata each parameter's support is split into.
-///
-/// A divisor of [`TRIALS`], so every stratum is visited the same number of times
-/// and the assertion at the end of `main` is exact rather than approximate.
+/// Divides [`TRIALS`] so each stratum gets the same number of visits.
 const STRATA: u32 = 8;
 
 const SEED: u64 = 42;
@@ -134,7 +127,7 @@ impl Sampler for Stratified {
 
     /// Draws every parameter of the joint space.
     ///
-    /// Samples the declared space together; samplers can use this seam to model
+    /// Samples the declared space together; samplers can use this method to model
     /// correlations between parameters.
     fn sample_relative(
         &self,

@@ -1,7 +1,6 @@
-"""Tiny CPU Lightning regression study with an atune validation callback.
+"""Report validation loss from a CPU Lightning run on synthetic data.
 
-Install the wheel and the adoption/callback requirement locks; run this file.
-No logger, checkpoint, GPU, network dataset, or active display is used.
+Use CPython 3.12 and the CPU training lock in the training callbacks guide.
 """
 
 from __future__ import annotations
@@ -9,13 +8,12 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
+import atune
 import lightning.pytorch as pl
 import optuna
 import torch
 from atune.optuna import to_optuna_study
 from torch.utils.data import DataLoader, TensorDataset
-
-import atune
 
 
 # --8<-- [start:callback]
@@ -32,7 +30,7 @@ class AtuneValidation(pl.Callback):
         if trainer.sanity_checking:
             return
         self.value = float(trainer.callback_metrics["val_loss"].item())
-        # report itself raises atune.Pruned when the scheduler stops the trial.
+        # report() raises atune.Pruned when the scheduler stops the trial.
         self.trial.report(self.value, step=trainer.current_epoch + 1)
         if self.trial.should_prune():
             raise atune.Pruned()
@@ -40,8 +38,6 @@ class AtuneValidation(pl.Callback):
 
 # --8<-- [end:callback]
 class Regression(pl.LightningModule):
-    """One linear layer, trained on a deterministic synthetic dataset."""
-
     def __init__(self, learning_rate: float) -> None:
         super().__init__()
         self.layer = torch.nn.Linear(1, 1)
@@ -64,7 +60,7 @@ class Regression(pl.LightningModule):
 
 
 def main() -> None:
-    """Run three small trials and serialize an Optuna history plot."""
+    """Run three trials and save a temporary Optuna history plot."""
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
     x = torch.linspace(-1.0, 1.0, 64).reshape(-1, 1)

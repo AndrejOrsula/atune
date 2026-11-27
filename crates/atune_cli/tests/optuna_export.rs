@@ -5,7 +5,7 @@
 //! - **Always-run, pure-Rust structural checks**: build a nontrivial atune
 //!   study, export it, and re-parse the op log with `serde_json` — so the format
 //!   is guarded on every `cargo test` without needing Python.
-//! - **A gated real round-trip**: export the same study to a file and shell out
+//! - **An ignored real round-trip**: export the same study to a file and shell out
 //!   to `python3 -c "import optuna; ..."` (pinned Optuna 5.1.0), load it with
 //!   `optuna.load_study(JournalStorage(JournalFileBackend(path)))`, dump the
 //!   trials as JSON, and assert they match what atune exported. Explicitly ignored
@@ -628,7 +628,7 @@ print(json.dumps({"trials": [
     for t in study.get_trials(deepcopy=False)]}))
 "#;
 
-/// /: a multi-objective pruned trial's objective vector survives a
+/// a multi-objective pruned trial's objective vector survives a
 /// real Optuna 5.1.0 journal, atune's import into a durable journal, and
 /// atune's journal and RDB exports read back by Optuna 5.1.0. A pruned trial
 /// without values keeps none in atune and exports as Optuna's own `tell` would.

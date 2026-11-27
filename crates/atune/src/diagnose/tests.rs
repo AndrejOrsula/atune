@@ -1331,9 +1331,8 @@ fn budget_starved_is_silent_for_a_stateless_sampler() {
     );
 }
 
-/// `Tpe` wants at least `MIN_TRIALS_TO_DIAGNOSE` trials (the same floor as
-/// the global gate, so this rule can never fire below the gate) -- exactly
-/// enough trials to clear the gate is exactly enough to satisfy `Tpe` too.
+/// The module requires `MIN_TRIALS_TO_DIAGNOSE` trials, which also satisfies
+/// `Tpe`'s minimum.
 #[test]
 fn budget_starved_is_silent_once_the_generic_floor_is_cleared() {
     let dist = Distribution::try_new_with_float(0.0, 1.0).unwrap();
@@ -1361,7 +1360,7 @@ fn budget_starved_is_silent_once_the_generic_floor_is_cleared() {
 
 // `BudgetStarved`'s generic floor (`MIN_MODEL_TRIALS = 8`, for `Tpe`,
 // `Nsga2` and an unknown sampler) coincides exactly with the module's own
-// `MIN_TRIALS_TO_DIAGNOSE` gate -- both are 8 -- so by the time any
+// `MIN_TRIALS_TO_DIAGNOSE` floor (both are 8), so by the time any
 // rule runs at all, `completed >= 8` already, and the generic floor can
 // never be crossed (see `budget_starved_is_silent_once_the_generic_floor_is_cleared`
 // above). `Random`/`Grid`/`Qmc` have no floor at all.
@@ -1373,7 +1372,7 @@ fn budget_starved_is_silent_once_the_generic_floor_is_cleared() {
 // The single firing test was once
 // `cfg(feature = "cmaes")` only, so `cargo test -p atune --features
 // diagnose` never demonstrated the `GpEi` floor and a `gp`-only build was
-// untested; the two tests below cover both floors, each gated on the
+// untested; the two tests below cover both minimums, each checking the
 // feature its `SamplerChoice` variant needs to exist at all. Exercise both
 // with `cargo test -p atune --all-features`.
 
@@ -1381,7 +1380,7 @@ fn budget_starved_is_silent_once_the_generic_floor_is_cleared() {
 /// 8 -- reachable end to end only when the `gp` feature is compiled in,
 /// since `SamplerChoice::GpEi` only exists then. Uses 3 tuned parameters
 /// (`dim = 3`, so `needed = 12`) because `dim = 1` would give `needed = 4`,
-/// below the module's own 8-trial gate and therefore unreachable regardless
+/// below the module's own 8-trial minimum and therefore unreachable regardless
 /// of the sampler -- the same overlap this whole comment block explains.
 #[cfg(feature = "gp")]
 #[test]

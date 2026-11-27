@@ -185,7 +185,7 @@ impl Storage for SqliteStorage {
             if let Some(template) = &template {
                 // A template's fixed parameters are known before sampling; their
                 // distributions are not, so they carry none and do not enter the
-                // compatibility gate until a `write_params` supplies them.
+                // compatibility check until `write_params` supplies them.
                 for (name, value) in &template.fixed {
                     capability::put_param(tx, id, name, *value, None)?;
                 }

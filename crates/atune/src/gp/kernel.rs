@@ -19,8 +19,6 @@
 //! space, mapped there through
 //! [`Distribution::to_unit`](atune_core::space::Distribution::to_unit), so one
 //! kernel covers every distribution kind.
-// Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
-
 use super::linalg;
 
 /// `√5`, the Matérn-5/2 shape constant.
@@ -347,7 +345,7 @@ mod tests {
         );
     }
 
-    /// THE kernel GOLDEN: closed-form
+    /// Checks the kernel against its closed-form reference value.
     /// Matérn-5/2 values from a 50-dps `mpmath` evaluation.
     #[test]
     fn matern52_matches_the_closed_form() {

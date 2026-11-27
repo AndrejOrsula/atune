@@ -1,21 +1,10 @@
-//! View 9 — doctor findings (the GUI half of `atune doctor`).
+//! View 9: `atune doctor` findings, shown as text.
 //!
-//! The same advisory engine as `atune doctor` and the report's *Findings*
-//! section runs here as text lines. Native study loading uses
-//! [`atune::diagnose::Diagnosis::compute_snapshot`] over the canonical hydrated
-//! snapshot; bundled browser demos use [`atune::diagnose::Diagnosis::compute`]
-//! over their immutable [`StudyView`]. Both paths use sampler `None` — a viewer
-//! has no `--sampler` flag and a study records no sampler, so the two
-//! sampler-dependent findings are omitted exactly as `atune doctor` without
-//! `--sampler` omits them. The rules that did not run are listed under
-//! *Not checked*, and the closing caption says where to get the sampler ones.
-//! The three states mirror the doctor and the report: findings, all-clear
-//! (qualified whenever a rule did not run), or too-few-trials.
-//!
-//! The lines are **precomputed once** into [`StudyData`](crate::data::StudyData)
-//! rather than per frame, for the same reason the importances are: the
-//! engine's `Inert` rule runs PED-ANOVA, which has no business inside an
-//! immediate-mode redraw.
+//! Native studies use [`Diagnosis::compute_snapshot`]; browser demos use
+//! [`Diagnosis::compute`]. Both run without a configured sampler, so
+//! sampler-dependent checks are listed as not checked. The headline only says
+//! all clear when every check ran. Findings are precomputed because the inert
+//! check runs PED-ANOVA.
 
 use atune::diagnose;
 use atune::diagnose::Diagnosis;
@@ -23,16 +12,12 @@ use atune::diagnose::Diagnosis;
 use atune_core::study::StudySnapshot;
 use atune_core::study::StudyView;
 
-/// Renders the diagnosis of `view` as display lines — one finding per
-/// stanza (message, fix, optional paste-ready `try:`) or the all-clear line,
-/// then the rules that did not run; or the single too-few line.
+/// Formats findings, skipped checks, or the insufficient-data message.
 pub(crate) fn finding_lines(view: &StudyView) -> Vec<String> {
     finding_lines_for(&Diagnosis::compute(view, None))
 }
 
-/// Renders findings from one canonical hydrated observer snapshot. The policy,
-/// constraints, and trial population therefore come from the same observation
-/// as the GUI's best, history, Pareto, and importance views.
+/// Formats findings from the same hydrated snapshot used by the other views.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finding_lines_snapshot(snapshot: &StudySnapshot) -> Vec<String> {
     finding_lines_for(&Diagnosis::compute_snapshot(snapshot, None))
@@ -41,14 +26,14 @@ pub(crate) fn finding_lines_snapshot(snapshot: &StudySnapshot) -> Vec<String> {
 fn finding_lines_for(diagnosis: &Diagnosis) -> Vec<String> {
     if diagnosis.insufficient_data {
         return vec![format!(
-            "Too few trials to say anything yet ({} completed; the doctor needs at least {}).",
+            "Too few trials: {} complete; at least {} needed.",
             diagnosis.completed,
             diagnose::MIN_TRIALS_TO_DIAGNOSE,
         )];
     }
     if diagnosis.findings.is_empty() && diagnosis.unchecked.is_empty() {
         return vec![format!(
-            "{} completed trial(s) checked: nothing looks like it is costing you budget.",
+            "{} completed trials checked; no budget issues found.",
             diagnosis.completed,
         )];
     }
@@ -63,8 +48,7 @@ fn finding_summary(diagnosis: &Diagnosis) -> Vec<String> {
     let mut lines = Vec::new();
     if diagnosis.findings.is_empty() {
         lines.push(format!(
-            "{} completed trial(s) checked: nothing the checks that ran found is costing you \
-             budget.",
+            "{} completed trials checked; no issues found in checks that ran.",
             diagnosis.completed,
         ));
     }
@@ -97,11 +81,7 @@ fn append_unchecked(lines: &mut Vec<String>, diagnosis: &Diagnosis) {
 
 fn append_advice(lines: &mut Vec<String>) {
     lines.push(String::new());
-    lines.push(
-        "Advice from `atune doctor`, computed without a configured sampler; run \
-         `atune doctor --sampler ...` for the two sampler-dependent findings."
-            .to_owned(),
-    );
+    lines.push("For sampler-dependent findings, run `atune doctor --sampler ...`.".to_owned());
 }
 
 #[cfg(test)]
@@ -126,13 +106,10 @@ mod tests {
         trial
     }
 
-    /// A pressed bound earns a boundary finding with its paste-ready line;
-    /// the caption closes the list.
     #[test]
     fn a_pressed_bound_yields_a_finding_stanza() {
         let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
         for n in 0..16_u32 {
-            // The best values crowd the upper band; the rest sit interior.
             let x = if n < 8 {
                 99.0 + f64::from(n) * 0.1
             } else {
@@ -152,12 +129,9 @@ mod tests {
         );
     }
 
-    /// A clean study whose sampler and inert rules did not run is not an
-    /// all-clear: the headline is qualified and the skipped rules are named.
     #[test]
     fn a_clean_study_names_the_checks_that_did_not_run() {
         let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);
-        // The best four spread across the range; the rest sit mid-range.
         let spread = [10.0, 35.0, 60.0, 85.0];
         for n in 0..16_u32 {
             let x = spread.get(n as usize).copied().unwrap_or(50.0);
@@ -166,11 +140,11 @@ mod tests {
         let lines = super::finding_lines(&view);
         let text = lines.join("\n");
         assert!(
-            lines[0].contains("nothing the checks that ran found"),
+            lines[0].contains("no issues found in checks that ran"),
             "a qualified headline:\n{text}"
         );
         assert!(
-            !text.contains("nothing looks like it is costing you budget"),
+            !text.contains("no budget issues found"),
             "no unqualified all-clear:\n{text}"
         );
         for expected in [
@@ -183,7 +157,6 @@ mod tests {
         }
     }
 
-    /// Below the doctor floor the view says so instead of guessing.
     #[test]
     fn too_few_trials_say_so() {
         let mut view = StudyView::new(STUDY, vec![Direction::Minimize], None);

@@ -15,20 +15,18 @@
 //! best.param.y: -0.05372798507453446
 //! ```
 //!
-//! **Why the comparison is over parsed bits and not over text.** Rust's `{}`/`{:e}`
+//! Rust's `{}`/`{:e}`
 //! and Python's `repr`/`f"{v:e}"` spell the *same* `f64` differently (`e0` against
-//! `e+00`, `1` against `1.0`), so a text diff would fail on formatting while a bit
-//! comparison asserts exactly the claim being made: the two languages computed the
-//! same number. Both arms print floats shortest-round-trip (`{:?}` and `repr`), so
-//! the text recovers the exact bits on parse.
+//! `e+00`, `1` against `1.0`). Parsing the values avoids formatting differences;
+//! comparing their bits checks that both examples computed the same number. Each
+//! prints floats in shortest-round-trip form (`{:?}` and `repr`), so parsing
+//! recovers the original bits.
 //!
-//! **Which fields are floats is decided by the key, not by whether the text
-//! happens to parse.** `trials: 256` parses as an `f64` perfectly well, and two
-//! `best.number`s above 2^53 that differ by one would compare *equal* as floats —
-//! a false pass. Only `best.value`, `best.value.<metric>` and `best.param.<name>`
-//! are float-valued, and even those fall back to a byte comparison when
-//! either side is not a number, because a categorical parameter's value is a
-//! label.
+//! Field names determine which values are floats. Parsing `trials: 256` as an
+//! `f64` could make distinct integers above 2^53 appear equal. Only
+//! `best.value`, `best.value.<metric>`, and `best.param.<name>` are float fields.
+//! If either value is not a number, the comparison uses the text so categorical
+//! parameter labels remain exact.
 
 use crate::error::{Error, ParityMismatch, Result};
 
@@ -65,15 +63,14 @@ pub struct Block {
 /// How two blocks are compared.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Compare {
-    /// Every field bit-equal. The default, and the only mode a golden uses.
+    /// Every field has the same bits. The default and the mode used for saved output.
     ParityBlock,
     /// Trial number and every parameter bit-equal; the objective value(s)
     /// compared to a relative tolerance instead.
     ///
-    /// For an objective that genuinely cannot be spelled identically in both
-    /// languages — one whose Python arm reduces with numpy, say. The parameters
-    /// are the part of the claim that belongs to atune; the value belongs to the
-    /// objective.
+    /// For objectives that cannot produce identical values in both languages,
+    /// such as Python objectives reduced with `NumPy`. Parameters still match by
+    /// bits; objective values use this tolerance.
     ParamsOnly {
         /// The relative tolerance the value(s) must agree to.
         tolerance: f64,
@@ -83,7 +80,7 @@ pub enum Compare {
 /// One side of a comparison: what it is, and what it printed.
 #[derive(Debug, Clone)]
 pub struct Side {
-    /// How the failure message names it, e.g. `the Rust arm`.
+    /// How the failure message names it, e.g. `the Rust example`.
     pub label: String,
     /// Its block.
     pub block: Block,
@@ -103,7 +100,7 @@ impl Block {
     /// when its header uses an unsupported version, when a required key is absent,
     /// or when the `best.param.*` lines are not last and ascending. Every one of
     /// those is a printer that does not meet the format, and a lenient parser here
-    /// would turn a broken printer into a green gate.
+    /// would let a broken printer pass the check.
     pub fn parse(source: &str, origin: &str) -> Result<Self> {
         let lines: Vec<&str> = source.lines().collect();
         let start = lines
@@ -155,7 +152,7 @@ impl Block {
     /// The block's canonical text: the header, the fields, one trailing newline.
     ///
     /// A round trip through [`parse`](Self::parse) is the identity on a valid
-    /// block, which is what lets a golden be written from a parsed block and
+    /// block, which lets saved output be written from a parsed block and
     /// re-read without normalisation.
     #[must_use]
     pub fn render(&self) -> String {
@@ -271,8 +268,7 @@ pub fn compare(pair: &str, left: &Side, right: &Side, mode: Compare) -> Result<(
             "header",
             text(&left.block.header),
             text(&right.block.header),
-            "the header line carries the block's format version; a format change is a version \
-             bump on both arms, never a silent reinterpretation",
+            "both examples must use the same block version; update the format version in both",
         ));
     }
 
@@ -283,7 +279,7 @@ pub fn compare(pair: &str, left: &Side, right: &Side, mode: Compare) -> Result<(
             (Some((key, ours)), Some((other_key, others))) if key == other_key => {
                 compare_value(pair, left, right, key, ours, others, mode)?;
             }
-            // Different keys at the same position: one arm prints a field the
+            // Different keys at the same position: one example prints a field the
             // other does not, or prints them in a different order. Either way the
             // two blocks are not describing the same run.
             (mine, theirs) => {
@@ -294,8 +290,8 @@ pub fn compare(pair: &str, left: &Side, right: &Side, mode: Compare) -> Result<(
                     "<key order>",
                     key_at(mine),
                     key_at(theirs),
-                    "both arms print the same keys, in the same order, with the `best.param.*` \
-                     lines sorted by name",
+                    "both examples must print the same keys in the same order; sort `best.param.*` \
+                     lines by name",
                 ));
             }
         }
@@ -321,7 +317,7 @@ fn compare_value(
         (true, Ok(ours), Ok(others)) => Some((ours, others)),
         // Not a float-valued key, or a value that is not a number on one of the
         // two sides (a categorical parameter's label). Byte comparison, which is
-        // what the parity gate asks of a string-valued field.
+        // what this format requires for string values.
         _ => None,
     };
 
@@ -370,8 +366,7 @@ fn compare_value(
         key,
         float_text(ours_float),
         float_text(others_float),
-        "float-valued fields are compared as `f64::to_bits` after parsing: the two arms computed \
-         different numbers, however similar they print",
+        "the parsed float bits differ, even if their printed forms look similar",
     ))
 }
 
@@ -472,7 +467,7 @@ fn split_field<'a>(line: &'a str, origin: &str, number: usize) -> Result<(&'a st
     Ok((key, value))
 }
 
-/// The last few lines of what an arm printed, for a "no block" message.
+/// The last few lines of output, for a "no block" message.
 fn tail(source: &str) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let from = lines.len().saturating_sub(3);
@@ -525,16 +520,17 @@ mod tests {
 
     #[test]
     fn parse_refuses_output_with_no_block() {
-        let error = Block::parse("best trial #151: f = 1.865055\n", "the Rust arm").unwrap_err();
+        let error =
+            Block::parse("best trial #151: f = 1.865055\n", "the Rust example").unwrap_err();
         let Error::Arm { origin, detail } = &error else {
-            panic!("expected an arm error, got {error:?}");
+            panic!("expected an example error, got {error:?}");
         };
-        assert_eq!(origin, "the Rust arm");
+        assert_eq!(origin, "the Rust example");
         assert!(
             detail.contains("printed no `atune-parity/1` block"),
             "{detail}"
         );
-        // The tail is quoted, so the message shows what the arm did print.
+        // The tail shows what the example printed.
         assert!(detail.contains("best trial #151"), "{detail}");
     }
 
@@ -554,7 +550,7 @@ mod tests {
             let source = format!("{}{line}\n", printed("", "1.5", "0.25"));
             let error = Block::parse(&source, "test").unwrap_err();
             let Error::Arm { detail, .. } = &error else {
-                panic!("expected an arm error, got {error:?}");
+                panic!("expected an example error, got {error:?}");
             };
             assert!(detail.contains(needle), "{line:?} -> {detail}");
         }
@@ -565,7 +561,7 @@ mod tests {
         let source = format!("{}best.param.y: 0.5\n", printed("", "1.5", "0.25"));
         let error = Block::parse(&source, "test").unwrap_err();
         let Error::Arm { detail, .. } = &error else {
-            panic!("expected an arm error, got {error:?}");
+            panic!("expected an example error, got {error:?}");
         };
         assert!(detail.contains("appears twice"), "{detail}");
     }
@@ -577,7 +573,7 @@ mod tests {
                       0.25\n";
         let error = Block::parse(source, "test").unwrap_err();
         let Error::Arm { detail, .. } = &error else {
-            panic!("expected an arm error, got {error:?}");
+            panic!("expected an example error, got {error:?}");
         };
         assert!(detail.contains("after `best.param.y`"), "{detail}");
     }
@@ -587,7 +583,7 @@ mod tests {
         let source = format!("{}sampler_note: late\n", printed("", "1.5", "0.25"));
         let error = Block::parse(&source, "test").unwrap_err();
         let Error::Arm { detail, .. } = &error else {
-            panic!("expected an arm error, got {error:?}");
+            panic!("expected an example error, got {error:?}");
         };
         assert!(detail.contains("after a `best.param.*` line"), "{detail}");
     }
@@ -602,7 +598,7 @@ mod tests {
             let source = printed("", "1.5", "0.25").replace(missing, "");
             let error = Block::parse(&source, "test").unwrap_err();
             let Error::Arm { detail, .. } = &error else {
-                panic!("expected an arm error, got {error:?}");
+                panic!("expected an example error, got {error:?}");
             };
             assert!(detail.contains("has no"), "{missing} -> {detail}");
         }
@@ -614,7 +610,7 @@ mod tests {
                       Random\nbest.number: 0\nbest.value: 1.0\n";
         let error = Block::parse(source, "test").unwrap_err();
         let Error::Arm { detail, .. } = &error else {
-            panic!("expected an arm error, got {error:?}");
+            panic!("expected an example error, got {error:?}");
         };
         assert!(detail.contains("asserts nothing"), "{detail}");
     }
@@ -623,15 +619,21 @@ mod tests {
     fn floats_compare_by_bits_not_by_text() {
         // The same f64, spelled three ways. A text diff would fail on every one
         // of these; a bit comparison passes, which is the claim being made.
-        let left = side("the Rust arm", &printed("", "1.0", "0.25"));
-        let right = side("the Python arm", &printed("", "1e0", "2.5e-1"));
+        let left = side("the Rust example", &printed("", "1.0", "0.25"));
+        let right = side("the Python example", &printed("", "1e0", "2.5e-1"));
         super::compare("rastrigin", &left, &right, Compare::ParityBlock).unwrap();
     }
 
     #[test]
     fn a_float_mismatch_prints_both_values_and_their_bits() {
-        let left = side("the Rust arm", &printed("", "1.8650553405295156", "0.25"));
-        let right = side("the Python arm", &printed("", "1.8650553405295158", "0.25"));
+        let left = side(
+            "the Rust example",
+            &printed("", "1.8650553405295156", "0.25"),
+        );
+        let right = side(
+            "the Python example",
+            &printed("", "1.8650553405295158", "0.25"),
+        );
         let error = super::compare("rastrigin", &left, &right, Compare::ParityBlock).unwrap_err();
         let Error::Parity(mismatch) = &error else {
             panic!("expected a parity error, got {error:?}");
@@ -641,16 +643,16 @@ mod tests {
         let rendered = error.to_string();
         assert!(rendered.contains("0x3ffdd74444ccdee0"), "{rendered}");
         assert!(rendered.contains("0x3ffdd74444ccdee1"), "{rendered}");
-        assert!(rendered.contains("the Rust arm"), "{rendered}");
-        assert!(rendered.contains("the Python arm"), "{rendered}");
+        assert!(rendered.contains("the Rust example"), "{rendered}");
+        assert!(rendered.contains("the Python example"), "{rendered}");
     }
 
     #[test]
     fn an_unsupported_header_is_rejected_before_comparison() {
         let source = printed("", "1.5", "0.25").replace("atune-parity/1", "atune-parity/2");
-        let error = Block::parse(&source, "the Python arm").unwrap_err();
+        let error = Block::parse(&source, "the Python example").unwrap_err();
         let Error::Arm { detail, .. } = &error else {
-            panic!("expected an arm error, got {error:?}");
+            panic!("expected an example error, got {error:?}");
         };
         assert!(
             detail.contains("unsupported parity block header"),
@@ -661,9 +663,9 @@ mod tests {
 
     #[test]
     fn a_string_mismatch_is_byte_compared() {
-        let left = side("the Rust arm", &printed("", "1.5", "0.25"));
+        let left = side("the Rust example", &printed("", "1.5", "0.25"));
         let right = side(
-            "the Python arm",
+            "the Python example",
             &printed("", "1.5", "0.25").replace("sampler: Random", "sampler: Tpe"),
         );
         let error = super::compare("rastrigin", &left, &right, Compare::ParityBlock).unwrap_err();
@@ -678,10 +680,10 @@ mod tests {
     #[test]
     fn an_extra_key_is_reported_with_the_key_that_is_missing() {
         let left = side(
-            "the Rust arm",
+            "the Rust example",
             &format!("{}best.param.z: 0.5\n", printed("", "1.5", "0.25")),
         );
-        let right = side("the Python arm", &printed("", "1.5", "0.25"));
+        let right = side("the Python example", &printed("", "1.5", "0.25"));
         let error = super::compare("rastrigin", &left, &right, Compare::ParityBlock).unwrap_err();
         let rendered = error.to_string();
         assert!(rendered.contains("`best.param.z`"), "{rendered}");
@@ -690,14 +692,17 @@ mod tests {
 
     #[test]
     fn params_only_holds_the_value_to_a_tolerance_and_the_params_to_bits() {
-        let left = side("the Rust arm", &printed("", "1.0", "0.25"));
-        let right = side("the Python arm", &printed("", "1.0000000000001", "0.25"));
+        let left = side("the Rust example", &printed("", "1.0", "0.25"));
+        let right = side(
+            "the Python example",
+            &printed("", "1.0000000000001", "0.25"),
+        );
         let mode = Compare::ParamsOnly { tolerance: 1e-12 };
         super::compare("numpy_objective", &left, &right, mode).unwrap();
 
         // The parameters are not covered by the tolerance: they are atune's half
         // of the claim, and they stay bit-equal.
-        let drifted = side("the Python arm", &printed("", "1.0", "0.2500000000001"));
+        let drifted = side("the Python example", &printed("", "1.0", "0.2500000000001"));
         let error = super::compare("numpy_objective", &left, &drifted, mode).unwrap_err();
         let Error::Parity(mismatch) = &error else {
             panic!("expected a parity error, got {error:?}");
@@ -705,7 +710,7 @@ mod tests {
         assert_eq!(mismatch.key, "best.param.x");
 
         // And a value outside the tolerance still fails, with the tolerance named.
-        let far = side("the Python arm", &printed("", "1.001", "0.25"));
+        let far = side("the Python example", &printed("", "1.001", "0.25"));
         let error = super::compare("numpy_objective", &left, &far, mode).unwrap_err();
         assert!(error.to_string().contains("params-only"), "{error}");
     }

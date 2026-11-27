@@ -8,9 +8,8 @@
 //! unmistakable, while the *multimodal* ones (Rastrigin, Ackley) keep the
 //! comparison honest.
 //!
-//! The objective functions are pure and in-house: the reference clones
-//! under `references/` were consulted for the canonical formulae and domains,
-//! none of their code is used.
+//! The objective functions are pure and implemented from the canonical
+//! formulae and domains. No reference implementation code is used.
 
 use crate::kernel;
 use atune_core::Result;
@@ -22,7 +21,7 @@ use std::f64::consts::{E, PI};
 /// A missing or non-float coordinate means the space and the problem have
 /// drifted apart — a wiring defect in the harness, never a search outcome — and
 /// the old silent `NaN` turned it into a benchmark row that merely never won.
-/// The value contract stays total, because these oracles are called from
+/// The value contract stays total because these checks are called from
 /// infallible objective closures and this crate does not panic in library code;
 /// what changes is that a debug build stops on it instead of averaging it in.
 fn coordinate(assignment: &Assignment, name: &str) -> f64 {
@@ -107,7 +106,7 @@ struct Var {
 /// to [`harness::optimize`](crate::harness::optimize).
 #[derive(Debug, Clone)]
 pub struct Problem {
-    /// A short label, used in reports and golden keys.
+    /// A short label, used in reports and stable result keys.
     name: String,
     /// The decision variables, in the order the objective reads them.
     vars: Vec<Var>,
@@ -354,8 +353,8 @@ impl Problem {
     ///
     /// The offset `cᵢ` alternates `+1.234 / −2.345` exactly as
     /// [`shifted_sphere`](Problem::new_with_shifted_sphere), so the optimum is not a Sobol
-    /// warmup node (no "lucky exact hit" — the vacuous-oracle trap,
-    /// `docs/project/contributing.md#numerical-validation`).
+    /// warmup node, so a lucky exact hit cannot make the check pass
+    /// (`docs/project/contributing.md#numerical-validation`).
     /// Minimum `0` at `c`.
     #[must_use]
     #[expect(
@@ -462,7 +461,7 @@ impl Problem {
     }
 }
 
-/// A **cost-varying** two-objective problem for the CARBS oracle: a bowl in the
+/// A **cost-varying** two-objective problem for the CARBS check: a bowl in the
 /// tuning parameters whose loss is bought down by a **resource** knob that also
 /// makes each evaluation more expensive.
 ///
@@ -471,8 +470,8 @@ impl Problem {
 /// `r ∈ [0, 1]`:
 ///
 /// - **performance loss** (minimize): `f(x, r) = Σ (xᵢ − cᵢ)² − gain·r`. The bowl
-///   is shifted **off the Sobol grid** (`cᵢ` alternating `+1.234 / −2.345`, the
-///   vacuous-oracle guard), and more resource lowers the loss — so the *global*
+///   is shifted **off the Sobol grid** (`cᵢ` alternating `+1.234 / −2.345`, which
+///   prevents a lucky warmup hit), and more resource lowers the loss — so the *global*
 ///   optimum sits at the **most expensive** corner `r = 1`.
 /// - **cost** (minimize): `cost(r) = exp(cost_rate·r)`, independent of `x`,
 ///   growing from `1` at `r = 0` to `exp(cost_rate)` at `r = 1`.

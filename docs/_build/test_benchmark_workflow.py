@@ -1,8 +1,10 @@
-"""Regression tests for the self-hosted benchmark harness installation."""
+"""Contract and runtime tests for the hosted benchmark workflow."""
 
 from __future__ import annotations
 
+import hashlib
 import os
+import shlex
 import stat
 import subprocess
 from pathlib import Path
@@ -118,11 +120,11 @@ fi
 
 
 def _run_script(
-    script: str, *, env: dict[str, str]
+    script: str, *, env: dict[str, str], cwd: Path = ROOT
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["/bin/bash", "-c", script],
-        cwd=ROOT,
+        cwd=cwd,
         env=env,
         capture_output=True,
         text=True,
@@ -252,8 +254,7 @@ def test_smoke_install_failure_is_optional_but_page_install_failure_is_required(
 def test_optuna_setup_allocates_distinct_venvs_and_preserves_stale_environment(
     tmp_path: Path,
 ) -> None:
-    runner_temp = tmp_path / "runner temp"
-    runner_temp.mkdir()
+    environment, fake_bin, runner_temp, github_output = _optuna_environment(tmp_path)
     stale_venv = runner_temp / "bench-venv"
     stale_metadata = (
         stale_venv / "lib" / "python3.10" / "site-packages" / "alembic-1.20.0.dist-info"
@@ -261,18 +262,11 @@ def test_optuna_setup_allocates_distinct_venvs_and_preserves_stale_environment(
     stale_metadata.mkdir(parents=True)
     sentinel = stale_venv / "user-owned-sentinel"
     sentinel.write_text("preserve me", encoding="utf-8")
-    github_output = tmp_path / "github output"
-    github_output.write_text("", encoding="utf-8")
-
     setup_scripts: list[str] = []
     for job_name, install_name in OPTUNA_CASES:
         script = named_step(job_name, install_name)["run"]
         setup_scripts.append(script)
 
-    environment = os.environ.copy()
-    environment.pop("LD_PRELOAD", None)
-    fake_bin = tmp_path / "fake tools"
-    fake_bin.mkdir()
     _write_executable(
         fake_bin / "python",
         r"""#!/usr/bin/env bash
@@ -300,12 +294,6 @@ PYTHON
 chmod +x "$venv/bin/pip" "$venv/bin/python"
 """,
     )
-    environment["PATH"] = os.pathsep.join((str(fake_bin), os.defpath))
-    environment.update(
-        RUNNER_TEMP=str(runner_temp),
-        GITHUB_OUTPUT=str(github_output),
-    )
-
     for script in setup_scripts:
         for _ in range(2):
             setup = _run_script(script, env=environment)
@@ -329,10 +317,7 @@ chmod +x "$venv/bin/pip" "$venv/bin/python"
 def test_optuna_install_failure_does_not_publish_python(
     tmp_path: Path, job_name: str, install_name: str
 ) -> None:
-    runner_temp = tmp_path / "runner temp"
-    runner_temp.mkdir()
-    fake_bin = tmp_path / "fake tools"
-    fake_bin.mkdir()
+    environment, fake_bin, _, github_output = _optuna_environment(tmp_path)
     _write_executable(
         fake_bin / "python",
         r"""#!/usr/bin/env bash
@@ -348,6 +333,28 @@ fi
 exit 41
 """,
     )
+    failed = _run_script(named_step(job_name, install_name)["run"], env=environment)
+
+    assert failed.returncode != 0
+    assert github_output.read_text(encoding="utf-8") == ""
+
+
+def _artifact_environment(tmp_path: Path, *, runner_temp: Path) -> dict[str, str]:
+    runner_temp.mkdir(parents=True, exist_ok=True)
+    return {
+        **os.environ,
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "github summary"),
+    }
+
+
+def _optuna_environment(
+    tmp_path: Path,
+) -> tuple[dict[str, str], Path, Path, Path]:
+    runner_temp = tmp_path / "runner temp"
+    runner_temp.mkdir()
+    fake_bin = tmp_path / "fake tools"
+    fake_bin.mkdir()
     github_output = tmp_path / "github output"
     github_output.write_text("", encoding="utf-8")
     environment = {
@@ -357,8 +364,231 @@ exit 41
         "GITHUB_OUTPUT": str(github_output),
     }
     environment.pop("LD_PRELOAD", None)
+    return environment, fake_bin, runner_temp, github_output
 
-    failed = _run_script(named_step(job_name, install_name)["run"], env=environment)
 
-    assert failed.returncode != 0
-    assert github_output.read_text(encoding="utf-8") == ""
+def _verify_checksums(evidence: Path, names: tuple[str, ...]) -> None:
+    manifest = evidence / "SHA256SUMS"
+    entries = [line.split(maxsplit=1) for line in manifest.read_text().splitlines()]
+    assert {name for _, name in entries} == set(names)
+    for digest, name in entries:
+        assert hashlib.sha256((evidence / name).read_bytes()).hexdigest() == digest
+
+
+def _write_page_evidence_inputs(runner_temp: Path, docs_text: str) -> Path:
+    candidate = runner_temp / "atune-benchmark-page"
+    candidate.mkdir(parents=True)
+    contents = {
+        "summary.json": '{"run":"fixture"}\n',
+        "benchmark.html": "<html>fixture</html>\n",
+        "report.md": "# Report\n",
+    }
+    for name, body in contents.items():
+        (candidate / name).write_text(body, encoding="utf-8")
+    (candidate / "secret-not-an-artifact.txt").write_text("private", encoding="utf-8")
+    (runner_temp / "atune-benchmark-docs.md").write_text(docs_text, encoding="utf-8")
+    return candidate
+
+
+def test_curve_evidence_preparation_replaces_stale_outputs_on_rerun(
+    tmp_path: Path,
+) -> None:
+    cwd = tmp_path / "job workspace"
+    cwd.mkdir()
+    curves = cwd / "curves.txt"
+    curves.write_text("curve data\n", encoding="utf-8")
+    environment = _artifact_environment(tmp_path, runner_temp=tmp_path / "runner temp")
+    prepare = named_step("regression", "prepare benchmark evidence")["run"]
+
+    complete = _run_script(prepare, env=environment, cwd=cwd)
+    evidence = cwd / "benchmark-evidence" / "regression"
+    assert complete.returncode == 0, complete.stdout + complete.stderr
+    _verify_checksums(evidence, ("curves.txt",))
+
+    curves.unlink()
+    missing = _run_script(prepare, env=environment, cwd=cwd)
+
+    assert missing.returncode != 0
+    assert not (evidence / "curves.txt").exists()
+    assert not (evidence / "SHA256SUMS").exists()
+    assert (evidence / "STATUS.txt").is_file()
+
+
+def test_page_evidence_preparation_copies_only_expected_products_and_checksums(
+    tmp_path: Path,
+) -> None:
+    runner_temp = tmp_path / "runner temp"
+    _write_page_evidence_inputs(runner_temp, "# Generated benchmarks\n")
+    docs = runner_temp / "atune-benchmark-docs.md"
+
+    cwd = tmp_path / "job workspace"
+    cwd.mkdir()
+    environment = _artifact_environment(tmp_path, runner_temp=runner_temp)
+    step = named_step("page", "prepare generated page evidence")
+    prepared = _run_script(step["run"], env=environment, cwd=cwd)
+
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    evidence = cwd / "benchmark-evidence" / "page"
+    assert {path.name for path in evidence.iterdir()} == {
+        "summary.json",
+        "benchmark.html",
+        "report.md",
+        "benchmarks.md",
+        "SHA256SUMS",
+    }
+    assert (evidence / "benchmarks.md").read_text(encoding="utf-8") == docs.read_text(
+        encoding="utf-8"
+    )
+    _verify_checksums(
+        evidence,
+        ("summary.json", "benchmark.html", "report.md", "benchmarks.md"),
+    )
+
+
+def test_page_evidence_preparation_fails_and_records_partial_outputs(
+    tmp_path: Path,
+) -> None:
+    runner_temp = tmp_path / "runner temp"
+    candidate = _write_page_evidence_inputs(runner_temp, "# Partial docs\n")
+    cwd = tmp_path / "job workspace"
+    cwd.mkdir()
+    environment = _artifact_environment(tmp_path, runner_temp=runner_temp)
+
+    prepare = named_step("page", "prepare generated page evidence")["run"]
+    complete = _run_script(
+        prepare,
+        env=environment,
+        cwd=cwd,
+    )
+    assert complete.returncode == 0, complete.stdout + complete.stderr
+    evidence = cwd / "benchmark-evidence" / "page"
+    assert (evidence / "SHA256SUMS").is_file()
+
+    (candidate / "benchmark.html").unlink()
+    partial = _run_script(prepare, env=environment, cwd=cwd)
+
+    assert partial.returncode != 0
+    assert (evidence / "summary.json").is_file()
+    assert (evidence / "report.md").is_file()
+    assert not (evidence / "benchmark.html").exists()
+    assert not (evidence / "SHA256SUMS").exists()
+    status = (evidence / "STATUS.txt").read_text(encoding="utf-8")
+    assert "benchmark.html" in status
+    assert {path.name for path in evidence.iterdir()} == {
+        "summary.json",
+        "report.md",
+        "benchmarks.md",
+        "STATUS.txt",
+    }
+
+
+def test_kurobako_evidence_preparation_reports_optional_skip_and_rejects_partial_run(
+    tmp_path: Path,
+) -> None:
+    cwd = tmp_path / "job workspace"
+    cwd.mkdir()
+    runner_temp = tmp_path / "runner temp"
+    environment = _artifact_environment(tmp_path, runner_temp=runner_temp)
+    prepare = named_step("kurobako", "prepare kurobako evidence")["run"]
+
+    skipped = _run_script(
+        prepare.replace("${{ steps.install.outputs.installed }}", "false"),
+        env=environment,
+        cwd=cwd,
+    )
+    assert skipped.returncode == 0, skipped.stdout + skipped.stderr
+    skipped_evidence = cwd / "benchmark-evidence" / "kurobako"
+    assert (skipped_evidence / "STATUS.txt").read_text(encoding="utf-8").find(
+        "no live benchmark evidence"
+    ) >= 0
+
+    kuro_out = runner_temp / "kurobako-out"
+    kuro_out.mkdir()
+    (kuro_out / "report.md").write_text("# Report\n", encoding="utf-8")
+    (kuro_out / "summary.json").write_text("{}\n", encoding="utf-8")
+    (kuro_out / "benchmark.html").write_text(
+        "<html>complete</html>\n", encoding="utf-8"
+    )
+    installed_prepare = prepare.replace(
+        "${{ steps.install.outputs.installed }}", "true"
+    )
+    completed = _run_script(installed_prepare, env=environment, cwd=cwd)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert (skipped_evidence / "SHA256SUMS").is_file()
+
+    (kuro_out / "benchmark.html").unlink()
+    partial = _run_script(
+        installed_prepare,
+        env=environment,
+        cwd=cwd,
+    )
+    assert partial.returncode != 0
+    status = (skipped_evidence / "STATUS.txt").read_text(encoding="utf-8")
+    assert "benchmark.html" in status
+    assert not (skipped_evidence / "benchmark.html").exists()
+    assert not (skipped_evidence / "SHA256SUMS").exists()
+
+
+def test_workflow_uses_hosted_x64_and_public_run_artifacts() -> None:
+    document = workflow()
+    configured_events = document.get("on", document.get(True, {}))
+    assert set(configured_events) == {"schedule", "workflow_dispatch"}
+    for job in document["jobs"].values():
+        assert job["runs-on"] == "ubuntu-24.04"
+        assert "bootstrap_rustup_path.sh" not in str(job)
+
+    uploads = [
+        step
+        for job in document["jobs"].values()
+        for step in job["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    ]
+    assert uploads
+    assert all(step["with"]["retention-days"] == 30 for step in uploads)
+    assert all(
+        "${{ github.run_id }}-${{ github.run_attempt }}" in step["with"]["name"]
+        for step in uploads
+    )
+    assert all(
+        step["with"]["path"].startswith("benchmark-evidence/") for step in uploads
+    )
+    assert all(".." not in step["with"]["path"] for step in uploads)
+    strict = [step for step in uploads if not step.get("continue-on-error")]
+    diagnostics = [
+        step
+        for step in uploads
+        if "failure()" in step.get("if", "") or "cancelled()" in step.get("if", "")
+    ]
+    assert strict
+    assert all(step["with"]["if-no-files-found"] == "error" for step in strict)
+    assert all(step.get("continue-on-error") is True for step in diagnostics)
+    assert all(step["with"]["if-no-files-found"] == "warn" for step in diagnostics)
+
+
+def test_page_summary_download_instructions_work_from_repository_root(
+    tmp_path: Path,
+) -> None:
+    _write_page_evidence_inputs(tmp_path, "# Regenerated benchmarks\n")
+    summary = tmp_path / "step summary.md"
+    env = dict(
+        os.environ,
+        RUNNER_TEMP=str(tmp_path),
+        GITHUB_STEP_SUMMARY=str(summary),
+        GITHUB_RUN_ID="4182",
+        GITHUB_RUN_ATTEMPT="3",
+    )
+    step = named_step("page", "compare generated outputs against the committed set")
+    rendered = _run_script(step["run"], env=env)
+    assert rendered.returncode == 0, rendered.stdout + rendered.stderr
+    block = summary.read_text(encoding="utf-8").split("```\n")[1]
+    artifact = "benchmark-page-4182-3"
+    assert [shlex.split(command) for command in block.splitlines()] == [
+        ["gh", "run", "download", "4182", "--name", artifact, "--dir", artifact],
+        [
+            "cp",
+            f"{artifact}/summary.json",
+            f"{artifact}/benchmark.html",
+            "crates/atune_bench/bench/",
+        ],
+        ["cp", f"{artifact}/benchmarks.md", "docs/explanation/benchmarks.md"],
+    ]

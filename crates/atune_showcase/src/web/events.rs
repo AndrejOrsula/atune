@@ -1,26 +1,21 @@
 //! Wiring the page's semantic controls to the session: the run, view,
 //! share, and custom-function controls and their event listeners.
 
-use crate::page::query;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use js_sys::futures::{self, JsFuture};
 use js_sys::{Math, Reflect};
 use web_sys::wasm_bindgen::JsCast;
 use web_sys::wasm_bindgen::closure::Closure;
-use web_sys::{Document, console};
-
-use super::{Dom, RANDOM_SEED_LIMIT, Shared};
-use crate::app::{Pace, Session};
-use crate::belief::ModelMap;
-use crate::chart::ChartKind;
-use crate::controller::{
-    self, MIN_BUDGET, PauseReason, RunConfig, SamplerChoice, SchedulerChoice, Status,
+use web_sys::{
+    Document, Element, Event, EventTarget, HtmlAnchorElement, HtmlInputElement, KeyboardEvent,
+    Navigator, VisibilityState, console,
 };
-use crate::landscape::{BrushKind, BrushSize, Landscape};
-use crate::problem::Problem;
-use web_sys::{EventTarget, HtmlAnchorElement, KeyboardEvent, VisibilityState};
+
+use super::{Dom, Shared};
+use crate::app::Session;
+use crate::landscape::BrushKind;
+use crate::page::controls;
 
 pub(super) fn wire_controls(
     document: &Document,
@@ -29,13 +24,13 @@ pub(super) fn wire_controls(
     egui_ctx: &Shared<Option<egui::Context>>,
 ) -> Result<(), String> {
     let notice = Rc::clone(&dom.borrow().notice);
-    wire_control_buttons(dom, session, egui_ctx)?;
-    wire_run_selects(dom, session, egui_ctx)?;
-    wire_run(dom, session, egui_ctx, &notice)?;
-    wire_view(dom, session, egui_ctx)?;
-    wire_custom(dom, session, egui_ctx)?;
-    wire_share(dom)?;
-    wire_visibility(document, dom, session, egui_ctx)
+    wire_control_buttons(dom, session, egui_ctx)
+        .and_then(|()| wire_run_selects(dom, session, egui_ctx))
+        .and_then(|()| wire_run(dom, session, egui_ctx, &notice))
+        .and_then(|()| wire_view(dom, session, egui_ctx))
+        .and_then(|()| wire_custom(dom, session, egui_ctx))
+        .and_then(|()| wire_share(dom))
+        .and_then(|()| wire_visibility(document, dom, session, egui_ctx))
 }
 
 fn wire_control_buttons(
@@ -44,26 +39,16 @@ fn wire_control_buttons(
     egui_ctx: &Shared<Option<egui::Context>>,
 ) -> Result<(), String> {
     let act = action_factory(dom, session, egui_ctx);
-    let toggle = act(Box::new(|session| {
-        let controller = &mut session.controller;
-        if controller.status() == &Status::Running {
-            controller.pause(PauseReason::User);
-        } else {
-            controller.start();
-        }
-    }));
-    listen(&dom.borrow().toggle, "click", toggle)?;
+    let toggle = act(Box::new(controls::toggle));
     let step = act(Box::new(|session| {
         session.controller.step();
     }));
-    listen(&dom.borrow().step, "click", step)?;
     let reset = act(Box::new(|session| {
-        if let Err(error) = session.controller.reset() {
-            console::error_1(&format!("reset failed: {error}").into());
-        }
+        report(session.controller.reset(), "reset");
     }));
-    listen(&dom.borrow().reset, "click", reset)?;
-    Ok(())
+    listen(&dom.borrow().toggle, "click", toggle)
+        .and_then(|()| listen(&dom.borrow().step, "click", step))
+        .and_then(|()| listen(&dom.borrow().reset, "click", reset))
 }
 
 fn wire_run_selects(
@@ -74,11 +59,13 @@ fn wire_run_selects(
     let act = action_factory(dom, session, egui_ctx);
     // Any of the three run selects resets the run to the combination they
     // show together; the custom choice runs the session's custom function.
-    for select in [
+    [
         dom.borrow().problem.clone(),
         dom.borrow().sampler.clone(),
         dom.borrow().scheduler.clone(),
-    ] {
+    ]
+    .iter()
+    .try_for_each(|select| {
         let (problem, sampler, scheduler) = {
             let dom = dom.borrow();
             (
@@ -88,26 +75,18 @@ fn wire_run_selects(
             )
         };
         let reconfigure = act(Box::new(move |session| {
-            let slug = problem.value();
-            let chosen = if slug == Problem::CUSTOM_SLUG {
-                Some(Problem::Custom(Arc::clone(session.custom())))
-            } else {
-                Problem::from_slug(&slug)
-            };
-            let (Some(problem), Some(sampler), Some(scheduler)) = (
-                chosen,
-                SamplerChoice::from_slug(&sampler.value()),
-                SchedulerChoice::from_slug(&scheduler.value()),
-            ) else {
-                return;
-            };
-            if let Err(error) = session.controller.reconfigure(problem, sampler, scheduler) {
-                console::error_1(&format!("switching the run failed: {error}").into());
-            }
+            report(
+                controls::reconfigure(
+                    session,
+                    &problem.value(),
+                    &sampler.value(),
+                    &scheduler.value(),
+                ),
+                "switching the run",
+            );
         }));
-        listen(&select, "change", reconfigure)?;
-    }
-    Ok(())
+        listen(select, "change", reconfigure)
+    })
 }
 
 fn wire_visibility(
@@ -119,9 +98,10 @@ fn wire_visibility(
     let act = action_factory(dom, session, egui_ctx);
     let hidden_document = document.clone();
     let hidden = act(Box::new(move |session| {
-        if hidden_document.visibility_state() == VisibilityState::Hidden {
-            session.controller.pause(PauseReason::Hidden);
-        }
+        controls::visibility(
+            session,
+            hidden_document.visibility_state() == VisibilityState::Hidden,
+        );
     }));
     listen(document, "visibilitychange", hidden)
 }
@@ -135,66 +115,53 @@ fn wire_run(
     egui_ctx: &Shared<Option<egui::Context>>,
     notice: &Shared<Option<String>>,
 ) -> Result<(), String> {
-    wire_budget(dom, session, egui_ctx, notice)?;
-    wire_seed(dom, session, egui_ctx, notice)?;
-    wire_random_seed(dom, session, egui_ctx, notice)
+    let (budget, seed) = {
+        let dom = dom.borrow();
+        (dom.budget.clone(), dom.seed.clone())
+    };
+    wire_number(
+        dom,
+        session,
+        egui_ctx,
+        notice,
+        &budget,
+        controls::budget,
+        |session| session.controller.config().budget.to_string(),
+    )
+    .and_then(|()| {
+        wire_number(
+            dom,
+            session,
+            egui_ctx,
+            notice,
+            &seed,
+            controls::seed,
+            |session| session.controller.config().seed.to_string(),
+        )
+    })
+    .and_then(|()| wire_random_seed(dom, session, egui_ctx, notice))
 }
 
-fn wire_budget(
+/// Wires a number field whose committed change restarts the run: `apply`
+/// reads the field's text, and the field then shows the value the run uses.
+fn wire_number(
     dom: &Shared<Dom>,
     session: &Shared<Session>,
     egui_ctx: &Shared<Option<egui::Context>>,
     notice: &Shared<Option<String>>,
+    field: &HtmlInputElement,
+    apply: FieldChange,
+    shown: fn(&Session) -> String,
 ) -> Result<(), String> {
     let act = action_factory(dom, session, egui_ctx);
-    let (budget_input, budget_notice) = (dom.borrow().budget.clone(), Rc::clone(notice));
-    let budget = act(Box::new(move |session| {
-        let current = session.controller.config().clone();
-        let text = budget_input.value();
-        let message = match text.trim().parse::<u64>() {
-            Ok(trials) => {
-                let clamped = controller::clamp_budget(trials);
-                if clamped != current.budget {
-                    restart(session, current.with_budget(trials));
-                }
-                (clamped != trials).then(|| {
-                    format!(
-                        "A run takes at least {MIN_BUDGET} trials, so {trials} became {clamped}."
-                    )
-                })
-            }
-            Err(_) => Some(format!("{text:?} was not used: {}", query::budget_rule())),
-        };
-        budget_input.set_value(&session.controller.config().budget.to_string());
-        budget_notice.replace(message);
+    let (input, field_notice) = (field.clone(), Rc::clone(notice));
+    let change = act(Box::new(move |session| {
+        let (result, message) = apply(session, &input.value());
+        report(result, "restarting the run");
+        input.set_value(&shown(session));
+        field_notice.replace(message);
     }));
-    listen(&dom.borrow().budget, "change", budget)
-}
-
-fn wire_seed(
-    dom: &Shared<Dom>,
-    session: &Shared<Session>,
-    egui_ctx: &Shared<Option<egui::Context>>,
-    notice: &Shared<Option<String>>,
-) -> Result<(), String> {
-    let act = action_factory(dom, session, egui_ctx);
-    let (seed_input, seed_notice) = (dom.borrow().seed.clone(), Rc::clone(notice));
-    let seed = act(Box::new(move |session| {
-        let current = session.controller.config().clone();
-        let text = seed_input.value();
-        let message = match query::parse_seed(&text) {
-            Some(seed) => {
-                if seed != current.seed {
-                    restart(session, current.with_seed(seed));
-                }
-                None
-            }
-            None => Some(format!("{text:?} was not used: {}", query::seed_rule())),
-        };
-        seed_input.set_value(&session.controller.config().seed.to_string());
-        seed_notice.replace(message);
-    }));
-    listen(&dom.borrow().seed, "change", seed)
+    listen(field, "change", change)
 }
 
 fn wire_random_seed(
@@ -206,23 +173,20 @@ fn wire_random_seed(
     let act = action_factory(dom, session, egui_ctx);
     let (random_input, random_notice) = (dom.borrow().seed.clone(), Rc::clone(notice));
     let random = act(Box::new(move |session| {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "Math.random() is in [0, 1), so the product is a whole number below the limit"
-        )]
-        let seed = (Math::random() * RANDOM_SEED_LIMIT).floor() as u64;
-        let current = session.controller.config().clone();
-        restart(session, current.with_seed(seed));
+        report(
+            controls::random_seed(session, Math::random()),
+            "restarting the run",
+        );
         random_input.set_value(&session.controller.config().seed.to_string());
         random_notice.replace(None);
     }));
     listen(&dom.borrow().random_seed, "click", random)
 }
 
-fn restart(session: &mut Session, config: RunConfig) {
-    if let Err(error) = session.controller.apply(config) {
-        console::error_1(&format!("restarting the run failed: {error}").into());
+/// Logs an error applying a control's change to the run.
+fn report(result: atune::Result<()>, action: &str) {
+    if let Err(error) = result {
+        console::error_1(&format!("{action} failed: {error}").into());
     }
 }
 
@@ -235,35 +199,24 @@ fn wire_view(
     let act = action_factory(dom, session, egui_ctx);
     let pace_input = dom.borrow().pace.clone();
     let pace = act(Box::new(move |session| {
-        if let Some(pace) = pace_input
-            .value()
-            .parse::<usize>()
-            .ok()
-            .and_then(|index| Pace::ALL.get(index))
-        {
-            session.pace = *pace;
-        }
+        controls::pace(session, &pace_input.value());
     }));
-    listen(&dom.borrow().pace, "input", pace)?;
     let map_select = dom.borrow().map.clone();
     let map = act(Box::new(move |session| {
-        if let Some(map) = ModelMap::from_slug(&map_select.value()) {
-            session.view.map = map;
-        }
+        controls::map(session, &map_select.value());
     }));
-    listen(&dom.borrow().map, "change", map)?;
     let chart_select = dom.borrow().chart.clone();
     let chart = act(Box::new(move |session| {
-        if let Some(chart) = ChartKind::from_slug(&chart_select.value()) {
-            session.view.chart = chart;
-        }
+        controls::chart(session, &chart_select.value());
     }));
-    listen(&dom.borrow().chart, "change", chart)?;
     let contours_box = dom.borrow().contours.clone();
     let contours = act(Box::new(move |session| {
         session.view.contours = contours_box.checked();
     }));
-    listen(&dom.borrow().contours, "change", contours)
+    listen(&dom.borrow().pace, "input", pace)
+        .and_then(|()| listen(&dom.borrow().map, "change", map))
+        .and_then(|()| listen(&dom.borrow().chart, "change", chart))
+        .and_then(|()| listen(&dom.borrow().contours, "change", contours))
 }
 
 /// The copy button: writes the share link's absolute URL to the clipboard
@@ -275,38 +228,40 @@ fn wire_share(dom: &Shared<Dom>) -> Result<(), String> {
     };
     let controls = Rc::clone(dom);
     listen(&copy, "click", move || {
-        let dom_ref = controls.borrow();
-        if !dom_ref.controls_enabled || dom_ref.root.has_attribute("data-atune-startup-failed") {
-            return;
+        if controls.borrow().accepts_controls() {
+            let url = link
+                .dyn_ref::<HtmlAnchorElement>()
+                .map(HtmlAnchorElement::href)
+                .unwrap_or_default();
+            copy_link(&url, &status);
         }
-        drop(dom_ref);
-        let url = link
-            .dyn_ref::<HtmlAnchorElement>()
-            .map(HtmlAnchorElement::href)
-            .unwrap_or_default();
-        let status = status.clone();
-        let Some(navigator) = web_sys::window().map(|window| window.navigator()) else {
-            return;
-        };
-        // `navigator.clipboard` is missing outside secure contexts.
-        let has_clipboard = Reflect::get(&navigator, &"clipboard".into())
-            .is_ok_and(|clipboard| !clipboard.is_undefined());
-        if !has_clipboard {
-            status.set_text_content(Some(
-                "This page cannot write to the clipboard; copy the link instead.",
-            ));
-            return;
-        }
-        let promise = navigator.clipboard().write_text(&url);
-        futures::spawn_local(async move {
-            let text = match JsFuture::from(promise).await {
-                Ok(_) => "Link copied.",
-                Err(_) => "The browser refused the clipboard; copy the link instead.",
-            };
-            status.set_text_content(Some(text));
-        });
     })
 }
+
+fn copy_link(url: &str, status: &Element) {
+    if let Some(window) = web_sys::window() {
+        write_clipboard(&window.navigator(), url, status);
+    }
+}
+
+fn write_clipboard(navigator: &Navigator, url: &str, status: &Element) {
+    // `navigator.clipboard` is missing outside secure contexts.
+    let has_clipboard = Reflect::get(navigator, &"clipboard".into())
+        .is_ok_and(|clipboard| !clipboard.is_undefined());
+    if !has_clipboard {
+        status.set_text_content(Some(controls::NO_CLIPBOARD));
+        return;
+    }
+    let status = status.clone();
+    let promise = navigator.clipboard().write_text(url);
+    futures::spawn_local(async move {
+        let written = JsFuture::from(promise).await;
+        status.set_text_content(Some(controls::clipboard_result(&written)));
+    });
+}
+
+/// A number field's effect on the session: the outcome and the field's notice.
+type FieldChange = fn(&mut Session, &str) -> (atune::Result<()>, Option<String>);
 
 /// A control's effect on the session, run between frames.
 type Action = Box<dyn Fn(&mut Session)>;
@@ -328,18 +283,14 @@ fn handler(
     let session = Rc::clone(session);
     let egui_ctx = Rc::clone(egui_ctx);
     move || {
-        let dom_ref = dom.borrow();
-        if !dom_ref.controls_enabled || dom_ref.root.has_attribute("data-atune-startup-failed") {
+        if !dom.borrow().accepts_controls() {
             return;
         }
-        drop(dom_ref);
         action(&mut session.borrow_mut());
         let mut dom = dom.borrow_mut();
         dom.user_changed = true;
         dom.sync(&session.borrow());
-        if let Some(ctx) = egui_ctx.borrow().as_ref() {
-            ctx.request_repaint();
-        }
+        super::model::wake(&egui_ctx);
     }
 }
 
@@ -371,35 +322,35 @@ fn wire_formula(
     // Apply compiles the field and runs it as the custom function; a formula
     // that does not compile leaves the run and the field as they are.
     let formula = dom.borrow().formula.clone();
-    let apply = act(Box::new(move |session| {
-        match Landscape::parse(&formula.value()) {
-            Ok(landscape) => {
-                if let Err(error) = session.set_custom(landscape) {
-                    console::error_1(&format!("switching the run failed: {error}").into());
-                }
-            }
-            Err(message) => session.refuse(message),
-        }
-    }));
-    let apply = Rc::new(apply);
+    let apply = Rc::new(act(Box::new(move |session| {
+        report(
+            controls::apply_formula(session, &formula.value()),
+            "switching the run",
+        );
+    })));
     let on_click = Rc::clone(&apply);
-    listen(&dom.borrow().apply, "click", move || on_click())?;
+    listen(&dom.borrow().apply, "click", move || on_click())
+        .and_then(|()| listen_formula_shortcut(dom, apply))
+}
+
+fn listen_formula_shortcut(dom: &Shared<Dom>, apply: Rc<Handler>) -> Result<(), String> {
     // Ctrl+Enter (or Cmd+Enter) in the field applies too.
-    let on_key = Closure::<dyn Fn(web_sys::Event)>::new(move |event: web_sys::Event| {
-        if let Some(key) = event.dyn_ref::<KeyboardEvent>()
-            && key.key() == "Enter"
-            && (key.ctrl_key() || key.meta_key())
-        {
-            event.prevent_default();
-            apply();
-        }
-    });
+    let on_key = Closure::<dyn Fn(Event)>::new(move |event| apply_shortcut(&event, &apply));
     dom.borrow()
         .formula
         .add_event_listener_with_callback("keydown", on_key.as_ref().unchecked_ref())
         .map_err(|_| "could not listen for keydown")?;
     on_key.forget();
     Ok(())
+}
+
+fn apply_shortcut(event: &Event, apply: &Handler) {
+    if event.dyn_ref::<KeyboardEvent>().is_some_and(|key| {
+        controls::formula_shortcut(&key.key(), || key.ctrl_key(), || key.meta_key())
+    }) {
+        event.prevent_default();
+        apply();
+    }
 }
 
 fn wire_brush(
@@ -412,14 +363,12 @@ fn wire_brush(
     let brush = act(Box::new(move |session| {
         session.brush.kind = BrushKind::from_slug(&brush_select.value());
     }));
-    listen(&dom.borrow().brush, "change", brush)?;
     let size_select = dom.borrow().brush_size.clone();
     let size = act(Box::new(move |session| {
-        if let Some(size) = BrushSize::from_slug(&size_select.value()) {
-            session.brush.size = size;
-        }
+        controls::size(session, &size_select.value());
     }));
-    listen(&dom.borrow().brush_size, "change", size)
+    listen(&dom.borrow().brush, "change", brush)
+        .and_then(|()| listen(&dom.borrow().brush_size, "change", size))
 }
 
 fn listen(target: &EventTarget, event: &str, handler: impl Fn() + 'static) -> Result<(), String> {

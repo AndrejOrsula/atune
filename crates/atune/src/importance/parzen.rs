@@ -20,13 +20,11 @@
 //!    add one prior kernel for regularization.
 //! 3. The evaluator reads `pdf(x)` at every grid point `x` and forms the
 //!    Pearson divergence between the top-set and region densities.
-// Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
-
 use atune_core::space::{Distribution, ParamValue};
 // `Phi` is the workspace's shared standard-normal CDF,
 // `0.5 * erfc(-z / sqrt(2))` on `libm`'s port of the FreeBSD/SunPro FDLIBM
 // `s_erf.c` that C's `erf`/`erfc`, and so Optuna, reduce to: sub-ULP, which is
-// what lets the numeric goldens match Optuna to floating-point precision.
+// what lets numeric reference values match Optuna to floating-point precision.
 use atune_core::special;
 use core::f64::consts;
 

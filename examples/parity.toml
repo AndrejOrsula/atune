@@ -1,15 +1,14 @@
-# `cargo dev check-parity` compares each pair's `atune-parity/1` blocks.
-# Keys must match in order, strings byte for byte, and parsed floats by `f64::to_bits`.
+# `cargo dev check-parity` compares paired `atune-parity/1` blocks.
+# Keys stay ordered, strings match byte for byte, floats by `f64::to_bits`.
 #
-# List every example in a `[[pair]]` or in `[[unpaired]]` with a reason.
-# Unpaired examples still run with `cargo dev run-examples` (Rust) or
-# `pytest examples/python` (Python).
+# Classify every example as paired or unpaired with a reason. Unpaired examples
+# still run with `cargo dev run-examples` (Rust) or `pytest examples/python`.
 #
-# Keep arithmetic in the same order and avoid fused multiply-add. Run both
-# arms on one machine because libm results can differ across platforms.
+# Match arithmetic order and avoid fused multiply-add. Run both examples on one
+# machine because platform `libm` results can differ.
 
 [[pair]]
-name = "rastrigin"       # required. Unique. Names the golden file too.
+name = "rastrigin"       # required. Unique. Names the committed reference file.
 rust = "rastrigin"       # required. `cargo run -p atune --example rastrigin`.
 python = "rastrigin.py"  # required. `python examples/python/rastrigin.py`.
 compare = "parity-block" # optional, this is the default: every field bit-equal.
@@ -60,7 +59,7 @@ reason = "implementing the Sampler trait is a Rust-only exercise: the Python bin
 
 [[unpaired]]
 python = "optuna_dropin.py"
-reason = "The Optuna facade compares two Python APIs and has no Rust counterpart."
+reason = "the one-import Optuna facade concerns two Python libraries' surfaces; there is no Rust arm for it to agree with"
 
 [[unpaired]]
 python = "lightning_callback.py"

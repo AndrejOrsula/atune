@@ -62,10 +62,9 @@ pub(super) fn export_trials(snapshot: &StudySnapshot) -> Vec<ExportTrial<'_>> {
 
 /// Reads a study through its handle and writes it as an Optuna journal file.
 ///
-/// Loads the study's configuration and one canonical hydrated snapshot (each
-/// trial carries its persisted constraints and per-seed fan) and streams the
-/// op log to `writer`. This is the convenience most callers want — the CLI's
-/// `atune export --optuna` is a thin shell over it.
+/// Loads the study configuration and one canonical hydrated snapshot, including
+/// persisted constraints and per-seed fans, then streams the op log to `writer`.
+/// The CLI command `atune export --optuna` uses this function.
 ///
 /// # Errors
 ///
@@ -101,11 +100,9 @@ pub fn export_reader<W: Write>(reader: &StudyReader, writer: W) -> Result<()> {
 
 /// Writes an Optuna journal file for a study's `config` and `trials`.
 ///
-/// The pure, storage-free half of the export: given a study configuration and a
-/// prepared list of trials (each with its fan), it emits the whole op log to
-/// `writer`. Callers that already hold the data — tests, or a caller assembling
-/// trials from somewhere other than a [`Study`] — use this directly;
-/// [`export_study`] is the convenience that reads them from storage first.
+/// Writes the op log from a study configuration and prepared trials, including
+/// each trial's fan. Use this when the data is already available outside a
+/// [`Study`]; [`export_study`] reads the data from storage first.
 ///
 /// The `trials` must be in the order they should receive Optuna trial numbers
 /// (ascending atune trial number); a study's trial numbers are contiguous and

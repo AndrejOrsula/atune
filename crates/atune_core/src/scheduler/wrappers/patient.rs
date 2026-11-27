@@ -221,7 +221,6 @@ impl Scheduler for Patient {
 
         let decision = self.inner.on_report(study, trial, step, values)?;
         if decision == Decision::Prune && stale < self.patience {
-            // The trial improved too recently — give it its patience.
             return Ok(Decision::Continue);
         }
         Ok(decision)

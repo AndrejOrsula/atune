@@ -1,4 +1,4 @@
-"""Tiny native reference smoke tests; no network or large measurements."""
+"""Small native reference checks; no network or large measurements."""
 
 import importlib.metadata
 import json
@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 @pytest.mark.parametrize("arm", ["optuna", "rustuna"])
 def test_tiny_reference_reaches_storage_counts_and_cleans_up(arm, tmp_path):
     pytest.importorskip(
-        arm, reason=f"{arm} not installed; pinned reference smoke unavailable"
+        arm, reason=f"{arm} not installed; pinned reference check unavailable"
     )
     scratch = tmp_path / "scratch"
     scratch.mkdir()

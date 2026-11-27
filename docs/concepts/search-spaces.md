@@ -1,8 +1,7 @@
 # Search spaces
 
-A **search space** defines the values a sampler may assign to each parameter.
-Use bounds that contain plausible solutions and choose a scale that matches how
-you compare values.
+A **search space** defines each parameter's allowed values. Choose bounds and
+scales that reflect how you compare them.
 
 ## The four kinds of parameter
 
@@ -12,8 +11,6 @@ you compare values.
 | Integer | Whole number in `[low, high]` | `suggest_int(name, low..=high, scale)` | `suggest_int(name, low, high, log=…, step=…)` |
 | Categorical | One label from an ordered list | `suggest_cat(name, &choices)` | `suggest_categorical(name, choices)` |
 | Boolean | `true` or `false` | `suggest_bool(name)` | `suggest_bool(name)` |
-
-Example objective using float and integer parameters:
 
 {{ code_block("multiobjective", section="objective") }}
 
@@ -37,18 +34,20 @@ A step creates a grid anchored at `low`; the high bound snaps down to the last
 grid point. For example, `0.0..=11.0` with step `3.0` contains `0, 3, 6, 9`,
 so its effective high is `9`.
 
-## Two ways to write a space, and a third for configuration files
+<a id="two-ways-to-write-a-space-and-a-third-for-configuration-files"></a>
+
+## Three ways to define a space
 
 **Define-by-run** declares a parameter on its first `suggest_*` call. Repeating
-that call in the same trial returns the stored value. This supports branches,
-but the full space is inferred from observed trials.
+the call in one trial returns its stored value. Branches are supported, but
+the full space is inferred from observed trials.
 
 **Declared spaces** provide distributions up front. Python accepts
 `create_study(search_space=…)`; Rust can derive a `Space` from a struct with
 field attributes. The sampler sees the declared space before trials run.
 
-**The string DSL** describes parameters for CLI or program configuration. Atune
-does not load arbitrary configuration files itself. The CLI's
+**The string DSL** describes parameters for the CLI or program configuration.
+Atune does not load arbitrary configuration files. The CLI's
 [`--param`](../reference/cli.md#atune-run) and
 [Tune any program](../howto/tune-any-program.md) use this form; see the
 [grammar](../reference/space-dsl.md#the-string-dsl).
@@ -112,11 +111,5 @@ may not concentrate top trials at an edge, so open bounds can remain unchanged.
 
 ## Where to go next
 
-| If you want to | Go to |
-|---|---|
-| Write your first one | [Your first study](../tutorial/first-study.md) |
-| See who draws from the space | [Samplers and schedulers](samplers-and-schedulers.md) |
-| Write a Rust space as a struct | [Space derive](../reference/space-dsl.md#the-attribute-grammar) |
-| Write a space in configuration text | [String DSL](../reference/space-dsl.md#the-string-dsl) |
-| Set ranges on the command line | [CLI](../reference/cli.md#atune-run) |
-| Learn when to use each sampler | [Samplers and schedulers](samplers-and-schedulers.md) |
+[First study](../tutorial/first-study.md) · [Sampler choice](samplers-and-schedulers.md) ·
+[Derive a space from a Rust struct](../reference/space-dsl.md#the-attribute-grammar).

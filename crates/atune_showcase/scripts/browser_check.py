@@ -13,7 +13,7 @@ The host prints every problem × sampler × scheduler combination, CartPole
 and the default custom formula included; the check runs a cross-section of
 them (`RUNS`: every sampler, every scheduler, every problem, real CartPole
 training under no scheduler, pruners, PBT and Freeze-thaw, and mixed
-combinations) in the browser, checks the default CartPole page (its
+combinations) in the browser, checks the default CartPole page: its
 landscape computed in the page, the policy panel, the copy) and captures it
 mid-run and done, then types, applies, links and draws custom functions
 and runs the `CONFIGURED_RUNS` with the seed, trial count, speed and
@@ -153,7 +153,7 @@ CARTPOLE_EVENTS = {
 LANDSCAPE_CELLS = 49 * 49
 # The runs repeated with another seed and trial count, against the host's
 # `--seed CONFIGURED_SEED --budget CONFIGURED_BUDGET --run ...` output: the
-# budget is past the old 256-trial cap, Grid's 18 × 18 lattice fills it
+# budget is past the former 256-trial cap, Grid's 18 × 18 lattice fills it
 # exactly, GP-EI under ASHA and CMA-ES
 # exercise the model map and the search-distribution overlay, and CartPole
 # under ASHA prunes real training.
@@ -182,8 +182,8 @@ EMBED_PAGE = """<!DOCTYPE html>
 <iframe id="demo" src="/0.1.0/demo/#light" width="1100" height="760"></iframe>
 </body></html>
 """
-# An embedding page that defines its own objective through the
-# unmodified build's problem seam, the `function=custom` and `f` query keys.
+# An embedding page defines its own objective through the unmodified build's
+# problem seam, the `function=custom` and `f` query keys.
 # The minimum, 0 at (2.5, -1.25), is a point of the 129 × 129 scan's grid.
 HOST_FORMULA = "abs(x-2.5)+(y+1.25)^2"
 HOST_QUERY = (
@@ -239,12 +239,7 @@ BLOCKED_STARTUP = {
     "glue": "*/atune_showcase-*.js",
     "wasm": "*/atune_showcase-*_bg.wasm",
 }
-# The page's description and link-preview metadata. The image is the
-# portfolio's 1200 x 630 atune social card.
-PAGE_DESCRIPTION = (
-    "atune tunes a real reinforcement learner in your browser: pick one of nine "
-    "samplers and a scheduler, and each trial trains a small CartPole policy."
-)
+PAGE_DESCRIPTION = "Try atune in your browser: choose a sampler and scheduler to train a CartPole policy."
 PAGE_METADATA = {
     "description": PAGE_DESCRIPTION,
     "og:type": "website",
@@ -292,9 +287,8 @@ def serve(root: Path) -> tuple[http.server.ThreadingHTTPServer, int]:
 
 def launch_chrome(chrome: str, port: int, profile: Path) -> subprocess.Popen[bytes]:
     # Headless Chrome needs no display, and inheriting one can break it: a
-    # stale SSH X forward (`DISPLAY=localhost:10.0`) makes SwiftShader's ANGLE
-    # fail `xcb_connect`, so the page has no WebGL2 and every readiness wait
-    # same two variables before its browser capture.
+    # An inherited display can prevent headless Chrome from initializing
+    # WebGL2, so do not pass either display variable to the browser.
     env = {
         name: value
         for name, value in os.environ.items()
@@ -748,11 +742,11 @@ def scenario_default(browser: Browser, expect: str, out: Path, timeout: float) -
         )
         check(
             isinstance(copy, dict)
-            and "real reinforcement learner" in copy["lead"]
-            and "full training run" in copy["lead"]
-            and "stops or forks runs" in copy["lead"]
+            and "CartPole-v1" in copy["lead"]
+            and "minimize a function" in copy["lead"]
             and "Augmented Random Search" in copy["note"]
-            and "full training run" in copy["trial"]
+            and "new linear policy" in copy["trial"]
+            and "9 epochs" in copy["trial"]
             and copy["x"] == "x: log10 step size"
             and copy["y"] == "y: log10 noise"
             and copy["groups"] == ["Reinforcement learning", "Test functions"]
@@ -884,9 +878,11 @@ def pause_resume_reset(browser: Browser, key: str, expect: str, timeout: float) 
         check(
             isinstance(notes, list)
             and "Himmelblau" in notes[0]
-            and notes[1].startswith("TPE")
-            and notes[2].startswith("PBT")
-            and "training run" in notes[3],
+            and "TPE" in notes[1]
+            and "first 10 trials" in notes[1]
+            and "PBT" in notes[2]
+            and "checkpoint" in notes[2]
+            and "9 training steps" in notes[3],
             f"notes did not follow the run: {notes}",
         )
         return {"held": held, "resumed": resumed["digest"], "reset": again["digest"]}
@@ -1015,7 +1011,10 @@ def scenario_custom(browser: Browser, out: Path, timeout: float) -> dict:
             and shown["value"] == DEFAULT_FORMULA,
             f"choosing Custom: {chosen} {shown}",
         )
-        check("not known" in str(shown["note"]), f"custom note: {shown['note']}")
+        check(
+            "global minimum is unknown" in str(shown["note"]),
+            f"custom note: {shown['note']}",
+        )
 
         # The canvas description follows the drawing control without changing
         # the run or formula.
@@ -1454,6 +1453,17 @@ def scenario_settings(browser: Browser, expect: str, timeout: float) -> dict:
             timeout,
             "the copy button to answer",
         )
+        # The served page is a secure context (127.0.0.1), so the page reaches
+        # `navigator.clipboard` and reports how the write settled; headless
+        # Chrome may refuse the write without a user grant.
+        check(
+            copied
+            in (
+                "Link copied.",
+                "The browser refused the clipboard; copy the link instead.",
+            ),
+            f"the copy button did not use the clipboard: {copied!r}",
+        )
         results["copy"] = copied
         results["share"] = share
         digest = run["digest"]
@@ -1583,7 +1593,7 @@ def model_run(
 
 
 def scenario_model_fallback(browser: Browser, out: Path, timeout: float) -> dict:
-    """Without its worker, the page computes the model inline,
+    """Without its worker the page computes the model inline,
     finishes the map and answers hovers with the worker's exact readings."""
 
     worker = model_run(
@@ -2123,6 +2133,27 @@ def scenario_keyboard(browser: Browser, timeout: float) -> dict:
             ),
             f"tab order did not reach the controls: {order}",
         )
+        # eframe swallows Tab while its canvas has focus; the page's capturing
+        # listener must let Tab move focus off a focused canvas.
+        page.evaluate("(document.getElementById('atune_canvas').focus(), true)")
+        check(
+            page.evaluate("document.activeElement?.id") == "atune_canvas",
+            "the canvas could not take focus for the Tab check",
+        )
+        for kind in ("rawKeyDown", "keyUp"):
+            page.call(
+                "Input.dispatchKeyEvent",
+                {
+                    "type": kind,
+                    "key": "Tab",
+                    "code": "Tab",
+                    "windowsVirtualKeyCode": 9,
+                },
+            )
+        left = page.evaluate(
+            "document.activeElement?.id || document.activeElement?.tagName"
+        )
+        check(left != "atune_canvas", "Tab did not move focus off the focused canvas")
         click(page, "atune-step")
         page.evaluate("(document.getElementById('atune-toggle').focus(), true)")
         for kind in ("keyDown", "keyUp"):
@@ -2141,7 +2172,67 @@ def scenario_keyboard(browser: Browser, timeout: float) -> dict:
             started["state"] in ("running", "done"),
             f"Enter on the toggle did not start: {started}",
         )
-        return {"tab_order": order}
+        return {"tab_order": order, "tab_from_canvas": left}
+    finally:
+        page.disconnect()
+
+
+# Records the function select's `disabled` state when the probe attaches
+# (module scripts may already have run), before each change after it and
+# after each batch of changes, and gives
+# the canvas focus as soon as it is focusable before readiness, as eframe does
+# when its app holds focus during startup.
+STARTUP_PROBE = """
+(() => {
+  window.__atuneStartup = { disabled: [] };
+  const watch = () => {
+    const select = document.getElementById("atune-function");
+    const canvas = document.getElementById("atune_canvas");
+    if (!select || !canvas) return false;
+    window.__atuneStartup.disabled.push(select.disabled);
+    const focusCanvas = () => {
+      if (canvas.hasAttribute("data-atune-ready")) return;
+      canvas.focus();
+      window.__atuneStartup.focused = document.activeElement === canvas;
+    };
+    if (canvas.hasAttribute("tabindex")) focusCanvas();
+    // Records batch, so keep each change's previous state, then the current one.
+    new MutationObserver((records) => {
+      for (const record of records) window.__atuneStartup.disabled.push(record.oldValue !== null);
+      window.__atuneStartup.disabled.push(select.disabled);
+    }).observe(select, { attributes: true, attributeFilter: ["disabled"], attributeOldValue: true });
+    new MutationObserver((records, observer) => {
+      if (canvas.hasAttribute("tabindex")) {
+        focusCanvas();
+        observer.disconnect();
+      }
+    }).observe(canvas, { attributes: true, attributeFilter: ["tabindex"] });
+    return true;
+  };
+  if (!watch()) document.addEventListener("DOMContentLoaded", watch);
+})();
+"""
+
+
+def scenario_startup(browser: Browser, timeout: float) -> dict:
+    page = browser.page(VERSION_PATH, before_navigation_script=STARTUP_PROBE)
+    try:
+        ready(page, timeout)
+        probe = page.evaluate(
+            "({...window.__atuneStartup, active: document.activeElement?.id "
+            "|| document.activeElement?.tagName})"
+        )
+        check(isinstance(probe, dict), f"startup probe did not run: {probe!r}")
+        check(
+            True in probe["disabled"] and probe["disabled"][-1:] == [False],
+            f"controls were not inert until the page was ready: {probe['disabled']}",
+        )
+        check(
+            probe.get("focused") is True,
+            f"the probe could not focus the canvas: {probe}",
+        )
+        check(probe["active"] == "BODY", f"readiness left focus on {probe['active']}")
+        return probe
     finally:
         page.disconnect()
 
@@ -2297,7 +2388,6 @@ def scenario_demo_kit(browser: Browser, out: Path, timeout: float) -> dict:
             f"kit assets {kit}",
         )
         check(kit["homes"] == KIT_HOME, f"links back to the portfolio {kit['homes']}")
-        # The description and link-preview tags, as the other demos carry them.
         check(
             kit["meta"] == PAGE_METADATA,
             f"the page's description and Open Graph tags {kit['meta']}",
@@ -2391,7 +2481,7 @@ def scenario_dark_reduced_motion(browser: Browser, out: Path, timeout: float) ->
     )
     try:
         ready(page, timeout)
-        # the fastest pace is the default under reduced motion too.
+        # The fastest pace is the default under reduced motion too.
         pace = dataset(page)["pace"]
         check(pace == "max", f"reduced motion did not keep the default pace: {pace}")
         label = controls(page)["pace_label"]
@@ -2505,6 +2595,7 @@ def main() -> int:
             )
             report["routes"] = scenario_routes(browser, args.timeout)
             report["keyboard"] = scenario_keyboard(browser, args.timeout)
+            report["startup"] = scenario_startup(browser, args.timeout)
             report["narrow"] = scenario_narrow(
                 browser,
                 str(runs[DEFAULT_RUN]["digest"]),

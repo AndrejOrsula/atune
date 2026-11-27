@@ -1,9 +1,6 @@
-//! `examples/parity.toml` — the single source of what must agree.
-//!
-//! Every rule of the grammar is a rejection here, because the manifest's job is
-//! to make **silent exclusion impossible**: an example that is in
-//! neither a `pair` nor an `unpaired` entry is a parse error, so adding an
-//! example forces a decision about it.
+//! `examples/parity.toml` lists the examples to compare and those tested alone.
+//! Every Rust and Python example must appear in a `pair` or `unpaired` entry, so
+//! adding a file requires an explicit choice.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -16,31 +13,29 @@ use toml_edit::DocumentMut;
 /// The manifest, relative to the repository root.
 pub const MANIFEST: &str = "examples/parity.toml";
 
-/// Where the Rust arms live, relative to the repository root.
+/// Where the Rust examples live, relative to the repository root.
 pub const RUST_DIR: &str = "examples/rust";
 
-/// Where the Python arms live, relative to the repository root.
+/// Where the Python examples live, relative to the repository root.
 pub const PYTHON_DIR: &str = "examples/python";
 
-/// The Python files under [`PYTHON_DIR`] that are harness, not examples.
+/// Python harness files under [`PYTHON_DIR`], not examples.
 ///
-/// The runner itself is not an arm, and listing it here rather than pattern
-/// matching on `test_*` keeps the exhaustiveness rule honest: a new helper has to
-/// be named, not merely named *plausibly*.
+/// List helpers explicitly so a new one cannot be mistaken for an example.
 const PYTHON_NON_EXAMPLES: &[&str] = &["test_examples.py"];
 
-/// One pair that must agree.
+/// A Rust and Python example pair.
 #[derive(Debug, Clone)]
 pub struct Pair {
-    /// Unique; names the golden file too.
+    /// Unique; also names the saved Rust output file.
     pub name: String,
-    /// The Rust arm, as `cargo run -p atune --example <this>`.
+    /// Rust example name, passed to `cargo run -p atune --example <this>`.
     pub rust: String,
-    /// The Python arm, as `python examples/python/<this>`.
+    /// Python example file, passed to `python examples/python/<this>`.
     pub python: String,
     /// How the two blocks are compared.
     pub compare: Compare,
-    /// Extra argv, passed to both arms verbatim.
+    /// Extra arguments, passed unchanged to both examples.
     pub args: Vec<String>,
 }
 
@@ -126,7 +121,7 @@ impl Manifest {
                 Path::new(MANIFEST),
                 format!(
                     "duplicate pair name `{}`; names are unique because a \
-                     name also names the golden file",
+                     name also names the saved Rust output file",
                     pair.name
                 ),
             ));
@@ -196,8 +191,7 @@ impl Manifest {
                         Error::manifest(
                             Path::new(MANIFEST),
                             format!(
-                                "pair `{name}` is `params-only` and needs a float `tolerance`; \
-                                 the value is compared to it instead of bit-for-bit"
+                                "pair `{name}` uses `params-only` and needs a float `tolerance` for objective values"
                             ),
                         )
                     })?;
@@ -213,9 +207,7 @@ impl Manifest {
                     return Err(Error::manifest(
                         Path::new(MANIFEST),
                         format!(
-                            "pair `{name}` is `params-only` and needs a `reason` recorded in the \
-                             manifest, because a weakened gate that does not say why reads as \
-                             a strong one"
+                            "pair `{name}` uses `params-only` and needs a `reason` explaining why"
                         ),
                     ));
                 }
@@ -269,8 +261,7 @@ impl Manifest {
             (Some(_), Some(_)) => {
                 return Err(Error::manifest(
                     Path::new(MANIFEST),
-                    "an `unpaired` entry names one arm, not both; a file that exists in both \
-                     languages is a `pair`"
+                    "an `unpaired` entry names one language, not both; use a `pair` when both files exist"
                         .to_owned(),
                 ));
             }
@@ -285,10 +276,7 @@ impl Manifest {
         if entry.get("reason").is_none() {
             return Err(Error::manifest(
                 Path::new(MANIFEST),
-                format!(
-                    "unpaired `{file}` needs a `reason`; silent exclusion is forbidden (a gate \
-                     that cannot go red is a gate nobody reads)"
-                ),
+                format!("unpaired `{file}` needs a `reason` explaining why it has no pair"),
             ));
         }
         Ok((arm, file))
@@ -340,19 +328,10 @@ fn string_value(item: &toml_edit::Item, key: &str, context: &str) -> Result<Stri
     })
 }
 
-/// Fails when a paired Rust arm computes with a fused multiply-add.
-///
-/// Rule 1 of `examples/parity.toml`: a parity objective must be arithmetically
-/// identical in both arms, and `f64::mul_add` has no counterpart before Python
-/// 3.13. **This check exists because the gate itself cannot catch it.**
-/// Measured when it was added: restoring `x.mul_add(x, -10.0 * cos(τx))` in the
-/// rastrigin arm leaves the comparison green, because at *these* parameters the fused and unfused spellings agree to
-/// the bit. That agreement is a property of the inputs, not of the expression — so
-/// without this check the rule would be advice in a document, and the next parity
-/// example could adopt the fused spelling and pass here while being wrong.
-///
-/// Comment lines are skipped, so the examples can — and do — explain *why* the
-/// fused form is avoided.
+/// Rejects fused multiply-add in a paired Rust example. Python before 3.13 has
+/// no `math.fma`, and the fused and unfused expressions can match for the fixed
+/// inputs in a test while differing elsewhere. Output comparison cannot catch
+/// that case. Comments are skipped so examples can explain their arithmetic.
 fn forbid_fused_multiply_add(root: &Path, pair: &Pair) -> Result<()> {
     let relative = format!("{RUST_DIR}/{}.rs", pair.rust);
     let source = fs::read_to_string(root.join(&relative))
@@ -365,11 +344,9 @@ fn forbid_fused_multiply_add(root: &Path, pair: &Pair) -> Result<()> {
         return Err(Error::manifest(
             Path::new(MANIFEST),
             format!(
-                "pair `{name}`: {relative}:{} computes with a fused multiply-add. A parity \
-                 objective must be spelled identically in both arms, and Python before 3.13 has \
-                 no `math.fma` — write `x * x + c` rather than `x.mul_add(x, c)`. The comparison \
-                 cannot catch this for you: at some inputs the two spellings agree bit-for-bit, \
-                 which is luck rather than equivalence (rule 1 in `examples/parity.toml`).",
+                "pair `{name}`: {relative}:{} uses fused multiply-add. Python before 3.13 has no \
+                 `math.fma`; write `x * x + c` instead of `x.mul_add(x, c)`. The outputs may match \
+                 for some inputs, so check-parity cannot detect this difference.",
                 number + 1,
                 name = pair.name,
             ),
@@ -641,11 +618,8 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_gives_both_gates_something_to_do() {
-        // `run-examples` and `check-parity` both used to report "0 …" at exit 0
-        // when they found nothing, which reads in a CI log exactly like the gate
-        // having held. Both refuse the empty case now; this is the measurement that
-        // the case is not the one the repository is in.
+    fn the_tree_has_examples_and_pairs_to_check() {
+        // Both commands reject an empty list instead of reporting success.
         let root = generated_doc::repo_root();
         assert!(
             !super::rust_sources(root).unwrap().is_empty(),
@@ -653,7 +627,7 @@ mod tests {
         );
         let manifest = Manifest::load(root).unwrap();
         assert!(!manifest.pairs.is_empty(), "no `[[pair]]` to compare");
-        // And every arm the manifest names is under the directory the listing walks.
+        // Every listed example must be under the directory the listing walks.
         for pair in &manifest.pairs {
             assert!(root.join(format!("{RUST_DIR}/{}.rs", pair.rust)).is_file());
             assert!(root.join(format!("{PYTHON_DIR}/{}", pair.python)).is_file());

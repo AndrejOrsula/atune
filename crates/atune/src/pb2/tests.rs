@@ -1,7 +1,7 @@
 //! Unit tests for the [`Pb2`](super::Pb2) scheduler's decision path: the
 //! exploit/continue ranking (inherited from PBT), the GP-UCB explore step and its
 //! warmup fallback, the scalar-only/frozen mutation contract, and single-worker
-//! determinism. The exact TV-kernel/TV-GP/UCB numbers are pinned by the goldens in
+//! determinism. Reference values for the TV-kernel, TV-GP, and UCB are in
 //! [`kernel`](super::kernel) and [`gp`](super::gp); the beats-random-PBT ablation
 //! lives in `atune_bench`'s `pb2_oracle`.
 
@@ -471,16 +471,16 @@ fn the_decision_is_deterministic_to_the_bit() {
     );
 }
 
-/// THE MINIMIZE-ORIENTATION GUARD. A Maximize study on values
+/// Checks the minimize orientation. A Maximize study on values
 /// `v` and a Minimize study on `−v` describe the *same* optimization, so PB2 must
 /// choose a **bit-identical** Fork: [`oriented`](super::oriented) folds both frames
 /// into one higher-is-better space (making the improvement `y` invariant) and
 /// `is_better` ranks the same trials, so the whole decision — parent and perturbed
 /// `lr` — is frame-invariant. A flipped `oriented(_, Minimize)` (or a
 /// `v_parent − v_child` slip) negates the GP's `y` targets under Minimize only,
-/// moving the GP-UCB argmax and diverging the `lr` bits. Without this, a wrong
-/// Minimize sign would steer PB2 toward *worsening* configs on every minimize study
-/// while the whole gate — whose quality oracles all run Maximize — stayed green.
+/// moving the GP-UCB argmax and changing the `lr` bits. Without this check, a
+/// wrong Minimize sign could steer PB2 toward worse configs while the quality
+/// tests, which run Maximize, still passed.
 #[test]
 fn the_minimize_frame_mirrors_maximize_to_the_bit() {
     // The same lineage both ways; the Minimize frame negates every reported value.
@@ -533,14 +533,12 @@ fn the_minimize_frame_mirrors_maximize_to_the_bit() {
     );
 }
 
-/// THE DEFAULT UCB-β SCHEDULE GOLDEN. `Pb2::try_new(n)` without an
+/// Checks the default UCB-β schedule. `Pb2::try_new(n)` without an
 /// explicit [`with_beta`](super::Pb2::with_beta) uses
 /// [`auto_beta`](super::auto_beta) = `√(max(BETA_FLOOR, c₁·ln(c₂·N)))`
 /// (`pb2.py`: `beta_t = c₁·ln(c₂·N); κ = √beta_t`, floored so `N < 2.5` never
-/// yields `NaN`). The quality oracles all override β with a fixed `2.0`, so the
-/// production-default schedule is otherwise unpinned — a swapped `c₁`/`c₂` or a
-/// dropped `√` would ship green. Pinned here against independently hand-computed
-/// values.
+/// yields `NaN`). Other quality tests override β with `2.0`; this case checks
+/// the production default against independently calculated values.
 #[test]
 fn auto_beta_matches_the_pb2_schedule() {
     let close = |got: f64, want: f64, what: &str| {
@@ -761,7 +759,7 @@ fn multi_objective_is_never_forked() {
 
 #[test]
 fn a_zero_interval_is_rejected_and_config_is_exposed() {
-    let _ = Pb2::try_new(0).expect_err("an interval of 0 gates before any run");
+    let _ = Pb2::try_new(0).expect_err("the report interval must be positive");
     let pb2 = Pb2::try_new(5)
         .unwrap()
         .with_bottom_fraction(2.0)
@@ -940,7 +938,7 @@ fn extreme_finite_improvements_use_the_gp_fit_fallback() {
     );
 }
 
-// ----: the opt-in model fixes -------------------------------------------
+// ---- the opt-in model fixes -------------------------------------------
 
 /// A trial reporting `reports` with a scalar `lr`, optionally forked from
 /// `parent`.
@@ -979,7 +977,7 @@ fn segment_population() -> StudyView {
 }
 
 #[test]
-fn d104_settings_off_match_the_default_decision() {
+fn settings_off_match_the_default_decision() {
     let v = lineage_population(Direction::Minimize);
     let default = Pb2::try_new(2).unwrap();
     let explicit_off = Pb2::try_new(2)
@@ -1003,7 +1001,7 @@ fn d104_settings_off_match_the_default_decision() {
 }
 
 #[test]
-fn d104_settings_are_exposed_and_validated() {
+fn settings_are_exposed_and_validated() {
     let pb2 = Pb2::try_new(2).unwrap();
     assert!(!pb2.estimated_noise() && !pb2.round_time() && !pb2.segments());
     assert!(!pb2.start_fitness() && !pb2.sibling_diversity());
@@ -1140,7 +1138,7 @@ fn lineage_observations_keep_the_newest_window() {
 }
 
 #[test]
-fn each_d104_setting_forks_deterministically_inside_the_space() {
+fn each_opt_in_setting_forks_deterministically_inside_the_space() {
     let v = segment_population();
     let base = Pb2::try_new(2).unwrap();
     let variants = [
@@ -1316,6 +1314,7 @@ fn a_later_batch_proposal_takes_the_target_an_earlier_one_left() {
 
 /// A population batch fits the GP once for all its underperformers rather than
 /// once each, because every decision of the batch reads the same observations
+/// The shared batch fit is reused.
 #[test]
 fn a_population_batch_fits_the_gp_once() {
     let mut study = lineage_population(Direction::Minimize);

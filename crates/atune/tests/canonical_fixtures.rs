@@ -1,4 +1,4 @@
-//! Facade checks over the canonical journals consumed by later surfaces.
+//! Facade checks for the canonical journal fixtures.
 
 #![cfg(all(feature = "system", feature = "importance", feature = "diagnose"))]
 #![expect(

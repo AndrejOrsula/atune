@@ -296,7 +296,7 @@ fn a_degenerate_or_non_finite_input_is_centred_rather_than_plotted() {
 /// `from_study` wires the movement record end to end: a study whose open
 /// bound actually grows summarizes with `growth` lines (replayed via
 /// `policy_for` + the real `GrowthReplay`), and a closed study stays
-/// empty — the wiring, not the growth rule (core owns that proof).
+/// empty — the visualization wiring, not the growth rule (core owns that proof).
 #[test]
 fn from_study_replays_growth_lines() {
     use atune::space::{Assignment, Open, ParamSpec, ParamValue, SpacePolicy, SpaceSchema};
@@ -344,14 +344,10 @@ fn from_study_replays_growth_lines() {
     }
 
     let summary = StudySummary::from_study(&study).unwrap();
+    let first = summary.growth.first().expect("a growth decision");
     assert!(
-        !summary.growth.is_empty(),
-        "a grown study summarizes its movement record"
-    );
-    assert!(
-        summary.growth[0].contains("`x` upper bound"),
-        "a line names the parameter and side: {}",
-        summary.growth[0]
+        first.contains("`x` upper bound") && first.ends_with("(completed trials: 16)"),
+        "{first}"
     );
 
     let closed = Study::builder()

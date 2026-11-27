@@ -1,4 +1,4 @@
-//! Synthetic learning curves — the raw material of the scheduler oracle.
+//! Synthetic learning curves used by the scheduler regression tests.
 //!
 //! A scheduler (a pruner is the degenerate case,
 //! `docs/extending/scheduler.md`) decides a running trial's fate from the
@@ -50,7 +50,7 @@ pub enum LearningCurve {
         noise: f64,
     },
     /// An explicit `(step, value)` table — the most knowable curve of all, for
-    /// hand-verified oracle scenarios.
+    /// hand-verified regression scenarios.
     ///
     /// The points must be in ascending step order. A query lands on the value of
     /// the largest listed step that is `<= step` (a right-continuous step

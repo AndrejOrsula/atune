@@ -2,23 +2,21 @@
 // Google Rust Style Guide: library assertions carry a context string that
 // names the broken contract. Clippy exempts test code from this lint.
 #![warn(clippy::missing_assert_message)]
-//! Core model, traits and reference implementations for `atune`, a Rust-native
+//! Core model, traits, and reference implementations for `atune`, a Rust
 //! hyperparameter optimization framework built for reinforcement learning.
 //!
-//! This dependency-light crate contains the domain model, the
-//! [`Storage`](storage::Storage), [`Sampler`](sampler::Sampler),
-//! [`Scheduler`](scheduler::Scheduler), and
-//! [`Objective`](objective::Objective) extension points, plus built-in
-//! reference implementations. Most users should depend on the `atune` facade,
-//! which re-exports this API and adds optional algorithms.
+//! This crate provides the domain model and the [`Storage`](storage::Storage),
+//! [`Sampler`](sampler::Sampler), [`Scheduler`](scheduler::Scheduler), and
+//! [`Objective`](objective::Objective) extension points. Most users should
+//! depend on the `atune` facade, which re-exports this API and adds optional
+//! algorithms.
 //!
 //! # Orientation
 //!
 //! A **study** ([`study`]) owns a search space ([`space`]), a seed, a budget,
-//! and its **trials** ([`trial`]). Workers use ask/tell: the sampler chooses
-//! parameters, the objective evaluates them, and the scheduler may direct the
-//! study loop to continue, prune, pause, or fork. Workers coordinate through
-//! storage.
+//! and its **trials** ([`trial`]). In the ask/tell loop, the sampler chooses
+//! parameters, the objective evaluates them, and the scheduler can continue,
+//! prune, pause, or fork a trial. Workers coordinate through storage.
 //!
 //! | Module | What it holds |
 //! |---|---|
@@ -32,12 +30,12 @@
 //! | [`space`] | values, distributions, the single transform layer, schemas |
 //! | [`pareto`] | multi-objective comparison: dominance, fronts, crowding, constraints, hypervolume |
 //! | [`trial`] | trial state machine, snapshots, deltas |
-//! | [`storage`] | the persistence seam |
-//! | [`sampler`] | the sampling seam |
-//! | [`scheduler`] | the pruning/pause/fork seam |
-//! | [`objective`] | the user-code seam and [`TrialCtx`](objective::TrialCtx) |
+//! | [`storage`] | study and trial persistence |
+//! | [`sampler`] | parameter selection |
+//! | [`scheduler`] | trial pruning, pausing, and forking |
+//! | [`objective`] | objective code and its [`TrialCtx`](objective::TrialCtx) |
 //! | [`online`] | the in-loop real-time tuner ([`OnlineTuner`](online::OnlineTuner)) |
-//! | `exec` | the subprocess executor (`system` feature) — run any program as a trial |
+//! | `exec` | the subprocess executor (`system` feature): run any program as a trial |
 //! | [`study`] | study configuration, budgets, [`StudyView`](study::StudyView) |
 //! | [`telemetry`] | the correlation id [`OperationId`] and the bounded metric hook |
 //!
@@ -47,24 +45,24 @@
 //! parameters for trial *n* depend only on `(study seed, n, space)`; and the
 //! RNG algorithm is pinned to `ChaCha8Rng`. See the [determinism
 //! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
-//! Iteration orders are stable everywhere — [`Assignment`](space::Assignment)
+//! Iteration orders are stable: [`Assignment`](space::Assignment)
 //! is sorted by name, [`SpaceSchema`](space::SpaceSchema) keeps declaration
 //! order, and nothing reaches a decision through a hash map's order.
 //!
 //! # Portability
 //!
-//! `atune_core` stays green on `wasm32-unknown-unknown`. Everything that needs
-//! an operating system — the system clock, thread-parallel `optimize`,
-//! filesystem-backed storage, and the subprocess executor — sits behind the
-//! [`system`](self#features) feature. The feature is deliberately *not* named
-//! `std`: the crate always links `std`; what the flag gates is the OS surface
-//! that `wasm32-unknown-unknown` does not provide.
+//! `atune_core` supports `wasm32-unknown-unknown`. The [`system`](self#features)
+//! feature enables operating-system facilities: the system clock,
+//! thread-parallel `optimize`, filesystem-backed storage, and the subprocess
+//! executor. The feature is not named `std` because the crate always links
+//! `std`; it controls access to operating-system facilities unavailable on this
+//! target.
 //!
 //! # Features
 //!
-//! - **`system`** *(default)* — OS facilities: system clock, thread-parallel
+//! - **`system`** *(default)*: OS facilities, including the system clock, thread-parallel
 //!   `optimize`, `JournalStorage`, and the `exec` subprocess executor.
-//! - **`conformance`** — exports the storage conformance suite so out-of-tree
+//! - **`conformance`**: exports the storage conformance suite so out-of-tree
 //!   storage backends can run it against their own implementations.
 
 pub mod attrs;
@@ -91,7 +89,8 @@ pub mod seed_protocol;
 pub mod space;
 // The shared standard-normal special functions: core's samplers
 // and pruners and the facade's GP, CMA-ES and importance code call this one
-// copy. Hidden because it is a cross-crate seam, not supported API; the
+// copy. Hidden because it is an internal interface between crates, not
+// supported API; the
 // facade's `atune::gp` re-exposes the documented subset.
 #[doc(hidden)]
 pub mod special;
@@ -103,7 +102,7 @@ mod study_data;
 pub mod telemetry;
 pub mod trial;
 // Crate-private home of the read snapshot samplers and schedulers see
-// (`study::{StudyView, IncumbentPoint}`), so neither seam imports `study`.
+// (`study::{StudyView, IncumbentPoint}`), so neither interface imports `study`.
 mod view;
 
 /// The self-cleaning temporary directory the integration tests share,

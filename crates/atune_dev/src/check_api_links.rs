@@ -1,50 +1,16 @@
-//! `cargo dev check-api-links` — every link in the map resolves to a real page.
+//! `cargo dev check-api-links` checks that generated API links resolve.
 //!
-//! # Why this is a separate command
+//! It needs a rustdoc tree and built site, so it runs separately from
+//! `generate-all --mode check`:
 //!
-//! The `api-links` generator is fail-closed about the *code*: it refuses to emit
-//! a page path for a symbol whose kind it cannot determine, and
-//! `generate-all --mode check` fails on drift. Neither of those can tell whether
-//! the paths it emits **exist**, because knowing that needs two build artefacts
-//! the fast per-push gate does not have — a rustdoc tree and a built site.
+//! - Each `rust:` path exists in rustdoc, and every facade item page is listed.
+//! - Each `python:` and `cli:` anchor exists on its page.
 //!
-//! The generator's module docs say its URL rules were "measured against
-//! `cargo doc --workspace --all-features --no-deps`". That was true when it was
-//! written and is a claim in a comment thereafter. This command is the same
-//! measurement, run on every build of the docs job.
-//!
-//! # The three checks
-//!
-//! 1. **Forward, Rust.** Every `rust:` value names a file in the rustdoc tree.
-//! 2. **Reverse, Rust.** Every item page in the *facade's* subtree of that tree is
-//!    claimed by some `rust:` value. This is the direction that finds a symbol the
-//!    guide can never link to.
-//! 3. **Anchors, Python and CLI.** Every `python:`/`cli:` target's anchor appears
-//!    as an `id="…"` on the page it names. `mkdocs build --strict` validates only
-//!    the anchors a page actually *names*, so two dead ones sat in the map until
-//!    this check found them.
-//!
-//! # Fail-closed on a missing input
-//!
-//! A missing rustdoc tree or a missing `site/` is an **error**, never a skipped
-//! check. Four earlier defects were checks that passed because they had nothing
-//! to look at, and a green `check-api-links` that ran none of its checks would be
-//! the fifth.
-//!
-//! # What this command does *not* check
-//!
-//! It never reads `docs/api_links.yml`. It calls [`api_links::map`] and checks the
-//! values the generator *would* write — so a hand-edited map is invisible here, and
-//! a bite test that corrupts the file produces no failure at all (measured). That
-//! is deliberate, and it is sound only as a **pair**: `generate-all --mode check`
-//! is what proves the file equals `map()`'s output, and this command is what proves
-//! `map()`'s output resolves. Run one without the other and a hand-edited map slips
-//! through — which is why `.github/workflows/docs.yml` runs both in the same job.
-//!
-//! The alternative, parsing the YAML back, was rejected: it adds a parser to a tool
-//! that has deliberately avoided one, and it lets the checker and the generator
-//! drift apart in their reading of the same bytes, which is the failure the map
-//! exists to prevent one level up.
+//! Missing rustdoc or site output is an error. This command checks the map
+//! produced by [`api_links::map`], not `docs/api_links.yml` itself. Pair it with
+//! `generate-all --mode check`, which verifies that the file matches the map.
+//! The docs workflow runs both checks. Reading YAML here would add a parser and
+//! risk interpreting the map differently from its generator.
 
 use crate::error::{Error, Result};
 use crate::generated_doc;
@@ -902,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_anchor_gate_reports_missing_page_anchor_and_malformed_html() {
+    fn anchor_check_reports_missing_page_anchor_and_malformed_html() {
         let fixture = TempDir::new("anchors");
         let site = fixture.path().join("site");
         write_file(
@@ -991,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn anchor_gate_keeps_the_following_anchor_after_a_comment() {
+    fn anchor_check_keeps_the_following_anchor_after_a_comment() {
         let fixture = TempDir::new("comment-anchor");
         let site = fixture.path().join("site");
         write_file(
@@ -1043,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn anchor_gate_does_not_parse_markup_inside_a_tag_attribute() {
+    fn anchor_check_ignores_markup_inside_a_tag_attribute() {
         let fixture = TempDir::new("attribute-anchor");
         let site = fixture.path().join("site");
         write_file(
@@ -1201,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_synthetic_artifacts_pass_the_integration_gate() {
+    fn complete_synthetic_artifacts_pass_the_check() {
         let fixture = TempDir::new("complete");
         let doc = fixture.path().join("doc");
         let site = fixture.path().join("site");

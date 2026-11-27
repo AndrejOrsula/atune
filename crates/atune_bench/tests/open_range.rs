@@ -39,7 +39,7 @@
 //! (policy), neither arm widens, so both trajectories are *identical* to the
 //! fixed arm's, decision for decision. Rastrigin rows are printed but not
 //! asserted: a multimodal objective at this budget measures the sampler as
-//! much as the range, and the gate reports trade-offs rather than passing on
+//! much as the range, and the test reports trade-offs rather than passing on
 //! one number.
 //!
 //! Samplers are `Tpe` (the `auto_sampler` default for this shape, stateless
@@ -334,7 +334,7 @@ fn median(mut gaps: Vec<f64>) -> f64 {
 /// The mean, deliberately, where the gaps use the median: at five seeds the
 /// median of near-tied runs flips on a 3-trial difference while burying a
 /// 40-trial tail — and the tail is the phenomenon under test, since a
-/// round-gated loop that misses a finding pays a whole `ROUND` before its
+/// round-based loop that misses a finding pays a whole `ROUND` before its
 /// next chance. Censoring at the budget keeps a never-solved run expensive
 /// rather than invisible.
 #[expect(
@@ -502,7 +502,7 @@ fn automated_growth_matches_the_manual_loop_and_costs_nothing_on_control() {
                 // The automated-growth decision, as assertions. The
                 // automated rule must engage unprompted, solve within the
                 // budget, and get to the threshold at least as fast as the
-                // round-gated manual loop — trials-to-threshold, not final
+                // round-based manual loop — trials-to-threshold, not final
                 // gap, is the metric, and the intervention count that
                 // motivates automated growth is structural: the policy arm
                 // took zero doctor round-trips by construction.
@@ -535,7 +535,7 @@ fn automated_growth_matches_the_manual_loop_and_costs_nothing_on_control() {
                 );
             } else {
                 // The `Random` misplaced rows are attribution evidence, not a
-                // win gate — and the first run of this file produced a genuine
+                // win condition — and the first run of this file produced a genuine
                 // calibration finding worth keeping in view: under `Random` in
                 // 2-D neither detector may ever *fire* at all (the doctor's
                 // `pressure >= 0.5` plus best-in-the-band, and the growth

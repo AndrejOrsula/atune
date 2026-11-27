@@ -220,11 +220,9 @@ const ATTR_KEYS: [&str; 3] = ["dataset", "commit", "notes"];
 
 /// A parameter entry that is always *inside* its own distribution.
 ///
-/// Deliberately never incompatible: the compatibility gate is the `Storage`
-/// contract's business (and is generated against next door), while what this
-/// file needs from `write_params` is a *record on disk* carrying all four value
-/// kinds — float, log-float, int and categorical — so that a corruption can
-/// land in each of their encodings.
+/// This generator avoids compatibility errors; `property_storage` covers that
+/// rule. Here, `write_params` must record all four value kinds—float,
+/// log-float, int, and categorical—so corruption can affect each encoding.
 fn param_entry(param: u8, raw: u8) -> ParamWrite {
     let index = usize::from(param) % PARAMS.len();
     let unit = f64::from(raw) / 255.0;

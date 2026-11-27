@@ -25,7 +25,7 @@ use atune_core::trial::{FrozenTrial, TrialMeta, TrialState};
 
 /// The earlier default sampler: [`Cmaes::new`] without Optuna
 /// initialization, the configuration these white-box tests and their
-/// hand-computed goldens were written for, bit for bit.
+/// hand-computed reference values were written for.
 fn legacy() -> Cmaes {
     Cmaes::new().with_optuna_init(false)
 }
@@ -230,7 +230,7 @@ fn sources(count: u64, centre: f64) -> Vec<FrozenTrial> {
 /// Every setting explicitly **off** is the earlier default ([`legacy`]), bit
 /// for bit: the same assignments on a mixed space, the same state blob, and a
 /// blob that carries no trace of the settings (so pre-existing blobs and
-/// goldens are unchanged).
+/// reference values are unchanged).
 #[test]
 fn every_setting_off_is_the_earlier_default_bit_for_bit() {
     let space = mixed();
@@ -834,8 +834,8 @@ fn expected_active_covariance(
 
 /// sep-CMA-ES keeps the full model's `c₁` and multiplies the reference
 /// `c_μ_full` by `(d + 2)/3` (Ros & Hansen 2008), as the `cmaes` library's
-/// `SepCMA` does (`_sepcma.py`), then caps it at `1 - c₁` as pycma does
-/// at `d = 1` the factor is `1` and every constant coincides.
+/// `SepCMA` does (`_sepcma.py`), then caps it at `1 - c₁` as pycma does.
+/// At `d = 1` the factor is `1` and every constant coincides.
 #[test]
 fn separable_rates_are_scaled_by_d_plus_two_over_three() {
     let sep = Settings {
@@ -1724,7 +1724,7 @@ fn warm_start_changes_the_seeded_trajectory() {
 /// `2.1e-7` for warm / sphere, `3.0e-7` for margin / integer sphere (which
 /// found `n = 3` on 128/128 seeds), `7.1e-18` for active / rotated ellipsoid,
 /// `6.9e-15` for warm / rotated ellipsoid and `3.1e-13` for sep / separable
-/// ellipsoid; the gates below sit at least 3× above every one of those.
+/// ellipsoid; the thresholds below sit at least 3× above every measured value.
 #[test]
 fn every_mode_converges_within_a_fixed_budget() {
     const D: usize = 4;

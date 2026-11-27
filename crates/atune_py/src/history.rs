@@ -267,18 +267,20 @@ fn fill_user_attrs(
     Ok(())
 }
 
-/// Creates immutable terminal history without evaluating an objective.
+/// Creates an immutable terminal trial record without running an objective.
 ///
-/// `value` and `values` are mutually exclusive. Complete trials require a
-/// nonempty, non-NaN objective vector. `params` and `distributions` must have
-/// identical keys; distributions use atune description dicts, not Optuna
-/// objects. Named `constraints` are finite and use numeric-then-lexical order.
-/// Only complete, pruned, and failed states are supported. A pruned trial
-/// keeps explicit values, checked as a complete trial's are; without
-/// them its value is derived from the last intermediate. A failed record
-/// refuses values. User attributes are JSON-compatible; there is no
-/// `system_attrs` junk drawer. The detached number is -1; adding assigns new
-/// destination numbers and timestamps. The returned object stays immutable.
+/// Pass either `value` or `values`, not both. Complete trials require a
+/// nonempty objective vector without NaN. `params` and `distributions` must have
+/// identical keys, and distributions use atune description dicts rather than
+/// Optuna objects. Named `constraints` must be finite and are ordered
+/// numerically, then lexically.
+///
+/// Supported states are complete, pruned, and failed. A pruned trial may keep
+/// explicit values, validated as for a complete trial; otherwise its
+/// value comes from the last intermediate. Failed records cannot have values.
+/// User attributes must be JSON-compatible; there is no `system_attrs` field.
+/// The detached trial number is -1. Adding it assigns a destination number and
+/// timestamp, and the returned record remains immutable.
 #[pyfunction]
 #[pyo3(signature = (*, state="complete", value=None, values=None, params=None, distributions=None, user_attrs=None, intermediate_values=None, constraints=None))]
 #[expect(

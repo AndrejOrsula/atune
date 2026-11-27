@@ -1,7 +1,7 @@
 """Create and validate disposable consumers for staged Rust crate archives.
 
-The generated projects live outside the source workspace. Most are minimal
-dependency-resolution probes. The plugin consumer is stronger: it copies the
+The generated projects live outside the source workspace.  Most are minimal
+dependency-resolution probes.  The plugin consumer is stronger: it copies the
 real unpublished sampler example unchanged and places the extracted
 ``atune_core`` package at the example manifest's existing relative path.
 """

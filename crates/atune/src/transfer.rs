@@ -1,32 +1,32 @@
-//! Warm-start a study by copying completed trial history from another study.
+//! Warm-start a study with completed trials from another study.
 //!
-//! [`seed_study`] writes completed trials into the destination as completed
-//! history; unlike [`Study::enqueue`](crate::study::Study::enqueue), it does
-//! not evaluate their objectives again. This lets samplers that fit from
-//! [`StudyView::completed`](crate::study::StudyView) start with prior evidence.
+//! [`seed_study`] copies completed trials into the destination as completed
+//! history without evaluating their objectives again. Unlike
+//! [`Study::enqueue`](crate::study::Study::enqueue), it does not ask the study
+//! to run them. Samplers that fit from
+//! [`StudyView::completed`](crate::study::StudyView) can then use that history.
 //!
-//! Trials are transferred in trial-number order with their parameters,
+//! Completed trials are copied in trial-number order with their parameters,
 //! distributions, reports, and objective vectors. Running, failed, waiting,
 //! and pruned trials are skipped. Incompatible trials are counted and skipped;
-//! other errors stop the transfer. Reconstruction uses the destination's
-//! atomic lifecycle interface, so a failed write is terminalized rather than
-//! left as committed history. A process interrupted during reconstruction can
-//! leave a running trial for the backend's stale-lease recovery to handle.
+//! other errors stop the transfer. If reconstruction fails, the destination
+//! trial is terminalized. A process interrupted mid-transfer may leave a
+//! running trial for stale-lease recovery.
 //!
 //! # The transfer lease
 //!
-//! Reconstruction claims each destination trial briefly as worker 0; no
-//! objective runs under that lease. If the process stops before terminalizing a
-//! trial, it remains `Running` with an unchanged heartbeat for stale-lease
-//! recovery. A failover grace shorter than a live reconstruction can also
-//! interrupt it. Keep requeue disabled when the destination should contain only
-//! imported history.
+//! Reconstruction briefly claims each destination trial as worker 0. No
+//! objective runs under that lease. If the process stops before it terminalizes
+//! a trial, the trial remains `Running` with an unchanged heartbeat until
+//! stale-lease recovery handles it. A failover grace shorter than a live
+//! reconstruction may also interrupt it. Disable requeue if the destination
+//! should contain only imported history.
 //!
 //! <a id="no-new-sampler-seam-is-needed"></a>
 //! <a id="the-write-path"></a>
 //! <a id="what-is-carried-and-what-is-skipped"></a>
 //!
-//! The destination's declared space is not imposed on the source trials;
+//! The destination's declared space does not restrict source trials, though
 //! backend compatibility checks still apply. See [`TransferReport`] and
 //! [`TransferError`] for counts and failure details.
 
@@ -191,32 +191,26 @@ enum SeedOutcome {
     Incompatible,
 }
 
-/// Seeds `into`'s study `into_study` from the `Complete` trials of `prior`'s
-/// study `prior_study`, and returns how many trials were committed.
+/// Copies the `Complete` trials from `prior_study` into `into_study` and returns
+/// the number committed.
 ///
-/// Call this **before** running the new study's loop: the seeded trials take
-/// contiguous trial numbers when the destination is fresh and no attempt
-/// fails. Failed attempts remain terminal records and a later retry receives
-/// the next number; successful history still becomes visible before the first
-/// new `ask`.
+/// Call this before the new study's loop. On a fresh destination with no failed
+/// attempts, imported trials receive contiguous numbers and are visible to the
+/// first `ask`. Failed attempts remain terminal records, so retries receive the
+/// next number.
 ///
-/// Both handles use the [`Storage`] read seam, so this is testable against an
-/// in-memory backend and works across backends: the prior can be a journal, a
-/// `SQLite` database or a remote server (open it with
-/// [`open_storage`](crate::open_storage), or use [`seed_from_spec`]) while the
-/// destination is any storage the new study runs on.
-///
-/// See the [module docs](self) for exactly what is carried and what is skipped.
+/// The source can use any [`Storage`] backend, including a journal, `SQLite`, or
+/// a remote server opened with [`open_storage`](crate::open_storage). Use
+/// [`seed_from_spec`] when the source is identified by a storage spec. The
+/// destination can use any backend supported by the new study. See the [module
+/// docs](self) for the trial data copied and skipped.
 ///
 /// # Errors
 ///
-/// [`Error::NotFound`](crate::Error) if either study does not exist, and any
-/// backend fault from reading the prior ([`sync`](crate::storage::Storage)) or
-/// any destination lifecycle operation. A destination without the lifecycle
-/// capability returns [`Error::Unsupported`]
-/// rather than falling back to raw partial CRUD. A prior trial that merely
-/// cannot be represented in the destination is skipped only when the typed
-/// error is [`Error::Incompatible`].
+/// [`Error::NotFound`](crate::Error) if either study does not exist; backend
+/// errors while reading the source or writing the destination; and
+/// [`Error::Unsupported`] if the destination lacks lifecycle support. A source
+/// trial is skipped only when the destination returns [`Error::Incompatible`].
 pub fn seed_study(
     prior: &dyn Storage,
     prior_study: StudyId,
@@ -716,9 +710,9 @@ mod tests {
     const FAULT_TERMINAL: u8 = 5;
     const FAULT_RESERVE_INCOMPATIBLE: u8 = 6;
 
-    /// A one-shot fault injector for the lifecycle mutation sequence. The
-    /// inner memory backend remains the oracle for all validation and durable
-    /// state, so the test exercises the real capability boundary.
+    /// A one-shot fault injector for lifecycle mutations. The inner memory
+    /// backend performs validation and stores state, so the test exercises the
+    /// real capability boundary.
     struct FaultStorage {
         inner: MemStorage,
         fault: AtomicU8,
@@ -1098,7 +1092,7 @@ mod tests {
     }
 
     /// A prior whose distributions clash with a parameter already seeded into the
-    /// destination is rejected by the fenced compatibility gate. The provisional
+    /// destination is rejected by the distribution compatibility check. The provisional
     /// destination trial is then terminalized as `Failed`, so the incompatible
     /// source is skipped without leaving a `Waiting`/`Running` ghost.
     #[test]
@@ -1112,7 +1106,7 @@ mod tests {
             1
         );
 
-        // A second prior whose `x` is an Int — a kind clash the dest's gate rejects.
+        // A second prior whose `x` is an Int, which conflicts with the destination.
         let clash_storage = MemStorage::new();
         let clash = clash_storage
             .create_study(StudyConfig::new("clash"))

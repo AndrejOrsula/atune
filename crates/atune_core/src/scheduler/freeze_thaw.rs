@@ -1,17 +1,11 @@
-//! Freeze-Thaw scheduling — pause many trials early, extrapolate each partial
-//! learning curve with an in-house power law, and resume the most promising.
+//! Freeze-Thaw scheduling pauses trials early, extrapolates each partial
+//! learning curve with an in-house power law, and resumes the most promising.
 //!
-//! [`FreezeThaw`] is the **first built-in scheduler that emits
-//! [`Decision::Pause`] and [`Command::ResumeTrial`]**. Every other scheduler
-//! either prunes
-//! ([`AshaPruner`](super::AshaPruner)/[`MedianPruner`](super::MedianPruner)/[`HyperbandPruner`](super::HyperbandPruner)),
-//! forks ([`Pbt`](super::Pbt)) or never acts ([`NopScheduler`](super::NopScheduler)).
-//! The pause/resume machinery — [`Decision::Pause`] transitioning a trial to
-//! [`Paused`](crate::trial::TrialState::Paused) (resumable, keeps its checkpoint
-//! reference) and [`Command::ResumeTrial`] returning it to the pool — is fully
-//! wired in the study loop but has had no emitter, so this scheduler is to that
-//! seam what the facade's `Cmaes` sampler was to the sampler-state
-//! seam: its acceptance test.
+//! [`FreezeThaw`] is the first built-in scheduler to emit
+//! [`Decision::Pause`] and [`Command::ResumeTrial`]. In the study loop, `Pause`
+//! moves a trial to [`Paused`](crate::trial::TrialState::Paused), a resumable,
+//! non-terminal state that retains its checkpoint reference. `ResumeTrial`
+//! returns the trial to the work pool.
 //!
 //! # The model
 //!
@@ -29,16 +23,17 @@
 //! surrogate — so the whole scheduler stays wasm-clean and lives in `atune_core`
 //! without a heavy dependency.
 //!
-//! # Direction is handled by negation, so one fit serves both
+//! <a id="direction-is-handled-by-negation-so-one-fit-serves-both"></a>
+//!
+//! # Objective direction
 //!
 //! The pow-3 model above rises toward its asymptote, which suits a **maximize**
 //! objective (a return curve climbing toward its ceiling). A **minimize**
-//! objective falls toward its asymptote, so its values are **negated** before the
-//! fit — a falling loss becomes a rising `−loss` — and the fit is done entirely in
-//! this *rising frame* where larger is always better. The scheduler therefore
+//! objective falls toward its asymptote, so its values are negated before the
+//! fit, turning a falling loss into a rising `−loss`. The fit uses this rising
+//! frame, where larger is better. The scheduler
 //! ranks every trial by its fitted rising-frame asymptote (higher = more
-//! promising) regardless of direction, exactly as the objective-unit asymptote
-//! would rank them, and never needs a second fit routine.
+//! promising) regardless of direction.
 //!
 //! # When a trial is paused
 //!
@@ -94,6 +89,12 @@
 //! reads depends on completion order, so — like every history-dependent scheduler
 //! — a freeze-thaw study is **replayable, not
 //! pre-determined**.
+// Related guidance:
+// the determinism contract — `docs/concepts/determinism.md`;
+// the scheduler and checkpoint seams — `docs/extending/scheduler.md`,
+// `docs/extending/objective-and-executor.md`, `docs/extending/sampler.md`;
+// independently calculated expected values — `docs/project/contributing.md#numerical-validation`.
+
 mod policy;
 mod pow3;
 

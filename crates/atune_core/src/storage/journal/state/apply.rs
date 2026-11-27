@@ -630,7 +630,7 @@ impl JournalState {
         if let Some(template) = template {
             // The fixed parameters of an enqueued (or forked) trial are known
             // before sampling; their distributions are not, so they are not
-            // recorded here and do not enter the compatibility gate until a
+            // recorded here and are not checked for distribution compatibility until a
             // `write_params` supplies them.
             trial.params = record::assignment_from_repr(&template.fixed);
             trial.parent = template.parent;

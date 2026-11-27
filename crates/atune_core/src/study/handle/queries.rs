@@ -15,11 +15,10 @@ use std::sync::MutexGuard;
 impl Study {
     /// A fresh snapshot of the study.
     ///
-    /// Syncs once — incrementally, from the handle's cursor — and returns the
-    /// folded view. This is the read path every convenience method below goes
-    /// through, and the one a caller should use too: re-reading the whole
-    /// study per question is exactly the chattiness the cursor exists to
-    /// kill. When the sampler
+    /// Syncs once from the handle's cursor and folds the returned changes into
+    /// its view. Convenience methods use this same path. Reuse the returned
+    /// view for several questions instead of reading the study again each time.
+    /// When the sampler
     /// [`reads_constraints`](crate::sampler::Sampler::reads_constraints), each
     /// newly synced completed or pruned trial also carries its recorded
     /// constraint values.
@@ -54,24 +53,21 @@ impl Study {
         StudySnapshot::read(self.storage.as_ref(), self.id, &self.config)
     }
 
-    /// The best trial of a single-objective study, if there is one —
-    /// **feasibility first**.
+    /// The best trial in a single-objective study, ranked by feasibility first.
     ///
-    /// `None` for a multi-objective study, whose honest answer is
-    /// [`pareto_front`](Study::pareto_front) — see [`StudyView::best`].
+    /// Returns `None` for a multi-objective study; use
+    /// [`pareto_front`](Study::pareto_front) instead. See [`StudyView::best`].
     ///
-    /// Like [`pareto_front`](Study::pareto_front) this attaches each visible
+    /// Like [`pareto_front`](Study::pareto_front), this attaches each visible
     /// trial's recorded constraint values before ranking (storage cannot carry
-    /// them on the record), so a trial that violated its constraints never wins
-    /// while a feasible one exists, whatever the objectives say. That is the same
-    /// relation the Pareto front uses, so the two answers cannot disagree about
-    /// feasibility. An unconstrained study is unaffected: with nothing recorded
-    /// the ranking is the plain objective comparison it always was.
+    /// them on the record). A feasible trial outranks an infeasible trial even
+    /// when the latter has better objective values. The Pareto front uses the
+    /// same rule. With no recorded constraints, ranking uses objective values.
     ///
     /// # Cost
     ///
-    /// A **reporting** call through one storage snapshot request. It is not a
-    /// per-suggest path.
+    /// This reporting call reads one storage snapshot. It does not run for each
+    /// parameter suggestion.
     ///
     /// # Errors
     ///
@@ -118,9 +114,9 @@ impl Study {
         Ok(self.view()?.len())
     }
 
-    /// The checkpoint references a trial recorded, if any.
+    /// Checkpoint references recorded for a trial, if any.
     ///
-    /// atune stores checkpoint **references**, never bytes
+    /// atune stores checkpoint **references**, not checkpoint bytes
     /// ([population-based
     /// training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)): each entry maps a resource
     /// [`step`](crate::study::ResourceUnit) to an opaque reference string that an
@@ -228,13 +224,12 @@ impl Study {
 
     /// The study's **Pareto front**: the non-dominated set of completed trials.
     ///
-    /// The multi-objective analogue of [`best_trial`](Study::best_trial), which
-    /// correctly answers `None` for a multi-objective study because a front has
-    /// no total order ([read the front, not the
+    /// Use this for multi-objective results. [`best_trial`](Study::best_trial)
+    /// returns `None` for a multi-objective study because its trials have no
+    /// total order ([read the front, not the
     /// best](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/)). Trials are returned in
     /// **trial-number order**, so the answer does not depend on completion
-    /// order, and a single-objective study gets the (possibly tied) best trials
-    /// — the degenerate case, not a special case.
+    /// order. For a single-objective study, it returns all trials tied for best.
     ///
     /// Ranking is [`constrained_dominates`](crate::pareto::constrained_dominates):
     /// if trials recorded constraint values, a feasible trial outranks an
@@ -243,8 +238,8 @@ impl Study {
     ///
     /// # Cost
     ///
-    /// This is a **reporting** call through one storage snapshot request, not a
-    /// hot path. Ranking itself is `O(M·N²)`.
+    /// This reporting call reads one storage snapshot. Ranking costs
+    /// `O(M·N²)`.
     ///
     /// # Errors
     ///
@@ -340,7 +335,7 @@ impl Study {
     /// trial, the resource it was charged for, the resource its lineage
     /// represents, its training age since initialization or the last restart,
     /// and each stored evaluation stage's replicate count, plus the study
-    /// total — the fidelity the budget gate has charged.
+    /// total resource charged to the study budget.
     ///
     /// # Errors
     ///

@@ -106,25 +106,24 @@ fn render_manifest_header(
     let _ = writeln!(out, "## `{name}`\n");
     let _ = writeln!(
         out,
-        "`{manifest}` declares {} entries in `[features]`: the `default` set and {} {}.\n",
-        entries.len() + 1,
+        "`{manifest}` defines {} {} and the `default` set.\n",
         entries.len(),
         if entries.len() == 1 {
             "feature"
         } else {
             "features"
-        }
+        },
     );
     let _ = writeln!(
         out,
-        "`default = [{}]`, which turns on {}.\n",
+        "`default = [{}]` enables these crate features by default: {}.\n",
         default
             .iter()
             .map(|member| format!("\"{member}\""))
             .collect::<Vec<_>>()
             .join(", "),
         if enabled_by_default.is_empty() {
-            "nothing".to_owned()
+            "none".to_owned()
         } else {
             enabled_by_default
                 .iter()
@@ -160,7 +159,7 @@ fn render_feature(
         let _ = writeln!(out, "{paragraph}\n");
     }
     if implies.is_empty() {
-        let _ = writeln!(out, "Enables no other feature and pulls no dependency.\n");
+        let _ = writeln!(out, "Enables no other features or dependencies.\n");
     } else {
         let _ = writeln!(
             out,
@@ -267,12 +266,10 @@ fn is_rule(line: &str) -> bool {
     trimmed.len() >= 3 && trimmed.chars().all(|character| character == '-')
 }
 
-/// The comment block above a feature, as prose — the part above the split marker.
+/// The comment block above a feature, as prose — the part above the marker.
 ///
 /// A feature's comment is written for whoever maintains the flag, and
-/// a review caught the consequence on a user-facing page: 19 internal shorthands
-/// (design-document section numbers, plan labels, decision ids) and one
-/// description that was a note about its own comment's history. The comment is
+/// maintenance notes do not belong in its user-facing description. The comment is
 /// still the right source —
 /// it sits next to the code that reads the flag and cannot drift from it — so the
 /// fix is a split rather than a second file: everything above a line that is
@@ -303,7 +300,7 @@ fn description(features: &Table, feature: &str, manifest: &str) -> Result<String
         }
     }
 
-    // The split marker, taken *before* the section rule below: a maintainer note may
+    // The marker is taken *before* the section rule below: a maintainer note may
     // itself contain a rule, and draining to that one would publish the note and
     // drop the description — precisely inverted.
     let carried_a_marker = if let Some(marker) = block.iter().position(|line| is_marker(line)) {
@@ -364,7 +361,7 @@ mod tests {
 
         assert!(
             rendered.contains(
-                "`default = [\"system\"]`, which turns on `system`.\n\n### `system` (on by default)"
+                "`default = [\"system\"]` enables these crate features by default: `system`.\n\n### `system` (on by default)"
             ),
             "the default feature and its marker are shown"
         );
@@ -402,7 +399,7 @@ mod tests {
 
         assert_eq!(
             rendered,
-            "### `base` (on by default)\n\nBase paragraph.\n\nSecond paragraph.\n\nEnables no other feature and pulls no dependency.\n\n### `extra`\n\nExtra feature.\n\nEnables `dep:codec`, `other/fast`.\n\n"
+            "### `base` (on by default)\n\nBase paragraph.\n\nSecond paragraph.\n\nEnables no other features or dependencies.\n\n### `extra`\n\nExtra feature.\n\nEnables `dep:codec`, `other/fast`.\n\n"
         );
     }
 
@@ -480,7 +477,7 @@ mod tests {
         assert_eq!(
             rendered,
             format!(
-                "## `fixture`\n\n`{no_default_path}` declares 2 entries in `[features]`: the `default` set and 1 feature.\n\n`default = []`, which turns on nothing.\n\n### `light`\n\nA feature with no dependencies.\n\nEnables no other feature and pulls no dependency.\n\n"
+                "## `fixture`\n\n`{no_default_path}` defines 1 feature and the `default` set.\n\n`default = []` enables these crate features by default: none.\n\n### `light`\n\nA feature with no dependencies.\n\nEnables no other features or dependencies.\n\n"
             )
         );
         fs::remove_file(no_default).unwrap();

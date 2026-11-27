@@ -549,13 +549,10 @@ impl Study {
     ///   `optimize` and the final stages build, and they re-attach through
     ///   `Python::attach`, which also works from a detached thread.
     ///
-    /// `ask` and `tell` remain attached because each can recover pending
-    /// finalizations. On a GIL-enabled runtime, the GIL serializes handles in
-    /// one process before they reach the study-wide recovery claim. Separate
-    /// processes and free-threaded Python do not get that protection; a handle
-    /// that loses the claim receives the core's retryable `Error::LeaseLost`,
-    /// which this binding raises as `RetryableError`. `optimize` also loads its run
-    /// handle while attached because loading performs recovery.
+    /// On GIL-enabled Python, `ask`, `tell` and the initial `optimize` load
+    /// keep the GIL during recovery. Separate processes and free-threaded
+    /// handles can contend. A live recovery owner can cause backpressure
+    /// (`AtuneError`). A lost lease raises `RetryableError`.
     ///
     /// # Errors
     ///
@@ -606,11 +603,12 @@ impl Drop for Study {
 
 #[pymethods]
 impl Study {
-    /// Adds terminal history without re-evaluation. Source distributions,
-    /// parameters, intermediates, JSON attributes, and canonical constraints
-    /// are preserved; destination numbering and timestamps are new. Only
-    /// complete, pruned, and failed trials are accepted. Existing queued
-    /// configurations stay queued; sampler/scheduler hooks are not invoked.
+    /// Adds terminal trial history without evaluating an objective. The
+    /// destination keeps each trial's distributions, parameters, intermediate
+    /// values, JSON attributes, and canonical constraints, then assigns new
+    /// numbers and timestamps. Only complete, pruned, and failed trials are
+    /// accepted. Queued configurations stay queued; sampler and scheduler hooks
+    /// do not run.
     fn add_trial(&self, trial: &Bound<'_, FrozenTrial>) -> PyResult<()> {
         self.ensure_owner()?;
         self.ensure_no_parked_trial()?;
@@ -618,9 +616,9 @@ impl Study {
         self.append_history(&trial.borrow())
     }
 
-    /// Adds terminal trials in iterable order. Like Optuna, this is not an
-    /// atomic batch: a later invalid entry leaves earlier additions committed.
-    /// A failed backend reconstruction leaves a diagnosable failed record.
+    /// Adds terminal trials in iterable order. This is not an atomic batch: if a
+    /// later entry is invalid, earlier additions remain committed. A failed
+    /// backend reconstruction leaves a failed record with diagnostic details.
     fn add_trials(&self, trials: &Bound<'_, PyAny>) -> PyResult<()> {
         self.ensure_owner()?;
         self.ensure_no_parked_trial()?;
@@ -760,10 +758,11 @@ impl Study {
     /// [`optimize(callbacks=…)`](Study::optimize) callback.
     ///
     /// Like everything else on this handle it is a `n_jobs == 1` facility: live
-    /// operations are owner-thread-bound, so a worker thread cannot touch the
-    /// study at all (that is true of `study.best_value` in an objective today,
-    /// and is not new here). The flag *itself* is read by every worker, so a stop raised on the
-    /// sequential path ends the run whatever the worker count of the next one.
+    /// operations are restricted to the thread that created the handle, so a
+    /// worker thread cannot touch the study at all (that is true of
+    /// `study.best_value` in an objective today, and is not new here). The flag
+    /// *itself* is read by every worker, so a stop raised on the sequential path
+    /// ends the run whatever the worker count of the next one.
     ///
     /// ```python
     /// def objective(trial):
@@ -793,11 +792,10 @@ impl Study {
 
     /// Asks for the next trial (one outstanding at a time).
     ///
-    /// The sequential, **single-evaluation** path: one `ask`/`tell` round-trip is
-    /// exactly one objective evaluation, with no multi-seed fan and no PBT forks
-    /// (as in Optuna's ask/tell). Use [`optimize`](Study::optimize) when a study
-    /// configured with `n_seeds > 1` or a forking scheduler must materialize its
-    /// fan or its population.
+    /// One `ask`/`tell` round-trip runs one objective evaluation. It does not
+    /// create multi-seed fans or PBT forks, matching Optuna's ask/tell flow. Use
+    /// [`optimize`](Study::optimize) to run a study with `n_seeds > 1` or a
+    /// forking scheduler.
     ///
     /// Errors if a previous trial has not been told yet.
     fn ask(&self, py: Python<'_>) -> PyResult<Py<Trial>> {
@@ -825,24 +823,18 @@ impl Study {
 
     /// Tells the outstanding trial its terminal state.
     ///
-    /// The default (`state=None`, or the explicit `state="complete"`)
-    /// **completes** the trial with `values` (a float or a sequence of floats).
-    /// `state="pruned"` records it
-    /// [pruned](atune_facade::trial::TrialState::Pruned) — no values are written,
-    /// its last intermediate becomes its objective. `state="failed"` records it
-    /// [failed](atune_facade::trial::TrialState::Failed), with `values` (if given)
-    /// used as the failure message string. This lets an ask/tell caller record a
-    /// prune or a failure, which the `optimize` path did implicitly through raised
-    /// sentinels.
+    /// By default (`state=None`) or with `state="complete"`, completes the trial
+    /// with `values`, a float or sequence of floats. `state="pruned"` marks it
+    /// [pruned](atune_facade::trial::TrialState::Pruned); no values are written,
+    /// and its last intermediate value becomes its objective. `state="failed"`
+    /// marks it [failed](atune_facade::trial::TrialState::Failed), using `values`
+    /// as the failure message when provided. Manual ask/tell callers can record
+    /// these states directly.
     ///
-    /// A default (`state=None`) or explicit `state="complete"` completion is
-    /// **not** unconditionally recorded
-    /// `Complete`: the trial's context is consulted first, and a scheduler
-    /// decision is authoritative even on the manual path (the same rule core's
-    /// `run_trial` follows). If a scheduler
-    /// pruned or paused the trial through [`Trial.report`](crate::trial::Trial),
-    /// the trial is recorded pruned/paused however the objective's `values` were
-    /// computed. This path is single-evaluation — it never materializes a fan.
+    /// Before completing the trial, `tell` checks its context for a scheduler
+    /// decision. If [`Trial.report`](crate::trial::Trial) pruned or paused it,
+    /// that state takes precedence over `values`. This path runs one evaluation
+    /// and does not materialize a fan.
     ///
     /// `trial` must be the exact live handle returned by the outstanding
     /// [`ask`](Self::ask); passing another study's or an expired handle is an
@@ -1144,7 +1136,7 @@ impl Study {
 
     /// Hyperparameter importance as a `dict[str, float]`, most important first.
     ///
-    /// The in-house **PED-ANOVA** evaluator: a closed-form, fully
+    /// The **PED-ANOVA** evaluator: a closed-form, fully
     /// deterministic score over the study's completed trials answering "which
     /// hyperparameters mattered for reaching the good trials?". `objective`
     /// selects the objective for a multi-objective study (`0` = the usual
@@ -1389,41 +1381,41 @@ impl Study {
         ResourceLedger::try_new(py, &ledger)
     }
 
-    /// The study's trials as a `dict[str, numpy.ndarray]`, one entry per column.
+    /// The study's trials as a `dict[str, numpy.ndarray]` with one entry per
+    /// column.
     ///
-    /// Columns, all of equal length (the number of trials, in
-    /// [`trials`](Study::trials) order): `"number"` (int64), `"state"` (an object
-    /// column of `atune.TrialState` members, which are the lowercase state
-    /// strings), `"value"` (float64, `NaN` where a trial has none)
-    /// for a single-objective study or `"values_0".."values_{m-1}"` for a
-    /// multi-objective one. A multi-objective trial whose value vector does not
-    /// have exactly one entry per direction is treated as missing, so every
-    /// `values_*` column contains `NaN` for that trial. There is also one
-    /// `"param_<name>"` per distinct parameter —
-    /// float64 (`NaN` for a trial missing it) for numeric parameters, `0.0`/`1.0`
-    /// for booleans, and an object column for categoricals whose entries carry
-    /// the same recorded type `FrozenTrial.params` gives them
-    /// (`bool`/`int`/`float`/`str`), or `None` where a trial did not suggest the
-    /// parameter.
+    /// Every column has one row per trial, ordered as in
+    /// [`trials`](Study::trials). `"number"` is int64; `"state"` is an object
+    /// column of `atune.TrialState` members, whose values are lowercase state
+    /// strings. Single-objective studies have a float64 `"value"` column, with
+    /// `NaN` when a trial has no value. Multi-objective studies have
+    /// `"values_0"` through `"values_{m-1}"`. A value vector with the wrong
+    /// number of entries is treated as missing, so those columns contain `NaN`
+    /// for that trial.
     ///
-    /// A dict of columns rather than a `pandas.DataFrame`, because atune does not
-    /// depend on pandas — but the dict *is* a `DataFrame` constructor argument, so
-    /// if you have pandas the frame is one line away:
+    /// Each distinct parameter gets a `"param_<name>"` column. Numeric columns
+    /// use float64 and `NaN` when a trial lacks the parameter. Boolean columns
+    /// use `0.0` and `1.0`. Categorical columns contain the recorded Python type
+    /// from `FrozenTrial.params` (`bool`, `int`, `float`, or `str`), or `None`
+    /// when the parameter is absent.
+    ///
+    /// Returns a dict of columns and does not require pandas. Pass it directly
+    /// to the `DataFrame` constructor if pandas is installed:
     ///
     /// ```python
     /// import pandas as pd
     /// df = pd.DataFrame(study.trials_dataframe())
     /// ```
     ///
-    /// The columns arrive flat, so there is no `multi_index=` to pass; group them
-    /// yourself with `df.columns.str.split("_", n=1, expand=True)` if you want
-    /// Optuna's two-level frame.
+    /// Columns are flat. To group them into Optuna's two-level format, use
+    /// `df.columns.str.split("_", n=1, expand=True)`.
     fn trials_dataframe<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.ensure_owner()?;
         // numpy's `from_vec` `.expect()`s the C-API capsule, so a missing numpy
         // would panic *across the FFI* (a `BaseException` that escapes
         // `except atune.AtuneError`). Probe first and surface a clean
-        // `AtuneError` instead; the import failure returns as a Python error.
+        // `AtuneError` instead — library paths never panic
+        // (`docs/project/contributing.md#the-house-rules-in-six-lines`).
         // NumPy is optional; only this method loads its Python C-API.
         py.import("numpy").map_err(|_| {
             AtuneError::new_err(
@@ -1532,7 +1524,7 @@ fn add_dataframe_param(
 ) -> PyResult<()> {
     let key = format!("param_{name}");
     // The column kind is the kind of the first trial that carries the name;
-    // storage's compatibility gate keeps it consistent across trials.
+    // storage's compatibility check keeps it consistent across trials.
     let kind = trials
         .iter()
         .find_map(|trial| trial.params.get(name).map(ParamValue::kind));

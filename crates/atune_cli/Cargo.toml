@@ -1,6 +1,6 @@
 [package]
 name = "atune_cli"
-description = "Command-line interface for the atune hyperparameter optimization framework"
+description = "Tune programs with flags, environment variables, or an ask/tell loop."
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -37,7 +37,7 @@ atune = { workspace = true, features = [
 ] }
 # Argument parsing for the host-only CLI.
 clap = { version = "4.6", features = ["derive"] }
-# `atune top` displays a live study view from storage; terminal UI dependencies are host-only.
+# `atune top` terminal UI. The HTML report needs no extra dependency.
 ratatui = "0.30"
 # The `--format json` output path. The workspace entry carries `float_roundtrip`
 # (see the root manifest), which does not affect the CLI's write side.
@@ -52,17 +52,10 @@ assert_cmd = "2"
 predicates = "3"
 # Each test gets an isolated directory for its journal and helper child.
 tempfile = "3"
-# `tests/cli_docs.rs` (CLI documentation is executed by `trycmd`): the CLI
-# how-to prose in `examples/cli/*.md` *is* the test. `trycmd` enumerates each
-# file's `console` blocks, runs every `$ atune …` line against this
-# package's own `atune` binary, and compares the transcript that follows it.
-# `TRYCMD=overwrite cargo test -p atune_cli --test cli_docs` rewrites the
-# expected output in place when the CLI legitimately changes. Licensed
-# `Apache-2.0 OR MIT`, which `deny.toml` already allows.
+# Runs CLI examples in `examples/cli/*.md` against this package's binary and
+# checks their transcripts. Set `TRYCMD=overwrite` to update expected output.
 trycmd = "1.2"
-# `tests/optuna_import.rs` pins the committed Optuna 5 and rustuna journal
-# fixtures by SHA-256 before importing them, without a Python interpreter.
-# Test-only `sha2` 0.11 is used alongside `termwiz`'s 0.10 dependency.
+# Tests committed Optuna and rustuna journal fixtures by SHA-256 without Python.
 sha2 = "0.11.1"
 
 [lints]

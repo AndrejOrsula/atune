@@ -1,4 +1,4 @@
-//! The storage seam: the only thing workers coordinate through.
+//! Storage coordinates a study and its workers.
 //!
 //! Workers coordinate through [`Storage`]. Backends must preserve these
 //! guarantees:
@@ -13,8 +13,7 @@
 //! - reads are **incremental**: [`Storage::sync`] returns only what happened
 //!   after a [`Cursor`], which is what keeps the study loop from re-reading
 //!   the whole study on every decision;
-//! - side-channel state is **typed and versioned** ([`StateBlob`]), not a
-//!   pickled-object junk drawer.
+//! - side-channel state uses typed, versioned [`StateBlob`] values.
 //!
 //! The `conformance` feature exports a shared suite for backend
 //! implementations. [`MemStorage`] is the reference implementation. See the

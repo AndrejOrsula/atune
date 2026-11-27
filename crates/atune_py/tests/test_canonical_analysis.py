@@ -1,8 +1,8 @@
 """Canonical constrained-analysis checks against an installed atune wheel.
 
-The journals are immutable checked-in evidence owned by ``atune_core``. Each
+The journals are immutable checked-in evidence owned by ``atune_core``.  Each
 test copies one journal before calling ``load_study`` because that Python entry
-point opens a writable study. Set ``ATUNE_CANONICAL_FIXTURE_DIR`` when this
+point opens a writable study.  Set ``ATUNE_CANONICAL_FIXTURE_DIR`` when this
 file is copied outside the checkout.
 """
 

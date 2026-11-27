@@ -1,11 +1,11 @@
 # Storage
 
-Storage holds a study's configuration and trial history. Handles and workers
-coordinate through storage, so a study can outlive a process and run across
-workers without a coordinator. Durability and multi-worker support depend on
-the backend you choose.
+Storage keeps study configuration and trial history. The backend determines
+durability and how handles coordinate workers.
 
-## What storage is responsible for
+<a id="what-storage-is-responsible-for"></a>
+
+## Required guarantees
 
 A backend used by a `Study` must preserve these invariants:
 
@@ -20,18 +20,17 @@ A backend used by a `Study` must preserve these invariants:
 - Enforce `max_trials` atomically across handles and processes. A created trial
   record consumes a slot even if startup fails.
 
-Storage uses an injected `Clock` for its own timestamps; it does not read the
-operating-system clock implicitly. Backends may also provide `StudyCatalog` for
-atomic creation and lookup by name. A custom backend can omit that optional
-capability, but consumers that need it fail explicitly. Storage cannot promise
-more durability than its backend provides.
+Storage uses an injected `Clock` for timestamps, never the system clock
+implicitly. Backends may provide `StudyCatalog` for atomic creation and lookup
+by name. Custom backends can omit it, but consumers that need it fail
+explicitly. Storage cannot promise more durability than its backend provides.
 
 ## One storage spec, one study
 
 The CLI and Python binding treat a storage spec as one study: `atune run
 --study s.atj` needs no study name. Creating in non-empty storage fails
 atomically. Reopen with Python `load_study(...)` or `create_study(...,
-load_if_exists=True)`, or with Rust `StudyLocator` and `builder.load(id)`.
+load_if_exists=True)`, or with Rust `StudyLocator` and `builder().load(id)`.
 A supplied name checks the stored study's identity; it is not a lookup. The
 file is the study, so removing it removes the study. At the trait level storage
 can hold multiple studies, addressed by `StudyId`; the one-study rule belongs
@@ -39,9 +38,8 @@ to these adapters. See [Migrate from Optuna](../howto/migrate-from-optuna.md).
 
 ## The backends
 
-The backends share study semantics, but differ in reach, persistence and cost.
-The [storage catalogue](../reference/catalog.md#storage-backends) lists types
-and required features.
+The [storage catalogue](../reference/catalog.md#storage-backends) lists
+backends and required features.
 
 | Backend | Reach and use | Limits |
 |---|---|---|
@@ -76,10 +74,9 @@ selected by these CLI or Python spec strings. The remote server command is
 
 ## Resuming a study
 
-Open the same durable storage with a later handle to continue trial numbering,
-seed and persisted sampler or scheduler state. The
-[resume example](../howto/resume-and-scale.md) compares a resumed run with an
-uninterrupted run.
+Reopen durable storage to continue trial numbering, seed and persisted sampler
+or scheduler state. The [resume example](../howto/resume-and-scale.md) compares
+resumed and uninterrupted runs.
 
 ## Several workers, one study
 
@@ -122,12 +119,7 @@ limits of their coverage.
 
 ## Where to go next
 
-| If you want to | Go to |
-|---|---|
-| Keep a study across runs and machines | [Resume and scale](../howto/resume-and-scale.md) |
-| Read a stored study | [Inspect a study](../howto/inspect-a-study.md) |
-| Look a backend up by type, with its feature gate | [Storage catalogue](../reference/catalog.md#storage-backends) |
-| Know what is written into a journal file, record by record | [Journal format](../reference/journal-format.md#the-operations) |
-| Open a study in Optuna's dashboard | [Optuna interop](../howto/optuna-interop.md) |
-| Implement the trait yourself | [Extending: storage](../extending/storage.md) |
-| Understand what resuming preserves, and why | [Determinism](determinism.md) |
+[Inspect a study](../howto/inspect-a-study.md) ·
+[Exchange journals with Optuna](../howto/optuna-interop.md) ·
+[Journal operations](../reference/journal-format.md#the-operations) ·
+[Determinism](determinism.md).

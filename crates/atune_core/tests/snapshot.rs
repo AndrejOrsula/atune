@@ -1227,9 +1227,8 @@ impl Subscriber for SnapshotMetricCapture {
     fn exit(&self, _span: &span::Id) {}
 }
 
-/// Opens tracing's process-global interest gate before any snapshot metric is
-/// recorded. A scoped capture alone is order-dependent: an earlier metric call
-/// under `NoSubscriber` can cache a disabled callsite interest.
+/// Enables tracing callsites before recording snapshot metrics. Otherwise an
+/// earlier call under `NoSubscriber` can cache a disabled callsite.
 fn open_global_metrics_gate() {
     #[derive(Debug)]
     struct Permissive;
@@ -1266,8 +1265,7 @@ fn open_global_metrics_gate() {
 #[test]
 fn snapshot_emits_structural_counts_once_per_read() {
     open_global_metrics_gate();
-    // Warm the callsite through the process-global gate before the scoped
-    // capture is installed.
+    // Initialize the callsite before installing the scoped capture.
     telemetry::record(Metric::SnapshotTrials, Outcome::Ok, 0, OperationId::NONE);
     let events = Arc::new(Mutex::new(Vec::new()));
     let capture = SnapshotMetricCapture(Arc::clone(&events));
@@ -1316,7 +1314,7 @@ fn snapshot_emits_structural_counts_once_per_read() {
 #[cfg(feature = "system")]
 fn journal_snapshot_emits_structural_counts_once_per_read() {
     open_global_metrics_gate();
-    // Exercise the same order-independent gate as the in-memory snapshot.
+    // Initialize the callsite as in the in-memory snapshot test.
     telemetry::record(Metric::SnapshotTrials, Outcome::Ok, 0, OperationId::NONE);
     let events = Arc::new(Mutex::new(Vec::new()));
     let capture = SnapshotMetricCapture(Arc::clone(&events));

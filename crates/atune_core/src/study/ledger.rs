@@ -3,11 +3,10 @@
 //!
 //! [`Study::resource_ledger`](crate::study::Study::resource_ledger) reads one
 //! hydrated snapshot and reports per trial, in the study's
-//! [`ResourceUnit`]: the fidelity charged to it (the rule the budget gate
-//! applies, so the ledger total is exactly what the gate has charged), the
-//! resource its lineage represents, and its training age since initialization
-//! or the last restart, plus a replicate count for each stored evaluation
-//! stage.
+//! [`ResourceUnit`]: the fidelity charged to it and counted toward the budget,
+//! the resource its lineage represents, and its training age since
+//! initialization or the last restart. It also reports a replicate count for
+//! each stored evaluation stage.
 
 use super::estimate::{Evaluation, TrialEstimates};
 use super::lineage::ForkOrigin;
@@ -252,7 +251,7 @@ mod tests {
 
     /// Trained subtracts the fork base, lineage is the highest step, and age
     /// restarts at the most recent shrink-and-perturb restart; the total is
-    /// the charge.
+    /// the fidelity charge.
     #[test]
     fn the_ledger_charges_inherits_and_ages_each_trial() {
         let (view, origins) = population();

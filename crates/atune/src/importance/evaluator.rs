@@ -174,30 +174,22 @@ pub struct ParamImportance {
     pub importance: f64,
 }
 
-/// Raw (un-normalized) PED-ANOVA importances for one objective, most important
-/// first.
+/// Returns raw PED-ANOVA importances for one objective, highest first. Results
+/// cover the intersection search space: parameters present with the same
+/// distribution in every completed trial. Single-valued parameters score `0.0`;
+/// parameters absent from a trial or recorded with different distributions are
+/// omitted. This matches Optuna 4.x's
+/// `PedAnovaImportanceEvaluator().evaluate(study)`. Use
+/// [`PedAnova::with_conditional`] to assess conditional parameters.
 ///
-/// Returns one [`ParamImportance`] per parameter of the study's
-/// **intersection search space** — the parameters present, with an identical
-/// recorded distribution, in every completed trial. A parameter that is
-/// single-valued, or absent from some trial, or whose distribution drifted
-/// between trials, is handled cleanly: single-valued parameters appear with
-/// importance `0.0`; the others are omitted. This mirrors Optuna 4.x's
-/// `PedAnovaImportanceEvaluator().evaluate(study)`;
-/// [`PedAnova::with_conditional`] assesses the omitted conditional parameters
-/// instead.
+/// `objective` selects the objective to rank (`0` for single-objective studies).
+/// Its direction orders feasible trials; attached constraints are ranked first.
+/// Trials with missing values, a non-finite selected value, or a value vector
+/// whose width differs from the study's directions are excluded.
 ///
-/// `objective` selects the objective for a multi-objective study (`0` for the
-/// usual single-objective case). The direction of *that* objective decides the
-/// objective part of which trials are "good"; an attached constraint vector is
-/// preferred before that objective.
-/// Completed trials whose objective vector is missing, non-finite for the
-/// selected objective, or not exactly as wide as the study's directions are
-/// excluded from the population.
-///
-/// The values are un-normalized, as Optuna's `evaluate()` returns them; pass
-/// the result through [`normalized`] for the sum-to-one form
-/// `get_param_importances` returns.
+/// Results are un-normalized, as Optuna's `evaluate()` returns them. Use
+/// [`normalized`] for values that sum to one, as returned by
+/// `get_param_importances`.
 ///
 /// # Errors
 ///

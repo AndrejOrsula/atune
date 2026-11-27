@@ -1,22 +1,15 @@
-# Golden parity block for `resume`, from the Rust arm.
+# Saved Rust parity output for `resume`.
 #
-# PLATFORM-PINNED, as a rule rather than a measurement per file. Any float
-# field an example computes through a libm routine — `cos`, `ln`, `exp`,
-# `sqrt` — carries the bits this machine's libm produced, and another
-# platform's may differ; that would be a fact about the C library rather
-# than about atune.
-# Some examples touch no transcendental at all and their goldens are in
-# fact portable, but which is which is not something this file can know,
-# so every golden is treated as pinned. Every `rust.yml` job is
-# `ubuntu-latest`, which is what makes one golden per arm correct here.
+# Floats from libm functions such as `cos`, `ln`, `exp`, and `sqrt` can
+# differ across platforms. All files are pinned, even when an example
+# does not use libm. Rust CI uses `ubuntu-latest`, so one file per example
+# matches the current test matrix.
 #
-# The libm is named, not just the OS. `linux/x86_64` cannot distinguish the
-# glibc a developer blessed on from the one `ubuntu-latest` runs, and glibc
-# picks `__cos_fma`/`__exp_fma` by CPU ifunc, so two machines with the same
-# version can still differ by a ULP. If the parity gate ever reddens on a
-# float bit, this line is the first thing to compare.
-# Blessed on: linux/x86_64, ldd (Ubuntu GLIBC 2.35-0ubuntu3.14) 2.35
-# Regenerate deliberately: ATUNE_BLESS_PARITY=1 cargo dev check-parity --rust-golden
+# glibc can pick `__cos_fma` or `__exp_fma` based on the CPU, so matching
+# OS and glibc versions may still produce different float bits. Check this
+# line when parity fails on a float.
+# Saved on: linux/x86_64, ldd (Ubuntu GLIBC 2.35-0ubuntu3.18) 2.35
+# Refresh with: ATUNE_BLESS_PARITY=1 cargo dev check-parity --rust-golden
 atune-parity/1
 study: resume
 seed: 42

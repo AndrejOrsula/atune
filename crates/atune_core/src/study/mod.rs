@@ -1,22 +1,22 @@
-//! Studies: configuration, budgets, the read snapshot, and the loop.
+//! Configure, inspect, and run studies.
 //!
-//! A study is a search space, a direction (or several), a seed, a budget and
-//! the trials evaluated so far. This module owns both halves:
+//! A study combines its search space, objective directions, seed, budget, and
+//! evaluated trials. This module exposes its configuration and snapshots, as
+//! well as the handle that drives it:
 //!
-//! - the *data*: the [`StudyConfig`] a study is created from, its [`Budget`],
-//!   the raw [`StudyView`] samplers and schedulers see, and the hydrated
-//!   [`StudySnapshot`] observers use;
-//! - the *driving*: [`Study`], the handle that binds storage, sampler,
-//!   scheduler and clock together and turns them into ask/tell and
-//!   [`optimize`](Study::optimize).
+//! - [`StudyConfig`] and [`Budget`] configure a study. Samplers and schedulers
+//!   read its raw [`StudyView`]; observers can read a hydrated
+//!   [`StudySnapshot`].
+//! - [`Study`] binds storage, sampler, scheduler, and clock. Its `ask`/`tell`
+//!   methods drive trials, and [`optimize`](Study::optimize) runs the loop.
 //!
 //! # One sync per decision point
 //!
-//! A fresh-trial `ask` syncs once from this handle's cursor. Terminal
-//! finalization refreshes the view when callbacks run. Early returns for stop,
-//! deadline, queued work, or spent trial budget can skip the ask sync. Each
-//! handle maintains its own view; concurrent workers coordinate through shared
-//! storage.
+//! Before sampling a fresh trial, `ask` syncs once from this handle's cursor.
+//! Stop, deadline, queued work, or an exhausted trial budget can return before
+//! that sync. Terminal finalization refreshes the view when callbacks run. Each
+//! handle keeps its own view, while concurrent workers coordinate through
+//! shared storage.
 //!
 pub(crate) mod finalization;
 pub(crate) mod runtime;

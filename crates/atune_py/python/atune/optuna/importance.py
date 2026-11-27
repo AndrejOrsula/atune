@@ -1,11 +1,11 @@
-"""Optuna's ``optuna.importance`` over an atune study.
+"""Optuna's ``optuna.importance`` functions for atune studies.
 
-:func:`get_param_importances` with the default evaluator uses atune's own
-PED-ANOVA (:meth:`atune.Study.param_importance` with ``conditional=True``,
-Optuna 5's default evaluator) and needs no Optuna installation. An explicit
-``evaluator`` or ``target`` runs real Optuna on an in-memory snapshot of the
-study, as do the evaluator classes, which this module re-exports lazily from
-Optuna (install ``atune[optuna]``).
+With the default evaluator, :func:`get_param_importances` uses atune's
+PED-ANOVA through :meth:`atune.Study.param_importance` with
+``conditional=True``. This is Optuna 5's default evaluator and needs no Optuna
+installation. Passing ``evaluator`` or ``target`` runs real Optuna on an
+in-memory study snapshot. The evaluator classes are also loaded from Optuna
+when requested; install ``atune[optuna]`` to use them.
 """
 
 from __future__ import annotations

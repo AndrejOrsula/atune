@@ -21,7 +21,7 @@
 //! `powf`, `ln`/`exp`), and bit-exactness is a per-platform property
 //! (`docs/concepts/determinism.md`) — so the *headline* claims below are asserted
 //! as **margins and directions with tolerance**, robust to a last-ULP wobble,
-//! rather than as exact goldens. That is the same tolerance stance the design
+//! rather than as exact saved values. That is the same tolerance stance the design
 //! reserves for the faer-backed numeric paths.
 
 #![expect(

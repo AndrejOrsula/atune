@@ -1,6 +1,6 @@
-//! Prunes weak trials with asynchronous successive halving. [`AshaPruner`]
-//! compares reports on a 1..27 resource ladder with reduction factor 3; the
-//! study records a pruned trial's last intermediate as its objective value.
+//! Stops weak trials early with asynchronous [`AshaPruner`]. It compares
+//! reports at resource levels 1..27, keeping one in every 3. A stopped trial's
+//! last report is its objective value.
 //!
 //! Run it with:
 //!
@@ -10,25 +10,18 @@
 //!
 //! # The parity block
 //!
-//! The Python twin prints the same `atune-parity/1` block. `cargo dev
-//! check-parity` compares its fields, including float bits.
+//! `cargo dev check-parity` compares its `atune-parity/1` fields with Python,
+//! including float bits.
 //!
-//! The block reports the best trial, not the prune count. [`Tpe`] includes
-//! pruned trials in its model, so rung decisions affect the learned history and
-//! can change the preferred configuration.
+//! The block reports the best trial. [`Tpe`] learns from pruned trials, so rung
+//! decisions can change the preferred configuration.
 //!
-//! Key choices:
+//! Pruning and parity details:
 //!
-//! - **One worker.** TPE fits a model to finished trials, and ASHA compares
-//!   reports from trials at each rung. Multiple workers make those histories
-//!   depend on thread scheduling; one worker makes this history-dependent study
-//!   deterministic and replayable. Stateless samplers such as [`Random`],
-//!   [`Grid`], and [`Qmc`] have the stronger per-trial seed guarantee.
-//! - **Falling loss.** A pruned trial's objective is its last intermediate, so
-//!   loss must decrease with resource; otherwise early pruning could look better
-//!   than completing. This curve falls toward the configuration's floor `x`.
-//! - **Lossless step conversion.** `f64::from(step)` widens a `u32` exactly,
-//!   matching Python's `float(step)` for parity.
+//! One worker makes TPE/ASHA decisions deterministic; multiple workers depend on
+//! report timing. Stateless [`Random`], [`Grid`] and [`Qmc`] use per-trial seeds.
+//! Loss must fall with resource because a pruned trial's value is its last
+//! report. `f64::from(step)` widens `u32` exactly, as Python's `float(step)` does.
 //!
 //! [`Random`]: atune::Random
 //! [`Grid`]: atune::Grid
@@ -41,7 +34,7 @@ use atune::{
     Budget, Error, FrozenTrial, ParamValue, Result, Scale, Study, StudyConfig, Tpe, TrialState,
 };
 
-/// The study's name, which is also the parity block's `study` field.
+/// Study name printed in the parity block.
 const STUDY: &str = "pruning";
 
 const TRIALS: u64 = 60;
@@ -81,7 +74,6 @@ fn learning_curve(x: f64, step: u32) -> f64 {
 // --8<-- [end:objective]
 
 // --8<-- [start:parity]
-/// Prints the `atune-parity/1` block.
 fn print_parity_block(best: &FrozenTrial, value: f64) {
     println!("atune-parity/1");
     println!("study: {STUDY}");
@@ -160,7 +152,7 @@ fn main() -> Result<()> {
         println!("  {name} = {param}");
     }
 
-    // The comparator reads from the header and ignores the preceding output.
+    // The parity check reads this block through the end of output.
     print_parity_block(&best, value);
     Ok(())
 }

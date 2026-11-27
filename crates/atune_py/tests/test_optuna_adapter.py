@@ -1,4 +1,4 @@
-"""Required installed-wheel gate against Optuna 5.1.0; no dependency skips."""
+"""Required installed-wheel tests against Optuna 5.1.0; no dependency skips."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from atune.optuna import to_optuna_study
 
 @pytest.fixture(autouse=True)
 def pinned_wheel() -> None:
-    assert optuna.__version__ == "5.1.0", "the adapter gate requires Optuna 5.1.0"
+    assert optuna.__version__ == "5.1.0", "the adapter tests require Optuna 5.1.0"
     assert "site-packages" in str(Path(atune.__file__).resolve())
     assert importlib.metadata.version("atune") == atune.__version__
 
@@ -358,7 +358,7 @@ def test_bad_numbering_fails_instead_of_renumbering() -> None:
         to_optuna_study(study)
 
 
-# --- Optuna journal/RDB file interop -------------------------------------
+# --- Optuna journal/RDB file interop -----------------------------------------
 
 
 def _typed(params: dict[str, object]) -> dict[str, tuple[str, object]]:

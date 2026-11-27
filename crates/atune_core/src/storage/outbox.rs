@@ -1,9 +1,8 @@
 //! Durable terminal-finalization intent types.
 //!
-//! The outbox is deliberately a capability value rather than a queue API.
-//! A lifecycle backend stores one record for a terminal owner epoch, advances
-//! that record through explicit phases, and lets recovery replay every phase
-//! until it reaches the done phase.
+//! A lifecycle backend stores an outbox record for each terminal owner epoch.
+//! It advances the record through explicit phases so recovery can replay them
+//! until the record reaches `Done`.
 
 use crate::id::{StudyId, TrialId, WorkerId};
 use crate::storage::trial_state::TrialStateSpec;
@@ -92,11 +91,11 @@ const fn default_worker() -> WorkerId {
     WorkerId::new(0)
 }
 
-/// The ordered callback phases of a terminal finalization.
+/// The ordered callback phases of terminal finalization.
 ///
 /// Initial is durably created atomically with the terminal outcome. The
-/// remaining phases are explicit so a crash between callbacks leaves a
-/// recoverable cursor rather than an inferred best effort.
+/// remaining phases are explicit. If a crash interrupts callbacks, recovery
+/// resumes from the stored phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum OutboxPhase {
     /// Terminal outcome and the initial finalization intent are committed.

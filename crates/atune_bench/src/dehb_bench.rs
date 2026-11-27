@@ -1,4 +1,4 @@
-//! The DEHB oracle's driver: prove [`Dehb`] finds a better configuration
+//! The DEHB benchmark checks whether [`Dehb`] finds a better configuration
 //! than random search **per resource unit spent**, not per trial.
 //!
 //! This is to DEHB what [`pbt_bench`](crate::pbt_bench) is to PBT and
@@ -22,10 +22,9 @@
 //!   reads as `f(x) + decay(b)·(bias(x) + wobble)`, where `bias(x)` is a smooth
 //!   bowl centred *off* the true optimum. A cheap evaluation therefore ranks
 //!   configurations *correlated with — but not identical to —* the truth, which
-//!   is exactly the property multi-fidelity search exploits and the property a
-//!   too-easy fixture would fake. [`rank_correlation`](MultiFidelity::rank_correlation)
-//!   measures it, and the oracle pins it into a band so the difficulty of the
-//!   fixture cannot silently drift.
+//!   is the property multi-fidelity search exploits and an easy fixture could
+//!   fake. [`rank_correlation`](MultiFidelity::rank_correlation) measures it;
+//!   the regression test checks that it stays within a fixed range.
 //! - a **learning-curve decay**: `decay(b) = (b_max/b − 1) / (b_max/b_min − 1)`,
 //!   so the proxy's error is full at `b_min`, has mostly burned off by the time
 //!   the ladder reaches `b_max/η`, and is **exactly zero at `b_max`**. The
@@ -44,8 +43,8 @@
 //!   `b_max`" *is* "best true among the fully-evaluated", with no selection on
 //!   information the searcher did not have.
 //!
-//! [`MultiFidelityReport::curve`] records that incumbent against **cumulative units**, so
-//! the two claims the oracle asserts are both readable off one run:
+//! [`MultiFidelityReport::curve`] records that incumbent against **cumulative
+//! units**, so one run shows both results:
 //! quality-at-matched-budget ([`MultiFidelityReport::incumbent_true`]) and
 //! budget-to-matched-quality ([`MultiFidelityReport::units_to_reach`]).
 //!
@@ -56,8 +55,8 @@
 //! [`Dehb::target_fidelity`] is the hand-off, and `ctx.report(fidelity, …)` both
 //! records the value and charges the study's fidelity budget (the loop charges a
 //! trial its highest reported step). Successive halving lives *inside* DEHB (its
-//! promotion queue), so no pruner is paired here: the multi-fidelity gating is
-//! the schedule itself, and pairing a
+//! promotion queue), so no pruner is paired here. The schedule supplies the
+//! multi-fidelity behavior; pairing a
 //! [`HyperbandPruner`](atune_core::scheduler::HyperbandPruner) over the same
 //! ladder would be a second, redundant realization of it.
 //!
@@ -72,12 +71,12 @@
 //!
 //! # Why DEHB is not a [`SamplerKind`]
 //!
-//! The sampler-quality gate ([`harness`](crate::harness), [`SamplerKind`],
+//! The sampler regression suite ([`harness`](crate::harness), [`SamplerKind`],
 //! `tests/regression.rs`) compares samplers at a matched **trial count**. Adding
 //! `Dehb` there would hand it `max_fidelity / min_fidelity` times the compute of
 //! every other sampler and call the result a win — the exact mistake this module
 //! exists to avoid. `Dehb` therefore has its own surface, on its own axis, and
-//! the trial-count gate keeps guarding the single-fidelity samplers only.
+//! the trial-count suite continues to cover the single-fidelity samplers.
 //!
 //! # Determinism
 //!
@@ -87,8 +86,8 @@
 //! fidelity schedule, incumbent and unit curve — is reproducible. DEHB is
 //! history-dependent and stateful, so it gets single-worker determinism plus
 //! replayability, never trial-number-indexed determinism
-//! (`docs/concepts/determinism.md`); the oracle pins the single-worker
-//! property and says nothing stronger.
+//! (`docs/concepts/determinism.md`); its regression test checks the
+//! single-worker property and says nothing stronger.
 
 use crate::problem::Problem;
 use crate::sampler::SamplerKind;
@@ -108,7 +107,7 @@ pub const ETA: u32 = 3;
 
 /// The DE knobs a run is driven with.
 ///
-/// Exposed so the oracle can build the **degenerate** sampler its regression
+/// Exposed so the regression test can build the **degenerate** sampler it
 /// sentinel needs: a DEHB whose differential evolution has been switched off
 /// still runs the whole multi-fidelity schedule, so it isolates how much of the
 /// margin the DE actually earns.
@@ -383,7 +382,7 @@ impl MultiFidelity {
     /// `1.0` would mean the low fidelity ranks configurations exactly as the full
     /// budget does (a fixture that hands multi-fidelity search a free win); `0.0`
     /// would mean the cheap evaluations are noise (nothing to exploit). A real
-    /// problem sits in between, and the oracle pins the band.
+    /// problem sits in between, and the regression test checks the band.
     #[must_use]
     pub fn rank_correlation(&self, fidelity: u64, samples: usize, seed: u64) -> f64 {
         let (observed, truth) = self.sample_pairs(fidelity, samples, seed);
@@ -456,7 +455,7 @@ impl MultiFidelity {
 
 // ================================================================== the report
 
-/// One evaluated trial, as the oracle reads it back.
+/// One evaluated trial, as the report reads it back.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MultiFidelityTrial {
     /// The per-study trial number (also its order — one worker).
@@ -536,7 +535,7 @@ impl MultiFidelityReport {
 /// configuration was bred for, the objective runs it to exactly that budget, and
 /// `report(fidelity, …)` charges it. The loop stops asking once the study has
 /// spent `unit_budget` units, so a run ends within one job's fidelity of the cap
-/// (the report states the units it actually spent, and the oracle asserts the
+/// (the report states the units it actually spent, and the regression test checks the
 /// baselines were not handed *fewer*).
 ///
 /// # Errors
@@ -756,8 +755,8 @@ fn report_from_study(
 
 /// Spearman rank correlation between two equal-length samples.
 ///
-/// Ranks with average-tie handling, then Pearson on the ranks — the in-house
-/// definition; `0.0` for a degenerate sample (fewer than two points, or a
+/// Ranks with average-tie handling, then Pearson on the ranks; `0.0` for a
+/// degenerate sample (fewer than two points, or a
 /// constant series) rather than a `NaN` that would silently pass a band check.
 #[must_use]
 #[expect(

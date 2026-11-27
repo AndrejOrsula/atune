@@ -2,14 +2,14 @@
 // Google Rust Style Guide: library assertions carry a context string that
 // names the broken contract. Clippy exempts test code from this lint.
 #![warn(clippy::missing_assert_message)]
-//! `atune` is the Rust facade for hyperparameter optimization, especially
-//! reinforcement learning. Its re-exports are the public entry point; optional
-//! algorithms and backends are enabled with crate features. Depend on this crate
-//! rather than `atune_core` so feature unification stays centralized.
+//! `atune` is the Rust entry point for hyperparameter optimization and
+//! reinforcement learning. It re-exports the supported API and uses features
+//! to enable optional algorithms and backends. Depend on `atune` to select
+//! features in one place.
 //!
 //! # Quickstart
 //!
-//! This tunes the two-dimensional Rastrigin function with four workers:
+//! Tune the two-dimensional Rastrigin function with four workers:
 //!
 //! ```
 //! use atune::space::Scale;
@@ -39,19 +39,21 @@
 //! [`Objective`] trait object. The runnable example is
 //! `cargo run -p atune --example rastrigin`.
 //!
-//! Stateless samplers derive trial *n* from `(study seed, n, space)`, so their
-//! configurations do not depend on worker count when the template queue is
-//! empty. Enqueued templates and retries can make that mapping order-dependent;
-//! such runs remain replayable from their history. See the
+//! Stateless samplers derive trial *n* from `(study seed, n, space)`, so an
+//! empty template queue gives the same configurations regardless of worker
+//! count. Enqueued templates and retries can make the mapping order-dependent;
+//! study history still makes those runs replayable. See the
 //! [determinism contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
 //!
-//! ## Facade surface
+//! <a id="facade-surface"></a>
+//!
+//! ## Public API
 //!
 //! <a id="what-this-crate-exports"></a>
 //!
-//! Core modules mirror `atune_core` and expose the seams for implementing
-//! samplers, schedulers, storage, and objectives. The [`atune_core`] re-export
-//! remains available when you need an item outside the curated facade.
+//! Core modules mirror `atune_core` and provide traits for custom samplers,
+//! schedulers, storage backends, and objectives. The [`atune_core`] re-export
+//! provides access to core items not listed in the facade.
 //!
 //! <a id="features"></a>
 //!
@@ -76,9 +78,8 @@
 
 pub use atune_core;
 
-// Common types are lifted to the crate root for ergonomic access. Full module
-// paths remain available for callers implementing a seam or choosing a
-// specific subsystem API.
+// Common types are available at the crate root; module paths remain available
+// for callers who need the full subsystem APIs.
 pub use atune_core::objective::{Objective, Outcome, TrialCtx};
 pub use atune_core::online::{Mabc, OnlineTuner, PbtLite};
 pub use atune_core::sampler::{Dehb, Grid, Nsga2, Nsga3, Qmc, Random, Sampler, Tpe};
@@ -98,12 +99,11 @@ pub use atune_core::study::{
 pub use atune_core::trial::{FrozenTrial, TrialState};
 pub use atune_core::{Error, RESERVED_USER_ATTR_PREFIX, Result, UserAttrs, validate_user_attr_key};
 
-/// `#[derive(Space)]` — turn a flat config struct into a typed search space.
+/// `#[derive(Space)]` turns a flat config struct into a typed search space.
 ///
-/// The derive lives in `atune_derive`; the facade re-exports it (and the
-/// [`Space` trait](space::Space) it implements) so a caller depends only on
-/// `atune`. The generated impl lowers to the same
-/// [`SpaceSchema`]/[`Distribution`] engine as the string DSL — see [search
+/// The facade re-exports the derive and its [`Space` trait](space::Space), so
+/// callers need only depend on `atune`. The generated implementation uses the
+/// same [`SpaceSchema`]/[`Distribution`] engine as the string DSL; see [search
 /// spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)
 /// and the `atune_derive` crate docs for the full `#[space(...)]` attribute
 /// grammar.
@@ -186,12 +186,12 @@ pub mod constraint_order;
 
 // File exporters use OS-only identity and staged-publication facilities. Keep
 // this module out of browser-clean/no-default builds with the facade's system
-// feature, alongside the file-backed storage seams.
+// feature, alongside file-backed storage support.
 #[cfg(feature = "system")]
 pub mod output;
 
 // Transfer / warm-start: seed a fresh study from a prior study's
-// completed trials. A pure facade helper over the raw `Storage` seam — plain
+// completed trials. A facade helper over the `Storage` trait — plain
 // `//` (not `///`) for the same reason as `cmaes`/`gp` below, since the module
 // carries its own `//!` docs with intra-doc links an outer `///` would
 // concatenate and misresolve in this scope.
@@ -202,7 +202,7 @@ pub mod transfer;
 // `auto_sampler` entry point also lifted to the crate root so a caller writes
 // `atune::auto_sampler(...)` — the same "module plus a lifted front door" shape
 // as `open_storage`. Pure facade code; the `GpEi`/`Cmaes` arms are
-// feature-gated so it compiles in every feature combination. Plain `//` (not
+// compiled only when its feature is enabled. Plain `//` (not
 // `///`) because the module carries its own `//!` docs, as `cmaes`/`gp` do.
 pub mod auto_sampler;
 pub use auto_sampler::auto_sampler;
@@ -229,7 +229,8 @@ pub mod id {
     pub use atune_core::id::{StudyId, TrialId, TrialNumber, WorkerId};
 }
 
-/// The user-code seam: the objective and the handle it talks to.
+/// Implement an objective; use `TrialCtx` to suggest parameters, report
+/// progress, and record constraints.
 pub mod objective {
     pub use atune_core::objective::{Objective, Outcome, TrialCtx};
 }
@@ -243,7 +244,7 @@ pub mod online {
     };
 }
 
-/// The sampling seam and the built-in samplers.
+/// The `Sampler` trait and built-in samplers.
 pub mod sampler {
     /// The in-house CARBS cost-aware Bayesian-optimization sampler (needs the
     /// `carbs` feature, which implies `gp`). It lives in the facade rather than in
@@ -271,7 +272,8 @@ pub mod sampler {
     };
 }
 
-/// The pruning/pause/fork seam and its built-in schedulers.
+/// The `Scheduler` trait and built-in rules for continuing, pruning, pausing,
+/// and forking trials.
 ///
 /// [`NopScheduler`] never stops anything; the pruners are
 /// [`MedianPruner`] (with a variance-aware variant for noisy curves),
@@ -291,8 +293,8 @@ pub mod scheduler {
     // whole group included. That group used to be missing here while
     // `FreezeThaw` was exported at the crate root, so
     // `atune::FreezeThaw` resolved and `atune::scheduler::FreezeThaw` did not
-    // either. The `catalog` generator now fails on that shape of divergence rather
-    // than documenting whichever list happens to be longer, so it cannot come
+    // The catalog generator fails on this divergence instead of documenting
+    // whichever list happens to be longer, so it cannot come
     // back silently.
     pub use atune_core::scheduler::{
         AshaPruner, Command, DEFAULT_ALPHA, DEFAULT_BOTTOM_FRACTION, DEFAULT_FREEZE_FACTOR,
@@ -363,10 +365,11 @@ pub mod pareto {
     };
 }
 
-/// The persistence seam and the in-memory backend.
+/// The `Storage` trait and backends for memory, journals, `SQLite`, and remote
+/// hosts.
 pub mod storage {
     /// The network backend that talks to an `atune serve` process (`remote`
-    /// feature). The LAN/tailscale multi-workstation counterpart to the
+    /// feature). The multi-host counterpart to the
     /// shared-filesystem journal — see [`crate::remote`].
     #[cfg(feature = "remote")]
     pub use crate::remote::RemoteStorage;
@@ -521,19 +524,6 @@ pub mod sqlite;
 #[cfg(feature = "remote")]
 pub mod remote;
 
-/// Optuna interoperability (the `optuna-compat` feature).
-///
-/// The GUI strategy with zero GUI code: [`export_study`] writes an
-/// atune study as an Optuna journal-file op log, so an existing `optuna-dashboard`
-/// (or `optuna.load_study`, the whole Optuna viz stack) reads atune studies
-/// directly ([interoperate with
-/// Optuna](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/)).
-/// Both journal directions ship — [`export_study`] and the
-/// [`import_journal`](optuna_compat::import_journal) reader — and the RDB-sqlite
-/// writer `export_study_rdb` ships behind the extra `optuna-rdb` feature (`atune
-/// export --optuna-rdb`, Optuna's relational `sqlite:///…` store).
-///
-/// [`export_study`]: optuna_compat::export_study
 #[cfg(feature = "optuna-compat")]
 pub mod optuna_compat;
 
@@ -545,7 +535,7 @@ pub mod optuna_compat;
 pub mod importance;
 
 // The two importance entry points, lifted to the crate root alongside the other
-// feature-gated surfaces so `atune::param_importances` resolves without a glob
+// feature-dependent surfaces so `atune::param_importances` resolves without a glob
 // (the `importance` module is their home; this is the convenience path).
 #[cfg(feature = "importance")]
 pub use importance::{PedAnova, normalized, param_importances};

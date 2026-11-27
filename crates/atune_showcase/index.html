@@ -1,0 +1,1008 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>atune live demo</title>
+    <meta
+      name="description"
+      content="Try atune in your browser: choose a sampler and scheduler to train a CartPole policy."
+    />
+    <!-- Link previews: the published demo and the portfolio's 1200 x 630 atune social card. -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="atune" />
+    <meta property="og:url" content="https://andrejorsula.github.io/atune/latest/demo/" />
+    <meta property="og:title" content="atune live demo" />
+    <meta
+      property="og:description"
+      content="Try atune in your browser: choose a sampler and scheduler to train a CartPole policy."
+    />
+    <meta property="og:image" content="https://andrejorsula.github.io/img/social-cards/atune.webp" />
+    <meta property="og:image:type" content="image/webp" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="The atune live demo: trial values of a CartPole search and the best policy balancing its pole"
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script>
+      // The fixture gallery used to live at this route. Old links carry its
+      // query keys; send them to the gallery, query and fragment intact,
+      // before the live demo starts.
+      (() => {
+        const query = new URLSearchParams(window.location.search);
+        if (["view", "study", "trial", "param"].some((key) => query.has(key))) {
+          // Resolve against this page's directory, so `/demo`, `/demo/` and
+          // `/demo/index.html` all reach `/demo/gallery/`.
+          let base = window.location.pathname.replace(/index\.html$/, "");
+          if (!base.endsWith("/")) base += "/";
+          window.location.replace(base + "gallery/" + window.location.search + window.location.hash);
+        }
+      })();
+    </script>
+    <!--
+      The portfolio's demo kit v1 (https://andrejorsula.github.io/demo-kit/v1/),
+      vendored copies in `demo-kit/`: the scheme script first, so the
+      scheme is set before first paint, then the shared tokens. The kit's font
+      and favicon are served by the portfolio host.
+    -->
+    <link data-trunk rel="copy-file" href="demo-kit/theme.js" data-target-path="demo-kit" />
+    <link data-trunk rel="copy-file" href="demo-kit/tokens.css" data-target-path="demo-kit" />
+    <script src="./demo-kit/theme.js"></script>
+    <link rel="stylesheet" href="./demo-kit/tokens.css" />
+    <link rel="icon" href="https://andrejorsula.github.io/img/favicon.svg" type="image/svg+xml" />
+    <style>
+      /* Interface chrome takes the kit's tokens; the states the kit has no
+         token for (the best row, errors, the shadow) follow its scheme. */
+      :root {
+        --bg: var(--demo-bg);
+        --panel: var(--demo-surface);
+        --raised: var(--demo-surface-2);
+        --fg: var(--demo-text);
+        --muted: var(--demo-muted);
+        --border: var(--demo-border);
+        --accent: var(--demo-accent);
+        --accent-fg: var(--demo-on-accent);
+        --best: #ffe9e3;
+        --error: #b3261e;
+        --shadow: 0 1px 2px rgb(16 24 40 / 6%), 0 1px 3px rgb(16 24 40 / 8%);
+        --radius: var(--demo-radius);
+        --radius-control: var(--demo-radius-control);
+        --mono: var(--demo-mono);
+        font-family: var(--demo-font);
+        line-height: 1.45;
+        color: var(--fg);
+        background: var(--bg);
+      }
+      :root[data-theme="dark"] {
+        --best: #3a2621;
+        --error: #ff8a80;
+        --shadow: 0 1px 2px rgb(0 0 0 / 40%);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          --best: #3a2621;
+          --error: #ff8a80;
+          --shadow: 0 1px 2px rgb(0 0 0 / 40%);
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+      }
+      main {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 16px 16px 28px;
+      }
+      p {
+        margin: 0.35rem 0;
+      }
+      a {
+        color: var(--accent);
+      }
+      .muted {
+        color: var(--muted);
+      }
+      /* Header */
+      .hero {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: baseline;
+        gap: 4px 16px;
+        margin-bottom: 12px;
+      }
+      .links {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px 14px;
+      }
+      /* The kit's scheme toggle keeps its own size, not the page's buttons'. */
+      .links .demo-theme-toggle {
+        min-height: 0;
+        margin: -0.25rem 0;
+      }
+      h1 {
+        color: var(--demo-text-strong);
+        font-size: 1.5rem;
+        letter-spacing: -0.01em;
+        margin: 0;
+      }
+      h1 span {
+        color: var(--muted);
+        font-weight: 500;
+      }
+      /* Narrow screens: the links move under the title and the subtitle takes
+         its own line, so neither wraps word by word beside the links. */
+      @media (max-width: 560px) {
+        .hero {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        h1 span {
+          display: block;
+          font-size: 1rem;
+        }
+      }
+      .lead {
+        grid-column: 1 / -1;
+        margin: 0.1rem 0 0;
+        color: var(--muted);
+      }
+      h2 {
+        font-size: 0.78rem;
+        font-weight: 650;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--muted);
+        margin: 0 0 0.45rem;
+      }
+      /* Cards of controls: one row of fields each */
+      .cards {
+        display: grid;
+        grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.95fr) minmax(0, 1.3fr);
+        gap: 12px;
+      }
+      @media (max-width: 1100px) {
+        .cards {
+          grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+        }
+        .cards > :first-child {
+          grid-column: 1 / -1;
+        }
+      }
+      @media (max-width: 560px) {
+        .cards {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      .card-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        box-shadow: var(--shadow);
+        padding: 12px 14px;
+        min-width: 0;
+      }
+      .fields {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .field {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 3px;
+        flex: 1 1 120px;
+        font-size: 0.85rem;
+        color: var(--muted);
+        min-width: 0;
+      }
+      .field.narrow {
+        flex: 0 1 84px;
+      }
+      .field.wide {
+        flex: 1 1 170px;
+      }
+      .row {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        min-width: 0;
+      }
+      .row > input {
+        flex: 1 1 0;
+        width: 0;
+        min-width: 0;
+      }
+      select,
+      button,
+      input[type="number"],
+      input[type="text"],
+      textarea {
+        font: inherit;
+        font-size: 0.9rem;
+        min-height: 2.25rem;
+        border-radius: var(--radius-control);
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--fg);
+        padding: 0.25rem 0.6rem;
+        width: 100%;
+        min-width: 0;
+      }
+      button {
+        width: auto;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      button:hover:not(:disabled),
+      select:hover {
+        border-color: var(--accent);
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      input[type="number"],
+      #atune-seed {
+        font-family: var(--mono);
+        font-variant-numeric: tabular-nums;
+      }
+      .check {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 0.85rem;
+        color: var(--muted);
+        cursor: pointer;
+      }
+      .check input {
+        width: 1rem;
+        height: 1rem;
+        margin: 0;
+        accent-color: var(--accent);
+      }
+      select:focus-visible,
+      button:focus-visible,
+      input:focus-visible,
+      textarea:focus-visible,
+      a:focus-visible,
+      summary:focus-visible,
+      .table-wrap:focus-visible {
+        outline: 3px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .error {
+        color: var(--error);
+        font-weight: 600;
+        font-size: 0.9rem;
+      }
+      .error:empty {
+        display: none;
+      }
+      /* Custom function */
+      .custom {
+        margin-top: 12px;
+      }
+      #atune-formula {
+        display: block;
+        margin: 0.2rem 0 0.5rem;
+        font-family: var(--mono);
+        font-size: 0.85rem;
+        resize: vertical;
+      }
+      #atune-formula[aria-invalid="true"] {
+        border-color: var(--error);
+      }
+      .custom .tools {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px 16px;
+        align-items: end;
+      }
+      .custom .tools .field {
+        width: 10rem;
+      }
+      .custom .help {
+        font-size: 0.85rem;
+      }
+      /* Playback toolbar and run status */
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px 18px;
+        margin: 12px 0 0;
+        padding: 10px 14px;
+        border-radius: var(--radius) var(--radius) 0 0;
+        border: 1px solid var(--border);
+        border-bottom: 0;
+        background: var(--panel);
+      }
+      .buttons {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      #atune-toggle {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-fg);
+        font-weight: 600;
+        min-width: 6.5rem;
+      }
+      .speed {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        flex: 1 1 220px;
+        max-width: 360px;
+        min-width: 0;
+        font-size: 0.85rem;
+        color: var(--muted);
+      }
+      .speed-head {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .speed input {
+        width: 100%;
+        margin: 0;
+        accent-color: var(--accent);
+      }
+      #atune-pace-label {
+        color: var(--fg);
+        font-weight: 600;
+      }
+      .share {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 10px;
+        margin-left: auto;
+        font-size: 0.9rem;
+      }
+      #atune-copy-status {
+        font-size: 0.85rem;
+        color: var(--muted);
+      }
+      .statusbar {
+        border: 1px solid var(--border);
+        border-top: 1px solid var(--border);
+        background: var(--raised);
+        padding: 8px 14px 10px;
+      }
+      #atune-status {
+        font-weight: 600;
+        margin: 0 0 6px;
+      }
+      .stats {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px 8px;
+        margin: 0 0 8px;
+        padding: 0;
+      }
+      .stat {
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+        padding: 2px 10px;
+        border-radius: 999px;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        font-size: 0.85rem;
+      }
+      .stat[hidden] {
+        display: none;
+      }
+      .stat dt {
+        color: var(--muted);
+      }
+      .stat dd {
+        margin: 0;
+        font-family: var(--mono);
+        font-variant-numeric: tabular-nums;
+        font-weight: 600;
+      }
+      #atune-progress {
+        display: block;
+        width: 100%;
+        height: 6px;
+        border: 0;
+        border-radius: 3px;
+        background: var(--border);
+        accent-color: var(--accent);
+        appearance: none;
+      }
+      #atune-progress::-webkit-progress-bar {
+        background: var(--border);
+        border-radius: 3px;
+      }
+      #atune-progress::-webkit-progress-value {
+        background: var(--accent);
+        border-radius: 3px;
+      }
+      #atune-progress::-moz-progress-bar {
+        background: var(--accent);
+        border-radius: 3px;
+      }
+      /* The canvas. eframe drives it (glow → WebGL2) and sizes it from these
+         CSS bounds. The heights give each layout of `app::layout` room: maps
+         and chart in one row on a wide page, the maps above the chart below
+         1200px, and every panel stacked below 720px. */
+      .stage {
+        position: relative;
+        height: 440px;
+        border: 1px solid var(--border);
+        border-top: 0;
+        border-radius: 0 0 var(--radius) var(--radius);
+        overflow: hidden;
+        background: var(--panel);
+        box-shadow: var(--shadow);
+      }
+      @media (max-width: 1199px) {
+        .stage {
+          height: calc(50vw + 230px);
+        }
+        .stage[data-map="off"] {
+          height: 480px;
+        }
+      }
+      @media (max-width: 719px) {
+        .stage {
+          height: calc(200vw + 180px);
+        }
+        .stage[data-map="off"] {
+          height: calc(100vw + 230px);
+        }
+      }
+      /* CartPole's policy panel is a strip `app::POLICY_HEIGHT` (200px) tall
+         plus a 12px gap across the canvas's bottom, so every layout grows by
+         212px and the other panels keep their size. */
+      .stage[data-function="cartpole"] {
+        height: 652px;
+      }
+      @media (max-width: 1199px) {
+        .stage[data-function="cartpole"] {
+          height: calc(50vw + 442px);
+        }
+        .stage[data-function="cartpole"][data-map="off"] {
+          height: 692px;
+        }
+      }
+      @media (max-width: 719px) {
+        .stage[data-function="cartpole"] {
+          height: calc(200vw + 392px);
+        }
+        .stage[data-function="cartpole"][data-map="off"] {
+          height: calc(100vw + 442px);
+        }
+      }
+      #atune_canvas {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+      }
+      /* Legend */
+      .legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px 18px;
+        list-style: none;
+        margin: 10px 0 0;
+        padding: 0;
+        font-size: 0.85rem;
+        color: var(--muted);
+      }
+      .legend li {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      /* Entries for what this run and view draw only. */
+      #atune-showcase[data-scheduler="none"] .legend-stopped,
+      #atune-showcase[data-function="cartpole"] .legend-minimum,
+      #atune-showcase[data-map="off"] .legend-model,
+      #atune-showcase[data-map="sd"] .legend-model,
+      #atune-showcase:not([data-sampler="tpe"][data-scheduler="none"]) .legend-tpe,
+      #atune-showcase:not([data-sampler="cmaes"]) .legend-cmaes {
+        display: none;
+      }
+      .legend svg {
+        flex: none;
+        width: 18px;
+        height: 18px;
+        border-radius: 4px;
+        background: #3b2f63;
+      }
+      /* Notes and the table */
+      .notes {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        margin-top: 14px;
+      }
+      @media (max-width: 760px) {
+        .notes {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      .notes p {
+        font-size: 0.9rem;
+      }
+      .notes p + p {
+        margin-top: 0.5rem;
+      }
+      #atune-summary {
+        margin: 14px 0 6px;
+      }
+      .table-card {
+        margin-top: 12px;
+      }
+      .table-wrap {
+        max-height: 20rem;
+        overflow: auto;
+        border: 1px solid var(--border);
+        border-radius: 7px;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        font-variant-numeric: tabular-nums;
+        font-size: 0.85rem;
+      }
+      th,
+      td {
+        padding: 0.25rem 0.6rem;
+        text-align: right;
+        white-space: nowrap;
+        border-bottom: 1px solid var(--border);
+      }
+      th {
+        position: sticky;
+        top: 0;
+        background: var(--raised);
+        font-weight: 600;
+      }
+      tbody tr:nth-child(even) td {
+        background: color-mix(in srgb, var(--raised) 60%, transparent);
+      }
+      tr.best td {
+        background: var(--best);
+        font-weight: 600;
+      }
+      footer {
+        margin-top: 1.2rem;
+        font-size: 0.85rem;
+      }
+      @media (max-width: 560px) {
+        main {
+          padding: 12px 10px 24px;
+        }
+        .share {
+          margin-left: 0;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <!-- The harness reads this node after a contentful compositor screenshot. -->
+    <pre id="atune-console-errors" hidden aria-hidden="true"></pre>
+    <script>
+      (() => {
+        const errors = [];
+        const node = document.getElementById("atune-console-errors");
+        const render = () => {
+          node.dataset.count = String(errors.length);
+          node.textContent = errors.join("\n");
+        };
+        const record = (level, values) => {
+          const text = values.map((value) => {
+            if (value && value.stack) return value.stack;
+            if (value && value.message) return value.message;
+            return String(value);
+          }).join(" ");
+          errors.push(`[${level}] ${text}`);
+          render();
+        };
+        for (const level of ["error", "warn"]) {
+          const original = console[level].bind(console);
+          console[level] = (...values) => {
+            record(level, values);
+            original(...values);
+          };
+        }
+        window.addEventListener("error", (event) => {
+          record("window.error", [event.message || event.error || event.type]);
+        });
+        window.addEventListener("unhandledrejection", (event) => {
+          record("unhandledrejection", [event.reason || event.type]);
+        });
+        render();
+        window.__atune_console_errors = errors;
+      })();
+      // Trunk's loader awaits `init` with no catch, so a page binary that never
+      // loads or starts (its glue or module unreachable, a failed
+      // instantiation, a panic before Rust reports) would leave the status at
+      // "Loading". Until Rust marks the canvas ready or reports a failure
+      // itself, end startup as `report_startup_error` does: a failed script
+      // load reports at its element, so this listens while capturing; a
+      // rejected top-level `await` or an uncaught error reports at the window.
+      (() => {
+        const settled = () =>
+          document.querySelector("#atune_canvas[data-atune-ready]") !== null ||
+          document.querySelector("#atune-showcase[data-atune-startup-failed]") !== null;
+        const fail = (cause) => {
+          if (settled()) return;
+          console.error(`atune showcase failed to start: ${cause}`);
+          document.getElementById("atune-showcase")?.setAttribute("data-atune-startup-failed", "true");
+          const controls = "#atune-showcase :is(button, input, select, textarea):not([data-demo-theme-toggle])";
+          for (const control of document.querySelectorAll(controls)) control.disabled = true;
+          const status = document.getElementById("atune-status");
+          // The kit's wording, as Rust's.
+          if (status) {
+            status.textContent =
+              "The atune demo is unavailable right now. Reload the page, or open it in a current browser with WebGL2 and WebAssembly enabled.";
+          }
+          if (window.parent !== window) {
+            window.parent.postMessage(
+              { protocol: 1, id: "atune", type: "wasm-demo-error", phase: "startup", message: cause },
+              "*",
+            );
+          }
+        };
+        window.addEventListener(
+          "error",
+          (event) => {
+            if (event.target instanceof HTMLScriptElement) {
+              fail("the WebAssembly loader could not load its script");
+            } else if (event.target === window) {
+              fail(event.message || String(event.error));
+            }
+          },
+          true,
+        );
+        window.addEventListener("unhandledrejection", (event) => fail(String(event.reason)));
+      })();
+      // eframe focuses its canvas whenever the app holds focus. Keep that from
+      // scrolling this page, or a page embedding it, to the canvas.
+      (() => {
+        const focus = HTMLCanvasElement.prototype.focus;
+        HTMLCanvasElement.prototype.focus = function (options) {
+          return focus.call(this, { ...options, preventScroll: true });
+        };
+      })();
+      // eframe also inserts a hidden text input for IME right after its
+      // canvas. The canvas takes no text entry (the formula field is a page
+      // element), and the input would add a stray tab stop, so disable it as
+      // it is inserted.
+      new MutationObserver((records, observer) => {
+        for (const record of records) {
+          for (const node of record.addedNodes) {
+            if (
+              node instanceof HTMLInputElement &&
+              node.previousElementSibling?.id === "atune_canvas"
+            ) {
+              node.autofocus = false;
+              node.disabled = true;
+              node.tabIndex = -1;
+              node.setAttribute("aria-hidden", "true");
+              observer.disconnect();
+            }
+          }
+        }
+      }).observe(document.body, { childList: true, subtree: true });
+    </script>
+    <main id="atune-showcase">
+      <header class="hero">
+        <h1>atune <span>tuning a real learner</span></h1>
+        <nav class="links" aria-label="Elsewhere">
+          <a href="gallery/">Fixture gallery</a>
+          <a class="demo-home" href="https://andrejorsula.github.io/">Portfolio</a>
+          <button type="button" class="demo-theme-toggle" data-demo-theme-toggle aria-label="Toggle dark mode" title="Toggle dark/light mode"></button>
+        </nav>
+        <p class="lead">
+          Train a policy on CartPole-v1 or minimize a function. Each dot is one trial.
+          Choose a sampler and an optional scheduler to stop or fork trials.
+          Repeat a run with the same settings and seed.
+        </p>
+      </header>
+
+      <section class="cards" aria-label="Run settings">
+        <div class="card">
+          <h2>Problem and optimizer</h2>
+          <div class="fields">
+            <label class="field">
+              Problem
+              <select id="atune-function">
+                <optgroup label="Reinforcement learning">
+                  <option value="cartpole" selected>CartPole</option>
+                </optgroup>
+                <optgroup label="Test functions">
+                  <option value="rastrigin">Rastrigin</option>
+                  <option value="ackley">Ackley</option>
+                  <option value="rosenbrock">Rosenbrock</option>
+                  <option value="himmelblau">Himmelblau</option>
+                  <option value="custom">Custom</option>
+                </optgroup>
+              </select>
+            </label>
+            <label class="field">
+              Sampler
+              <select id="atune-sampler">
+                <option value="random">Random</option>
+                <option value="grid">Grid</option>
+                <option value="qmc">QMC (Sobol)</option>
+                <option value="tpe" selected>TPE</option>
+                <option value="cmaes">CMA-ES</option>
+                <option value="gp">GP-EI</option>
+                <option value="nsga2">NSGA-II</option>
+                <option value="dehb">DEHB</option>
+                <option value="carbs">CARBS</option>
+              </select>
+            </label>
+            <label class="field">
+              Scheduler
+              <select id="atune-scheduler">
+                <option value="none" selected>None</option>
+                <option value="median">Median</option>
+                <option value="asha">ASHA</option>
+                <option value="hyperband">Hyperband</option>
+                <option value="wilcoxon">Wilcoxon</option>
+                <option value="patient">Patient</option>
+                <option value="pbt">PBT</option>
+                <option value="pb2">PB2</option>
+                <option value="freeze-thaw">Freeze-thaw</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Run</h2>
+          <div class="fields">
+            <label class="field narrow">
+              Trials
+              <input
+                id="atune-budget"
+                type="number"
+                min="4"
+                step="1"
+                value="100"
+                inputmode="numeric"
+                title="At least 4 trials"
+                aria-describedby="atune-run-error"
+              />
+            </label>
+            <div class="field wide">
+              <label for="atune-seed">Seed</label>
+              <div class="row">
+                <input
+                  id="atune-seed"
+                  type="text"
+                  value="42"
+                  inputmode="numeric"
+                  pattern="[0-9]*"
+                  spellcheck="false"
+                  autocomplete="off"
+                  aria-describedby="atune-run-error"
+                />
+                <button id="atune-random-seed" type="button" title="Use a random seed">Random</button>
+              </div>
+            </div>
+          </div>
+          <p id="atune-run-error" class="error" role="alert"></p>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>View</h2>
+            <label class="check">
+              <input id="atune-contours" type="checkbox" checked />
+              Contour lines
+            </label>
+          </div>
+          <div class="fields">
+            <label class="field wide">
+              Model map
+              <select id="atune-map">
+                <option value="mean" selected>Predicted value</option>
+                <option value="sd">Uncertainty</option>
+                <option value="ei">Expected improvement</option>
+                <option value="off">Off</option>
+              </select>
+            </label>
+            <label class="field">
+              Chart
+              <select id="atune-chart">
+                <option value="values" selected>Values</option>
+                <option value="gap">Gap to minimum</option>
+                <option value="params" id="atune-chart-params">log10 step size and noise</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <section id="atune-custom" class="card custom" aria-label="Custom function" hidden>
+        <h2><label for="atune-formula">Your function f(x, y) on [−5, 5]²</label></h2>
+        <textarea
+          id="atune-formula"
+          rows="3"
+          spellcheck="false"
+          autocomplete="off"
+          autocapitalize="off"
+          aria-describedby="atune-formula-error atune-formula-help"
+        ></textarea>
+        <div class="tools">
+          <div class="buttons">
+            <button id="atune-apply" type="button">Apply</button>
+          </div>
+          <label class="field">
+            Draw on the heatmap
+            <select id="atune-brush">
+              <option value="off" selected>Off</option>
+              <option value="valley">Valley</option>
+              <option value="hill">Hill</option>
+            </select>
+          </label>
+          <label class="field">
+            Brush size
+            <select id="atune-brush-size">
+              <option value="small">Small</option>
+              <option value="medium" selected>Medium</option>
+              <option value="large">Large</option>
+            </select>
+          </label>
+          <a id="atune-formula-link" href="?function=custom">Link to this function</a>
+        </div>
+        <p id="atune-formula-error" class="error" role="alert"></p>
+        <p id="atune-formula-help" class="muted help">
+          Enter a formula such as <code>x^2 + y^2</code>. Select Apply or press
+          Ctrl+Enter to restart. In drawing mode, drag on the heatmap to add hills or valleys.
+        </p>
+        <details class="muted help">
+          <summary>Formula syntax</summary>
+          Use <code>x</code>, <code>y</code>, numbers, <code>pi</code>, <code>e</code>,
+          parentheses, and the operators + − * / ^. <code>2x</code> means <code>2*x</code>.
+          Functions include sin, cos, tan, asin, acos, atan, sinh, cosh, tanh, exp,
+          log (also ln), log10, log2, sqrt, abs, floor, ceil, sign, min(a, b),
+          max(a, b), atan2(y, x) and hypot(a, b). Each drawn hill or valley spans
+          40% of the current range in height.
+        </details>
+      </section>
+
+      <section class="toolbar" aria-label="Playback">
+        <div class="buttons">
+          <button id="atune-toggle" type="button" disabled>Start</button>
+          <button id="atune-step" type="button" disabled>Step</button>
+          <button id="atune-reset" type="button" disabled>Reset</button>
+        </div>
+        <div class="speed">
+          <div class="speed-head">
+            <label for="atune-pace">Speed</label>
+            <output id="atune-pace-label" for="atune-pace">as fast as possible</output>
+          </div>
+          <input id="atune-pace" type="range" min="0" max="5" step="1" value="5" />
+        </div>
+        <div class="share">
+          <a id="atune-share" href="?">Link to this run</a>
+          <button id="atune-copy" type="button">Copy link</button>
+          <span id="atune-copy-status" role="status"></span>
+        </div>
+      </section>
+      <div class="statusbar">
+        <p id="atune-status" role="status" aria-live="polite">Loading the atune demo…</p>
+        <dl class="stats">
+          <div class="stat"><dt>Trials</dt><dd id="atune-stat-trials">0 / 100</dd></div>
+          <div class="stat"><dt>Best</dt><dd id="atune-stat-best">—</dd></div>
+          <div class="stat"><dt id="atune-stat-gap-label">Gap to lower bound</dt><dd id="atune-stat-gap">—</dd></div>
+          <div class="stat" id="atune-stat-events-chip" hidden>
+            <dt id="atune-stat-events-label">Pruned</dt><dd id="atune-stat-events">0</dd>
+          </div>
+        </dl>
+        <progress id="atune-progress" max="100" value="0" aria-label="Trials created"></progress>
+      </div>
+      <div class="stage" id="atune-stage" data-map="mean" data-function="cartpole">
+        <canvas
+          id="atune_canvas"
+          role="img"
+          aria-label="Heatmap of the CartPole landscape, where each cell shows the value of one full training run. Sampled points and a Gaussian process map show the search. A chart plots each trial's value and the best value so far. An animation shows the best completed policy balancing the pole. Trial values are also listed below."
+        ></canvas>
+      </div>
+      <ul class="legend" aria-label="Legend">
+        <li>
+          <svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="3.5" fill="#fff" stroke="#101010" /></svg>
+          completed trial (older ones fainter)
+        </li>
+        <li class="legend-stopped">
+          <svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="3.5" fill="none" stroke="#fff" stroke-width="1.5" /></svg>
+          stopped or paused early
+        </li>
+        <li>
+          <svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="6" fill="none" stroke="#ff5a36" stroke-width="2.5" /></svg>
+          lowest completed value
+        </li>
+        <li>
+          <svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="5" fill="none" stroke="#36d6ff" stroke-width="2" /></svg>
+          newest trial
+        </li>
+        <li class="legend-minimum">
+          <svg viewBox="0 0 18 18" aria-hidden="true"><path d="M4.5 4.5 13.5 13.5 M13.5 4.5 4.5 13.5" stroke="#fff" stroke-width="1.6" /></svg>
+          global minimum (custom: lowest grid point)
+        </li>
+        <li class="legend-model">
+          <svg viewBox="0 0 18 18" aria-hidden="true"><path d="M9 3 15 9 9 15 3 9Z" fill="none" stroke="#000" stroke-width="3.5" /><path d="M9 3 15 9 9 15 3 9Z" fill="none" stroke="#fff" stroke-width="1.6" /></svg>
+          model's lowest prediction or highest expected improvement
+        </li>
+        <li class="legend-tpe">
+          <svg viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="4.5" fill="none" stroke="#ffd23f" stroke-width="2" /></svg>
+          TPE's good set
+        </li>
+        <li class="legend-cmaes">
+          <svg viewBox="0 0 18 18" aria-hidden="true"><ellipse cx="9" cy="9" rx="7" ry="4" transform="rotate(-30 9 9)" fill="none" stroke="#ff7ad9" stroke-width="1.5" /></svg>
+          CMA-ES search distribution
+        </li>
+      </ul>
+      <p id="atune-summary"></p>
+
+      <section class="notes" aria-label="About this run">
+        <div class="card">
+          <h2>Problem and optimizer</h2>
+          <p id="atune-function-note"></p>
+          <p id="atune-sampler-note"></p>
+          <p id="atune-scheduler-note"></p>
+        </div>
+        <div class="card">
+          <h2>Trials and model</h2>
+          <p id="atune-trial-note"></p>
+          <p id="atune-model-note"></p>
+        </div>
+      </section>
+
+      <section class="card table-card" aria-labelledby="atune-table-title">
+        <h2 id="atune-table-title">Trials, newest first</h2>
+        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="atune-table-title">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Trial</th>
+                <th scope="col" id="atune-column-x">x: log10 step size</th>
+                <th scope="col" id="atune-column-y">y: log10 noise</th>
+                <th scope="col">Value</th>
+                <th scope="col">Best so far</th>
+                <th scope="col">Outcome</th>
+                <th scope="col">Trial seed</th>
+              </tr>
+            </thead>
+            <tbody id="atune-trials"></tbody>
+          </table>
+        </div>
+      </section>
+      <footer class="muted">
+        Changing the problem, sampler, scheduler, seed or trial count restarts the run. Speed and display
+        settings take effect immediately. Hover over a map to read its values. The run pauses when you hide the page.
+        <a class="demo-home" href="https://andrejorsula.github.io/demos/">More demos</a>
+      </footer>
+    </main>
+    <!--
+      `data-bin` selects the browser entry explicitly. The crate has no
+      `system` feature and keeps the facade's OS code off, so no feature flags
+      are needed here.
+    -->
+    <link data-trunk rel="rust" data-bin="atune_showcase" data-cargo-profile="wasm-release" data-wasm-opt="z" />
+    <link data-trunk rel="rust" data-bin="atune_showcase_model" data-type="worker" data-loader-shim data-bindgen-target="web" data-cargo-profile="wasm-release" data-wasm-opt="z" />
+  </body>
+</html>

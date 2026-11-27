@@ -9,7 +9,7 @@
 //! to zero, which re-inflates its exploration term and re-triggers exploration,
 //! so the choice tracks a drifting optimum.
 //!
-//! # The exact rule (pinned; the exact golden checks it by value)
+//! # The exact rule (checked against its calculated output)
 //!
 //! Let `n_i` be arm `i`'s pull count **within the window** and `s_i` its summed
 //! (direction-signed) reward within the window, and `t = Σ n_i` the number of
@@ -37,6 +37,7 @@
 //! `the_hot_path_reallocates_nothing` test pins this: every buffer keeps its
 //! exact address and capacity across 10 000 rounds (a counting global allocator
 //! is impossible under the crate's `#![forbid(unsafe_code)]`).
+
 use crate::direction::Direction;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};

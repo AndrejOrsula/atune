@@ -1,6 +1,6 @@
 [package]
 name = "atune_gui"
-description = "egui/eframe study-visualization GUI for the atune hyperparameter optimization framework (native + WebAssembly)"
+description = "Read-only study viewer and charts for atune (native and WebAssembly)"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -11,8 +11,7 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-# The GUI is a demo / visualization surface, not a published library API; it
-# never ships to crates.io.
+# Internal demo and visualization surface; not published to crates.io.
 publish = false
 # Two binaries (the native viewer and the browser gallery); `cargo run -p
 # atune_gui` means the native viewer.
@@ -24,57 +23,38 @@ default-run = "atune_gui"
 [lib]
 crate-type = ["rlib"]
 
-# The native desktop viewer. It loads studies through the facade's system-gated
-# `open_storage_read_only`, so it needs `system` and is absent from the
-# `--no-default-features` browser build.
+# Native viewer; `open_storage_read_only` requires `system`.
 [[bin]]
 name = "atune_gui"
 path = "src/main.rs"
 required-features = ["system"]
 
-# The browser fixture gallery, selected by `index.html`'s `data-bin`. Natively it
-# is a stub that explains where the real entry lives.
+# Browser fixture gallery, selected by `index.html`'s `data-bin`.
 [[bin]]
 name = "atune_gui_gallery"
 path = "src/bin/atune_gui_gallery.rs"
 
 [features]
 default = ["system"]
-# Native desktop shell: load studies from files / servers through the facade's
-# system-gated `open_storage_read_only`. The native viewer includes all three
-# observer backends (journal, SQLite and remote); keeping them behind this one
-# feature means the `--no-default-features` wasm build pulls no OS/network/C edge.
+# Native storage backends for the viewer: journal, SQLite and remote. Requires
+# the facade's `system` feature; excluded from wasm builds.
 system = ["atune/system", "atune/sqlite", "atune/remote"]
 
 [dependencies]
-# The wasm-clean model layer: `StudyView`, `FrozenTrial`, `ReplicateFan`,
-# `fork_lineage`. The GUI reads these directly — `egui` never reaches
-
+# Model types used by the GUI: `StudyView`, `FrozenTrial`, `ReplicateFan`, and
+# `fork_lineage`.
 atune_core.workspace = true
-# The facade, for PED-ANOVA importance and the doctor's advisory engine (the
-# wasm-clean `importance` + `diagnose` features — `serde`, nothing OS-facing)
-# and — under `system` — the journal, SQLite and remote observer backends
-# behind `open_storage_read_only` for native loading.
-# `default-features` stays off (the workspace pin), so a wasm build pulls no
-# `faer`, no `rusqlite`, no `std::net`.
+# Facade analysis features and native observer backends. Defaults stay disabled
+# so the browser build excludes `faer`, `rusqlite`, and `std::net`.
 atune = { workspace = true, features = ["importance", "diagnose"] }
-# The immediate-mode GUI toolkit. `default-features = false` keeps it lean; every
-# chart is hand-drawn with `egui::Painter`, so there is no `egui_plot` edge and
-# each chart's geometry stays a pure, headless-testable function. Since egui
-# 0.37, `default_fonts` no longer bundles the two monochrome emoji fonts;
-# `monochrome_emoji_fonts` keeps them, so every glyph the views draw comes from
-# the same fonts, natively and in the browser, as before the upgrade.
+# Immediate-mode GUI toolkit. Charts use `egui::Painter`; the optional
+# `monochrome_emoji_fonts` feature keeps glyphs consistent across targets.
 egui = { version = "0.37", default-features = false, features = [
     "monochrome_emoji_fonts",
 ] }
 
-# Native windowing + the glow / OpenGL backend. `x11` + `wayland` so the Linux
-# binary can open a window under either display server; both are loaded
-# dynamically, so no system dev libraries are needed to build or link.
-# eframe 0.37 made the OS clipboard optional: `clipboard` keeps copying a
-# selected label's text to the system clipboard. The viewer draws no
-# hyperlink, so `links` (the `webbrowser` edge) stays off, and `system_fonts`
-# stays off because it draws with the bundled fonts only.
+# Native glow/OpenGL windowing on X11 or Wayland. Clipboard support is enabled;
+# browser links and system fonts are unused.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 eframe = { version = "0.37", default-features = false, features = [
     "glow",

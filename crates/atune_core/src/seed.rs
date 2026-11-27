@@ -1,46 +1,46 @@
 //! Deterministic seed derivation.
 //!
-//! One study seed fans out into every random decision the framework makes.
-//! The fan-out is a **pure function** of three inputs — the study seed, the
-//! [`TrialNumber`](crate::id::TrialNumber), and a [`Stream`] tag — so a trial
-//! draws the same randomness no matter which worker runs it, in which order,
-//! or at what time. The [determinism
+//! Each random decision derives from the study seed, the
+//! [`TrialNumber`](crate::id::TrialNumber), and a [`Stream`] tag. The same
+//! inputs produce the same seed regardless of worker, execution order, or
+//! timing. See the [determinism
 //! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)
-//! states the promise this keeps, and how a seed becomes a draw.
+//! for the full guarantee and how seeds become draws.
 //!
 //! ```
 //! use atune_core::seed::{Stream, seed_for};
 //!
-//! // Same inputs, same seed — always, everywhere.
+//! // The same inputs produce the same seed.
 //! assert_eq!(seed_for(42, 7, Stream::Sampler), seed_for(42, 7, Stream::Sampler));
-//! // Different streams of the same trial never collide.
+//! // Different streams of one trial use separate seeds.
 //! assert_ne!(seed_for(42, 7, Stream::Sampler), seed_for(42, 7, Stream::Objective));
 //! ```
 //!
 //! # Stability
 //!
-//! The exact bits produced by [`seed_for`] and [`seed_for_name`] are a
-//! **public commitment**. They are golden-tested by value; changing either
-//! algorithm changes every study's results and is therefore a breaking
-//! change.
+//! The exact bits produced by [`seed_for`] and [`seed_for_name`] are a public
+//! commitment, checked against fixed test values. Changing either algorithm
+//! changes study results and is a breaking change.
 //!
 //! The same applies to the RNG: [`rng_for`] returns a
 //! [`ChaCha8Rng`] and nothing else. `StdRng` and
-//! `SmallRng` are forbidden in this crate — their algorithms are explicitly
-//! *not* stability-guaranteed across `rand` releases, and that exact drift has
-//! already broken golden tests elsewhere in this workspace.
+//! `SmallRng` are not used because their algorithms have no stability guarantee
+//! across `rand` releases. Such changes have broken fixed-value tests elsewhere in
+//! the workspace.
+
+// See `docs/concepts/determinism.md` for the reproducibility guarantees.
 
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
 /// Which independent stream of randomness a seed is derived for.
 ///
-/// Streams keep concurrent consumers from drawing correlated numbers: a
-/// sampler and an objective in the same trial must not share an RNG, or adding
-/// one sampler draw would silently change the environment's random seed.
+/// Separate streams keep concurrent consumers independent. For example, a
+/// sampler and objective in one trial use different RNGs, so adding a sampler
+/// draw does not change the environment seed.
 ///
-/// Each variant maps to a stable `u64` [`tag`](Stream::tag) that feeds the
-/// mixing function. Tags are part of the stability commitment described in the
+/// Each variant maps to a stable `u64` [`tag`](Stream::tag) used by the mixing
+/// function. Tags are part of the stability commitment in the
 /// [module documentation](self).
 /// This enum may gain variants; downstream matches must handle unknown variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -123,8 +123,8 @@ const fn mix(mut z: u64) -> u64 {
 /// h = mix(h ^ (stream.tag() + GOLDEN_GAMMA))
 /// ```
 ///
-/// (additions wrap). Every step is a bijection, so distinct inputs at any one
-/// position stay distinct; the golden-ratio constant keeps the common
+/// Additions wrap. Each step is a bijection, so distinct inputs at any one
+/// position remain distinct. The golden-ratio constant also keeps the common
 /// `study_seed = 0`, `trial_number = 0` case from degenerating.
 ///
 /// `trial_number` is the **per-study** ordinal
@@ -164,8 +164,8 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// Derives the seed of one **named parameter** from a base seed.
 ///
-/// The algorithm hashes the name with FNV-1a and absorbs it through
-/// the same `SplitMix64` finalizer [`seed_for`] uses:
+/// The algorithm hashes the name with FNV-1a, then applies the `SplitMix64`
+/// finalizer also used by [`seed_for`]:
 ///
 /// ```text
 /// h = mix(base ^ GOLDEN_GAMMA)
@@ -176,33 +176,30 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 ///
 /// # Why this exists
 ///
-/// This is what makes a sampled value depend on **(sampler seed, parameter
-/// name)** and on nothing else — in particular not on the *order* parameters
-/// are drawn in, nor on which other parameters the search space happens to
-/// contain. Drawing sequentially from one per-trial RNG would key every value
-/// on its position instead, with three consequences this function avoids:
+/// A sampled value depends on the sampler seed and parameter name, not on the
+/// order of draws or on which other parameters the space contains. A single
+/// per-trial RNG would instead key values by position. Then:
 ///
-/// - adding, removing or reordering a parameter would resample **every** other
-///   parameter of every trial, silently invalidating a study's history;
+/// - adding, removing, or reordering a parameter would resample every other
+///   parameter in every trial, changing the study's history;
 /// - [`Sampler::sample_relative`](crate::sampler::Sampler::sample_relative) and
 ///   [`sample_independent`](crate::sampler::Sampler::sample_independent) could
-///   not agree on a value, because one knows the joint space and the other does
-///   not;
-/// - the value of a parameter would depend on how much of the space the
-///   sampler happened to be asked for.
+///   not agree on a value because only one method knows the joint space;
+/// - a parameter's value would depend on how much of the space the sampler was
+///   asked to sample.
 ///
 /// `base` is normally
 /// [`TrialMeta::sampler_seed`](crate::trial::TrialMeta::sampler_seed), which is
 /// itself `seed_for(study_seed, trial_number, Stream::Sampler)`. The two
-/// functions therefore compose into "a parameter's randomness is a pure
-/// function of `(study seed, trial number, parameter name)`".
+/// Together, these functions make a parameter's randomness a pure function of
+/// `(study seed, trial number, parameter name)`.
 ///
 /// ```
 /// use atune_core::seed::seed_for_name;
 ///
-/// // Pure in both arguments…
+/// // The same base and name produce the same seed.
 /// assert_eq!(seed_for_name(7, "lr"), seed_for_name(7, "lr"));
-/// // …and separating in both.
+/// // Changing either argument changes the derived seed.
 /// assert_ne!(seed_for_name(7, "lr"), seed_for_name(7, "batch"));
 /// assert_ne!(seed_for_name(7, "lr"), seed_for_name(8, "lr"));
 /// ```
@@ -210,8 +207,8 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// # Stability
 ///
 /// The output values are frozen exactly as [`seed_for`]'s are: they are
-/// golden-tested by value, and changing them is a breaking change. See the
-/// [module documentation](self).
+/// checked against fixed test values, and changing them is a breaking change.
+/// See the [module documentation](self).
 #[must_use]
 pub fn seed_for_name(base: u64, name: &str) -> u64 {
     let h = mix(base ^ GOLDEN_GAMMA);
@@ -254,7 +251,7 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
     use std::collections::HashSet;
 
-    /// GOLDEN VALUES — DO NOT EDIT TO MAKE A CHANGED IMPLEMENTATION PASS.
+    /// EXPECTED VALUES — DO NOT EDIT TO MAKE A CHANGED IMPLEMENTATION PASS.
     ///
     /// These bits are a public stability commitment
     /// If a change to
@@ -287,7 +284,7 @@ mod tests {
         }
     }
 
-    /// GOLDEN VALUES — DO NOT EDIT TO MAKE A CHANGED IMPLEMENTATION PASS.
+    /// EXPECTED VALUES — DO NOT EDIT TO MAKE A CHANGED IMPLEMENTATION PASS.
     ///
     /// Same commitment as [`seed_for_golden_values`]: these bits decide what
     /// every named parameter of every study is sampled to, so changing them
@@ -427,7 +424,7 @@ mod tests {
         );
     }
 
-    /// A golden for the RNG wiring itself: catches a silent `rand`/`rand_chacha`
+    /// An expected RNG output: catches a silent `rand`/`rand_chacha`
     /// algorithm change, which is exactly the drift this test guards against.
     #[test]
     fn rng_first_draw_golden() {

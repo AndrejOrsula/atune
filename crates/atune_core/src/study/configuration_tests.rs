@@ -173,7 +173,7 @@ mod tests {
 
     /// A non-default protocol round-trips through serde, and the default protocol
     /// serializes to *nothing* — so a fan-free study's bytes are unchanged and
-    /// the on-disk goldens hold.
+    /// the saved journal bytes remain unchanged.
     #[test]
     fn seed_protocol_persists_and_the_default_is_omitted() {
         // The default protocol adds no `seed_protocol` key to the JSON.

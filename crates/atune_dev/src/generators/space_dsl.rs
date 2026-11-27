@@ -55,8 +55,8 @@ const SOURCES: &[Source] = &[
     Source {
         path: "crates/atune_core/src/space/dsl.rs",
         heading: "The string DSL",
-        lead: "Declare one parameter per line with `atune_core::space::dsl`. `atune run --param` \
-              and TOML overlays accept this syntax.",
+        lead: "Write one parameter per line with `atune_core::space::dsl`. Use this syntax with \
+              `atune run --param` and TOML overlays.",
         // `Grammar` carries the numeric-literal, step-syntax and fixed-value
         // rules as `##` subsections, which come with it.
         publish: &["Grammar", "Round trip", "Whole spaces"],
@@ -65,8 +65,8 @@ const SOURCES: &[Source] = &[
     Source {
         path: "crates/atune_derive/src/lib.rs",
         heading: "The `#[derive(Space)]` attributes",
-        lead: "Declare distributions on Rust struct fields with `#[space(...)]`; the derive checks \
-              the attributes at compile time. Import it with `use atune::Space;`.",
+        lead: "Set distributions on Rust struct fields with `#[space(...)]`. The derive checks them \
+              at compile time. Import it with `use atune::Space;`.",
         publish: &[
             "The attribute grammar",
             "Type mapping",

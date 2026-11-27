@@ -130,6 +130,30 @@ LEAK_FINDING: dict[str, Any] = {
 STDOUT = b"workload completed\n"
 
 
+def classify_report(
+    log: str,
+    *,
+    status: int = 0,
+    identity: dict[str, Any] = IDENTITY,
+    reviewed: dict[str, Any] | None = None,
+    completion: object | None = None,
+    stdout: bytes | str | None = None,
+) -> dict[str, Any]:
+    return safety.classify_report(
+        log,
+        process_status=status,
+        identity=identity,
+        baseline=baseline(identity=identity) if reviewed is None else reviewed,
+        completion=completion,
+        stdout=stdout,
+    )
+
+
+def assert_rejected(result: dict[str, Any], reason: str) -> None:
+    assert result["accepted"] is False
+    assert any(reason in error for error in result["errors"])
+
+
 def completion_for(
     log: str,
     *,
@@ -178,12 +202,7 @@ def classify_leak(
 
 
 def test_clean_log_with_empty_reviewed_baseline_is_accepted() -> None:
-    result = safety.classify_report(
-        "tests passed\n",
-        process_status=0,
-        identity=IDENTITY,
-        baseline=baseline(),
-    )
+    result = classify_report("tests passed\n")
 
     assert result["accepted"] is True
     assert result["classification"] == "clean"
@@ -206,30 +225,22 @@ def test_reviewed_leak_block_requires_default_status_one_and_completion() -> Non
 
 
 def test_leak_without_completion_is_rejected() -> None:
-    result = safety.classify_report(
-        leak_log(),
-        process_status=1,
-        identity=IDENTITY,
-        baseline=baseline(LEAK_FINDING),
-    )
+    result = classify_report(leak_log(), status=1, reviewed=baseline(LEAK_FINDING))
 
-    assert result["accepted"] is False
-    assert any("completion_required" in error for error in result["errors"])
+    assert_rejected(result, "completion_required")
 
 
 def test_leak_status_zero_is_rejected_even_with_completion() -> None:
     log = leak_log()
-    result = safety.classify_report(
+    result = classify_report(
         log,
-        process_status=0,
-        identity=IDENTITY,
-        baseline=baseline(LEAK_FINDING),
+        status=0,
+        reviewed=baseline(LEAK_FINDING),
         completion=completion_for(log, status=0),
         stdout=STDOUT,
     )
 
-    assert result["accepted"] is False
-    assert any("process_exit_status" in error for error in result["errors"])
+    assert_rejected(result, "process_exit_status")
 
 
 def test_indirect_leak_block_is_kept_distinct_from_direct_leaks() -> None:
@@ -307,20 +318,13 @@ def test_unresolved_raw_frame_cannot_establish_leak_acceptance() -> None:
     )
     result = classify_leak(log=log)
 
-    assert result["accepted"] is False
-    assert any("unknown_stack" in error for error in result["errors"])
+    assert_rejected(result, "unknown_stack")
 
 
 def test_markerless_raw_frame_is_rejected() -> None:
-    result = safety.classify_report(
-        "#0 0x1111 in leaked /tmp/probe.c:10\n",
-        process_status=0,
-        identity=IDENTITY,
-        baseline=baseline(),
-    )
+    result = classify_report("#0 0x1111 in leaked /tmp/probe.c:10\n")
 
-    assert result["accepted"] is False
-    assert any("report_invalid" in error for error in result["errors"])
+    assert_rejected(result, "report_invalid")
 
 
 def test_new_stack_is_not_matched_by_a_library_or_function_name() -> None:
@@ -332,85 +336,75 @@ def test_new_stack_is_not_matched_by_a_library_or_function_name() -> None:
     )
     result = classify_leak(log=changed)
 
-    assert result["accepted"] is False
-    assert any("unknown_stack" in error for error in result["errors"])
+    assert_rejected(result, "unknown_stack")
 
 
 def test_increased_object_count_is_rejected() -> None:
     result = classify_leak(log=leak_log(allocation=2, summary_allocation=2))
 
-    assert result["accepted"] is False
-    assert any("count_increase" in error for error in result["errors"])
+    assert_rejected(result, "count_increase")
 
 
 def test_increased_bytes_are_rejected_without_total_subtraction() -> None:
     result = classify_leak(log=leak_log(leaked=8, summary_leaked=8))
 
-    assert result["accepted"] is False
-    assert any("bytes_increase" in error for error in result["errors"])
+    assert_rejected(result, "bytes_increase")
 
 
 def test_summary_totals_must_match_every_leak_block() -> None:
     result = classify_leak(log=leak_log(summary_leaked=8))
 
-    assert result["accepted"] is False
-    assert any("summary_mismatch" in error for error in result["errors"])
+    assert_rejected(result, "summary_mismatch")
 
 
 def test_missing_summary_is_rejected() -> None:
     truncated = leak_log().split("SUMMARY:", maxsplit=1)[0]
     result = classify_leak(log=truncated)
 
-    assert result["accepted"] is False
-    assert any("missing_summary" in error for error in result["errors"])
+    assert_rejected(result, "missing_summary")
 
 
 def test_hidden_address_error_is_rejected_even_with_completion() -> None:
     log = leak_log() + "ERROR: AddressSanitizer: heap-use-after-free\n"
     result = classify_leak(log=log)
 
-    assert result["accepted"] is False
-    assert any("address_error" in error for error in result["errors"])
+    assert_rejected(result, "address_error")
 
 
 def test_empty_baseline_does_not_accept_a_leak() -> None:
     result = classify_leak(reviewed=baseline())
 
-    assert result["accepted"] is False
-    assert any("unknown_stack" in error for error in result["errors"])
+    assert_rejected(result, "unknown_stack")
 
 
 def test_identity_mismatch_is_rejected() -> None:
     other_identity = copy.deepcopy(IDENTITY)
     other_identity["numpy"]["version"] = "2.2.7"
-    result = safety.classify_report(
+    result = classify_report(
         leak_log(),
-        process_status=1,
+        status=1,
         identity=other_identity,
-        baseline=baseline(LEAK_FINDING),
+        reviewed=baseline(LEAK_FINDING),
         completion=completion_for(leak_log(), identity=other_identity),
         stdout=STDOUT,
     )
 
-    assert result["accepted"] is False
+    assert_rejected(result, "identity_mismatch")
     assert result["classification"] == "invalid_input"
-    assert any("identity_mismatch" in error for error in result["errors"])
 
 
 def test_baseline_requires_immutable_independent_control_evidence() -> None:
     invalid = {**LEAK_FINDING, "control_evidence": [{"reference": "NumPy"}]}
-    result = safety.classify_report(
+    result = classify_report(
         leak_log(),
-        process_status=1,
-        identity=IDENTITY,
-        baseline=baseline(invalid),
+        status=1,
+        reviewed=baseline(invalid),
         completion=completion_for(leak_log()),
         stdout=STDOUT,
     )
 
-    assert result["accepted"] is False
+    assert_rejected(result, "baseline_invalid")
     assert result["classification"] == "invalid_input"
-    assert any("baseline_invalid" in error for error in result["errors"])
 
 
 def test_control_evidence_without_review_marker_or_hash_is_rejected() -> None:
@@ -420,42 +414,28 @@ def test_control_evidence_without_review_marker_or_hash_is_rejected() -> None:
             {"reference": "/tmp/control.json", "reviewed_independent": True}
         ],
     }
-    result = safety.classify_report(
+    result = classify_report(
         leak_log(),
-        process_status=1,
-        identity=IDENTITY,
-        baseline=baseline(invalid),
+        status=1,
+        reviewed=baseline(invalid),
         completion=completion_for(leak_log()),
         stdout=STDOUT,
     )
 
-    assert result["accepted"] is False
-    assert any("baseline_invalid" in error for error in result["errors"])
+    assert_rejected(result, "baseline_invalid")
 
 
 def test_crash_exit_is_rejected_even_when_log_has_no_sanitizer_diagnostic() -> None:
-    result = safety.classify_report(
-        "worker crashed\n",
-        process_status=134,
-        identity=IDENTITY,
-        baseline=baseline(),
-    )
+    result = classify_report("worker crashed\n", status=134)
 
-    assert result["accepted"] is False
-    assert any("process_exit_status" in error for error in result["errors"])
+    assert_rejected(result, "process_exit_status")
 
 
 def test_unrecognized_sanitizer_diagnostic_is_rejected() -> None:
-    result = safety.classify_report(
-        "==42==ERROR: LeakSanitizer: report was truncated\n",
-        process_status=0,
-        identity=IDENTITY,
-        baseline=baseline(),
-    )
+    result = classify_report("==42==ERROR: LeakSanitizer: report was truncated\n")
 
-    assert result["accepted"] is False
+    assert_rejected(result, "report_invalid")
     assert result["classification"] == "invalid_input"
-    assert any("report_invalid" in error for error in result["errors"])
 
 
 def test_partial_markerless_framing_is_rejected() -> None:
@@ -468,34 +448,23 @@ def test_partial_markerless_framing_is_rejected() -> None:
         "==42==\n",
         "Direct leak of 7 byte(s) in 1 object(s) allocated from:\n",
     ):
-        result = safety.classify_report(
-            log,
-            process_status=0,
-            identity=IDENTITY,
-            baseline=baseline(),
-        )
-        assert result["accepted"] is False
-        assert any("report_invalid" in error for error in result["errors"])
+        result = classify_report(log)
+        assert_rejected(result, "report_invalid")
 
 
 def test_trailing_separator_is_rejected() -> None:
     log = leak_log() + "====\n"
     result = classify_leak(log=log)
 
-    assert result["accepted"] is False
-    assert any("report_invalid" in error for error in result["errors"])
+    assert_rejected(result, "report_invalid")
 
 
 def test_truncated_sanitizer_separator_without_report_is_rejected() -> None:
-    result = safety.classify_report(
-        "=================================================================\n",
-        process_status=0,
-        identity=IDENTITY,
-        baseline=baseline(),
+    result = classify_report(
+        "=================================================================\n"
     )
 
-    assert result["accepted"] is False
-    assert any("report_invalid" in error for error in result["errors"])
+    assert_rejected(result, "report_invalid")
 
 
 def test_excess_opening_separators_are_rejected() -> None:
@@ -506,8 +475,7 @@ def test_excess_opening_separators_are_rejected() -> None:
     )
     result = classify_leak(log=log)
 
-    assert result["accepted"] is False
-    assert any("report_invalid" in error for error in result["errors"])
+    assert_rejected(result, "report_invalid")
 
 
 def test_markerless_summary_and_error_fragments_are_rejected() -> None:
@@ -515,14 +483,8 @@ def test_markerless_summary_and_error_fragments_are_rejected() -> None:
         "SUMMARY AddressSanitizer: 7 byte(s) leaked in 1 allocation(s).\n",
         "==42==ERROR: LeakSanitizer: report was truncated\n",
     ):
-        result = safety.classify_report(
-            log,
-            process_status=0,
-            identity=IDENTITY,
-            baseline=baseline(),
-        )
-        assert result["accepted"] is False
-        assert any("report_invalid" in error for error in result["errors"])
+        result = classify_report(log)
+        assert_rejected(result, "report_invalid")
 
 
 def test_invalid_identity_shape_is_rejected_before_baseline_matching() -> None:
@@ -535,16 +497,14 @@ def test_invalid_identity_shape_is_rejected_before_baseline_matching() -> None:
         "numpy": {},
         "workload": {},
     }
-    result = safety.classify_report(
+    result = classify_report(
         "",
-        process_status=0,
         identity=invalid_identity,
-        baseline={**baseline(), "identity": invalid_identity},
+        reviewed={**baseline(), "identity": invalid_identity},
     )
 
-    assert result["accepted"] is False
+    assert_rejected(result, "identity_invalid")
     assert result["classification"] == "invalid_input"
-    assert any("identity_invalid" in error for error in result["errors"])
 
 
 def test_normalized_baseline_cannot_contain_a_raw_program_counter() -> None:
@@ -557,8 +517,7 @@ def test_normalized_baseline_cannot_contain_a_raw_program_counter() -> None:
     }
     result = classify_leak(reviewed=baseline(invalid))
 
-    assert result["accepted"] is False
-    assert any("baseline_invalid" in error for error in result["errors"])
+    assert_rejected(result, "baseline_invalid")
 
 
 def test_normalized_baseline_cannot_contain_unknown_frame_identity() -> None:
@@ -568,8 +527,7 @@ def test_normalized_baseline_cannot_contain_unknown_frame_identity() -> None:
     }
     result = classify_leak(reviewed=baseline(invalid))
 
-    assert result["accepted"] is False
-    assert any("baseline_invalid" in error for error in result["errors"])
+    assert_rejected(result, "baseline_invalid")
 
 
 def test_normalized_baseline_cannot_contain_unresolved_placeholder() -> None:
@@ -582,8 +540,7 @@ def test_normalized_baseline_cannot_contain_unresolved_placeholder() -> None:
     }
     result = classify_leak(reviewed=baseline(invalid))
 
-    assert result["accepted"] is False
-    assert any("baseline_invalid" in error for error in result["errors"])
+    assert_rejected(result, "baseline_invalid")
 
 
 def test_placeholder_variants_cannot_be_reviewed_into_acceptance() -> None:
@@ -613,12 +570,7 @@ def test_runtime_policy_requires_resolved_slow_allocation_unwinding() -> None:
     identity["runtime"]["options"][
         "ASAN_OPTIONS"
     ] = "detect_leaks=1:halt_on_error=1:abort_on_error=0:fast_unwind_on_malloc=0"
-    result = safety.classify_report(
-        "tests passed\n",
-        process_status=0,
-        identity=identity,
-        baseline=baseline(identity=identity),
-    )
+    result = classify_report("tests passed\n", identity=identity)
     assert result["accepted"] is True
 
     for suffix in ("", ":fast_unwind_on_malloc=1"):
@@ -626,14 +578,8 @@ def test_runtime_policy_requires_resolved_slow_allocation_unwinding() -> None:
         invalid["runtime"]["options"]["ASAN_OPTIONS"] = (
             "detect_leaks=1:halt_on_error=1:abort_on_error=0" + suffix
         )
-        rejected = safety.classify_report(
-            "tests passed\n",
-            process_status=0,
-            identity=invalid,
-            baseline=baseline(identity=invalid),
-        )
-        assert rejected["accepted"] is False
-        assert any("identity_invalid" in error for error in rejected["errors"])
+        rejected = classify_report("tests passed\n", identity=invalid)
+        assert_rejected(rejected, "identity_invalid")
 
 
 def test_runtime_options_require_canonical_unsuppressed_asan_lsan_policy() -> None:
@@ -641,12 +587,7 @@ def test_runtime_options_require_canonical_unsuppressed_asan_lsan_policy() -> No
     reordered["runtime"]["options"][
         "ASAN_OPTIONS"
     ] = "fast_unwind_on_malloc=0:abort_on_error=0:detect_leaks=1:halt_on_error=1"
-    result = safety.classify_report(
-        "tests passed\n",
-        process_status=0,
-        identity=reordered,
-        baseline=baseline(identity=reordered),
-    )
+    result = classify_report("tests passed\n", identity=reordered)
 
     assert result["accepted"] is True
     assert (
@@ -711,28 +652,20 @@ def test_completion_is_bound_to_identity_log_stdout_and_status() -> None:
         ),
     ]
     for completion in cases:
-        result = safety.classify_report(
+        result = classify_report(
             log,
-            process_status=1,
-            identity=IDENTITY,
-            baseline=baseline(LEAK_FINDING),
+            status=1,
+            reviewed=baseline(LEAK_FINDING),
             completion=completion,
             stdout=STDOUT,
         )
-        assert result["accepted"] is False
-        assert any("completion_invalid" in error for error in result["errors"])
+        assert_rejected(result, "completion_invalid")
 
 
 def test_clean_log_with_failed_process_is_rejected() -> None:
-    result = safety.classify_report(
-        "tests passed\n",
-        process_status=7,
-        identity=IDENTITY,
-        baseline=baseline(),
-    )
+    result = classify_report("tests passed\n", status=7)
 
-    assert result["accepted"] is False
-    assert any("process_exit_status" in error for error in result["errors"])
+    assert_rejected(result, "process_exit_status")
 
 
 def test_cli_emits_json_and_nonzero_for_a_failed_process(tmp_path: Path) -> None:

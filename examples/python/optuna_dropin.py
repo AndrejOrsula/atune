@@ -1,18 +1,14 @@
-"""Run an Optuna-style script with atune after changing one import.
+"""Run an Optuna-style script by changing one import.
 
-The ``script`` block opens ``docs/howto/migrate-from-optuna.md``. Its only
-atune-specific line is the import; the checks below cover the documented
-defaults, pruning order and strict mode.
-
-From the checkout, with a virtual environment active, run::
+The ``script`` block is from ``docs/howto/migrate-from-optuna.md``. Run from a
+checkout with the virtual environment active::
 
     maturin develop --release -m crates/atune_py/Cargo.toml
     python examples/python/optuna_dropin.py
 
-Optuna is optional: ``atune.optuna`` uses atune's Rust optimizer and imports
-Optuna only for plots, evaluator-based importance, forwarded
-``optuna.integration`` names, or unsupported features. This Python-only example
-is recorded as ``[[unpaired]]`` in ``examples/parity.toml``.
+``atune.optuna`` uses atune's Rust optimizer. It imports Optuna for plots,
+importance, forwarded integration names, and unsupported features. This
+Python-only example is listed as ``[[unpaired]]`` in ``examples/parity.toml``.
 """
 
 import math
@@ -58,7 +54,6 @@ def require(condition: object, message: str) -> None:
 
 
 def check_script() -> str:
-    """Check the Optuna-style script runs deterministically without Optuna."""
     # A clean interpreter: other examples in the same process may import Optuna.
     probe = "import sys, atune.optuna; assert 'optuna' not in sys.modules"
     clean = subprocess.run([sys.executable, "-I", "-c", probe], check=False)
@@ -82,7 +77,6 @@ def check_script() -> str:
 
 # --8<-- [start:differences]
 def check_differences() -> str:
-    """Check defaults, pruning order, batch asks and strict fallback mode."""
     default = optuna.create_study()  # TPE and the median pruner, as in Optuna
     require(type(default.sampler).__name__ == "TPESampler", "default sampler")
     require(type(default.pruner).__name__ == "MedianPruner", "default pruner")

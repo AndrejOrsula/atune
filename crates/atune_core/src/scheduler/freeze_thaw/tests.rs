@@ -69,11 +69,10 @@ fn valid_objective_selector_continues_on_a_short_report() {
     assert!(ft.state().unwrap().is_none());
 }
 
-// ---- the pow-3 least-squares fit: the exact golden ----------------------
+// ---- the pow-3 least-squares fit: calculated expected values ------------
 
 /// A noise-free curve generated from a **known** `(a, α, c)` is recovered by
-/// the fit to a tight tolerance — the multi-point exact golden the
-/// exact-golden discipline demands. The math the test
+/// the fit to a tight tolerance against multiple calculated points. The math the test
 /// asserts against is derived independently in the fit's own doc comment
 /// (residual `r = y − (c − a·t^(−α))`, Jacobian `[t^(−α), −a·t^(−α)·ln t, −1]`).
 #[test]
@@ -173,10 +172,10 @@ fn a_degenerate_curve_declines_to_fit() {
     );
 }
 
-/// FIX A — the extrapolation fail-safe: a **still-rising** early-window curve
+/// the extrapolation fail-safe: a **still-rising** early-window curve
 /// declines to fit (its inflated asymptote is a mirage that would freeze a
 /// genuinely-better plateaued trial), while a genuine decelerating plateau, a
-/// flat plateau, and the exact golden all still fit to the right asymptote.
+/// flat plateau, and the independently calculated curve all still fit to the right asymptote.
 #[test]
 fn a_still_rising_curve_declines_to_fit() {
     // (1) A straight line has no asymptote to extrapolate (α → 0): rejected.
@@ -212,17 +211,17 @@ fn a_still_rising_curve_declines_to_fit() {
         "a slow saturating early window mirages a high asymptote"
     );
 
-    // (3) The exact golden still fits, recovering (a, α, c) — the mirage guards
+    // (3) The calculated curve still fits, recovering (a, α, c) — the mirage guards
     // must not touch a genuine multi-point plateau.
-    let golden: Vec<(f64, f64)> =
+    let expected_curve: Vec<(f64, f64)> =
         tests::pow3_curve(2.0, 0.5, 1.0, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
             .iter()
             .map(|&(s, v)| (s as f64, v))
             .collect();
-    let gf = pow3::fit_pow3(&golden).expect("the exact golden pow-3 still fits");
+    let gf = pow3::fit_pow3(&expected_curve).expect("the calculated pow-3 curve still fits");
     assert!(
         (gf.c - 1.0).abs() < 1e-3,
-        "golden asymptote recovered: {}",
+        "expected asymptote recovered: {}",
         gf.c
     );
     assert!((gf.alpha - 0.5).abs() < 1e-3 && gf.alpha >= super::MIN_ALPHA);
@@ -596,7 +595,7 @@ fn restore_rejects_duplicate_curve_steps_without_losing_state() {
     assert_restore_rejects_curve(serde_json::json!([[2, 0.2], [2, 0.3]]));
 }
 
-/// FIX C — the curve store is bounded: a trial's curve is evicted from the
+/// the curve store is bounded: a trial's curve is evicted from the
 /// store once the view carries it (paused or finished), so a paused-but-never
 /// -thawed trial cannot accumulate its points for the life of the study.
 #[test]
@@ -709,7 +708,7 @@ fn unchanged_competitor_fit_is_cached_across_reports() {
     assert_eq!(super::policy::take_competitor_fits(), (0, 1));
 }
 
-/// FIX C — after eviction, a **resumed** reporter's curve is still complete:
+/// after eviction, a **resumed** reporter's curve is still complete:
 /// [`reporter_curve`](FreezeThaw::reporter_curve) stitches its pre-pause points
 /// (which the view carries) to its post-resume points (in the store).
 #[test]
@@ -750,7 +749,7 @@ fn a_resumed_reporters_curve_merges_view_and_store() {
     );
 }
 
-/// FIX B — `resume_candidates` (the slot-driven resume) offers the same best
+/// `resume_candidates` (the slot-driven resume) offers the same best
 /// paused trial the terminal `on_trial_end` path does, so the two never
 /// disagree.
 #[test]

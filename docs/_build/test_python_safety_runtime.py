@@ -48,8 +48,8 @@ def _archive(tmp_path: Path, *, include_symlink: bool = False) -> tuple[Path, st
     return archive, hashlib.sha256(archive.read_bytes()).hexdigest()
 
 
-# Clang 23 prints this on every invocation on a runner with GCC 11 and GCC 12
-# installed but libstdc++ headers for 11 only.
+# Clang 23 prints this when GCC 11 and GCC 12 are both installed but only GCC
+# 11 has libstdc++ headers; keep stderr separate from compiler query values.
 GCC_INSTALL_WARNING = (
     "clang: warning: future releases of the clang compiler will prefer GCC "
     "installations containing libstdc++ include directories; "

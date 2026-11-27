@@ -39,6 +39,7 @@ use std::{fs, thread};
 
 const TOP_PTY_FIXTURE: &str = "top-pty-fixture";
 const TOP_PTY_EFFECT: u32 = 17;
+const PENDING_PANE: &str = "Pending finalizations: 1";
 const TOP_PTY_TIMEOUT: Duration = Duration::from_secs(10);
 const TOP_PTY_TEST_COMMAND: &str = "cargo test -p atune_cli --test top_pty -- --test-threads=1";
 const EVIDENCE_SOURCES: &[&str] = &[
@@ -517,8 +518,8 @@ fn wait_for_top(mut child: Child, input: &mut impl Write, capture: &Path) -> io:
         let bytes = fs::read(capture).unwrap_or_default();
         if !quit_sent
             && bytes
-                .windows(b"pending finalizations".len())
-                .any(|window| window == b"pending finalizations")
+                .windows(PENDING_PANE.len())
+                .any(|window| window == PENDING_PANE.as_bytes())
         {
             if let Err(error) = input.write_all(b"q").and_then(|()| input.flush()) {
                 terminate_process_group(&mut child);
@@ -680,7 +681,7 @@ fn top_real_pty_renders_pending_effects_and_restores_terminal() {
             "complete",
             "paused",
             "best trial #1",
-            "pending finalizations — 1",
+            PENDING_PANE,
             "phase",
             "Effects",
             "completed",

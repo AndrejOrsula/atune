@@ -281,7 +281,7 @@ impl CrossThreadJoin {
     }
 }
 
-/// Longer than the 1 s callback wait removed, after which a waiting seam
+/// Longer than the former 1 s callback wait, after which a waiting seam
 /// call used to give up with backpressure.
 const SLOW_CALLBACK: Duration = Duration::from_millis(1_500);
 
@@ -3123,8 +3123,7 @@ impl Scheduler for DeferredForkScheduler {
 
     fn resume_candidates(&self, _study: &StudyView) -> Result<Vec<Command>> {
         // Once both fresh objectives have started, the next two calls are
-        // the workers' asks after their terminals. Later asks find the gate
-        // spent and pass straight through.
+        // the workers' asks after their terminals. Later asks pass through.
         if self.runs.load(Ordering::SeqCst) < 2 {
             return Ok(Vec::new());
         }
@@ -3530,8 +3529,8 @@ fn the_next_finalization_drains_an_outbox_a_seam_call_deferred() {
 }
 
 /// Loads a handle with `sampler` while another handle's `tell` takes the
-/// study-wide claim between the load's claim observation and its acquisition
-///; `while_held` runs on the loaded handle before the holder's
+/// study-wide claim between the load's claim observation and its acquisition.
+/// `while_held` runs on the loaded handle before the holder's
 /// callback returns; the holder's `tell` has finished when this returns.
 fn load_beside_tell_holder(
     sampler: Option<Arc<dyn Sampler>>,

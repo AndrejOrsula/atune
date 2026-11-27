@@ -1,21 +1,16 @@
-"""CleanRL-style single-file CPU policy-gradient loop; no CleanRL dependency.
-
-This is a small REINFORCE demonstration, not a CleanRL algorithm reproduction
-or a learning-quality benchmark. Training and evaluation use separate seeds.
-"""
+"""Train a CartPole policy with REINFORCE on CPU. Evaluation uses separate seeds."""
 
 from __future__ import annotations
 
 import tempfile
 from pathlib import Path
 
+import atune
 import gymnasium as gym
 import numpy as np
 import optuna
 import torch
 from atune.optuna import to_optuna_study
-
-import atune
 
 
 def objective(trial: atune.Trial) -> float:
@@ -70,8 +65,7 @@ def objective(trial: atune.Trial) -> float:
                     reward += value
                     done = terminated or truncated
             # --8<-- [start:report]
-            # The scheduler compares curves at the same resource boundary.
-            # Episodes are the resource unit here; environment steps may differ.
+            # Report by episode; environment step counts may differ.
             trial.report(reward, step=episode + 1)
             if trial.should_prune():
                 raise atune.Pruned()
@@ -84,7 +78,7 @@ def objective(trial: atune.Trial) -> float:
 
 
 def main() -> None:
-    """Tune three configurations and serialize a temporary Optuna plot."""
+    """Run three trials and save a temporary Optuna history plot."""
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
     study = atune.create_study(

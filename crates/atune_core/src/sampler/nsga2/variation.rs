@@ -1,7 +1,7 @@
 //! The pure NSGA-II variation operators, in the transform-layer unit hypercube.
 //!
 //! The arithmetic core of [`Nsga2`](super::Nsga2), kept free of any sampler or
-//! study state so every operator can be pinned by an exact golden computed by
+//! study state so every operator can be checked against an exact expected value computed by
 //! hand from the published formulas.
 //!
 //! Everything works on the **unit** representation of a configuration — one

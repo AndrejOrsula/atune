@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 # Published to PyPI as a wheel (name `atune`), never to crates.io.
 publish = false
-description = "Python bindings for the atune hyperparameter-optimization framework"
+description = "Python bindings for atune hyperparameter optimization"
 
 [lib]
 # Keep an `rlib` for the crate's embedded-Python tests and doctests.
@@ -23,7 +23,7 @@ doc = false
 # Rename the facade dependency to avoid its `atune` lib-name collision. These
 # features provide Python storage backends, samplers, analysis, and Optuna/remote
 # interop; the binding is a client and does not start a server.
-atune_facade = { package = "atune", path = "../atune", version = "0.1.0", features = [
+atune_facade = { package = "atune", path = "../atune", version = "0.2.0", features = [
     "system",
     "cmaes",
     "sqlite",
@@ -50,7 +50,10 @@ tracing = { workspace = true }
 [features]
 default = []
 
-# This crate uses `deny` instead of `forbid` for PyO3 macros and its safety-documented ownership bridge.
+# This crate uses `deny` instead of the workspace's `forbid`: PyO3 expands to
+# unsafe code, and the live-objective bridge has four reviewed unsafe operations
+# in `ownership`, each with a `// SAFETY:` proof. The remaining workspace lints
+# are mirrored below.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

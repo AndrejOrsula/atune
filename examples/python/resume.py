@@ -1,12 +1,12 @@
-"""Resume a journal in a second handle and compare it with an uninterrupted run.
+"""Resume a journal and compare it with an uninterrupted run.
 
 From the checkout, with a virtual environment active, run::
 
     maturin develop --release -m crates/atune_py/Cargo.toml
     python examples/python/resume.py
 
-What it checks, and why that is the interesting part
-----------------------------------------------------
+Exact resume check
+------------------
 
 The example runs ``SEGMENT`` trials, reopens the journal, and runs the remaining
 budget. It compares the resumed and uninterrupted best trial number, value, and
@@ -17,19 +17,17 @@ space, numbering, and persisted sampler or scheduler state come from the journal
 The name is checked, not used to select among studies: one storage spec holds one
 study.
 
-The parity block
-----------------
+Parity
+------
 
-Run ``cargo dev check-parity`` to compare the resumed study's Rust and Python
-parity blocks field by field, including exact float values. The quadratic
-objective avoids platform ``libm`` differences.
+``cargo dev check-parity`` compares Rust and Python fields bit for bit. The
+quadratic objective avoids platform ``libm`` differences.
 
-The journal file
-----------------
+Journal file
+------------
 
-The journal lives in the platform temporary directory. The example removes its
-files before and after the run, so stale state cannot affect a later run and the
-working tree stays clean.
+The journal lives in the platform temporary directory and is removed before and
+after the run.
 """
 
 import os
@@ -48,7 +46,7 @@ SAMPLER = "Random"
 
 # --8<-- [start:objective]
 def bowl(x: float, y: float) -> float:
-    """A pure quadratic bowl with its minimum at the origin."""
+    """Pure quadratic with minimum at the origin."""
     return x * x + y * y
 
 
@@ -63,7 +61,7 @@ def objective(trial: atune.Trial) -> float:
 
 # --8<-- [start:resume]
 def run_in_two_halves(path: str) -> atune.FrozenTrial:
-    """Runs half the budget, reloads the journal, and runs the remainder."""
+    """Run ``SEGMENT`` trials, reopen the journal, and finish ``TRIALS``."""
     # Drop the first handle before reopening the journal.
     study = atune.create_study(
         direction="minimize", storage=path, name=STUDY, seed=SEED
@@ -114,7 +112,7 @@ def expect_count(study: atune.Study, expected: int, whose: str) -> None:
 
 # --8<-- [start:check]
 def require_identical(resumed: atune.FrozenTrial, control: atune.FrozenTrial) -> None:
-    """Require matching trial number, values, and parameter bits."""
+    """Require identical best trial, value, and parameter bits."""
     if resumed.number != control.number:
         msg = (
             f"the resumed study's best is #{resumed.number}, "
@@ -138,7 +136,7 @@ def require_identical(resumed: atune.FrozenTrial, control: atune.FrozenTrial) ->
 
 
 def same_bits(left: object, right: object) -> bool:
-    """Compare floats by exact representation and other values by equality."""
+    """Compare floats by bits and other values by equality."""
     if isinstance(left, float) and isinstance(right, float):
         return left.hex() == right.hex()
     return left == right
@@ -187,7 +185,7 @@ def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
 
 def main() -> None:
     path = journal_path()
-    # Remove leftovers before starting this run.
+    # Clear any journal left by a crashed earlier run.
     remove_journal(path)
 
     try:
@@ -211,7 +209,7 @@ def main() -> None:
         print(f"  {name} = {resumed.params[name]}")
     print("uninterrupted control: identical trial, value and parameters, bit for bit")
 
-    # The parity checker reads from this header to end of output.
+    # The parity check reads this block through the end of output.
     print_parity_block(resumed, value)
 
 

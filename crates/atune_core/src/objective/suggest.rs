@@ -109,77 +109,31 @@ impl TrialCtx<'_> {
             .ok_or_else(|| wrong_kind(name, "boolean", value))
     }
 
-    /// Suggests `name` using the distribution declared for it by this trial's
-    /// space, rather than one the caller restates.
+    /// Suggests `name` using the distribution in this trial's ask-time space.
     ///
-    /// This is what objective-side code that already holds a fully declared
-    /// [`SpaceSchema`](crate::space::SpaceSchema) actually wants: walking the
-    /// schema and calling [`suggest`](TrialCtx::suggest) with each spec's own
-    /// distribution only hands back a range the study already knows, and ties
-    /// the caller to keeping the whole schema around just to do that. Here the
-    /// caller supplies a name and nothing else; the range comes from the
-    /// trial's ask-time space — the same one [`suggest`](TrialCtx::suggest)'s
-    /// relative step already draws from. Afterwards,
-    /// [`distribution`](TrialCtx::distribution) reads back what `name` was
-    /// resolved under, which is what a caller that renders the value (say, a
-    /// categorical index back to its label) needs and this method does not
-    /// itself return — except in the resumed/held-out case below, where there
-    /// is nothing real to read back.
+    /// A resolved name replays its recorded value first, in any trial state.
+    /// <a id="a-live-ask-and-an-undeclared-name"></a>
     ///
-    /// Step 1 (replay) needs no distribution and always runs first: a name
-    /// already resolved this trial keeps its value, in every trial state.
-    /// Past that, this method never invents a [`Distribution`] to make a
-    /// later step succeed. A distribution it did not get from a real source
-    /// — the ask-time space, or (transitively) a prior
-    /// [`suggest`](TrialCtx::suggest) call this trial — is never persisted,
-    /// never recorded, and never handed to [`suggest`](TrialCtx::suggest) as
-    /// a stand-in; when none is available, resolution stops with
-    /// [`Error::UnknownParam`] instead. A fabricated distribution would not
-    /// just be a wrong internal detail: it is what
-    /// [`distribution`](TrialCtx::distribution) reads back afterward, what
-    /// gets written to the durable trial record on a live ask, and what a
-    /// categorical value's label would (wrongly) be resolved against.
+    /// For a live ask, the name must have a distribution in the ask-time space;
+    /// a fixed value alone does not supply one. With a distribution, this method
+    /// follows [`suggest`](TrialCtx::suggest)'s priority chain, including its
+    /// fixed-value handling, and records the value and distribution.
     ///
     /// # Resumed and held-out trials
     ///
-    /// The ask-time space this method otherwise falls back to is only
-    /// populated for a fresh, live ask. A resumed trial and a held-out
-    /// re-evaluation both replay a recorded configuration by **value**
-    /// instead — the trial's own record outranks any sampler — and neither
-    /// carries the ask-time space that produced it, nor allows anything to
-    /// be written back onto the trial. So there, `name` resolves straight
-    /// from that record with no distribution consulted at all:
-    /// [`Error::UnknownParam`] if `name` is not in it, the recorded value
-    /// otherwise. A following [`distribution`](TrialCtx::distribution) read
-    /// for `name` answers from the trial's own per-trial audit trail — the
-    /// distribution each recorded value was actually drawn under, which the
-    /// replay context is seeded with — so a caller that must render the
-    /// value (a categorical index back to its label, say) has the one
-    /// honest source. Nothing is invented: a name the record never drew
-    /// still reads back `None`.
-    ///
-    /// # A live ask and an undeclared name
-    ///
-    /// A live ask's `name` being fixed (enqueued, forked, or retried) does
-    /// not by itself resolve `name`: unlike a resumed or held-out trial, a
-    /// live ask's space is missing `name` only because the study — or its
-    /// currently inferred relative space — genuinely carries no such range,
-    /// not because one is deliberately being withheld. So a fixed name the
-    /// ask-time space does not declare is [`Error::UnknownParam`] here, the
-    /// same as an unfixed one. When the space *does* declare `name`,
-    /// [`suggest`](TrialCtx::suggest) is called with that real distribution
-    /// and resolves and persists exactly as it always has — fixed still
-    /// outranks the sampler there, through
-    /// [`suggest`](TrialCtx::suggest)'s own priority chain, with no special
-    /// case needed in this method for that path.
+    /// These trials replay their stored configuration by value. They have no
+    /// ask-time space and cannot write to the trial, so an unresolved name is
+    /// read from its fixed record without consulting a distribution. A later
+    /// [`distribution`](TrialCtx::distribution) call returns the distribution
+    /// recorded for a value that was actually drawn. It returns `None` when
+    /// the trial never drew that name.
     ///
     /// # Errors
     ///
-    /// [`Error::UnknownParam`] if `name` is not already resolved this trial
-    /// and either: this is a resumed or held-out trial and `name` is not in
-    /// its fixed record, or this is a live ask and its ask-time space does
-    /// not declare `name`. Otherwise whatever [`suggest`](TrialCtx::suggest)
-    /// returns for the distribution it resolves under.
+    /// [`Error::UnknownParam`] if the name is unresolved and absent from the
+    /// stored configuration or, for a live ask, from its ask-time space.
+    /// Otherwise, the errors are those returned by
+    /// [`suggest`](TrialCtx::suggest).
     pub fn suggest_declared(&mut self, name: &str) -> Result<ParamValue> {
         if self.run.pruned {
             return Err(Error::TrialPruned);
@@ -206,13 +160,7 @@ impl TrialCtx<'_> {
                 .copied()
                 .ok_or_else(|| Error::UnknownParam(name.to_owned()));
         }
-        // A live ask: the only legitimate source for a distribution this
-        // method was not handed directly is the space this trial was asked
-        // under (see "A live ask and an undeclared name" above) — being
-        // fixed does not exempt `name` from that. `suggest`'s own priority
-        // chain already resolves a fixed name over the sampler once given a
-        // real distribution, so no special case is needed here for that
-        // path.
+        // Even a fixed value needs its ask-time distribution.
         let dist = self
             .run
             .space
@@ -377,8 +325,8 @@ impl TrialCtx<'_> {
     ///
     /// [`Error::InvalidSpace`] if `dist` is malformed;
     /// [`Error::Incompatible`] if the name was already recorded — in this trial
-    /// or, through storage's study-wide gate, in an earlier one — with an
-    /// incompatible distribution;
+    /// or, through storage's study-wide distribution check, in an earlier one —
+    /// with an incompatible distribution;
     /// [`Error::OutOfRange`] if an enqueued fixed value does not lie in
     /// `dist`; [`Error::Sampler`] if the sampler answers outside the support;
     /// [`Error::TrialPruned`] if the trial has already been pruned;
@@ -565,7 +513,7 @@ impl TrialCtx<'_> {
 
 /// The error for a stored value whose kind does not match the typed helper.
 ///
-/// Unreachable through the public API — storage's compatibility gate refuses a
+/// Unreachable through the public API — storage rejects a
 /// distribution-kind change for a name — but the helpers convert rather than
 /// assume: a library path returns `Result` and never relies on an unchecked
 /// cast.

@@ -1,13 +1,8 @@
-//! Exact goldens for the multi-objective comparison layer.
+//! Fixed-value tests for the multi-objective comparison layer.
 //!
 //! Every number below is derived **in the test body** from the published
 //! definitions — never by calling the function under test, which would prove
-//! nothing. The suite was checked to *bite*
-//! by injecting one genuine equation error at a time into the production code
-//! and confirming each is caught; the injections and the tests that caught them
-//! are listed on the individual tests.
-// Design provenance:
-// the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+//! nothing.
 
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
@@ -643,7 +638,7 @@ fn constrained_dominance_is_feasibility_first() {
     assert!(!super::constrained_dominates(same_b, same_a, &dirs));
 }
 
-/// Objective validity is a gate, not another feasibility branch.
+/// Objective validity is required before feasibility is considered.
 #[test]
 fn constrained_dominance_rejects_invalid_objectives_before_constraints() {
     let dirs = [Minimize, Maximize];
@@ -960,7 +955,7 @@ fn hypervolume_2d_matches_the_hand_computed_area() {
 
 /// Maximised objectives are handled by the direction, not by the caller.
 ///
-/// Negating both objectives and both reference coordinates of the 2-D golden
+/// Negating both objectives and both reference coordinates of the 2-D example
 /// turns a minimisation problem into the identical maximisation one, so the
 /// hypervolume must be the same 6.0.
 #[test]
@@ -1230,8 +1225,8 @@ fn an_empty_constraint_list_is_not_a_declaration() {
 }
 
 /// The linear constraint-preferred selection is front `0` of the canonical
-/// pairwise sort under a neutral objective, the implementation it replaced
-/// for undeclared, satisfied, violated, ragged, `NaN`, infinite and
+/// pairwise sort under a neutral objective, tested against its earlier
+/// implementation for undeclared, satisfied, violated, ragged, `NaN`, infinite and
 /// overflowing constraint vectors alike.
 mod constraint_front_property {
     use crate::pareto::{self, Point};

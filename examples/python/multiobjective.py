@@ -1,27 +1,24 @@
-"""Tune error and capacity together, then inspect the Pareto front.
+"""Tune error and capacity, then inspect the Pareto front.
 
 From the checkout, with a virtual environment active, run::
 
     maturin develop --release -m crates/atune_py/Cargo.toml
     python examples/python/multiobjective.py
 
-The parity block
-----------------
+Parity
+------
 
-Run ``cargo dev check-parity`` to compare Rust and Python blocks field by field,
-bit for bit. A multi-objective block prints ``best.value.<metric>`` keys sorted
-by metric; this example uses ``best.value.cost`` and ``best.value.error``.
-Because the fixed block cannot contain the whole front, this example reports its
-lowest-error member, ties by trial number. The front itself is printed but not
-compared; the selected member still depends on NSGA-II's population and ranking.
+``cargo dev check-parity`` compares Rust and Python fields bit for bit. The
+block sorts ``best.value.<metric>`` keys and reports the lowest-error front
+member, breaking ties by trial number. It prints but does not compare the full
+front; NSGA-II's population and ranking still determine the selected member.
 
-The objectives
---------------
+Objectives
+----------
 
-``cost`` is capacity (``width * depth``). ``error`` decreases with capacity and
-increases as the learning rate moves from its optimum. This creates dominated
-trials; the front contains 9 of 48 in this run. ``depth`` is an integer, so the
-parity block also checks that integer formatting matches across languages.
+``cost`` is ``width * depth``. ``error`` falls with capacity and rises as the
+learning rate moves from its optimum, leaving 9 of 48 trials on this run's
+front. Integer ``depth`` checks formatting across languages.
 """
 
 import atune
@@ -74,7 +71,6 @@ def print_parity_block(best: atune.FrozenTrial, values: list[float]) -> None:
 
 
 def rank_key(trial: atune.FrozenTrial) -> tuple[float, int]:
-    """Order by error then trial number; require an objective vector."""
     values = trial.values
     assert values is not None, "a front member has an objective vector"
     return (values[0], trial.number)
@@ -115,7 +111,7 @@ def main() -> None:
     assert values is not None, "a front member has an objective vector"
     print(f"lowest-error member: #{best.number}")
 
-    # The parity checker reads from this header to end of output.
+    # The parity check reads this block through the end of output.
     print_parity_block(best, values)
 
 

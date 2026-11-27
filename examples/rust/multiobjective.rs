@@ -1,8 +1,7 @@
-//! Two objectives at once: a Pareto front, not a winner.
+//! Two-objective tuning with a Pareto front.
 //!
-//! A multi-objective study optimises a vector. Its answer is the **Pareto
-//! front**: configurations no other configuration beats on every objective.
-//! This example uses [`Nsga2`] to trade off error and cost.
+//! A study returns the **Pareto front**: configurations no other one beats on
+//! every objective. This example uses [`Nsga2`] to trade off error and cost.
 //!
 //! Run it with:
 //!
@@ -12,17 +11,9 @@
 //!
 //! # The parity block
 //!
-//! The Rust and Python versions print the same `atune-parity/1` block.
-//! `cargo dev check-parity` compares fields, including floats **bit for bit**.
-//!
-//! This block uses sorted `best.value.<metric-name>` fields (`cost` and
-//! `error`). It reports one front member, selected by lowest error and then
-//! trial number; a Pareto front has no single best. The full front is printed
-//! above the block, but not compared: its size and membership cannot be
-//! represented by the block's fixed keys, and inventing text-valued keys would
-//! make equivalent floats such as `1e-7` and `1e-07` differ. NSGA-II's
-//! population and front selection still determine the compared trial and its
-//! values; front size is printed for inspection, not gated.
+//! `cargo dev check-parity` compares the Rust and Python `atune-parity/1`
+//! blocks, including float bits. The block reports the lowest-error front
+//! member, with ties broken by trial number; the full front can vary.
 //!
 //! # The objectives
 //!
@@ -31,8 +22,7 @@
 //! trials; without it, all 48 trials were on the front. The current front is 9
 //! of 48.
 //!
-//! Integer `depth` makes this the first parity block with a non-float parameter:
-//! it checks that `5` and `5` agree where `5.0` and `5` would not.
+//! Integer `depth` checks parity formatting for non-float parameters.
 
 use std::sync::Arc;
 
@@ -41,7 +31,6 @@ use atune::{
     StudyConfig, TrialCtx,
 };
 
-/// The study's name, which is also the parity block's `study` field.
 const STUDY: &str = "multiobjective";
 
 const TRIALS: u64 = 48;
@@ -56,25 +45,23 @@ const SAMPLER: &str = "Nsga2";
 /// Smaller than the default 50 so this 48-trial run can fill a generation.
 const POPULATION: usize = 16;
 
-/// Metric names in the objective's return order.
 const METRICS: [&str; 2] = ["error", "cost"];
 
 /// The learning rate the error term is best at.
 const LR_STAR: f64 = 0.1;
 
 // --8<-- [start:objective]
-/// Evaluates one configuration, returning `[error, cost]`.
+/// Evaluates one configuration as `[error, cost]`.
 ///
-/// Capacity buys accuracy and costs money; the learning rate buys accuracy for
-/// free. A configuration that wastes its capacity on a bad learning rate is
-/// dominated by one that does not, which is what gives the front a shape.
+/// Capacity reduces error and cost; a poor learning rate can waste capacity and
+/// produce a dominated configuration.
 fn evaluate(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
     let width = ctx.suggest_f64("width", 1.0..=64.0, Scale::Linear)?;
     let depth = ctx.suggest_int("depth", 1..=8, Scale::Linear)?;
     let lr = ctx.suggest_f64("lr", 0.001..=1.0, Scale::Linear)?;
 
-    // `f64::from` on an `i32` is lossless; the Python arm's `float(depth)` is the
-    // same widening, so both arms multiply the same two numbers.
+    // `f64::from` on an `i32` is lossless. Python's `float(depth)` widens it the
+    // same way, so both examples multiply the same numbers.
     let capacity = width * f64::from(i32::try_from(depth).unwrap_or(i32::MAX));
     let off = lr - LR_STAR;
     let error = 1.0 / (1.0 + capacity) + off * off;
@@ -83,7 +70,6 @@ fn evaluate(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
 // --8<-- [end:objective]
 
 // --8<-- [start:parity]
-/// Prints the `atune-parity/1` block.
 fn print_parity_block(best: &FrozenTrial, values: &[f64]) {
     println!("atune-parity/1");
     println!("study: {STUDY}");
@@ -172,7 +158,7 @@ fn main() -> Result<()> {
     let values = objective_vector(best)?;
     println!("lowest-error member: #{}", best.number.get());
 
-    // Keep the parity block last; the comparator starts at its header.
+    // The parity check reads this block through the end of output.
     print_parity_block(best, values);
     Ok(())
 }
@@ -200,8 +186,7 @@ fn first_objective(trial: &FrozenTrial) -> f64 {
 ///
 /// `ParamValue`'s `Display` ignores a format precision (`{:.3}` on it prints the
 /// whole value), so the table reads the number out rather than formatting the
-/// wrapper — which is also what keeps this arm's table identical to the Python
-/// arm's.
+/// wrapper. This keeps the Rust and Python tables identical.
 fn param_f64(trial: &FrozenTrial, name: &str) -> Result<f64> {
     match trial.params.get(name) {
         Some(ParamValue::F64(value)) => Ok(*value),

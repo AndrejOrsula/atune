@@ -78,7 +78,7 @@ fn is_driven(dist: &Distribution) -> bool {
 /// cost, which is dropped from the training set.
 ///
 /// CARBS models `log(cost)`, so a zero or negative cost has no place on the axis;
-/// exposed so the exact log-cost transform can be pinned by a golden.
+/// exposed so a test can check the log-cost transform against a fixed value.
 ///
 /// ```
 /// use atune::carbs::log_cost;

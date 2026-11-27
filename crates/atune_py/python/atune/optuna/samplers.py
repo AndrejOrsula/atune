@@ -1,11 +1,11 @@
-"""Optuna samplers adapted to atune.
+"""Optuna samplers backed by atune where supported.
 
-Supported options map to :mod:`atune.samplers`; unsupported options and
-samplers select installed Optuna fallback instead of being ignored. ``seed``
-sets the study seed, from which atune derives sampler, pruner and objective
-seeds. Joint samplers infer their search space from the first completed trial
-in an in-memory study, or use ``create_study(search_space=...)`` when supplied.
-Atune sampler handles are accepted anywhere these classes are.
+Supported options map to :mod:`atune.samplers`. Unsupported options and
+samplers run through installed Optuna fallback. ``seed`` sets the study seed;
+atune derives sampler, pruner and objective seeds from it. Joint samplers infer
+the search space from the first completed trial in an in-memory study. Pass
+``create_study(search_space=...)`` to declare it up front. These APIs also
+accept atune sampler handles.
 """
 
 from __future__ import annotations
@@ -38,12 +38,13 @@ __all__ = [
 
 
 class BaseSampler(metaclass=OptunaCompatMeta):
-    """Base class of the facade's samplers, with Optuna's sampler interface.
+    """Base class for facade samplers that implement Optuna's sampler interface.
 
-    atune's samplers run in Rust. A Python subclass that implements Optuna's
-    methods (``infer_relative_search_space``, ``sample_relative``,
-    ``sample_independent``) is a custom sampler: its study runs on real
-    Optuna, which calls those methods (see :func:`atune.optuna.set_fallback`).
+    atune's samplers run in Rust. Subclass this class and implement Optuna's
+    ``infer_relative_search_space``, ``sample_relative`` and
+    ``sample_independent`` methods to define a custom Python sampler. Its study
+    runs on real Optuna, which calls those methods (see
+    :func:`atune.optuna.set_fallback`).
     """
 
     _seed: int | None = None

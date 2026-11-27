@@ -1,24 +1,13 @@
 //! CMA-ES unit tests.
 //!
-//! What is tested here is the algorithm and its guards: the constants and the
-//! update equations on hand-computed generations, the eigendecomposition on
-//! matrices whose spectrum is known by inspection, the validity of every
-//! sampled configuration on a space covering every distribution kind, the
-//! mixed-space split, and the two traps the DEHB review left behind
-//! (non-finite floats in a state blob, a restore that does not validate its
-//! shape). The headline state-seam acceptance test — a study torn down and
-//! resumed through **storage** reproducing a never-closed run bit for bit —
-//! lives in `tests/cmaes_state_seam.rs`, where it can drive both `MemStorage`
-//! and `JournalStorage`.
+//! These tests cover update equations, eigendecomposition, sampled values,
+//! mixed spaces, state validation, and persistence. The storage resume test is
+//! in `tests/cmaes_state_seam.rs`.
 //!
-//! The load-bearing test in this file is
-//! [`the_update_equations_match_a_hand_computed_multi_generation_golden`]: four
-//! full generations checked entry by entry against the update equations
-//! recomputed longhand here. Everything else in the file tests one generation
-//! (where `C = I` makes half the algorithm invisible) or an aggregate, and the
-//! CMA-ES review demonstrated that a suite of those alone lets genuine equation
-//! errors through — see that test's own documentation for which ones, and for
-//! the injection results that show it catches them.
+//! [`the_update_equations_match_a_hand_computed_multi_generation_golden`]
+//! compares four generations with an independent calculation. A single
+//! generation starts with `C = I`, which hides whitening errors; the longer
+//! comparison catches them.
 
 #![expect(clippy::float_cmp, reason = "tests compare exact constants")]
 
@@ -40,9 +29,8 @@ use std::thread;
 
 // ---- helpers ------------------------------------------------------------
 
-/// The earlier default sampler: [`Cmaes::new`] without Optuna
-/// initialization, the configuration these white-box tests and their
-/// hand-computed goldens were written for, bit for bit.
+/// The earlier default sampler without Optuna initialization, used by these
+/// tests and their hand-computed references.
 fn legacy() -> Cmaes {
     Cmaes::new().with_optuna_init(false)
 }
@@ -717,29 +705,17 @@ fn the_covariance_learns_the_landscape() {
     assert!(x_at_mean.abs() < 0.5, "mean x drifted to {x_at_mean}");
 }
 
-// ---- the multi-generation golden -----------------------------------------
+// ---- the multi-generation comparison -------------------------------------
 //
-// Everything above this line tests the *first* generation (where `C = I` makes
-// the whitening a no-op) or an aggregate property ("the covariance adapts",
-// "CMA-ES beats random"). A review proved that is not enough: three genuine
-// equation errors — among them replacing `C^(-1/2)·y_w` with `y_w` in the
-// step-size path, i.e. deleting the whitening that *is* the metric of cumulative
-// step-size adaptation — left every unit test and every oracle gate green,
-// because a subtly-wrong CMA-ES still optimizes plausibly. Aggregate quality
-// gates structurally cannot catch that; only an exact multi-generation golden
-// can.
-//
-// So the block below re-derives the whole update — constants, weights,
-// recombination, both evolution paths, the Heaviside step, the rank-one and
-// rank-mu covariance terms and cumulative step-size adaptation — **longhand and
-// independently**, including `C^(-1/2)` in closed form rather than through
-// `linalg`, and compares it against the live state after every one of four
-// generations. Nothing here calls the production update.
+// Single-generation and aggregate checks missed several equation errors,
+// including dropping `C^(-1/2)` from step-size adaptation. Recompute the full
+// update independently here and compare it with the sampler after each of four
+// generations. The reference does not call the production update.
 
 /// The CMA-ES constants, re-derived here from the tabulated formulas.
 ///
-/// Deliberately **not** [`Constants::new`]: a golden whose reference is computed
-/// by the code under test proves only that the code equals itself.
+/// Deliberately not [`Constants::new`], so the reference is independent of the
+/// code under test.
 #[derive(Debug, Clone)]
 struct HandConstants {
     /// `w_i`, `μ` of them, summing to 1.
@@ -825,7 +801,7 @@ impl HandConstants {
 }
 
 /// `C^(−1/2)` for a 1×1 or 2×2 symmetric positive-definite matrix, in **closed
-/// form** — never through `linalg`, which is the code this golden is checking.
+/// form** — never through `linalg`, which this test checks.
 ///
 /// For 2×2, with `s = √(det C)` and `t = √(tr C + 2s)`, the principal square
 /// root is `√C = (C + sI)/t`; inverting that (and using
@@ -859,7 +835,7 @@ fn inv_sqrt_analytic(cov: &[Vec<f64>]) -> Vec<Vec<f64>> {
 }
 
 /// The two eigenvalues of a symmetric 2×2 (or the single entry of a 1×1) —
-/// used only to assert that the golden's covariance never gets near the
+/// used only to assert that the reference covariance never gets near the
 /// spectrum floor, so `linalg`'s repair path is provably inert on this fixture.
 fn spectrum(cov: &[Vec<f64>]) -> (f64, f64) {
     let rows: Vec<&[f64]> = cov.iter().map(Vec::as_slice).collect();
@@ -1139,8 +1115,8 @@ impl Reference {
 
 /// The sampler's `sanitize` clamps the mean into the box and `σ` into its guard
 /// band, and `refresh_decomposition` repairs a covariance whose spectrum has
-/// collapsed. All three are asserted **inert** on the golden's fixture, so the
-/// golden pins the update equations rather than the guards that follow them.
+/// collapsed. All three stay **inert** for this case, isolating the update
+/// equations from those guards.
 fn assert_guards_are_inert(mean: &[f64], sigma: f64, cov: &[Vec<f64>]) {
     assert!(
         mean.iter().all(|m| (0.0..=1.0).contains(m)),
@@ -1160,7 +1136,7 @@ fn assert_guards_are_inert(mean: &[f64], sigma: f64, cov: &[Vec<f64>]) {
 
 /// The two-parameter unit square: `from_unit` is the identity on it, so the
 /// value a trial records **is** the unit coordinate the sampler drew — which is
-/// what lets the golden reconstruct the update from the trial record alone.
+/// what lets the reference reconstruct the update from the trial record alone.
 fn unit_square() -> SpaceSchema {
     SpaceSchema::try_new([
         ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
@@ -1176,7 +1152,7 @@ fn golden_loss(x: &[f64]) -> f64 {
     dx.mul_add(dx, 4.0 * dy * dy)
 }
 
-/// The closed-form `C^(−1/2)` the golden uses really is one — checked against
+/// The closed-form `C^(−1/2)` used here really is one — checked against
 /// cases whose answer is known by inspection, so a wrong reference cannot make
 /// a wrong sampler look right.
 #[test]
@@ -1199,8 +1175,8 @@ fn the_closed_form_inverse_square_root_is_the_real_one() {
         [1.25 / determinant, -0.6 / determinant],
         [-0.6 / determinant, 2.0 / determinant],
     ];
-    // …and it agrees with the sampler's eigen-based one on a healthy matrix,
-    // which is why the golden's tolerance can be as tight as it is.
+    // It also agrees with the sampler's eigen-based result on a healthy matrix,
+    // which supports this tolerance.
     let decomposition = linalg::decompose(&[2.0, 0.6, 0.6, 1.25], 2).unwrap();
     let through_faer = linalg::inv_sqrt(&decomposition.basis, &decomposition.scales, 2);
     for (i, row) in root.iter().enumerate() {
@@ -1219,34 +1195,28 @@ fn the_closed_form_inverse_square_root_is_the_real_one() {
     }
 }
 
-/// **The golden.** Four full generations of the real sampler, every one checked
-/// against the update equations recomputed longhand in this test body.
+/// Checks four generations against update equations recomputed in this test.
 ///
 /// `mean`, `sigma`, `p_sigma`, `p_c` and **every entry of `C`** are compared
 /// after each generation. The reference computes its own constants, its own
 /// ranking, its own `C^(−1/2)` (closed form, [`inv_sqrt_analytic`]) and its own
-/// covariance update; it never calls the production update, so agreement is
-/// evidence about the algorithm rather than about the code agreeing with itself.
+/// covariance update. It does not call the production update, so both paths
+/// must independently produce the same values.
 ///
-/// **Verified to bite, by doing it.** Four deliberate equation errors were
-/// injected into `advance_generation`, one at a time, and each turned this test
-/// red. The last two columns are what *else* went red — i.e. what the rest of
-/// the suite would have caught on its own:
+/// Four deliberate equation errors in `advance_generation` each failed this
+/// test. The table shows whether other tests caught each error:
 ///
-/// | Injected error | This test fails at | Other unit tests | Oracle gates |
+/// | Injected error | This test fails at | Other unit tests | Benchmark checks |
 /// |---|---|---|---|
-/// | `C^(−1/2)·y_w` → `y_w` in the `p_σ` update (**the whitening deleted**) | `generation 1: sigma` | 36/36 green | 11/11 green |
-/// | rank-one term uses `p_σ` in place of `p_c` | `generation 0: C[0][0]` | 35/36 green | 11/11 green |
-/// | `y_i` recomputed against the **new** mean instead of the old one | `generation 0: C[0][0]` | 36/36 green | 10/11 |
+/// | `C^(−1/2)·y_w` → `y_w` in the `p_σ` update (**the whitening deleted**) | `generation 1: sigma` | 36/36 pass | 11/11 pass |
+/// | rank-one term uses `p_σ` in place of `p_c` | `generation 0: C[0][0]` | 35/36 pass | 11/11 pass |
+/// | `y_i` recomputed against the **new** mean instead of the old one | `generation 0: C[0][0]` | 36/36 pass | 10/11 |
 /// | the offspring ranking deleted (arrival order kept) | `generation 0: sigma` | 34/36 | — |
 ///
-/// The first is the one the CMA-ES review found, and the first two rows are the
-/// whole argument for this test's existence: they are genuine algorithmic
-/// errors — the first deletes the entire metric of cumulative step-size
-/// adaptation — and the complete pre-existing suite, unit tests *and* all eleven
-/// benchmark-oracle quality gates, stayed green under both. A subtly-wrong
-/// CMA-ES still optimizes plausibly, so aggregate quality gates structurally
-/// cannot catch one; only an exact multi-generation golden can.
+/// The first error was found during CMA-ES review. The first two errors left
+/// the existing unit tests and all eleven benchmark checks passing, even though
+/// they changed core update equations. A multi-generation comparison catches
+/// these errors when aggregate optimization scores do not.
 #[test]
 fn the_update_equations_match_a_hand_computed_multi_generation_golden() {
     const SEED: u64 = 20_260_721;
@@ -1257,7 +1227,10 @@ fn the_update_equations_match_a_hand_computed_multi_generation_golden() {
     let cmaes = legacy();
 
     let lambda = super::default_population_size(2);
-    assert_eq!(lambda, 6, "the golden is written for lambda = 6, mu = 3");
+    assert_eq!(
+        lambda, 6,
+        "the reference calculation assumes lambda = 6, mu = 3"
+    );
     let k = HandConstants::new(2, lambda);
     let mut reference = Reference::new(2, cmaes.initial_sigma());
 
@@ -1266,7 +1239,7 @@ fn the_update_equations_match_a_hand_computed_multi_generation_golden() {
     for generation in 0..GENERATIONS {
         // How far the matrix that whitens *this* generation's `y_w` is from the
         // identity. While it is the identity, `C^(-1/2)·y_w` and `y_w` are the
-        // same vector and the golden cannot see the whitening at all.
+        // same vector and the comparison cannot see the whitening.
         let inverse_root = inv_sqrt_analytic(&reference.cov);
         for (i, row) in inverse_root.iter().enumerate() {
             for (j, entry) in row.iter().enumerate() {
@@ -1302,10 +1275,10 @@ fn the_update_equations_match_a_hand_computed_multi_generation_golden() {
     assert_eq!(
         cmaes.covariance_resets().unwrap(),
         0,
-        "the golden fixture must never take the degeneracy recovery"
+        "the four-generation reference trajectory must not reset covariance"
     );
-    // The golden is only a test *of the whitening* if the whitening matrix
-    // actually departs from the identity while it runs. Measured: 0.156, i.e.
+    // This checks whitening only if the matrix departs from identity.
+    // Measured: 0.156, i.e.
     // an entry of `C^(-1/2)` that is 16 % away from the identity's, which is
     // why deleting the whitening moves `sigma` by 1.1 % at generation 1 —
     // eight orders of magnitude above this test's tolerance.
@@ -1316,7 +1289,7 @@ fn the_update_equations_match_a_hand_computed_multi_generation_golden() {
     );
 }
 
-/// The remaining equation the golden does not reach: the **draw** itself,
+/// The remaining equation this comparison does not reach: the **draw** itself,
 /// `x = m + σ·B·D·z`.
 ///
 /// `B` and `D` come from an eigendecomposition whose eigenvector signs and
@@ -1330,7 +1303,7 @@ fn the_update_equations_match_a_hand_computed_multi_generation_golden() {
 /// for **any** valid decomposition. Asserting it pins that the offspring is a
 /// draw from `N(m, σ²C)` — a dropped `σ`, a `B` used without `D`, `C` used in
 /// place of `B·D`, or a transposed basis all break it — using only `z`, which
-/// this file already golden-tests independently
+/// this file already checks independently
 /// ([`box_muller_is_the_hand_computed_transform`]).
 #[test]
 fn the_offspring_is_a_draw_from_the_learned_distribution() {
@@ -1903,8 +1876,7 @@ fn a_float_whose_span_overflows_is_not_driven_and_does_not_abort_a_study() {
         low.is_finite() && high.is_finite() && (high - low).is_infinite(),
         "finite bounds, infinite span — the case a bounds-only check misses"
     );
-    // The public transform is total after boundary hardening, including the exact
-    // coordinate `draw_offspring` clamps to.
+    // Include the endpoint used by `draw_offspring`.
     assert_eq!(huge().from_unit(0.5).unwrap(), ParamValue::F64(0.0));
     assert_eq!(huge().from_unit(0.0).unwrap(), ParamValue::F64(-1e308));
     assert!(
@@ -2779,14 +2751,13 @@ fn a_single_worker_run_is_reproducible_and_non_constant() {
     );
 }
 
-// ---- a sanity guard on quality (the full oracle is in atune_bench) --------
+// ---- a small quality check (the full benchmark is in atune_bench) --------
 
 /// CMA-ES beats uniform random search on a smooth 5-D bowl, at matched budget,
 /// on **every** seed of a sweep — and by a wide margin.
 ///
-/// This is a sanity guard, not the benchmark oracle (the scheduled kurobako
-/// suite is its own artifact): its job is to catch an implementation that runs, stays finite,
-/// persists correctly and optimizes nothing.
+/// This check catches an implementation that runs and persists correctly but
+/// fails to optimize. The scheduled kurobako suite provides the full benchmark.
 ///
 /// # The thresholds, and the sweep they come from
 ///
@@ -2795,7 +2766,7 @@ fn a_single_worker_run_is_reproducible_and_non_constant() {
 /// show — because widening this test's seed set is exactly what taking a longer
 /// prefix means:
 ///
-/// | Quantity | seeds `0..16` (the gate) | `0..64` | `0..4096` | worst prefix |
+/// | Quantity | seeds `0..16` (the test) | `0..64` | `0..4096` | worst prefix |
 /// |---|---|---|---|---|
 /// | CMA-ES beats random outright | 16/16 | 64/64 | **4096/4096** | `1.0000` |
 /// | …by ≥10× | 16/16 | 64/64 | 4090/4096 (`0.9985`) | `0.9931` (at `n = 145`) |
@@ -2803,17 +2774,16 @@ fn a_single_worker_run_is_reproducible_and_non_constant() {
 /// | worst-seed ratio | 73.7× | 41.7× | 4.81× (seed 1518) | 4.81× |
 /// | median ratio | 517× | 279× | 321× | 271× (at `n = 74`) |
 ///
-/// So the gates below are an outright per-seed win (universal on 4096 seeds), a
-/// ≥10× **rate** of 90 % (worst measured prefix 99.3 %, worst 16-seed window
-/// 93.75 %), a worst-seed floor of 3× (measured minimum 4.81×, and 4096/4096
-/// clear 3×) and a **median** floor of 100× (measured minimum 271×).
+/// The assertions require a per-seed win, a ≥10× rate of 90 % (worst measured
+/// prefix 99.3 %, worst 16-seed window 93.75 %), a worst-seed floor of 3×
+/// (measured minimum 4.81×; all 4096 seeds cleared 3×), and a median above 100×
+/// (measured minimum 271×).
 ///
 /// The previous version of this test asserted a hard per-seed `worst_ratio >
 /// 10.0` and a docstring claiming a 64-seed sweep made that unflippable. It did
 /// not: seed 144 gives 9.54× and seed 1518 gives 4.81×, so widening the seed set
-/// *did* turn the gate red. That is the third time this shape of defect has been
-/// caught here (PBT, DEHB, now CMA-ES) — a margin has to be
-/// stated as the property the measured distribution actually has.
+/// turned the test red. Similar overly strict margins affected PBT and DEHB;
+/// thresholds here follow the measured distribution.
 #[test]
 fn cmaes_beats_random_on_a_smooth_bowl() {
     use crate::Random;

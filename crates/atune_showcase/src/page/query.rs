@@ -22,7 +22,7 @@ pub(crate) struct Requested {
 
 /// Reads the run and view from the query keys the share link writes:
 /// `function`, `f`, `sampler`, `scheduler`, `seed`, `trials`, `pace`, `map`,
-/// `chart` and `contours`. Without a `function` key the page runs `CartPole`
+/// `chart` and `contours`. Without a `function` key the page runs `CartPole`;
 /// every other key keeps its default from before. None of them is a gallery key (`view`, `study`,
 /// `trial`, `param`), which `index.html` forwards to the gallery.
 ///
@@ -103,21 +103,26 @@ fn requested_config(
         }
     }
     if let Some(text) = query("trials") {
-        match text.trim().parse::<u64>() {
-            Ok(trials) => {
-                config = config.with_budget(trials);
-                if config.budget != trials {
-                    problems.push(format!(
-                        "The link asked for {trials} trials; a run takes at least {MIN_BUDGET}, so this one takes {}.",
-                        config.budget
-                    ));
-                }
+        config = apply_budget(config, &text, problems);
+    }
+    config
+}
+
+fn apply_budget(mut config: RunConfig, text: &str, problems: &mut Vec<String>) -> RunConfig {
+    match text.trim().parse::<u64>() {
+        Ok(trials) => {
+            config = config.with_budget(trials);
+            if config.budget != trials {
+                problems.push(format!(
+                    "The link asked for {trials} trials; a run takes at least {MIN_BUDGET}, so this one takes {}.",
+                    config.budget
+                ));
             }
-            Err(_) => problems.push(format!(
-                "The link's trial count {text:?} was not used: {}",
-                budget_rule()
-            )),
         }
+        Err(_) => problems.push(format!(
+            "The link's trial count {text:?} was not used: {}",
+            budget_rule()
+        )),
     }
     config
 }

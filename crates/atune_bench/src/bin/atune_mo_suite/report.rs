@@ -1,4 +1,4 @@
-//! Human-readable summaries and report JSON blocks.
+//! Per-problem text and JSON summaries.
 
 use super::cell::Cell;
 use super::cli::Config;
@@ -6,8 +6,7 @@ use super::stats;
 use atune_bench::nsga2_bench::{MoProblem, MoSearcher};
 use serde_json::{Value, json};
 
-/// The per-seed values of `metric` for `arm` on problem `problem`, in seed
-/// order.
+/// Values sorted by seed for paired comparisons.
 fn series(cells: &[Cell], problem: usize, arm: MoSearcher, metric: fn(&Cell) -> f64) -> Vec<f64> {
     let mut picked: Vec<&Cell> = cells
         .iter()
@@ -17,7 +16,6 @@ fn series(cells: &[Cell], problem: usize, arm: MoSearcher, metric: fn(&Cell) -> 
     picked.into_iter().map(metric).collect()
 }
 
-/// Summarizes one problem: prints it and returns its JSON block.
 pub(super) fn summarize(
     config: &Config,
     cells: &[Cell],
@@ -25,15 +23,15 @@ pub(super) fn summarize(
     problem: &MoProblem,
 ) -> Value {
     println!(
-        "\n{}  ({} objectives, tight ref {:?}, wide ref {:?})",
+        "\n{}  ({} objectives, primary ref {:?}, wide ref {:?})",
         problem.name(),
         problem.n_objectives(),
         problem.reference(),
         problem.wide_reference()
     );
     println!(
-        "  {:<18} {:>12} {:>12} {:>12} {:>12}",
-        "arm", "median hv", "median hv_w", "median gd", "median igd"
+        "  {:<18} {:>18} {:>18} {:>14} {:>14}",
+        "sampler", "median hypervolume", "wide hypervolume", "convergence", "IGD"
     );
     let mut arms = serde_json::Map::new();
     for &arm in &config.arms {
@@ -42,7 +40,7 @@ pub(super) fn summarize(
         let gd = stats::median(&series(cells, index, arm, |c| c.convergence));
         let igd = stats::median(&series(cells, index, arm, |c| c.igd));
         println!(
-            "  {:<18} {hv:>12.6} {hv_wide:>12.6} {gd:>12.4e} {igd:>12.4e}",
+            "  {:<18} {hv:>18.6} {hv_wide:>18.6} {gd:>14.4e} {igd:>14.4e}",
             arm.label()
         );
         arms.insert(
@@ -67,7 +65,7 @@ pub(super) fn summarize(
             &series(cells, index, baseline, |c| c.hypervolume_wide),
         );
         println!(
-            "  {:<28} tight {}   wide {}",
+            "  {:<28} primary {}   wide {}",
             format!("{} vs {}", arm.label(), baseline.label()),
             tight.brief(),
             wide.brief()

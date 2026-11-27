@@ -1,10 +1,10 @@
 //! Derive macros for `atune` search spaces.
 //!
-//! `#[derive(Space)]` maps a named-field configuration struct to the same
+//! `#[derive(Space)]` maps a named-field config struct to the same
 //! `SpaceSchema`, `Distribution`, and `Assignment` model as the string DSL.
-//! Depend on the `atune` facade, which re-exports the derive and trait. If the
-//! dependency is renamed, set `#[space(crate = ::alias)]` on the struct; other
-//! `#[space(...)]` options belong on fields.
+//! Depend on `atune`, which re-exports the derive and trait. If you rename that
+//! dependency, set `#[space(crate = ::alias)]` on the struct; put other
+//! `#[space(...)]` options on fields.
 //!
 //! [`Space`]: https://docs.rs/atune/latest/atune/trait.Space.html
 //!

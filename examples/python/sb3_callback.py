@@ -1,10 +1,11 @@
-"""Tiny CPU Stable-Baselines3 PPO study on CartPole-v1, with atune pruning."""
+"""Prune CPU Stable-Baselines3 PPO trials on CartPole-v1."""
 
 from __future__ import annotations
 
 import tempfile
 from pathlib import Path
 
+import atune
 import gymnasium as gym
 import optuna
 import torch
@@ -13,8 +14,6 @@ from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.evaluation import evaluate_policy
 from stable_baselines3.common.monitor import Monitor
-
-import atune
 
 
 # --8<-- [start:callback]
@@ -45,7 +44,7 @@ class AtuneEvaluation(BaseCallback):
 
 # --8<-- [end:callback]
 def main() -> None:
-    """Run a 2,048-step maximum budget and save a temporary history plot."""
+    """Run up to 2,048 steps and save a temporary history plot."""
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
     study = atune.create_study(

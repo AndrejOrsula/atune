@@ -317,10 +317,10 @@ fn every_cartpole_sampler_and_scheduler_completes_and_repeats() {
     check_matrix(&Problem::Cartpole);
 }
 
-/// The runs (Rastrigin, no scheduler) keep their sequence: at the
-/// former 64-trial default, Random's digest still matches its former value.
+/// The Rastrigin run with no scheduler keeps its sequence: at the former
+/// 64-trial default, Random's digest is unchanged.
 #[test]
-fn unscheduled_random_keeps_its_digest() {
+fn unscheduled_random_digest_is_stable() {
     let run = check_run(&RunConfig {
         budget: 64,
         ..rastrigin(SamplerChoice::Random)
@@ -388,7 +388,7 @@ fn budgets_have_no_upper_limit_and_grid_stops_at_the_atune_bound() {
         capped.sampler_note().contains("1024 × 1024")
             && capped
                 .sampler_note()
-                .contains("the most atune's Grid enumerates"),
+                .contains("the largest lattice atune's Grid supports"),
         "{}",
         capped.sampler_note()
     );
@@ -486,8 +486,6 @@ fn each_scheduler_acts_on_a_tpe_run() {
     assert!(resumed, "no freeze-thaw run resumed a trial");
 }
 
-/// Backs [`RunConfig::trial_note`]'s claim that schedulers leave the
-/// two-objective CARBS study alone.
 #[test]
 fn schedulers_leave_the_two_objective_carbs_study_alone() {
     for scheduler in SchedulerChoice::ALL {
@@ -503,7 +501,7 @@ fn schedulers_leave_the_two_objective_carbs_study_alone() {
         );
         let note = config.trial_note();
         assert_eq!(
-            note.contains("leaves this two-objective CARBS study alone"),
+            note.contains("leaves CARBS's cost objective alone"),
             scheduler != SchedulerChoice::None,
             "{note}"
         );
@@ -819,9 +817,12 @@ fn an_unscheduled_cartpole_trial_is_one_full_training_run() {
         "random search found no policy: {best:?}"
     );
     let note = cartpole(SamplerChoice::Random, SchedulerChoice::None).trial_note();
-    assert!(note.contains("full training run"), "{note}");
+    assert!(
+        note.contains("Each trial trains a new linear policy"),
+        "{note}"
+    );
     assert!(note.contains("area above its learning curve"), "{note}");
-    assert!(note.contains("after the last epoch"), "{note}");
+    assert!(note.contains("after the final epoch"), "{note}");
 }
 
 /// Schedulers act on real training: pruners stop cart-pole runs, PBT and

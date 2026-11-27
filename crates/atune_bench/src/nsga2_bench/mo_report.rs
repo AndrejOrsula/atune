@@ -114,7 +114,7 @@ impl MoReport {
     ///
     /// This is the measurement crowding distance exists to move: a sampler that
     /// finds one good point and clones it scores `0` here while still scoring
-    /// respectably on hypervolume, which is why the oracle asserts both.
+    /// respectably on hypervolume, which is why tests check both.
     #[must_use]
     pub fn spread(&self, problem: &MoProblem) -> f64 {
         problem
@@ -135,8 +135,8 @@ impl MoReport {
     /// Schott's **spacing** metric: the standard deviation of each front member's
     /// distance to its nearest neighbour on the front.
     ///
-    /// Lower is more evenly distributed. Reported rather than gated, and
-    /// deliberately so: spacing measures *evenness*, not *extent*, so a front
+    /// Lower is more evenly distributed. It is reported without a pass/fail
+    /// threshold because spacing measures *evenness*, not *extent*, so a front
     /// collapsed onto a single cluster scores a perfect `0`. It is the classic
     /// example of a diversity metric that a degenerate front games, which is why
     /// [`spread`](MoReport::spread) is the one the assertions use.
@@ -190,7 +190,7 @@ impl MoReport {
     /// the *true* front, of the distance to the nearest reported front member.
     ///
     /// The metric that measures convergence **and** coverage in one number, and
-    /// the one this oracle leads with. [`convergence`](MoReport::convergence)
+    /// the one this report emphasizes. [`convergence`](MoReport::convergence)
     /// (the plain generational distance) asks "is what I found near the front",
     /// which a run can score well on while covering a tenth of it — and which an
     /// *archive* front is unfairly punished by, since a study's reported front

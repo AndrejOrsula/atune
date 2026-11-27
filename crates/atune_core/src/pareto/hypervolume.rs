@@ -6,14 +6,11 @@ use core::cmp;
 
 /// The highest objective count [`hypervolume`] computes **exactly**.
 ///
-/// Above this the function refuses rather than silently running an algorithm
-/// whose cost explodes: exact hypervolume is `#P`-hard in the number of
-/// objectives, and every general algorithm (HSO, WFG, FPRAS) is either
-/// exponential in the dimension or approximate. Refusing is the honest answer
-/// for a function whose contract says *exact*; the general-dimension WFG
-/// algorithm is the separate entry point
-/// [`hypervolume_wfg`](super::hypervolume_wfg), which a caller opts into
-/// knowing its cost, rather than a silent change of this one's.
+/// Above this dimension, the function returns an error. Exact hypervolume is
+/// `#P`-hard in the number of objectives, and general algorithms (HSO, WFG,
+/// FPRAS) are exponential in the dimension or approximate. The separate
+/// [`hypervolume_wfg`](super::hypervolume_wfg) entry point handles general
+/// dimensions; callers can choose it with its cost in mind.
 pub const MAX_EXACT_HYPERVOLUME_DIM: usize = 3;
 
 /// The **hypervolume indicator**: the volume of objective space that `points`

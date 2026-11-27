@@ -10,7 +10,7 @@
 //! in the parent tournament and in the survival truncation alike.
 //!
 //! A claim like that is only worth asserting if something would notice when it
-//! stopped being true, so this module ships the ablation the oracle measures
+//! stopped being true, so this module ships the ablation the regression test measures
 //! against: NSGA-II with the crowded-comparison operator's second key replaced by
 //! a constant.
 //!
@@ -41,7 +41,7 @@
 //! non-dominated sorting and the whole variation machinery, so it still converges
 //! toward the front — it simply has no pressure to stay spread along it. That is
 //! precisely the failure the diversity axis exists to catch, and precisely the
-//! one a hypervolume-only gate can miss.
+//! one that hypervolume alone can miss.
 //!
 //! # Why it is here and not in the facade
 //!

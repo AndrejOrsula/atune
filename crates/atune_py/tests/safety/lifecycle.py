@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bounded installed-wheel lifecycle and retention probe.
 
-This file is an executable test seam, not a production runtime helper. Invoke
+This file is an executable test seam, not a production runtime helper.  Invoke
 it with the interpreter that owns the wheel under test and with a temporary
 working directory, for example::
 
@@ -9,21 +9,21 @@ working directory, for example::
 
 The process imports :mod:`atune` itself, validates that the import did not come
 from this checkout, and then creates and drops a fresh study for every fixed
-workload case on every cycle. The normal process allocator is measured with
+workload case on every cycle.  The normal process allocator is measured with
 ``tracemalloc`` and CPython allocated-block counts; RSS is retained only as
-context. A sanitizer runtime can run this same file and keep its unsuppressed
+context.  A sanitizer runtime can run this same file and keep its unsuppressed
 diagnostic stream separate from the JSON evidence.
 
 The top-level ``passed`` field is scoped by ``acceptance_scope``: it includes
 ownership and traced-growth checks for the default observer, and ownership
-checks only when the unprofiled sanitizer observer is selected. Native handle
-release always remains a separate sanitizer gate.
+checks only when the unprofiled sanitizer observer is selected.  Native handle
+release always remains a separate sanitizer check.
 
 ``--atune-free-control`` is the sanitizer run's same-process-shape control: it
 imports NumPy through the probe's own call chain, holds the NumPy capsule
-references rust-numpy holds, and exits without importing atune. Its leak
+references rust-numpy holds, and exits without importing atune.  Its leak
 report is what ``check_python_safety.py --control-log`` compares the probe's
-report with. Give the probe ``--no-atune-free-control`` and otherwise the same
+report with.  Give the probe ``--no-atune-free-control`` and otherwise the same
 arguments: CPython's free lists recycle objects, so the allocation stack a leak
 report shows for an object depends on every allocation before it, and both
 processes must parse the same arguments before NumPy is imported.
@@ -91,7 +91,7 @@ CASE_NAMES = (
 
 # Deliberate negative control.  It is never populated by a normal run.  The
 # control keeps a study and its callable graph alive after a cycle, so the
-# weakref gate must fail even on an allocator that does not expose native
+# weak-reference check must fail even on an allocator that does not expose native
 # retention through tracemalloc.
 _NEGATIVE_HOLD: list[object] = []
 _GROWTH_HOLD: list[bytes] = []
@@ -596,7 +596,7 @@ def _pin_rust_numpy_capsules() -> list[str]:
 
     Each listed capsule gets one reference that is never released, as
     rust-numpy's ``get_numpy_api`` takes, so this process's leak report
-    carries the same capsule records as the probe's. Nothing else is held.
+    carries the same capsule records as the probe's.  Nothing else is held.
     """
 
     import ctypes

@@ -230,7 +230,7 @@ fn bits(values: &[f64]) -> Vec<u64> {
 /// PB2: population-based training with a **time-varying GP-UCB** explore
 /// step.
 ///
-/// The exploit/explore skeleton, the interval gate, the quantiles, the frozen-set
+/// The exploit/explore structure, interval check, quantiles, frozen-set
 /// scalar-shape trap and the checkpoint contract are all [`Pbt`](atune_core::scheduler::Pbt)'s;
 /// the one difference is that the explore step's new hyperparameters are chosen by
 /// maximizing a GP-UCB acquisition over a bespoke [`TvGp`], not by a
@@ -294,7 +294,7 @@ impl Pb2 {
     /// # Errors
     ///
     /// [`Error::InvalidSpace`] if `interval` is
-    /// `0` — an interval of zero would gate every trial before it has run.
+    /// `0` — a zero interval would trigger for every trial before it has run.
     pub fn try_new(interval: u64) -> Result<Self> {
         if interval == 0 {
             return Err(Error::InvalidSpace(

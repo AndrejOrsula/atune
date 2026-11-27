@@ -8,7 +8,7 @@ use crate::view::StudyView;
 
 /// Lets every trial run to completion.
 ///
-/// The **degenerate scheduler**: it answers [`Decision::Continue`] to every
+/// It answers [`Decision::Continue`] to every
 /// report, keeps no state, and persists nothing. It exists so that the study
 /// loop has exactly one code path — a study always has a scheduler, and
 /// "no pruning" is expressed as a scheduler rather than as an `Option` and a
@@ -18,11 +18,9 @@ use crate::view::StudyView;
 /// *no trial is ever stopped early*, so a multi-fidelity budget is spent in
 /// full on every configuration.
 ///
-/// The real schedulers — median stopping, ASHA, Hyperband, and the
-/// pause/fork-capable PBT family — live beside it. They are what
-/// [`Decision::Pause`](super::Decision::Pause) and
-/// [`Decision::Fork`](super::Decision::Fork) were declared for; `NopScheduler`
-/// never produces either.
+/// Other schedulers include median stopping, ASHA, Hyperband, and PBT. Some
+/// can return [`Decision::Pause`](super::Decision::Pause) or
+/// [`Decision::Fork`](super::Decision::Fork); `NopScheduler` never does.
 ///
 /// ```
 /// use atune_core::id::{StudyId, TrialId, TrialNumber};

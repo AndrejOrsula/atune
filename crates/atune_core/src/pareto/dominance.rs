@@ -127,7 +127,7 @@ fn objective_pairs_dominate(a: &[f64], b: &[f64], directions: &[Direction]) -> b
 /// ```
 #[must_use]
 pub fn constrained_dominates(a: Point<'_>, b: Point<'_>, directions: &[Direction]) -> bool {
-    // Keep the constrained relation's objective gate identical to the plain
+    // Keep the constrained relation's objective validity check identical to the plain
     // relation. In particular, do this before feasibility or violation: a
     // malformed objective must never win one of those branches.
     if directions.is_empty() {
@@ -254,7 +254,7 @@ fn objective_cmp(a: &[f64], b: &[f64], directions: &[Direction]) -> Ordering {
     match direction {
         // `StudyView` historically used ordinary `<`/`>` comparisons. Keep
         // their signed-zero equality and finite/infinite ordering while the
-        // comparability gate above excludes the only value for which
+        // comparability check above excludes the only value for which
         // `partial_cmp` can return `None`.
         Direction::Minimize => a[0].partial_cmp(&b[0]).unwrap_or(Ordering::Equal),
         Direction::Maximize => b[0].partial_cmp(&a[0]).unwrap_or(Ordering::Equal),

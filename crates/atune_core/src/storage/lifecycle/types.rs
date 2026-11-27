@@ -650,7 +650,7 @@ impl TerminalRequest {
 /// This is intentionally separate from owner-fenced mutation: held-out
 /// reevaluation appends its fan after the trial has reached a terminal state,
 /// when no owner token remains valid. The lifecycle backend still owns the
-/// write so raw CRUD cannot bypass trial scope or the constraint-arity gate.
+/// write so raw CRUD cannot bypass trial scope or the constraint-arity check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinalizedStateRequest {
     /// The terminal trial receiving the state.

@@ -1,32 +1,15 @@
-//! PED-ANOVA goldens.
+//! PED-ANOVA tests for categorical, numeric, and mixed parameter spaces.
 //!
-//! The load-bearing tests are the three exact goldens computed from the
-//! documented closed forms, not from the production function:
+//! [`hand_derived_categorical_golden`] checks the categorical formula,
+//! [`numeric_path_golden`] covers the numeric estimator, and
+//! [`realistic_golden`] compares raw and normalized scores with Optuna 4.9.0.
+//! [`cross_check_against_live_optuna`] runs both evaluators on the same fresh
+//! study and checks their results; it skips when Optuna is unavailable.
 //!
-//! - [`hand_derived_categorical_golden`] — the 8-trial two-categorical study,
-//!   derived longhand in the test body (top set of 4, `pdf_top = [0.7, 0.3]`,
-//!   `pdf_local = [0.5, 0.5]`, `pearson = 0.16`, `importance = 0.25^2 * 0.16 =
-//!   0.04`), so a wrong quantile, kernel, or Pearson form fails it.
-//! - [`numeric_path_golden`] — the 10-trial single-float study, whose importance
-//!   Optuna computes as `0.13399993908456437`; exercises the whole numeric
-//!   pipeline (linspace grid, `searchsorted`, Scott bandwidth, discrete
-//!   truncated-normal mixture).
-//! - [`realistic_golden`] — a 40-trial three-parameter study (linear float,
-//!   log-float, categorical) whose raw and normalized importances match the
-//!   values Optuna 4.9.0 produced.
-//!
-//! [`cross_check_against_live_optuna`] is the strongest evidence the whole
-//! reimplementation is faithful: on a freshly generated mixed-kind study it runs
-//! both `atune`'s evaluator and Optuna's `PedAnovaImportanceEvaluator` on the
-//! *same* trials and asserts agreement. It is skipped (with a notice) when
-//! Optuna is not importable, exactly like the Optuna export round-trip.
-//!
-//! The opt-in conditional evaluator has its own hand-derived golden
-//! ([`conditional_hand_derived_golden`]), a hand-derived branch-presence
-//! score with absent-trial dilution
-//! ([`conditional_branch_presence_hand_derived_score`]), and a golden from
-//! Optuna 5.0.0.dev's conditional PED-ANOVA ([`conditional_optuna_golden`]).
-// Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+//! The conditional evaluator has hand-derived cases and a comparison with
+//! Optuna 5.0.0.dev ([`conditional_hand_derived_golden`],
+//! [`conditional_branch_presence_hand_derived_score`], and
+//! [`conditional_optuna_golden`]).
 
 #![expect(
     clippy::unreadable_literal,
@@ -37,7 +20,7 @@
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "tests embed verbatim Optuna golden data and cast small test quantities"
+    reason = "tests embed verbatim Optuna reference outputs and cast small fixture counts"
 )]
 #![allow(clippy::float_cmp, reason = "tests compare exact constants")]
 
@@ -429,9 +412,9 @@ fn multi_objective_importance_rejects_extra_values() {
     );
 }
 
-// --------------------------------------------------- 1. categorical golden
+// -------------------------------------------------- 1. categorical formula
 
-/// The hand-derived closed-form golden.
+/// Checks the hand-derived categorical score.
 ///
 /// Eight trials, two two-choice categoricals: `c1 in {a, b}` decides the
 /// objective (`a -> 0`, `b -> 1`), `c2 in {x, y}` is irrelevant. Four `a` and
@@ -499,10 +482,10 @@ fn hand_derived_categorical_golden() {
     assert!(get(&norm, "c2").abs() < 1e-9);
 }
 
-// -------------------------------------------------------- 2. numeric golden
+// -------------------------------------------------------- 2. numeric score
 
-/// The single-float numeric-path golden: `x` in `[0, 10]`, objective `== x`
-/// (minimize), ten trials. Optuna computes `importance = 0.13399993908456437`.
+/// Checks the numeric estimator for ten trials of `x` in `[0, 10]` with
+/// objective `x` (minimize). Optuna computes `importance = 0.13399993908456437`.
 #[test]
 fn numeric_path_golden() {
     let dist = Distribution::try_new_with_float(0.0, 10.0).unwrap();
@@ -527,7 +510,7 @@ fn numeric_path_golden() {
     );
 }
 
-// ------------------------------------------------------ 3. realistic golden
+// ------------------------------------------------------ 3. mixed-space case
 
 /// The 40-trial three-parameter study (`x1` linear float, `x2` log-float, `c`
 /// categorical) dumped from Optuna 4.9.0 with a TPE sampler. Raw and normalized
@@ -807,14 +790,13 @@ fn realistic_golden() {
     assert!((norm.iter().map(|entry| entry.importance).sum::<f64>() - 1.0).abs() < 1e-12);
 }
 
-/// The `evaluate_on_local = false` variant of the realistic golden — the
-/// importance measured against a uniform search-space reference rather than the
+/// Checks the `evaluate_on_local = false` variant, which measures importance
+/// against a uniform search-space reference rather than the
 /// region density. Optuna reports `x1 = 0.11497558651155407`, `x2 =
 /// 0.016798203565856446`, `c = 0.0020480000000000003`.
 #[test]
 fn realistic_golden_global_reference() {
-    // Same 40 trials, condensed: reuse the builder from the local golden by
-    // reconstructing the view here.
+    // Reconstruct the same 40-trial view used by the local-reference case.
     let x1 = Distribution::try_new_with_float(-10.0, 10.0).unwrap();
     let x2 = Distribution::try_new_with_log_float(1e-3, 1e3).unwrap();
     let c = Distribution::try_new_with_categorical_labels(["a", "b", "c"]).unwrap();
@@ -1201,7 +1183,7 @@ impl SplitMix64 {
 /// of the trial order (`7n mod 20`), not `1 − unit`: a reversed copy of the
 /// deciding order is a monotone function of `wide`, whose importance ties
 /// `wide`'s in exact arithmetic, so the strict comparison would rest on the
-/// last-bit rounding of `Φ` (the shared calculation flipped it by 2 ULP).
+/// last-bit rounding of `Φ` (it flipped by 2 ULP under the shared `Φ`).
 #[test]
 fn a_float_range_wider_than_f64_max_still_resolves_importance() {
     let wide = Distribution::try_new_with_float(f64::MIN, f64::MAX).unwrap();
@@ -1302,15 +1284,14 @@ fn a_stepped_range_of_two_pow_64_cells_scores_like_any_wide_range() {
 
 // ----------------------------------------- 4. live-Optuna cross-check
 
-/// The strongest proof of faithfulness: on a freshly generated mixed-kind study,
+/// Compares both evaluators on a freshly generated mixed-kind study.
 /// `atune`'s `param_importances` and Optuna's `PedAnovaImportanceEvaluator`
-/// (fed the *same* trials) must agree to 1e-6.
+/// use the same trials and must agree to 1e-6.
 ///
-/// Part of the explicit Optuna interop gate, like the Optuna round trips: it
-/// runs the interpreter `ATUNE_OPTUNA_PYTHON` names, and a missing Optuna
-/// fails it rather than letting it pass without running.
+/// This Optuna interop check runs the interpreter named by
+/// `ATUNE_OPTUNA_PYTHON`; it fails if Optuna is unavailable.
 #[test]
-#[ignore = "requires Optuna 5.1.0 from .github/release/python-interop-requirements.txt; set ATUNE_OPTUNA_PYTHON"]
+#[ignore = "requires Optuna 5.1.0; set ATUNE_OPTUNA_PYTHON"]
 fn cross_check_against_live_optuna() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};

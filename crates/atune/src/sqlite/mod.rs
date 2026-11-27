@@ -1,14 +1,13 @@
 //! The `SQLite` [`Storage`] backend — see [`SqliteStorage`].
 //!
-//! # Where it lives, and why
+//! <a id="where-it-lives-and-why"></a>
 //!
-//! In the **facade**, behind the `sqlite` feature — not in `atune_core`, for
-//! exactly the reason CMA-ES is not: `rusqlite`
-//! with the `bundled` feature compiles the `SQLite` amalgamation from C source
-//! through `cc`, which is by a wide margin the heaviest edge in the graph and
-//! could never build for `wasm32-unknown-unknown`. Keeping it here means
-//! `atune_core` never gains a `rusqlite` edge *in any feature combination*, so
-//! the wasm gate stays green by construction rather than by inspection.
+//! # Feature and platform support
+//!
+//! Enable the `sqlite` feature on `atune` to use this backend. Bundled
+//! `rusqlite` compiles `SQLite` from C source, so the backend stays outside
+//! `atune_core` and is unavailable on `wasm32-unknown-unknown`. This leaves
+//! `atune_core` buildable for that target with every feature combination.
 //!
 //! # Which backend to reach for
 //!
@@ -19,13 +18,11 @@
 //! | Reads | a lock | replay the log | indexed SQL |
 //! | Ad-hoc queries | none | `grep` | **`SELECT`** |
 //!
-//! The journal is the HPC path (a SLURM array against one file on NFS, where a
-//! database's locking would be exactly the wrong tool). This is the
-//! **many-worker single-host, long-study, tooling-query** path ([choosing
-//! one](https://andrejorsula.github.io/atune/latest/concepts/storage/)):
-//! reads stay cheap as a study grows past the
-//! point where replaying an append-only log does not, and the study is a
-//! database anything can query.
+//! Use the journal for process-shared studies on filesystems such as NFS. Use
+//! `SQLite` for many workers on one host, long studies, or tools that query data
+//! with SQL ([choosing
+//! one](https://andrejorsula.github.io/atune/latest/concepts/storage/)). Its
+//! indexed reads avoid replaying a growing append-only log.
 //!
 //! ```
 //! use atune::storage::{SqliteStorage, Storage};
@@ -46,15 +43,13 @@
 //!
 //! # The schema, and querying it by hand
 //!
-//! Tables: `study`, `trial`, `trial_param`, `trial_value`, `trial_report`,
-//! `trial_report_value`, `study_param` (the study-wide distribution
-//! compatibility gate), `state` (typed [`StateBlob`] side-channels) and
+//! The queryable tables are `study`, `trial`, `trial_param`, `trial_value`, `trial_report`,
+//! `trial_report_value`, `study_param` (study-wide parameter distributions),
+//! `state` (typed [`StateBlob`] side channels) and
 //! `atune_meta`, plus the private lifecycle tables `trial_lifecycle`,
-//! `study_lifecycle`, `outbox` and `outbox_replacement` (trial ownership and
-//! the terminal-finalization outbox), which are not a query surface. A trial is
-//! a row per parameter and a row per objective value
-//! rather than one opaque blob, which is the whole point of choosing a database
-//! over the journal: the questions a person actually asks are one `SELECT`.
+//! `study_lifecycle`, `outbox` and `outbox_replacement` store trial ownership
+//! and terminal-finalization state; they are internal tables. Parameters and
+//! objective values use separate rows, so SQL clients can query them directly.
 //!
 //! ```sql
 //! -- the ten best completed trials of a minimizing study
@@ -75,14 +70,12 @@
 //! The `trial_overview` view joins a trial to its study and its first objective
 //! value, which is the shape a dashboard wants.
 //!
-//! **`AND value IS NOT NULL` is not decoration.** A `NULL` `value` means the
-//! companion `value_tag` column holds the real number (next section), and
-//! `SQLite` sorts `NULL` *first* under `ASC` — so an ordering that does not
-//! exclude it reports a diverged `NaN` trial as the study's best. Every query
-//! that **orders or compares** `value` must exclude the tagged rows; a query
-//! that merely *displays* a value should read `coalesce(value, value_tag)`
-//! instead, exactly as the learning-curve query above does. The same holds for
-//! `trial_value.value`, `trial_report_value.value` and `trial_param.num`.
+//! `trial_overview` left-joins `trial_value`. When no objective value was
+//! recorded, both `value` and `value_tag` are `NULL`; this view does not infer a
+//! pruned trial's value from its last intermediate report. A tagged float also
+//! has a `NULL` `value` (see the next section). Since `SQLite` sorts `NULL` first
+//! under `ASC`, filter with `value IS NOT NULL` when ordering or comparing
+//! values. For display, use `coalesce(value, value_tag)`.
 //!
 //! # Floats
 //!
@@ -98,24 +91,21 @@
 //! | `NaN` | `NULL` | `'NaN'` | `SQLite` stores a bound `NaN` as `NULL` |
 //! | `-0.0` | `NULL` | `'-0'` | `SQLite`'s store-a-whole-float-as-an-integer optimization drops the sign |
 //!
-//! **What that costs a query.** A `NULL` in a `value`/`num` column is never
-//! "no value" — it always means the tag column beside it holds the real one.
-//! So `ORDER BY value`, `MIN(value)`, `value < x` and every other *ordering or
-//! comparison* must carry `AND value IS NOT NULL`, because `SQLite` sorts
-//! `NULL` first under `ASC` and would otherwise crown a `NaN` trial the best of
-//! the study. Reading a value for *display* wants `coalesce(value, tag)`.
+//! In `trial_value` and `trial_report_value`, the schema requires exactly one of
+//! `value` and `tag` to be non-`NULL`. A `NULL` `value` in these tables therefore
+//! means a tagged float. This rule does not apply to `trial_param.num`. Integer,
+//! categorical, and boolean parameters store values in `int_value`, leaving
+//! `num` and `num_tag` `NULL`.
 //!
-//! **The one exception**, stated because it is a choice rather than an
-//! accident: a `NaN`'s *payload and sign bit* are not preserved — every `NaN`
-//! reads back as `f64::NAN`. The journal backend behaves identically (it writes
-//! the JSON string `"NaN"`), no atune API can observe a payload, and two
-//! interchangeable backends are worth more than a bit pattern nothing reads.
-//! Everything that is not a `NaN` round-trips bit for bit.
+//! A `NaN`'s *payload and sign bit* are not preserved; every `NaN` reads back as
+//! `f64::NAN`. The journal backend behaves the same way, writing the JSON string
+//! `"NaN"`. No atune API can observe the payload. All other values round-trip
+//! bit for bit.
 //!
 //! # Concurrency
 //!
-//! Workers coordinate only through storage, so the two invariants that decide
-//! whether that is safe are implemented in SQL rather than in the process:
+//! Workers coordinate through storage. `SQLite` transactions enforce contiguous
+//! trial numbers and atomic state transitions:
 //!
 //! - **Contiguous, race-safe trial numbers.** Every mutation runs inside a
 //!   `BEGIN IMMEDIATE` transaction, which takes `SQLite`'s write lock *up front*.
@@ -134,10 +124,8 @@
 //! never surfaces as a lost race; if the timeout is genuinely exceeded it is an
 //! [`Error::Storage`], which is what it is.
 //!
-//! **Opening is itself contended, and that is the case that matters.** The
-//! headline shape here is *N* workers launched at once against a study path
-//! that does not exist yet, so *N* handles race to create one file. Two things
-//! make that safe, and neither is free:
+//! Opening also handles contention when multiple workers create a new study at
+//! once. Two measures serialize that initialization:
 //!
 //! - the busy handler is installed **before** any statement that can meet a
 //!   lock, and the rollback-journal → WAL conversion — which needs an exclusive
@@ -149,16 +137,15 @@
 //!   saw an empty file, exactly one builds the schema and the rest see the
 //!   finished version and do nothing.
 //!
-//! WAL is a shared-memory protocol and does **not** work over NFS — that is the
-//! journal backend's job, and the reason both exist.
+//! WAL uses shared memory and does not work over NFS. Use the journal backend
+//! for that case.
 //!
 //! # Schema versioning
 //!
 //! The version lives in `PRAGMA user_version` (mirrored into `atune_meta` for a
 //! human). [`open`](SqliteStorage::try_new) migrates an older database forward in
-//! place and **refuses** a newer one with a message naming both versions —
-//! never a silent misparse, which for a storage backend is the one unacceptable
-//! failure. [`SqliteStorage::schema_version`] answers the question without
+//! place and refuses a newer one with a message naming both versions.
+//! [`SqliteStorage::schema_version`] answers the question without
 //! opening the study.
 //!
 //! Schema v8 retains an optional objective vector for pruned trials in the
@@ -169,13 +156,12 @@
 //! Close older handles before opening a database for migration. Migration cannot
 //! recover objective values discarded by older builds.
 //!
-//! An **up-to-date** database is opened with no write at all: the ladder takes
+//! An up-to-date database is opened without writing: the ladder takes
 //! no lock, stamps nothing, and does not touch `atune_meta`. That is what lets
 //! [`open_read_only`](SqliteStorage::try_new_read_only) — and, on a `chmod 444`
 //! study file, even [`open`](SqliteStorage::try_new) — read a study the process
 //! cannot write, the same way [`JournalStorage::try_new_read_only`] serves
-//! `atune best`/`trials`/`export`. A read-only *directory* is a different
-//! matter and remains the journal backend's case: see
+//! `atune best`/`trials`/`export`. A read-only directory is different; see
 //! [`open_read_only`](SqliteStorage::try_new_read_only) for why `SQLite` itself
 //! forbids it.
 //!

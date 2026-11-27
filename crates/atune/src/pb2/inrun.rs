@@ -7,8 +7,8 @@
 //! The [`Pb2`](super::Pb2) scheduler tunes a population of *trials*: every
 //! exploit is a checkpoint fork through storage, and every member pays for its
 //! own environment interaction. An in-run population instead keeps all members
-//! in memory — SEARL-style shared replay for off-policy learners, disjoint lane
-//! blocks for PPO, per-member actor-critics over one shared world model for
+//! in memory — SEARL-style shared replay for off-policy learners, disjoint
+//! worker blocks for PPO, per-member actor-critics over one shared world model for
 //! model-based agents — so an exploit is an in-memory weight copy at an
 //! iteration boundary and the population costs gradient compute rather than
 //! environment steps. The host owns the learners; this controller owns only the
@@ -64,7 +64,7 @@
 //! - **A trust region** around the donor (half-width
 //!   [`DEFAULT_TRUST_REGION`] per unit axis; BG-PBT, Wan et al., `AutoML` 2022):
 //!   GP-UCB over the whole space picks its corners, where a few noisy rows
-//!   leave the most variance. In the PPO lane prototypes unbounded PB2 lost
+//!   leave the most variance. In PPO experiments, unbounded PB2 lost
 //!   learning-curve area to plain PBT; the trust region recovered most of it.
 //! - **Feasibility**: an infeasible member (or one reporting a non-finite
 //!   fitness) is never a donor, and is replaced whenever an eligible donor
@@ -86,6 +86,8 @@
 //! run-wide counter shared by all members, such as environment transitions.
 //! After an exploit the recipient keeps its own counter; its next improvement
 //! is measured from the donor's fitness over the interval it trains.
+// Seeded behavior follows the crate determinism contract.
+
 use super::scheduler::{INITIAL_REFINE_STEP, PERTURB_UNIT_STEP};
 use super::{
     DEFAULT_CANDIDATES, DEFAULT_REFINEMENT_ROUNDS, Feasibility, MAX_CANDIDATES, MIN_OBSERVATIONS,

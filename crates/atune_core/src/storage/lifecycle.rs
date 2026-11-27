@@ -1,11 +1,10 @@
 //! Atomic trial ownership and lifecycle capability.
 //!
-//! [`Storage`](crate::storage::Storage) remains the compatible CRUD/read-model
-//! seam. This module is a
-//! deliberately narrow opt-in capability for backends that can make trial
-//! ownership, leases, and terminal transitions one transaction.  The types in
-//! this module are capability values, not wire DTOs: backends may encode them
-//! privately when a transport adapter is added later.
+//! [`Storage`](crate::storage::Storage) remains the compatible CRUD and
+//! read-model seam. This module adds an opt-in capability for backends that can
+//! make trial ownership, leases, and terminal transitions one transaction.
+//! Its types represent capabilities, not wire DTOs. Backends may encode them
+//! privately when adding a transport adapter.
 
 mod planner;
 mod storage;

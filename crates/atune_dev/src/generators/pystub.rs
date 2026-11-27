@@ -19,9 +19,8 @@
 //! - **`crates/atune_dev/pystub_types.toml`**, for the annotations pyo3 cannot
 //!   supply.
 //!
-//! No wheel is built: `append_to_inittab!` makes `import atune` resolve
-//! in-process, which is what keeps this generator inside the fast `rust.yml`
-//! gate.
+//! `append_to_inittab!` lets `import atune` resolve in-process, so the generator
+//! needs no wheel and runs in the `rust.yml` workflow.
 //!
 //! # Fail-closed, in both directions
 //!

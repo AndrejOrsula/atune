@@ -1,6 +1,7 @@
-/*  Test-only negative controls. Never link this file into an atune artifact.
+/* Test-only sanitizer negative controls. Never link this file into an atune
+ * artifact.
  * Build as a shared library for ctypes in the instrumented Python process, or
- * define ATUNE_SAFETY_STANDALONE for the compiler/runtime smoke check. */
+ * define ATUNE_SAFETY_STANDALONE for the compiler/runtime test. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

@@ -29,8 +29,6 @@
 //! the analytic smoothness a squared-exponential does). Everything else — the
 //! product structure, the `(1 − ε)^(|Δt|/2)` forgetting factor, `θ` in the
 //! `[0, 1]^d` unit hypercube — follows the reference.
-// Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
-
 use crate::gp;
 
 /// The largest forgetting factor PB2 admits — its `kernel.py` clamps `ε` here so
@@ -151,13 +149,13 @@ mod tests {
         );
     }
 
-    /// THE TV-kernel GOLDEN: the product
-    /// `temporal · matern52` at a fixed `((t, θ), (t', θ'), ε, ℓ, σ_f²)`, against
-    /// an INDEPENDENT 60-dps `mpmath` reference. A sign or exponent slip in the
-    /// temporal factor reddens this.
+    /// Checks the product `temporal · matern52` at a fixed
+    /// `((t, θ), (t', θ'), ε, ℓ, σ_f²)` against an independent 60-digit
+    /// `mpmath` reference. A sign or exponent error in the temporal factor
+    /// changes the result.
     #[test]
     fn tv_kernel_matches_the_independent_oracle() {
-        // Golden (a): t=0, θ=[0.2], t'=1, θ'=[0.5], ε=0.1, ℓ=0.3, σ_f²=1.5.
+        // Case (a): t=0, θ=[0.2], t'=1, θ'=[0.5], ε=0.1, ℓ=0.3, σ_f²=1.5.
         // mpmath: 0.7456566889884167272 (temporal 0.94868329805051379667 ×
         // matern52 0.78599116324773046589).
         let k = TvKernel::new(0.1, 0.3, 1.5);
@@ -181,7 +179,7 @@ mod tests {
             "gp::matern52(0.3, 0.3, 1.5)",
         );
 
-        // Golden (a2): a 2-D θ, so the spatial Euclidean distance is exercised.
+        // Case (a2): a 2-D θ, so the spatial Euclidean distance is exercised.
         // t=0.5, θ=[0.1,0.7], t'=2, θ'=[0.4,0.3], ε=0.15, ℓ=0.5, σ_f²=2.
         // ‖θ−θ'‖ = 0.5; mpmath: 0.92772785029475022972.
         let k2 = TvKernel::new(0.15, 0.5, 2.0);

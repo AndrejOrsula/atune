@@ -5,7 +5,7 @@
 //! its covariance `C`, which is what lets it solve an ill-conditioned, rotated
 //! problem that an axis-aligned searcher cannot. A claim like that is only worth
 //! asserting if something would notice when it stopped being true — so this
-//! module ships the ablation the oracle measures against:
+//! module ships the ablation used in the regression comparison:
 //! `(μ/μ_w, λ)`-ES with **cumulative step-size adaptation** and `C ≡ I`.
 //!
 //! # It is an ablation, not a second algorithm
@@ -110,7 +110,7 @@ fn norm(v: &[f64]) -> f64 {
 }
 
 /// `(μ/μ_w, λ)`-ES with cumulative step-size adaptation and **no covariance
-/// adaptation** — the CMA-ES ablation the CMA-ES oracle's sentinel runs.
+/// adaptation** — the CMA-ES ablation used by its regression test.
 ///
 /// See the [module documentation](self) for exactly which pieces are shared with
 /// the real sampler and which one is missing.
@@ -246,7 +246,7 @@ impl Sampler for IsotropicEs {
 
     /// Admits the finished trial's offspring and advances the generation when it
     /// is full — the real sampler's rules (current generation, single objective,
-    /// finite loss), minus the bred-coordinate check the oracle never exercises
+    /// finite loss), minus the bred-coordinate check the tests never exercise
     /// (no benchmark run enqueues or forks a trial).
     ///
     /// # Errors

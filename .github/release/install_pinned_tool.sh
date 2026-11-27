@@ -1,35 +1,9 @@
 #!/usr/bin/env bash
-# Installs one CI tool from its pinned upstream release archive instead of
-# building it with `cargo install` on every run.
-#
-# usage: install_pinned_tool.sh <bin-dir> <tool> <version>
-#
-# The runners start each job without a tool cache (ARM64 runners in a fresh
-# container, and no GitHub Actions caches are used), so `cargo install`
-# rebuilt cargo-deny, cargo-audit, cargo-machete, cargo-llvm-cov and trunk
-# from source in every run. Each one now comes from the tool's own GitHub
-# release, one archive per runner architecture: RUNNER_ARCH X64 or ARM64.
-# The table below fixes each archive's URL and SHA-256,
-# so a version without a row, or an archive whose digest differs, fails the
-# step before anything runs. The one binary is extracted into a fresh
-# directory under RUNNER_TEMP, must print exactly the pinned version, and is
-# then moved into <bin-dir>, which goes on GITHUB_PATH; nothing is written to
-# the account's Cargo home, which on a persistent runner outlives the job. A
-# caller that needs the tool in the same step also prepends <bin-dir> to its
-# own PATH.
-#
-# Static musl builds wherever upstream publishes one: the GNU builds need a
-# newer glibc than some runners carry (docs.yml's Lychee step met that on
-# glibc 2.35). cargo-audit and cargo-machete publish no aarch64 musl
-# build at these versions, so ARM64 takes their GNU build: cargo-audit's needs
-# glibc 2.18, cargo-machete's glibc 2.39, which the ARM64 runner image
-# (Ubuntu 24.04) has.
-#
-# To move a pin, change the workflow's version variable and the rows here
-# together: take each URL from the release page and check its digest against
-# upstream's published `.sha256` file where there is one (cargo-deny,
-# cargo-machete, trunk) and against the digest GitHub's release API lists for
-# the asset (cargo-llvm-cov, cargo-audit publish no checksum file).
+# Usage: install_pinned_tool.sh <bin-dir> <tool> <version>
+# Verify the Linux X64 or ARM64 release archive and tool version before installation.
+# GITHUB_PATH applies to later steps. Add <bin-dir> to PATH for same-step use.
+# Update workflow pins and both architectures together. Check upstream checksum
+# files where available, otherwise use the release asset's GitHub API digest.
 set -euo pipefail
 
 if [ "$#" -ne 3 ]; then

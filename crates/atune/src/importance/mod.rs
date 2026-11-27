@@ -1,13 +1,11 @@
 //! In-house **PED-ANOVA** hyperparameter importance.
 //!
-//! [`param_importances`] answers "which hyperparameters mattered for reaching
-//! the good trials?" as a closed-form, fully deterministic computation over a
-//! study's completed trials — no external algorithm dependency, no RNG, no
-//! surrogate model. It reimplements the algorithm of Optuna's
-//! `PedAnovaImportanceEvaluator` (Watanabe et al., [*PED-ANOVA: Efficiently
-//! Quantifying Hyperparameter Importance in Arbitrary
-//! Subspaces*](https://arxiv.org/abs/2304.10255)) and matches it to
-//! floating-point precision, which is what the module's goldens assert.
+//! [`param_importances`] estimates which hyperparameters distinguish better
+//! trials from the rest. It computes deterministic importances from completed
+//! trials without a random sampler or surrogate model. The implementation
+//! follows Optuna's `PedAnovaImportanceEvaluator` and matches it to floating-
+//! point precision (Watanabe et al., [*PED-ANOVA: Efficiently Quantifying
+//! Hyperparameter Importance in Arbitrary Subspaces*](https://arxiv.org/abs/2304.10255)).
 //!
 //! # The algorithm
 //!
@@ -22,28 +20,26 @@
 //!   trials by the canonical quality order: declared constraints first,
 //!   feasible constraints next, and least total violation next. Objective
 //!   value orders unconstrained or feasible ties; equal infeasible violations
-//!   remain tied and use trial number as the member boundary. A floor of two
-//!   keeps every objective tie at the cutoff; an equal-infeasible-violation
-//!   tie uses that same trial-number boundary instead of expanding past it.
+//!   remain tied and use trial number as the member boundary. The top set
+//!   includes at least two trials. Objective ties at the cutoff are kept;
+//!   equal infeasible violations use the same trial-number boundary.
 //!   When the input view has no attached constraints this degenerates to
 //!   objective order. The **region** is every completed trial
 //!   (`region_quantile = 1.0`), so `quantile = n_top / n_all`.
-//! - Each parameter's values are folded onto an integer grid — numerics through
+//! - Each parameter's values are folded onto an integer grid: numerics through
 //!   the linear/log grid, categoricals by choice index — and a one-dimensional
 //!   density is fitted to the top set and to the region (in the private
 //!   `parzen` submodule). The Pearson divergence between them, weighted by
-//!   `quantile^2`, is
-//!   the importance: a parameter whose good-trial distribution looks just like
-//!   its overall distribution did not matter and scores near zero.
+//!   `quantile^2`, is the importance. A parameter whose good-trial distribution
+//!   resembles its overall distribution scores near zero.
 //!
-//! A parameter that took a single value, and a study of two or fewer trials or
-//! an entirely single-valued space, all score `0.0` by construction — there is
-//! nothing to distinguish.
+//! A single-valued parameter scores `0.0`. The same applies to studies with at
+//! most two trials or spaces where every parameter is single-valued.
 //!
 //! # Conditional parameters (opt-in)
 //!
-//! The default evaluator assesses only the intersection search space, so a
-//! parameter that exists under one branch of a define-by-run space is dropped.
+//! By default, the evaluator considers only the intersection search space, so it
+//! omits parameters that appear only on one branch of a define-by-run space.
 //! [`PedAnova::with_conditional`] switches to conditional PED-ANOVA (Ito et
 //! al., [*Conditional PED-ANOVA: Hyperparameter Importance in Hierarchical &
 //! Dynamic Search Spaces*](https://arxiv.org/abs/2601.20800), Theorem 4.2 and
@@ -61,20 +57,20 @@
 //! The absent regime and a single-valued regime contribute nothing. With one
 //! regime holding every trial (`alpha = beta = 1`) the sum reduces to the
 //! default formula, so on a fixed search space both modes agree bit for bit.
-//! Both modes select the top set the same way (above).
+//! Both modes select the top set using the same rules described above.
 //!
 //! # Determinism
 //!
-//! PED-ANOVA has no random component, and neither does this module: the result
-//! is a pure function of the trials, their recorded distributions, and the
-//! objective index. Trials are read in trial-number order
-//! ([`StudyView::completed`](atune_core::study::StudyView::completed)), and ties in the final ranking break by parameter
-//! name, so two calls on the same view are byte-identical.
+//! PED-ANOVA has no random component. Results depend only on the trials, their
+//! recorded distributions, and the objective index. Trials are read in
+//! trial-number order
+//! ([`StudyView::completed`](atune_core::study::StudyView::completed)); ties in
+//! the final ranking break by parameter name. Repeated calls on the same view
+//! return identical results.
 //!
 //! # Example
 //!
-//! This example only compiles with the `importance` feature (the whole module
-//! is gated on it):
+//! This example requires the `importance` feature, which enables the module:
 //!
 //! ```
 //! use atune::space::Scale;

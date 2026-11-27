@@ -1,38 +1,32 @@
-"""Prune weak trials with ASHA.
+"""Stop weak trials at rungs 1, 3, and 9 on a 1..27 ladder (factor 3).
 
-ASHA compares reports at rungs 1, 3 and 9 on a 1..27 ladder (reduction factor
-3). ``report`` raises ``atune.Pruned`` when a trial is stopped; atune records
-the last report as the pruned trial's value.
+``report`` raises ``atune.Pruned`` when a trial stops. The last report becomes
+its value.
 
 From the checkout, with a virtual environment active, run::
 
     maturin develop --release -m crates/atune_py/Cargo.toml
     python examples/python/pruning.py
 
-The parity block
-----------------
+Parity
+------
 
-``examples/rust/pruning.rs`` is the Rust twin. ``cargo dev check-parity``
-compares their ``atune-parity/1`` blocks field by field, including float bits.
-The block reports the best trial, not the prune count. TPE learns from pruned
-trials too, so changing a rung can change the best trial.
+``cargo dev check-parity`` compares this example with
+``examples/rust/pruning.rs``, including float bits. TPE learns from pruned
+trials, so rung decisions can change the best trial.
 
-Three things this pair had to settle, and none of them is visible in the
-objective:
+Pruning and parity details:
 
-* **One worker.** TPE and ASHA depend on completion history, which varies with
-  thread scheduling. Use ``JOBS = 1`` for deterministic parity; multi-worker
-  runs remain replayable but are not reproducible.
-* **Falling loss.** atune records a pruned trial's last report as its value, so
-  loss must decrease with resource; otherwise pruning could reward stopping
-  early.
-* **Lossless step conversion.** Python's ``float(step)`` matches Rust's
-  ``f64::from(step)`` so both arms divide by the same value.
+* **One worker** makes TPE/ASHA decisions reproducible; multi-worker runs can
+  vary with thread scheduling.
+* **Falling loss** keeps an early report from looking better than a completed
+  trial, since the last report becomes a pruned trial's value.
+* ``float(step)`` and ``f64::from(step)`` represent this integer identically.
 """
 
 import atune
 
-#: The study's name, which is also the parity block's ``study`` field.
+#: Study name printed in the parity block.
 STUDY = "pruning"
 
 TRIALS = 60
@@ -75,7 +69,6 @@ def learning_curve(x: float, step: int) -> float:
 
 
 def objective(trial: atune.Trial) -> float:
-    """Trains one configuration, reporting its loss at every step."""
     x = trial.suggest_float("x", LOW, HIGH)
     for step in range(MIN_RESOURCE, MAX_RESOURCE + 1):
         # Let `atune.Pruned` propagate; a pruned trial keeps its last report.
@@ -89,7 +82,6 @@ def objective(trial: atune.Trial) -> float:
 
 # --8<-- [start:parity]
 def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
-    """Prints the parity block."""
     print("atune-parity/1")
     print(f"study: {STUDY}")
     print(f"seed: {SEED}")
@@ -107,7 +99,6 @@ def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
 
 
 def main() -> None:
-    """Runs the study and prints what the pruner did."""
     # --8<-- [start:study]
     study = atune.create_study(
         direction="minimize",
@@ -143,8 +134,7 @@ def main() -> None:
     for name, param in sorted(best.params.items()):
         print(f"  {name} = {param}")
 
-    # Last, always: the comparator starts at the header line and ignores
-    # everything a reader-friendly example prints above it.
+    # The parity check reads this block through the end of output.
     print_parity_block(best, value)
 
 

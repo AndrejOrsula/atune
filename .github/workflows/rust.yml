@@ -4,39 +4,16 @@ on:
   push:
     branches:
       - main
-      # `dev` is this repository's default branch and carries every commit of
-      # substance; `main` trails it. Triggering on `main` alone meant this
-      # workflow had not run over 68 commits of `dev`, which is how a clippy
-      # drift of one lint accumulated in a single file without anyone seeing
-      # it: the workflow was not failing, it was not running. Added only after
-      # all 22 steps below were run over this tree by hand, all rc 0, so that
-      # enabling it reports a result rather than discovers one.
-      #
-      # `docs.yml` has the same trigger: its deploy job publishes only
-      # for a release or an explicit default-branch dispatch, so a `dev` push
-      # runs its gates without publishing anything.
       - dev
   pull_request:
   workflow_dispatch:
     inputs:
       live_tier:
         description: >-
-          Run the environment-gated NFS journal test. The job refuses rather
-          than reporting a pass it did not earn when the runner lacks NFS.
+          Run the NFS journal test when the runner has NFS. The job fails if
+          NFS is unavailable, so it cannot report a pass without running it.
         type: boolean
         default: false
-      # A choice, not a free string: the value lands in the live job's
-      # `runs-on`, so only the labels listed here can be selected. Add a
-      # runner's label before dispatching to it. `self-hosted` matches any
-      # self-hosted Linux X64 runner; the live job's preflight refuses one
-      # without ATUNE_NFS_DIR.
-      live_runner:
-        description: >-
-          The runner label carrying ATUNE_NFS_DIR.
-        type: choice
-        options:
-          - self-hosted
-        default: self-hosted
 
 # Cancel superseded pull-request runs only. Other runs are grouped by commit,
 # so a later push to a branch neither cancels an earlier push's run nor displaces
@@ -49,15 +26,16 @@ permissions:
   contents: read
 
 env:
-  # Exact toolchain selectors keep the release gate reproducible. The action is
+  # Exact toolchain selectors keep the release check reproducible. The action is
   # pinned below; these values are the compiler inputs it installs.
   MSRV: "1.92.0"
-  # The split toolchain line: the published crates keep the 1.92 MSRV,
-  # while the `publish = false` GUI crates `atune_gui` and `atune_showcase`
-  # declare `rust-version = 1.95` for egui/eframe 0.37. Every MSRV job
-  # excludes those two crates, and the `gui` job runs their gates on this one.
+  # Published crates use Rust 1.92; the GUI crates require Rust 1.95.
   GUI_RUST: "1.95.0"
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  RUST_TEST_THREADS: "4"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
   # Written down so an advisory verdict is reproducible; see the `deny` job.
   CARGO_DENY: "0.22.1"
   # The whole-lockfile advisory scan beside `cargo deny` (see the `deny` job).
@@ -78,9 +56,8 @@ env:
 jobs:
   rust_current:
     name: current stable Rust 1.100.0
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux]
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     env:
       EXPECTED_TOOLCHAIN: "1.100.0"
       # Same pin as `RUST_NIGHTLY` in docs.yml and the pre-commit hooks.
@@ -89,35 +66,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
-
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.EXPECTED_TOOLCHAIN }}
           components: clippy, rustfmt
-
-      - name: enforce the selected Rust toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          : "${EXPECTED_TOOLCHAIN:?}" "${GITHUB_PATH:?}" "${GITHUB_ENV:?}"
-          rustup_path="$(command -v rustup)"
-          rustc_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" rustc)"
-          cargo_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" cargo)"
-          rustup_bin="${rustup_path%/*}"
-          rustc_bin="${rustc_path%/*}"
-          cargo_bin="${cargo_path%/*}"
-          printf '%s\n' "${rustc_bin}" "${cargo_bin}" "${rustup_bin}" >> "${GITHUB_PATH}"
-          export PATH="${rustc_bin}:${cargo_bin}:${rustup_bin}:${PATH}"
-          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
-          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
-          hash -r
-          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
-          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
-          rustc --version
-          cargo --version
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -132,11 +84,8 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all --check
 
-      # The Google Rust Style Guide's import, hex-literal and macro-matcher
-      # rules exist only as unstable rustfmt options, so this check runs the
-      # pinned nightly rustfmt. The PATH above puts the current stable
-      # compiler's binaries first, so
-      # name the nightly binaries exactly instead of relying on `+toolchain`.
+      # Run nightly rustfmt by its explicit toolchain path so stable remains
+      # the compiler for the other checks in this job.
       - name: cargo fmt (style-guide options)
         shell: bash
         run: |
@@ -156,81 +105,36 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   release_gate:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # Keep the existing check name. The general release suites run in parallel
     # in release_portable; no needs edge serializes the two jobs.
-    # X64 is required by the Linux libm parity goldens and the cfg-gated TPE,
-    # CMA-ES and GP bit pins (including CMA-ES's assertion inside a shared test).
-    runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 90
+    # X64 is required because Linux libm results and the TPE, CMA-ES, and GP
+    # seeded-result tests depend on it. The shared CMA-ES test also checks exact
+    # bits.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     env:
-      CARGO_BUILD_JOBS: "8"
-      RUST_TEST_THREADS: "8"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-release-x64
-      RUSTFLAGS: ""
-      CARGO_BUILD_RUSTC_WRAPPER: ""
-      RUSTC_WRAPPER: ""
-      LD_PRELOAD: ""
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
-      # The pinned action only updates GITHUB_PATH on its fresh-install branch.
-      # A self-hosted runner can therefore leave an older cargo/rustc earlier on
-      # PATH when the requested toolchain is already installed. Make the
-      # rustup proxies authoritative before cache keys or any build command are
-      # evaluated, and refuse to continue if they do not select the requested
-      # toolchain (including a nightly selector in a job that uses one).
-      - name: enforce the selected Rust toolchain
-        shell: bash
-        env:
-          EXPECTED_TOOLCHAIN: ${{ env.MSRV }}
-        run: |
-          set -euo pipefail
-          : "${EXPECTED_TOOLCHAIN:?}" "${GITHUB_PATH:?}" "${GITHUB_ENV:?}"
-          rustup_path="$(command -v rustup)"
-          rustc_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" rustc)" cargo_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" cargo)"
-          test -x "${rustup_path}" && test -x "${rustc_path}" && test -x "${cargo_path}"
-          rustup_bin="${rustup_path%/*}" rustc_bin="${rustc_path%/*}" cargo_bin="${cargo_path%/*}"
-          cargo_tools_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
-          printf '%s\n' "${rustc_bin}" "${cargo_bin}" "${rustup_bin}" "${cargo_tools_bin}" >> "${GITHUB_PATH}"
-          export PATH="${rustc_bin}:${cargo_bin}:${rustup_bin}:${cargo_tools_bin}:${PATH}"
-          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
-          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
-          hash -r
-          test "$(command -v rustup)" = "${rustup_path}"
-          test "$(command -v rustc)" = "${rustc_path}"
-          test "$(command -v cargo)" = "${cargo_path}"
-          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
-          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
-          printf 'rustup=%s\nrustc=%s\ncargo=%s\n' "$(command -v rustup)" "$(command -v rustc)" "$(command -v cargo)"
-          rustc --version
-          cargo --version
-
-      # The parity command uses atune_dev, which embeds atune_py and links
-      # libpython even for Rust-only goldens. Install the reference shared
-      # CPython and its hash-locked runtime dependencies before building it.
+      # The parity tool embeds atune_py and links shared libpython; its Python
+      # runtime dependencies are hash-locked for the dataframe tests.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10.22"
 
-      - name: Python deps for the embedded atune_py gate
+      - name: Python dependencies for embedded atune_py tests
         run: >-
           python -m pip install --disable-pip-version-check --require-hashes
           --only-binary=:all:
           -r .github/release/python-runtime-requirements.txt
 
-      # setup-python's sysconfig can name its build-time toolcache
-      # rather than the runner's actual install path. Supply the real libdir
-      # to the linker for every embedded-Python build in this job.
+      # pyo3's linker needs the shared library at setup-python's install path.
       - name: locate the shared Python library
         shell: bash
         run: |
@@ -238,7 +142,7 @@ jobs:
           test -s "${pythonLocation:?}/lib/libpython3.10.so"
           printf 'LIBRARY_PATH=%s/lib%s\n' "$pythonLocation" "${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
 
-      # These tests disappear (or lose the digest assertion) on ARM64.
+      # ARM64 omits these tests or their digest checks.
       # Preserve the TPE default and no-default-feature configurations; the
       # facade pins also run with their own feature enabled on X64.
       # An exact filter must report one passed test, never a zero-test success.
@@ -268,26 +172,10 @@ jobs:
           pinned_test atune cmaes::optin_tests::the_default_is_optuna_initialization_bit_for_bit --features cmaes
           pinned_test atune gp::mle::tests::the_fit_is_pinned_bit_for_bit --features gp
 
-      # Gate 13, Rust half. Each Rust arm's parity block against a committed golden,
-      # which needs no wheel — so a change in optimiser behaviour reddens this
-      # gate on the push that causes it rather than waiting for the docs job.
-      # The cross-language comparison itself needs both arms and lives in
-      # `docs.yml`. The goldens carry float bits from the platform libm, so they
-      # are pinned to the Linux/X64 runner; each file's header names the **libm**, not
-      # just `linux/x86_64` — a developer blesses on whatever glibc they have and
-      # the runner has another, and glibc selects `__cos_fma`/`__exp_fma` by CPU
-      # ifunc, so even one version can differ by a ULP across machines.
-      # `ATUNE_BLESS_PARITY=1` regenerates them deliberately, on a machine
-      # whose libm matches the runner's; blessing refuses to run under `CI`.
-      #
-      # A float-bit failure here after a runner image change is the libm
-      # moving, not a regression: compare the header's `Blessed on:` line with
-      # the runner's. `docs.yml`'s plain `check-parity` is unaffected — it
-      # compares two arms on one machine.
-      #
-      # If this job ever gains a second OS the choice is per-platform goldens or
-      # dropping the value line — not an approximate comparison.
-      - name: gate 13 — parity, Rust arms against their goldens
+      # Compare Rust results with the Linux/X64 saved outputs here; docs.yml
+      # compares Rust and Python. Float-bit failures after a runner image change
+      # need a review of the saved-file headers. CI cannot update those files.
+      - name: Rust parity matches saved outputs (check 13)
         run: cargo dev check-parity --rust-golden
 
       # Keep the installed-wheel adoption suite on the CPython 3.10 floor and
@@ -338,9 +226,7 @@ jobs:
           printf 'wheel_dir=%s\n' "$wheel_dir" >> "$GITHUB_OUTPUT"
           keep_wheel_dir=1
 
-      # This runner is Linux/X64. Keep the 3.12 interpreter outside the job's
-      # default 3.10 PATH; the dedicated venv below installs only the CPU
-      # training lock plus the compatible wheel produced above.
+      # Use a separate CPython 3.12 environment for the CPU training lock.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: training-python
         with:
@@ -404,59 +290,18 @@ jobs:
           test ! -e "$ADOPTION_WHEEL_DIR"
 
   release_portable:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # Remaining architecture-independent release gates. Windows/macOS targets below
+    # Remaining portable release checks. Windows/macOS targets below
     # are check-only: rustup supplies their stdlibs on either Linux host CPU.
-    # X64 bit pins, parity goldens, Python adoption, and CPU training run in release_gate.
-    runs-on: [self-hosted, Linux]
-    # Fresh ARM64 runner containers have eight CPUs and no warm target tree.
-    timeout-minutes: 90
+    # X64 seeded-result checks, saved Rust outputs, Python adoption, and CPU
+    # training run in release_gate.
+    runs-on: ubuntu-24.04-arm
+    # Hosted ARM64 provides native portable-build coverage on a fresh VM.
+    timeout-minutes: 120
     env:
-      CARGO_BUILD_JOBS: "8"
-      RUST_TEST_THREADS: "8"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-release-portable
-      RUSTFLAGS: ""
-      CARGO_BUILD_RUSTC_WRAPPER: ""
-      RUSTC_WRAPPER: ""
-      LD_PRELOAD: ""
 
     steps:
-      # This job exhausted the runner's disk on 2026-09-06: the log carried
-      # "Free space left: 47 MB" and nine doctests then failed to link with
-      # `collect2: fatal error: ld terminated with signal 7 [Bus error]`. That
-      # is what ENOSPC looks like from `lld`, which writes its output through a
-      # memory mapping, so the failure names the linker and never the disk.
-      # None of the nine was a real defect.
-      #
-      # This workspace is genuinely large -- `faer`, `gemm`, `egui` and a
-      # `maturin` build of `atune_py`, all in debug with `--all-targets` -- so
-      # the fix is to reclaim space rather than to build less. These four trees
-      # are preinstalled on the image and nothing here uses them.
-      - name: Reclaim runner disk
-        if: runner.environment == 'github-hosted'
-        run: |
-          set -eu
-          df -h /
-          # Only the GitHub-hosted image carries these trees, and only it is
-          # tight enough on disk to need them gone. A self-hosted runner has
-          # neither the trees nor necessarily a passwordless sudo — on
-          # one runner this step failed the whole job with "sudo: a password is
-          # required" while `df` reported 269 GB free on a 1.9 TB disk, so the
-          # reclaim was impossible and pointless at the same time. Attempt it
-          # only where it can work, and never fail the job over it: this step
-          # frees space, it does not assert anything.
-          if sudo -n true 2>/dev/null; then
-            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
-          else
-            echo "no non-interactive sudo; leaving the disk alone (see free space above)"
-          fi
-          df -h /
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
@@ -464,61 +309,18 @@ jobs:
           components: clippy, rustfmt
           targets: x86_64-pc-windows-msvc, aarch64-apple-darwin
 
-      # The pinned action only updates GITHUB_PATH on its fresh-install branch.
-      # A self-hosted runner can therefore leave an older cargo/rustc earlier on
-      # PATH when the requested toolchain is already installed. Make the
-      # rustup proxies authoritative before cache keys or any build command are
-      # evaluated, and refuse to continue if they do not select the requested
-      # toolchain (including a nightly selector in a job that uses one).
-      - name: enforce the selected Rust toolchain
-        shell: bash
-        env:
-          EXPECTED_TOOLCHAIN: ${{ env.MSRV }}
-        run: |
-          set -euo pipefail
-          : "${EXPECTED_TOOLCHAIN:?}" "${GITHUB_PATH:?}" "${GITHUB_ENV:?}"
-          rustup_path="$(command -v rustup)"
-          rustc_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" rustc)" cargo_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" cargo)"
-          test -x "${rustup_path}" && test -x "${rustc_path}" && test -x "${cargo_path}"
-          rustup_bin="${rustup_path%/*}" rustc_bin="${rustc_path%/*}" cargo_bin="${cargo_path%/*}"
-          cargo_tools_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
-          printf '%s\n' "${rustc_bin}" "${cargo_bin}" "${rustup_bin}" "${cargo_tools_bin}" >> "${GITHUB_PATH}"
-          export PATH="${rustc_bin}:${cargo_bin}:${rustup_bin}:${cargo_tools_bin}:${PATH}"
-          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
-          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
-          hash -r
-          test "$(command -v rustup)" = "${rustup_path}"
-          test "$(command -v rustc)" = "${rustc_path}"
-          test "$(command -v cargo)" = "${cargo_path}"
-          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
-          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
-          printf 'rustup=%s\nrustc=%s\ncargo=%s\n' "$(command -v rustup)" "$(command -v rustc)" "$(command -v cargo)"
-          rustc --version
-          cargo --version
-
-      # `atune_py` builds `pyo3` with `extension-module` OFF by default,
-      # so it links `libpython` for EVERY workspace build — `cargo clippy
-      # --workspace`, `cargo test --workspace` and `cargo doc --workspace` all
-      # now hard-require a discoverable Python with a SHARED libpython. This is a
-      # link-time requirement a probe-and-skip pattern cannot soften.
-      # `setup-python`'s CPython is built `--enable-shared`, which is exactly
-      # what pyo3 needs; the hash-locked runtime input supplies the `numpy`
-      # dependency that `atune_py`'s `trials_dataframe` tests exercise
-      # (under `CI` a missing numpy fails them; elsewhere they skip with a
-      # notice). 3.10 is the abi3 floor.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10.22"
 
-      - name: Python deps for the embedded atune_py gate
+      - name: Python dependencies for embedded atune_py tests
         run: >-
           python -m pip install --disable-pip-version-check --require-hashes
           --only-binary=:all:
           -r .github/release/python-runtime-requirements.txt
 
-      # setup-python's sysconfig can name its build-time toolcache
-      # rather than the runner's actual install path. Supply the real libdir
-      # to the linker for every embedded-Python build in this job.
+      # pyo3 links libpython from setup-python's sysconfig path; expose the
+      # interpreter's install directory to the linker.
       - name: locate the shared Python library
         shell: bash
         run: |
@@ -530,7 +332,7 @@ jobs:
       # atune, but a child failure there is reported only as a failed trial.
       # Probe the two tools the example actually needs, then run the example
       # directly so a missing or unusable runner prerequisite names itself.
-      - name: CLI example runtime preflight
+      - name: Check that CLI examples can run
         timeout-minutes: 1
         shell: bash
         run: |
@@ -576,25 +378,18 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all --check
 
-      # The MSRV steps below exclude the two GUI crates, which need Rust 1.95
-      # the `gui` job lints, tests and documents them on `GUI_RUST`.
+      # GUI crates require Rust 1.95 and are checked by the `gui` job.
       - name: cargo clippy
         run: >-
           cargo clippy --locked --workspace --exclude atune_gui --exclude atune_showcase
           --all-targets --all-features -- -D warnings
 
-      # This step is also gate 12 of `docs/project/contributing.md`, the
-      # CLI-documentation gate: `--all-targets` builds and runs
-      # `crates/atune_cli/tests/cli_docs.rs`, the `trycmd` suite whose cases are
-      # the `examples/cli/*.md` how-to pages themselves. Measured rather than
-      # assumed — the target is in the run list — so a separate `cargo test -p
-      # atune_cli --test cli_docs` step would have been a second compile of a
-      # suite this one already executes. If this ever loses `--all-targets`,
-      # gate 12 goes with it (along with every other test target it runs).
+      # --all-targets includes the trycmd suite for examples/cli/*.md.
       - name: cargo test
         run: cargo test --locked --workspace --exclude atune_gui --exclude atune_showcase --all-targets
 
-      # Explicit ignored gate: missing/wrong Optuna fails; no probe-and-skip.
+      # Run the ignored Optuna tests explicitly. Missing or wrong Optuna fails;
+      # the check never probes and skips.
       # An owned venv isolates this lock from atune_py and the benchmark baseline.
       - name: Optuna 5 interop round trips
         shell: bash
@@ -614,81 +409,39 @@ jobs:
           ATUNE_OPTUNA_PYTHON="${interop_python}" cargo test --locked -p atune \
             --features importance --lib importance::tests::cross_check_against_live_optuna -- --ignored
 
-      # `--all-targets` deliberately EXCLUDES doctests, so this step is not
-      # redundant: without it the doc examples — which are the executable
-      # statement of several load-bearing contracts — are never even compiled.
+      # --all-targets does not include doctests.
       - name: cargo test --doc
         run: cargo test --locked --workspace --exclude atune_gui --exclude atune_showcase --doc
 
-      # The storage conformance suite lives behind `cfg(any(feature =
-      # "conformance", test))`, so the workspace doctest run above never even
-      # compiles its examples — and those examples ARE the "write your own
-      # Storage backend" guide. Without this step it can rot silently.
+      # These storage guide examples require the conformance feature.
       - name: cargo test -p atune_core --features conformance --doc
         run: cargo test --locked -p atune_core --features conformance --doc
 
-      # What the steps below add, and what they do NOT add.
-      #
-      # They do not rescue tests from never running. `cargo test --workspace`
-      # takes each package's default features but then UNIFIES features across
-      # the workspace, and members ask for plenty: `atune_cli` wants
-      # optuna-compat/optuna-rdb/remote/importance, `atune_bench` wants
-      # cmaes/gp/pb2/carbs, `atune_py` wants cmaes. The `atune` in the workspace
-      # run is therefore already built with all of them, and every gated
-      # module's tests run there — measurable with
-      # `cargo test --workspace --all-targets -- --list | grep cmaes::`.
-      #
-      # What that build cannot show is whether a feature stands ALONE. A module
-      # that compiles only because a sibling feature happened to be enabled is
-      # green in the unified build and broken for the user who enables just this
-      # one — and `--all-features` clippy cannot see it either, since it enables
-      # everything. These steps are the solo build of each feature, which is the
-      # configuration a downstream crate actually gets.
-      #
-      # CMA-ES lives behind the facade's `cmaes` feature and carries the
-      # state-seam acceptance test — targets and doctests both.
+      # Workspace feature unification can hide missing feature dependencies.
+      # Run the facade's optional features alone; doctests are separate because
+      # --all-targets does not include them.
       - name: cargo test -p atune --features cmaes
         run: cargo test --locked -p atune --features cmaes --all-targets
 
       - name: cargo test -p atune --features cmaes --doc
         run: cargo test --locked -p atune --features cmaes --doc
 
-      # Same reason as CMA-ES above: `SqliteStorage` lives behind the
-      # facade's `sqlite` feature, and its acceptance criterion is the shared
-      # storage conformance suite. In the workspace run `sqlite` arrives only
-      # transitively, through `optuna-rdb`; this is the one build that proves
-      # the backend needs nothing but its own feature.
+      # The SQLite backend also runs alone to exercise storage conformance.
       - name: cargo test -p atune --features sqlite
         run: cargo test --locked -p atune --features sqlite --all-targets
 
       - name: cargo test -p atune --features sqlite --doc
         run: cargo test --locked -p atune --features sqlite --doc
 
-      # Same reason again, and the widest surface: the wire protocol, the paging
-      # and chunking, the admission caps, the replay ledger and the byte-level
-      # mutation properties all live behind `remote`. In the workspace run they
-      # arrive alongside optuna-compat, optuna-rdb and importance, because
-      # `atune_cli` asks for all four together; nothing else ever builds the
-      # distributed backend on its own.
+      # Run the remote wire and replay tests with only the `remote` feature.
       - name: cargo test -p atune --features remote
         run: cargo test --locked -p atune --features remote --all-targets
 
       - name: cargo test -p atune --features remote --doc
         run: cargo test --locked -p atune --features remote --doc
 
-      # The remaining six features, which had no solo step at all. Same argument
-      # as the three above — the unified workspace build runs their tests but
-      # cannot show that any of them stands alone — and the gap was a gap in the
-      # guard rather than in the property: all six were measured green before
-      # these steps were written. `gp` is the one that matters most, because
-      # `pb2` and `carbs` both imply it, so a `gp` that needed a sibling feature
-      # would take two more features down with it.
-      #
-      # `--all-targets` only: a second doctest step per feature would double six
-      # builds to catch a class of error the three steps above already cover, and
-      # the workspace `--doc` run compiles these modules' doctests under the
-      # unified build. Named here so the narrower coverage is a decision on the
-      # record rather than an oversight.
+      # Check each remaining feature in isolation. Workspace documentation
+      # tests cover these features under unified features.
       - name: cargo test -p atune --features gp
         run: cargo test --locked -p atune --features gp --all-targets
 
@@ -707,22 +460,15 @@ jobs:
       - name: cargo test -p atune --features optuna-rdb
         run: cargo test --locked -p atune --features optuna-rdb --all-targets
 
-      # `diagnose` is the tenth solo-feature step and, like `cmaes`/`sqlite`/
-      # `remote` above rather than the six features just above it, earns both
-      # a solo `--all-targets` run and a solo `--doc` run: it is `atune
-      # doctor`'s entire advisory engine and the stable `--format json`
-      # contract it renders, which is worth checking on its own rather than
-      # only through the unified workspace build.
+      # Diagnose's JSON output is a public contract, so test its docs alone too.
       - name: cargo test -p atune --features diagnose
         run: cargo test --locked -p atune --features diagnose --all-targets
 
       - name: cargo test -p atune --features diagnose --doc
         run: cargo test --locked -p atune --features diagnose --doc
 
-      # Per-package, because a workspace-wide `--no-default-features` is a
-      # no-op here: `atune_cli` depends on `atune` with `features = ["system"]`,
-      # and feature unification would re-enable `atune_core/system` anyway.
-      # Only selecting `atune_core` alone actually isolates it.
+      # Select atune_core by itself; workspace feature unification would
+      # re-enable `system` through atune_cli.
       - name: cargo test -p atune_core --no-default-features
         run: cargo test --locked -p atune_core --all-targets --no-default-features
 
@@ -735,9 +481,8 @@ jobs:
       - name: cargo check -p atune --no-default-features
         run: cargo check --locked -p atune --all-targets --no-default-features
 
-      # Cross-target lints compile platform cfg paths, tests included: a
-      # library-only check missed `#[cfg(windows)]` tests that no longer
-      # neither crate enables `sqlite` by default.
+      # Cross-target Clippy compiles platform-specific test paths as well as
+      # library code. Default features include `system`, not `sqlite`.
       - name: cargo clippy atune_core on Windows
         run: cargo clippy --locked -p atune_core --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 
@@ -750,55 +495,21 @@ jobs:
       - name: cargo clippy atune on macOS ARM64
         run: cargo clippy --locked -p atune --all-targets --target aarch64-apple-darwin -- -D warnings
 
-      # ---------------------------------------------------------------------
-      # Documentation gates that need nothing but the workspace. Everything that
-      # needs a wheel, a wasm bundle or a built rustdoc tree lives in `docs.yml`
-      # instead. These belong here because they are cheap and they belong with
-      # the code: measured when they were added, given that this job already
-      # builds `atune_cli`'s library for clippy and tests, the marginal cost of
-      # the drift check is 0.63 s to compile `toml_edit` + `atune_dev` and
-      # ~0.05 s to run the generators.
-      # ---------------------------------------------------------------------
-
-      # `cargo dev` is the repository's custom cargo subcommand; its CLI does
-      # not accept Cargo's `--locked` flag, and these checks do not resolve the
-      # dependency graph themselves.
-
-      # Gate 9, the Python stub included. All NINE generators, not eight:
-      # `api-links` needs no built wheel either, measured under `env -i`, so the
-      # whole set is checkable in the fast per-push gate.
-      - name: gate 9 — generated pages are current
+      # Fast generator, example and documentation checks need no wheel and
+      # remain beside the Rust checks. `cargo dev` does not accept --locked.
+      - name: Generated pages are current (check 9)
         run: cargo dev generate-all --mode check
 
-      # Gate 10. `cargo test --all-targets` above *compiles* every example but runs
-      # none of them, and running only the `parity.toml` pairs would leave the
-      # unpaired ones — `custom_sampler.rs` among them — compiled but never
-      # executed.
-      - name: gate 10 — every Rust example runs
+      # --all-targets compiles examples without running them.
+      - name: Every Rust example runs (check 10)
         run: cargo dev run-examples
 
-      # Every de-internalised guide link in the published rustdoc names a page
-      # that exists, and the `blob/main` form cannot come back. Nothing else in
-      # the tree notices when a doc comment links to a guide page that has been
-      # renamed: rustdoc cannot, `mkdocs --strict` never sees the doc comment,
-      # and `check-api-links` checks the API map rather than prose.
+      # Rustdoc does not validate guide links in prose comments.
       - name: every guide link resolves
         run: cargo dev check-guide-links
 
-      # `atune_py` is the one crate that cannot write `[lints] workspace =
-      # true`: inheriting would re-impose `unsafe_code = "forbid"`, which its
-      # PyO3 bridge cannot build under. It copies the whole table instead, with
-      # that single value relaxed to `deny`. A copy holds only until somebody
-      # edits the original — and the crate that would silently stop enforcing a
-      # new workspace lint is the only one here that writes `unsafe`.
-      #
-      # The same command bounds what that relaxation bought. `deny` is not
-      # `forbid`: it can be overridden from inside the crate by an
-      # `#[allow(unsafe_code)]` on any item, which is how every existing
-      # operation is written, so the manifest permits `unsafe` without saying how
-      # much. The check parses `crates/atune_py/src` and holds every hand-written
-      # `unsafe` to the inventory in `check_lints.rs`. Two manifests and one
-      # small source tree, so it still costs nothing.
+      # atune_py mirrors workspace lints because PyO3 needs unsafe code.
+      # This check keeps the copied lint table and its unsafe inventory aligned.
       - name: mirrored lints — atune_py still enforces the workspace table
         run: cargo dev check-lints
 
@@ -807,13 +518,7 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-      # The step above uses DEFAULT features, so it compiles *nothing* of a
-      # feature-gated module — and a rustdoc error inside one is therefore
-      # invisible. The SQLite backend once shipped exactly that:
-      # `atune::sqlite`'s module docs carried a `redundant_explicit_links` error
-      # while the mandated doc gate stayed green. This is the guard; it covers
-      # `sqlite`, `cmaes` and every feature added after them, which a
-      # `--features sqlite` step would not.
+      # Default-feature rustdoc skips feature-gated modules; compile all features.
       - name: cargo doc --all-features
         run: >-
           cargo doc --locked --workspace --exclude atune_gui --exclude atune_showcase
@@ -821,22 +526,8 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-      # What actually reaches crates.io. `--list --locked` resolves the manifest
-      # and walks the include/exclude rules without needing the dependencies to
-      # be published, which makes this fast push gate runnable before the first
-      # release. The dispatch-only release-staging workflow performs full
-      # archive verification with disposable same-workspace dependency patches.
-      #
-      # It is not a formality. Three things this repository actually relies on
-      # are decided by that walk and by nothing else in the gate: the per-crate
-      # `LICENSE-MIT`/`LICENSE-APACHE` symlinks resolve to regular files in the
-      # tarball, `crates/atune/examples -> ../../examples/rust` publishes the
-      # examples the guide cites, and `readme`/`license-file`/`include` name
-      # paths that exist. All three were verified by hand once, and then nothing
-      # stood over the result.
-      #
-      # The `grep` is the half `--list` alone would not catch: the command
-      # succeeds on a crate that silently ships no licence at all.
+      # Verify the published file list, including both licenses; full archive
+      # verification belongs to release-staging.yml.
       - name: cargo package --list — the published crates still package
         run: |
           set -euo pipefail
@@ -849,22 +540,16 @@ jobs:
             echo "$crate: $(echo "$listing" | wc -l) files"
           done
 
-      # Against the empty tree: on a clean checkout a bare `git diff --check`
+      # Compare with an empty tree so the clean checkout is checked too.
       - name: git diff whitespace check
         run: git diff --check "$(git hash-object -t tree /dev/null)" HEAD
 
   wasm:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # `atune_core` must stay `wasm32-unknown-unknown`-green: no
-    # `std::time`, no fs, no threads in core.
-    # The self-hosted runners. `runs-on: ubuntu-latest` alone resolves to
-    # a GitHub-hosted runner even when a self-hosted one carries that label, so
-    # naming `self-hosted` is what routes here. No job here needs the
-    # docker-build label.
-    # `[self-hosted, Linux]` takes whichever runner is idle: X64 or ARM64
-    # (a fresh container per job). A job whose output depends on
-    # the CPU, such as `release_gate`'s parity goldens, names `X64`.
-    runs-on: [self-hosted, Linux]
+    # Keep the core free of wall-clock, filesystem, and thread dependencies so
+    # it builds for `wasm32-unknown-unknown`.
+    # This compile-only check is CPU-independent; `release_gate` checks the
+    # Linux/X64 saved Rust outputs.
+    runs-on: ubuntu-24.04
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
     # so it fires on a hang rather than on a slow runner.
@@ -873,40 +558,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
-
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
           targets: wasm32-unknown-unknown
-
-      - name: enforce the selected Rust toolchain
-        shell: bash
-        env:
-          EXPECTED_TOOLCHAIN: ${{ env.MSRV }}
-        run: |
-          set -euo pipefail
-          : "${EXPECTED_TOOLCHAIN:?}" "${GITHUB_PATH:?}" "${GITHUB_ENV:?}"
-          rustup_path="$(command -v rustup)"
-          rustc_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" rustc)" cargo_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" cargo)"
-          test -x "${rustup_path}" && test -x "${rustc_path}" && test -x "${cargo_path}"
-          rustup_bin="${rustup_path%/*}" rustc_bin="${rustc_path%/*}" cargo_bin="${cargo_path%/*}"
-          cargo_tools_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
-          printf '%s\n' "${rustc_bin}" "${cargo_bin}" "${rustup_bin}" "${cargo_tools_bin}" >> "${GITHUB_PATH}"
-          export PATH="${rustc_bin}:${cargo_bin}:${rustup_bin}:${cargo_tools_bin}:${PATH}"
-          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
-          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
-          hash -r
-          test "$(command -v rustup)" = "${rustup_path}"
-          test "$(command -v rustc)" = "${rustc_path}"
-          test "$(command -v cargo)" = "${cargo_path}"
-          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
-          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
-          printf 'rustup=%s\nrustc=%s\ncargo=%s\n' "$(command -v rustup)" "$(command -v rustc)" "$(command -v cargo)"
-          rustc --version
-          cargo --version
 
       - name: cargo check (wasm32-unknown-unknown)
         run: cargo check --locked -p atune_core --target wasm32-unknown-unknown --no-default-features
@@ -919,58 +574,22 @@ jobs:
       - name: cargo check atune with remote (wasm32-unknown-unknown)
         run: cargo check --locked -p atune --target wasm32-unknown-unknown --no-default-features --features remote
 
-  # The GUI line. `atune_gui` and `atune_showcase` declare
-  # `rust-version = 1.95` for egui/eframe 0.37, so the MSRV jobs exclude them
-  # and this job runs their gates on `GUI_RUST`: Clippy, tests and doctests,
-  # rustdoc in both feature sets, and both crates' wasm builds. Neither crate
-  # links `atune_py`, so no Python is needed. `rust_current` lints and
-  # documents the whole workspace, these two included, on current stable.
+  # The GUI crates require Rust 1.95 and have separate native, rustdoc and
+  # wasm checks. rust_current also lints and documents the full workspace.
   gui:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # The self-hosted runners; see the `wasm` job.
-    runs-on: [self-hosted, Linux]
+    runs-on: ubuntu-24.04
     # A bound against a hung job. The showcase's every-combination test is the
     # slow step.
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.GUI_RUST }}
           targets: wasm32-unknown-unknown
           components: clippy
-
-      - name: enforce the selected Rust toolchain
-        shell: bash
-        env:
-          EXPECTED_TOOLCHAIN: ${{ env.GUI_RUST }}
-        run: |
-          set -euo pipefail
-          : "${EXPECTED_TOOLCHAIN:?}" "${GITHUB_PATH:?}" "${GITHUB_ENV:?}"
-          rustup_path="$(command -v rustup)"
-          rustc_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" rustc)" cargo_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" cargo)"
-          test -x "${rustup_path}" && test -x "${rustc_path}" && test -x "${cargo_path}"
-          rustup_bin="${rustup_path%/*}" rustc_bin="${rustc_path%/*}" cargo_bin="${cargo_path%/*}"
-          cargo_tools_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
-          printf '%s\n' "${rustc_bin}" "${cargo_bin}" "${rustup_bin}" "${cargo_tools_bin}" >> "${GITHUB_PATH}"
-          export PATH="${rustc_bin}:${cargo_bin}:${rustup_bin}:${cargo_tools_bin}:${PATH}"
-          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
-          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
-          hash -r
-          test "$(command -v rustup)" = "${rustup_path}"
-          test "$(command -v rustc)" = "${rustc_path}"
-          test "$(command -v cargo)" = "${cargo_path}"
-          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
-          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
-          printf 'rustup=%s\nrustc=%s\ncargo=%s\n' "$(command -v rustup)" "$(command -v rustc)" "$(command -v cargo)"
-          rustc --version
-          cargo --version
 
       - name: cargo clippy (GUI crates)
         run: cargo clippy --locked -p atune_gui -p atune_showcase --all-targets --all-features -- -D warnings
@@ -994,14 +613,11 @@ jobs:
       # studies, depending on `atune_core` + the facade's wasm-clean
       # `importance` feature only (no `system`, no `faer`, no `rusqlite`). The
       # `wasm` job's `atune_core`-only check never compiles it, so `atune_gui`
-      # needs a gate of its own.
+      # needs its own check.
       - name: cargo check atune_gui (wasm32-unknown-unknown)
         run: cargo check --locked -p atune_gui --target wasm32-unknown-unknown --no-default-features
 
-      # The live demo is a third wasm target: the GUI's charts plus the
-      # facade's CMA-ES (`faer`). Its browser shell (`src/web.rs`) and the
-      # gallery's start function compile only for wasm32, so the native Clippy
-      # step above never sees them; lint both here.
+      # Native Clippy does not compile the wasm-only showcase entry points.
       - name: cargo check + clippy atune_showcase (wasm32-unknown-unknown)
         run: |
           set -euxo pipefail
@@ -1011,65 +627,26 @@ jobs:
 
   # ---------------------------------------------------------------- coverage
   #
-  # Workspace coverage on every push, report only: the totals go
-  # to the run's step summary, and nothing in this job fails the workflow
-  # (a run with no totals fails the job, which `continue-on-error` contains).
-  # The owner chose no floor (2026-10-29), so a drop is read, not gated; the
-  # Tests run here are gated by release_portable, release_gate and gui.
-  # GUI_RUST, because --workspace includes the two GUI crates.
+  # Coverage is report-only; release_portable, release_gate and gui run tests.
   coverage:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # The self-hosted runners; see the `wasm` job.
-    runs-on: [self-hosted, Linux]
+    runs-on: ubuntu-24.04
     # A failed setup step or a timeout is reported on the job and leaves the
     # run's conclusion alone.
     continue-on-error: true
-    # A bound against a hung job, generous against the portable gate's observed
+    # A bound against a hung job, generous against the portable check's observed
     # cost: this builds the same workspace instrumented, GUI crates included.
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-coverage
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
-
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.GUI_RUST }}
           components: llvm-tools-preview
 
-      - name: enforce the selected Rust toolchain
-        shell: bash
-        env:
-          EXPECTED_TOOLCHAIN: ${{ env.GUI_RUST }}
-        run: |
-          set -euo pipefail
-          : "${EXPECTED_TOOLCHAIN:?}" "${GITHUB_PATH:?}" "${GITHUB_ENV:?}"
-          rustup_path="$(command -v rustup)"
-          rustc_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" rustc)" cargo_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" cargo)"
-          test -x "${rustup_path}" && test -x "${rustc_path}" && test -x "${cargo_path}"
-          rustup_bin="${rustup_path%/*}" rustc_bin="${rustc_path%/*}" cargo_bin="${cargo_path%/*}"
-          cargo_tools_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
-          printf '%s\n' "${rustc_bin}" "${cargo_bin}" "${rustup_bin}" "${cargo_tools_bin}" >> "${GITHUB_PATH}"
-          export PATH="${rustc_bin}:${cargo_bin}:${rustup_bin}:${cargo_tools_bin}:${PATH}"
-          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
-          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
-          hash -r
-          test "$(command -v rustup)" = "${rustup_path}"
-          test "$(command -v rustc)" = "${rustc_path}"
-          test "$(command -v cargo)" = "${cargo_path}"
-          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
-          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
-          printf 'rustup=%s\nrustc=%s\ncargo=%s\n' "$(command -v rustup)" "$(command -v rustc)" "$(command -v cargo)"
-          rustc --version
-          cargo --version
-
-      # The same interpreter and runtime lock as `release_portable`: `atune_py`
-      # links a shared libpython, and its `trials_dataframe` tests need numpy.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10.22"
@@ -1101,12 +678,8 @@ jobs:
           # mold write no profile data.
           export RUSTFLAGS='' CARGO_BUILD_RUSTC_WRAPPER=''
           unset RUSTC_WRAPPER
-          # pyo3 links `-lpython3.10` from the interpreter's sysconfig LIBDIR,
-          # which is the toolcache path the CPython was built for
-          # (`/opt/hostedtoolcache/...`); the ARM64 runner containers install
-          # the toolcache under `_work/_tool`, so that directory does not
-          # exist there and the `atune_py` test link failed. The
-          # linker also searches LIBRARY_PATH, which points at the real copy.
+          # pyo3 links `-lpython3.10` from the interpreter's sysconfig LIBDIR.
+          # The linker also searches LIBRARY_PATH, which points at the real copy.
           export LIBRARY_PATH="${pythonLocation:?}/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
           log="${RUNNER_TEMP}/coverage.log"
           cargo llvm-cov --locked --workspace --all-features --summary-only --no-fail-fast 2>&1 | tee "${log}"
@@ -1129,183 +702,206 @@ jobs:
             else
               printf 'No totals: `cargo llvm-cov` reported none.\n'
             fi
-            printf '\n`cargo llvm-cov` exit status: %s (`release_portable`, `release_gate` and `gui` gate the tests).\n' "${status}"
+            printf '\n`cargo llvm-cov` exit status: %s (release_portable, release_gate and gui check the tests).\n' "${status}"
           } >> "${GITHUB_STEP_SUMMARY}"
-          # No totals means no coverage was measured: show it on the job,
-          # which `continue-on-error` keeps out of the run's conclusion.
+          # No totals means no coverage was measured; fail this job only.
           [ -n "${total}" ]
 
-  # ---------------------------------------------------------------- slow tier
+  # ---------------------------------------------------------------- long tests
   #
-  # Everything whose cost, not whose environment, keeps it out of the fast loop:
-  # the `#[ignore]`d GP sweep and the heavy benchmark oracles. Owned by whoever
-  # merges to `main`; a failure here is a real regression, not a flake, because
-  # nothing in this tier depends on a machine outside the runner.
+  # These tests run less often because they take longer: the ignored GP sweep
+  # and the benchmark reference implementations. A failure on a push to `main`
+  # is a regression; they do not depend on machines outside the runner.
   slow:
     if: github.event_name != 'pull_request'
-    # The self-hosted runners. `runs-on: ubuntu-latest` alone resolves to
-    # a GitHub-hosted runner even when a self-hosted one carries that label, so
-    # naming `self-hosted` is what routes here. No job here needs the
-    # docker-build label.
-    runs-on: [self-hosted, Linux]
-    timeout-minutes: 90
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
-      - name: enforce the selected Rust toolchain
-        shell: bash
-        env:
-          EXPECTED_TOOLCHAIN: ${{ env.MSRV }}
-        run: |
-          set -euo pipefail
-          : "${EXPECTED_TOOLCHAIN:?}" "${GITHUB_PATH:?}" "${GITHUB_ENV:?}"
-          rustup_path="$(command -v rustup)"
-          rustc_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" rustc)" cargo_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" cargo)"
-          test -x "${rustup_path}" && test -x "${rustc_path}" && test -x "${cargo_path}"
-          rustup_bin="${rustup_path%/*}" rustc_bin="${rustc_path%/*}" cargo_bin="${cargo_path%/*}"
-          cargo_tools_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
-          printf '%s\n' "${rustc_bin}" "${cargo_bin}" "${rustup_bin}" "${cargo_tools_bin}" >> "${GITHUB_PATH}"
-          export PATH="${rustc_bin}:${cargo_bin}:${rustup_bin}:${cargo_tools_bin}:${PATH}"
-          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
-          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
-          hash -r
-          test "$(command -v rustup)" = "${rustup_path}"
-          test "$(command -v rustc)" = "${rustc_path}"
-          test "$(command -v cargo)" = "${cargo_path}"
-          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
-          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
-          printf 'rustup=%s\nrustc=%s\ncargo=%s\n' "$(command -v rustup)" "$(command -v rustc)" "$(command -v cargo)"
-          rustc --version
-          cargo --version
-
-      # `--ignored` runs *only* the ignored cases, which is the point: the fast
-      # loop already ran the rest, and running them twice would double the cost
-      # of the tier that exists because cost is the problem.
-      - name: slow tier — the GP sweep and heavy oracles
+      # `--ignored` runs only the expensive tests; the regular checks already
+      # cover the rest. These tests run on pushes only.
+      - name: Long tests — GP sweep and reference implementations
         run: cargo test --locked -p atune_bench --release -- --ignored --nocapture
         env:
           RUST_BACKTRACE: "1"
 
-  # ---------------------------------------------------------------- live tier
-  #
-  # The journal test needs a real shared filesystem (`ATUNE_NFS_DIR`) on a
-  # machine this repository does not own. Retain enough environment identity
-  # to make a current result auditable.
-  #
-  # Manual on purpose: a hosted runner has no NFS mount, so a scheduled
-  # run would fail for the wrong reason every time and teach everyone to ignore
-  # it. The owner dispatches it from a machine (or self-hosted runner) that has
-  # it, and the log is retained as evidence. An
-  # unavailable prerequisite means the claim stays open — never a silent pass.
   live:
+    name: live NFSv4 loopback integration
     if: github.event_name == 'workflow_dispatch' && inputs.live_tier
-    runs-on: [self-hosted, Linux, X64, "${{ inputs.live_runner }}"]
-    timeout-minutes: 180
+    # One-VM loopback evidence only. Two-client and production-server evidence
+    # remains a separate manual requirement.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-live-nfs
+      CARGO_TERM_COLOR: never
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
-      - name: enforce the selected Rust toolchain
+      - name: install and mount a localhost-only NFSv4 export
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            set -euo pipefail
+            : "${RUNNER_TEMP:?}" "${GITHUB_ENV:?}"
+            test "$(uname -s)" = Linux
+            test "$(id -u)" -ne 0
+            sudo -n true
+            sudo apt-get update
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes nfs-kernel-server nfs-common
+
+            export_dir=/srv/atune-nfs
+            export_file=/etc/exports.d/atune.exports
+            mount_dir="$RUNNER_TEMP/atune-nfs-client"
+            ownership_marker="$RUNNER_TEMP/atune-nfs-owned"
+            test ! -e "$export_dir"
+            test ! -e "$export_file"
+            test ! -e "$mount_dir"
+            test ! -e "$ownership_marker"
+            touch "$ownership_marker"
+            sudo install -d -m 0755 /etc/exports.d
+            sudo install -d -m 0700 "$export_dir"
+            sudo chown "$(id -u):$(id -g)" "$export_dir"
+            mkdir -m 0700 "$mount_dir"
+
+            printf '%s\n' '/srv/atune-nfs 127.0.0.1(rw,sync,no_subtree_check,root_squash,fsid=0)' \
+              | sudo tee "$export_file"
+            sudo exportfs -ra
+            sudo systemctl start nfs-kernel-server
+            sudo exportfs -s
+            sudo mount -t nfs4 -o vers=4.2,proto=tcp,port=2049 127.0.0.1:/ "$mount_dir"
+
+            mount_info=$(findmnt --raw --target "$mount_dir" --noheadings --output TARGET,FSTYPE,SOURCE,OPTIONS)
+            printf 'loopback_mount=%s\n' "$mount_info"
+            mount_type=$(findmnt --raw --target "$mount_dir" --noheadings --output FSTYPE)
+            mount_source=$(findmnt --raw --target "$mount_dir" --noheadings --output SOURCE)
+            mount_options=$(findmnt --raw --target "$mount_dir" --noheadings --output OPTIONS)
+            test "$mount_type" = nfs4
+            case "$mount_source" in 127.0.0.1:/*) ;; *) echo "unexpected NFS source: $mount_source" >&2; exit 1 ;; esac
+            case ",$mount_options," in *,vers=4.2,*) ;; *) echo "mount is not NFSv4.2: $mount_options" >&2; exit 1 ;; esac
+            test -w "$mount_dir"
+            printf 'ATUNE_NFS_DIR=%s\n' "$mount_dir" >> "$GITHUB_ENV"
+          ) 2>&1 | tee live-nfs-setup.log
+
+      - name: verify the actual NFS mount and record environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${ATUNE_NFS_DIR:?NFS setup did not export its mount path}"
+          test -d "$ATUNE_NFS_DIR"
+          test -w "$ATUNE_NFS_DIR"
+          nfs_type=$(findmnt --raw --target "$ATUNE_NFS_DIR" --noheadings --output FSTYPE)
+          nfs_source=$(findmnt --raw --target "$ATUNE_NFS_DIR" --noheadings --output SOURCE)
+          nfs_options=$(findmnt --raw --target "$ATUNE_NFS_DIR" --noheadings --output OPTIONS)
+          test "$nfs_type" = nfs4 || { echo "ATUNE_NFS_DIR is $nfs_type, not NFSv4" >&2; exit 1; }
+          case "$nfs_source" in 127.0.0.1:/*) ;; *) echo "ATUNE_NFS_DIR has non-loopback source: $nfs_source" >&2; exit 1 ;; esac
+          case ",$nfs_options," in *,vers=4.2,*) ;; *) echo "ATUNE_NFS_DIR lacks NFSv4.2 mount option: $nfs_options" >&2; exit 1 ;; esac
+          {
+            printf 'atune_commit=%s\n' "$(git rev-parse HEAD)"
+            printf 'rustc=%s\n' "$(rustc --version)"
+            printf 'cargo=%s\n' "$(cargo --version)"
+            printf 'nfs_directory=%s\n' "$ATUNE_NFS_DIR"
+            findmnt --raw --target "$ATUNE_NFS_DIR" --noheadings --output TARGET,FSTYPE,SOURCE,OPTIONS
+            sudo exportfs -s
+          } | tee live-environment.txt
+
+      - name: Live test — real NFSv4 multi-process contention
         shell: bash
         env:
-          EXPECTED_TOOLCHAIN: ${{ env.MSRV }}
-        run: |
-          set -euo pipefail
-          : "${EXPECTED_TOOLCHAIN:?}" "${GITHUB_PATH:?}" "${GITHUB_ENV:?}"
-          rustup_path="$(command -v rustup)"
-          rustc_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" rustc)" cargo_path="$(rustup which --toolchain "${EXPECTED_TOOLCHAIN}" cargo)"
-          test -x "${rustup_path}" && test -x "${rustc_path}" && test -x "${cargo_path}"
-          rustup_bin="${rustup_path%/*}" rustc_bin="${rustc_path%/*}" cargo_bin="${cargo_path%/*}"
-          cargo_tools_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
-          printf '%s\n' "${rustc_bin}" "${cargo_bin}" "${rustup_bin}" "${cargo_tools_bin}" >> "${GITHUB_PATH}"
-          export PATH="${rustc_bin}:${cargo_bin}:${rustup_bin}:${cargo_tools_bin}:${PATH}"
-          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
-          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
-          hash -r
-          test "$(command -v rustup)" = "${rustup_path}"
-          test "$(command -v rustc)" = "${rustc_path}"
-          test "$(command -v cargo)" = "${cargo_path}"
-          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
-          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
-          printf 'rustup=%s\nrustc=%s\ncargo=%s\n' "$(command -v rustup)" "$(command -v rustc)" "$(command -v cargo)"
-          rustc --version
-          cargo --version
-
-      - name: refuse to pretend — the NFS prerequisite must be real
-        id: live_preflight
-        run: |
-          set -euo pipefail
-          test "$(uname -s)" = Linux || { echo "the NFS live test requires Linux"; exit 1; }
-          test -r /proc/self/mountinfo || { echo "/proc/self/mountinfo is unreadable"; exit 1; }
-          test -z "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" || { echo "the atune checkout is dirty"; exit 1; }
-          test -n "${ATUNE_NFS_DIR}" || { echo "ATUNE_NFS_DIR is unset; the NFS claim stays open"; exit 1; }
-          test -d "${ATUNE_NFS_DIR}" || { echo "ATUNE_NFS_DIR=${ATUNE_NFS_DIR} is not a directory"; exit 1; }
-          nfs_type=$(findmnt --raw --target "${ATUNE_NFS_DIR}" --noheadings --output FSTYPE)
-          test "$nfs_type" = nfs4 || { echo "ATUNE_NFS_DIR is $nfs_type, not NFSv4"; exit 1; }
-          nfs_options=$(findmnt --raw --target "${ATUNE_NFS_DIR}" --noheadings --output OPTIONS)
-          case ",$nfs_options," in *,vers=4.2,*) ;; *) echo "ATUNE_NFS_DIR lacks NFSv4.2 mount option: $nfs_options" >&2; exit 1 ;; esac
-          test "${ATUNE_NFS_DIR#/}" != "${ATUNE_NFS_DIR}" || { echo "ATUNE_NFS_DIR must be absolute"; exit 1; }
-          nfs_dir=$(realpath "${ATUNE_NFS_DIR}")
-          test -w "${nfs_dir}" || { echo "ATUNE_NFS_DIR=${nfs_dir} is not writable"; exit 1; }
-          nfs_type=$(findmnt --raw --target "${nfs_dir}" --noheadings --output FSTYPE)
-          case "${nfs_type}" in nfs|nfs4) ;; *) echo "ATUNE_NFS_DIR=${nfs_dir} is ${nfs_type}, not nfs or nfs4"; exit 1 ;; esac
-          {
-            echo "atune_commit=$(git rev-parse HEAD)"
-            echo "rustc=$(rustc --version)"
-            echo "cargo=$(cargo --version)"
-            echo "nfs_directory=${nfs_dir}"
-            findmnt --raw --target "${nfs_dir}" --noheadings --output TARGET,FSTYPE,SOURCE,OPTIONS
-          } | tee live-environment.txt
-        env:
-          ATUNE_NFS_DIR: ${{ vars.ATUNE_NFS_DIR }}
-
-      - name: live tier — the real shared filesystem
-        run: |
-          set -o pipefail
-          set +e
-          cargo test --locked -p atune_core --test journal_nfs -- --ignored --nocapture 2>&1 | tee live-nfs.log
-          status=$?
-          set -e
-          printf '\nexit_code=%s\n' "${status}" | tee -a live-nfs.log
-          exit "${status}"
-        env:
-          ATUNE_NFS_DIR: ${{ vars.ATUNE_NFS_DIR }}
           RUST_BACKTRACE: "1"
-
-      # Retention is the deliverable: an earlier campaign's evidence lived in /tmp
-      # and a reboot would have taken it. It stays on this runner.
-      - name: retain the NFS live evidence
-        if: always()
         run: |
-          bash .github/release/retain_outputs.sh --allow-missing live-tier live-environment.txt live-nfs.log
-            live-environment.txt live-nfs.log
+          set -euo pipefail
+          : "${ATUNE_NFS_DIR:?}"
+          set +e
+          cargo test --locked -p atune_core --test journal_nfs -- --ignored --exact nfs_real_filesystem_contention --show-output > live-nfs.log 2>&1
+          cargo_status=$?
+          set -e
+          printf '\nexit_code=%s\n' "$cargo_status" >> live-nfs.log
+          limit=1048576
+          if [ "$(wc -c < live-nfs.log)" -gt "$limit" ]; then
+            tail -c "$limit" live-nfs.log > live-nfs.log.bounded
+            mv -- live-nfs.log.bounded live-nfs.log
+          fi
+          cat live-nfs.log
+          test "$cargo_status" -eq 0 || exit "$cargo_status"
+          grep -Fxq 'test nfs_real_filesystem_contention ... ok' live-nfs.log || {
+            echo "the ignored NFS integration test did not report success" >&2
+            exit 1
+          }
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' live-nfs.log || {
+            echo "expected exactly one selected NFS integration test" >&2
+            exit 1
+          }
+
+      - name: unmount and remove the temporary NFS export
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mount_dir="$RUNNER_TEMP/atune-nfs-client"
+          ownership_marker="$RUNNER_TEMP/atune-nfs-owned"
+          if [ -e "$ownership_marker" ]; then
+            if mountpoint -q "$mount_dir"; then
+              sudo umount "$mount_dir"
+            fi
+            if [ -f /etc/exports.d/atune.exports ]; then
+              if sudo exportfs -s | grep -Fq '/srv/atune-nfs'; then
+                sudo exportfs -u '127.0.0.1:/srv/atune-nfs'
+              fi
+              sudo rm -- /etc/exports.d/atune.exports
+              sudo exportfs -ra
+            fi
+            if systemctl is-active --quiet nfs-kernel-server; then
+              sudo systemctl stop nfs-kernel-server
+            fi
+            if [ -d /srv/atune-nfs ]; then
+              sudo rm -r --one-file-system -- /srv/atune-nfs
+              test ! -e /srv/atune-nfs
+            fi
+            if [ -d "$mount_dir" ]; then
+              rmdir "$mount_dir"
+            fi
+            rm -- "$ownership_marker"
+          fi
+
+      - name: upload successful live NFS evidence
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-nfs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            live-environment.txt
+            live-nfs-setup.log
+            live-nfs.log
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: upload bounded diagnostics for a failed live NFS run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-nfs-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            live-environment.txt
+            live-nfs-setup.log
+            live-nfs.log
+          if-no-files-found: warn
+          retention-days: 3
 
   deny:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # The self-hosted runners. `runs-on: ubuntu-latest` alone resolves to
-    # a GitHub-hosted runner even when a self-hosted one carries that label, so
-    # naming `self-hosted` is what routes here. No job here needs the
-    # docker-build label.
-    runs-on: [self-hosted, Linux]
+    runs-on: ubuntu-24.04
     # A bound, because the default is GitHub's six hours: a hung job holds a
     # runner and reports nothing until then. Generous against the observed cost,
     # so it fires on a hang rather than on a slow runner. Larger than the other
@@ -1316,53 +912,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
-
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
-      - name: enforce the selected Rust toolchain
-        shell: bash
-        env:
-          EXPECTED_TOOLCHAIN: ${{ env.MSRV }}
-        run: |
-          set -euo pipefail
-          : "${EXPECTED_TOOLCHAIN:?}"
-          : "${GITHUB_PATH:?}"
-          : "${GITHUB_ENV:?}"
-          rustup_proxy_bin="${CARGO_HOME:-${HOME}/.cargo}/bin"
-          for tool in rustup rustc cargo; do
-            test -x "${rustup_proxy_bin}/${tool}"
-          done
-          printf '%s\n' "${rustup_proxy_bin}" >> "${GITHUB_PATH}"
-          export PATH="${rustup_proxy_bin}:${PATH}"
-          export RUSTUP_TOOLCHAIN="${EXPECTED_TOOLCHAIN}"
-          printf 'RUSTUP_TOOLCHAIN=%s\n' "${EXPECTED_TOOLCHAIN}" >> "${GITHUB_ENV}"
-          hash -r
-          for tool in rustup rustc cargo; do
-            test "$(command -v "${tool}")" = "${rustup_proxy_bin}/${tool}"
-          done
-          test "$(rustc --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" rustc --version)"
-          test "$(cargo --version)" = "$(rustup run "${EXPECTED_TOOLCHAIN}" cargo --version)"
-          rustc --version
-          cargo --version
-
-      # A pinned version, installed here, rather than a floating major action
-      # tag,
-      # whose floating tag resolves to whatever `cargo-deny` it ships that day.
-      # That float is not cosmetic: 0.18.2 cannot parse a CVSS 4.0 advisory
-      # record (`RUSTSEC-2025-0138`) and fails the whole advisory database, so a
-      # developer running `cargo deny` locally and this job could reach opposite
-      # verdicts about the identical tree — and the local one was the honest
-      # one. With the version written down, an advisory result is reproducible
-      # and upgrading it is a reviewable change rather than a silent Tuesday.
-      # The three tools of this job are upstream release binaries, one
-      # checksum-pinned archive per runner architecture
-      # (`.github/release/install_pinned_tool.sh`), installed into a job-owned
-      # directory on GITHUB_PATH rather than built from source on every run.
       - name: install the pinned cargo-deny
         run: >-
           bash .github/release/install_pinned_tool.sh
@@ -1373,12 +926,8 @@ jobs:
         # Cargo.lock while it audits the lockfile and manifests directly.
         run: cargo deny --locked check advisories bans licenses sources
 
-      # `cargo deny` checks only the graph its `[graph] targets` reach, so a
-      # locked crate behind any other target or cfg is invisible to it: a
-      # yanked, vulnerable `tokio` behind an emscripten-only edge passed it
-      # ignores mirror `deny.toml`'s `[advisories] ignore`, which explains each
-      # reviewed advisory (`paste`, and `humantime` behind the `trycmd`
-      # dev-dependency); change both lists together.
+      # cargo-deny checks selected target graphs; cargo-audit checks every
+      # locked package. Keep the reviewed ignores aligned with deny.toml.
       - name: install the pinned cargo-audit
         run: >-
           bash .github/release/install_pinned_tool.sh
@@ -1390,22 +939,12 @@ jobs:
           --ignore RUSTSEC-2024-0436
           --ignore RUSTSEC-2026-0542
 
-      # Every committed Python lock, audited against PyPI's advisory feed with
-      # a pinned pip-audit. `--no-deps` audits exactly the locked versions.
-      # The callback training lock uses CPython 3.12.16 and patched
-      # filelock 4.3.1. PyPI has no torch +cpu local build, so the callback's
-      # advisory-only view maps exactly torch==N+cpu to public torch==N and
-      # omits hashes from the scanner-only view. The committed callback lock
-      # keeps its hashes for installation; the audit view keeps every pin.
-      #
-      # pip-audit skips each lock line whose marker is false for its own
-      # interpreter, so it audits one Python's slice of a universal lock;
-      # `lock_view.py` writes each version's slice without markers, and every
-      # slice in `PIP_AUDIT_VIEWS` is audited. The tool itself runs on CPython
-      # 3.12, outside the job's PATH: filelock 4.2.1, the first release free of
-      # GHSA-8mx5-7m5m-r77g and GHSA-69hj-f68j-2879, needs Python 3.11
-      # exports no `LD_LIBRARY_PATH` either, and its `--enable-shared` CPython
-      # cannot load `libpython` without one, so this step sets its own.
+      # pip-audit checks every committed lock against PyPI. lock_view.py writes
+      # marker-free slices for each Python in PIP_AUDIT_VIEWS. The callback lock
+      # targets CPython 3.12.16 and filelock 4.3.1; its audit view maps the exact
+      # torch CPU build to its public PyPI version. Setup-python leaves
+      # LD_LIBRARY_PATH unset with update-environment disabled, so this step
+      # supplies the shared-library path for its isolated CPython 3.12.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: audit-python
         with:
@@ -1456,7 +995,7 @@ jobs:
           test "$audited" -eq "$expected_locks"
           test "$audited_views" -eq "$expected_views"
 
-      # The report is a gate, never deletion authority. The contributor policy
+      # The report is a check, never deletion authority. The contributor policy
       # names the target/feature/build-script false-positive review required
       # before changing any edge. Pinning the tool makes a future report change
       # reviewable instead of inheriting whatever release is current that day.
@@ -1470,12 +1009,7 @@ jobs:
 
   secret_scan:
     name: full-history and worktree secret scan
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # The self-hosted runners. `runs-on: ubuntu-latest` alone resolves to
-    # a GitHub-hosted runner even when a self-hosted one carries that label, so
-    # naming `self-hosted` is what routes here. No job here needs the
-    # docker-build label.
-    runs-on: [self-hosted, Linux]
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     steps:
@@ -1487,8 +1021,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          # One pinned archive per runner architecture: X64 or ARM64.
-          # The evidence step records the digest checked here.
+          # The pinned archive and digest are selected by runner architecture.
           case "$RUNNER_ARCH" in
             X64) platform=linux_x64; expected_sha256="$GITLEAKS_LINUX_X64_SHA256" ;;
             ARM64) platform=linux_arm64; expected_sha256="$GITLEAKS_LINUX_ARM64_SHA256" ;;
@@ -1568,15 +1101,13 @@ jobs:
           )
           PY
 
-      # Never upload a non-empty finding report. `--redact=100` protects the
-      # obvious fields, but an unmatched surrounding line or commit message is
-      # still security-sensitive until a maintainer reviews it.
+      # Upload only the zero-findings metadata generated after both raw reports
+      # are verified empty. Raw reports and commit lists stay on the VM.
       - name: retain successful redacted secret-scan evidence
         if: success()
-        run: |
-          bash .github/release/retain_outputs.sh gitleaks-evidence \
-            "$RUNNER_TEMP/gitleaks-version.txt" \
-            "$RUNNER_TEMP/gitleaks-history.json" \
-            "$RUNNER_TEMP/gitleaks-worktree.json" \
-            "$RUNNER_TEMP/gitleaks-commits.txt" \
-            "$RUNNER_TEMP/gitleaks-metadata.json"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gitleaks-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gitleaks-metadata.json
+          if-no-files-found: error
+          retention-days: 3

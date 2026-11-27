@@ -1,6 +1,6 @@
 # Read a doctor report
 
-Run `atune doctor --study <path>` to find search-space choices that may waste trials. It reads completed trials and does not change the study.
+Run `atune doctor --study <path>` to find choices that may waste trials. It reads completed trials without changing the study.
 
 ## The findings
 
@@ -14,7 +14,7 @@ Run `atune doctor --study <path>` to find search-space choices that may waste tr
 | Sampler mismatch | The configured sampler does not fit the realised study | Choose a sampler for the next run |
 | Budget starved | Too few completed trials for the configured sampler | Run more trials or tune fewer parameters |
 
-The doctor needs at least eight completed trials. Inert findings also require 32. A braked open bound reports `Growth stopped` instead of conflicting boundary-pressure advice. Below the thresholds, skipped checks appear under *Not checked*.
+At least eight completed trials are required; `Inert` needs 32. A safety-braked open bound reports `Growth stopped`, avoiding conflicting boundary advice. Checks below these thresholds appear under *Not checked*.
 
 ## A worked example
 
@@ -28,7 +28,7 @@ $ atune doctor --study demo.atj --sampler tpe
   Try: x=uniform(0, 200)
 ```
 
-The `Try:` value is a suggested replacement you can pass back to `--param`. It is advice only; widening and rerunning starts a new study unless you transfer completed trials from the old one.
+The `Try:` value replaces `--param`. Widening starts a new study; transfer completed trials if you need to keep them.
 
 ## Reading it by script
 
@@ -52,15 +52,15 @@ Python's `study.diagnose(sampler="tpe")` returns the same data as a dict.
 
 ## Naming the sampler
 
-Sampler mismatch and budget-starved checks need the sampler, which is runtime configuration and is not stored in the journal. Pass `--sampler` when known; without it those checks are listed as unchecked. Other findings still run.
+The journal does not store the sampler. Pass `--sampler` to check for a mismatch or starved budget; without it, those checks are unchecked and the rest still run.
 
 ## No declared space required
 
-The doctor uses recorded trials and any persisted growth policy. It also works on define-by-run studies and imported Optuna studies. Imported studies do not record a sampler, so sampler-specific checks remain unchecked.
+It uses recorded trials and any persisted growth policy. It supports define-by-run and imported Optuna studies.
 
 ## What doctor does not do
 
-Findings are advice; nothing is applied automatically. Changing a parameter's scale starts new history for that parameter. Rust users can use `atune::transfer::seed_study` to carry completed trials into a new study.
+Rust users can use `atune::transfer::seed_study` to carry completed trials into a new study.
 
 ## Where to go next
 

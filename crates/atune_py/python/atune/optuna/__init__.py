@@ -1,16 +1,16 @@
-"""Optuna 5 compatibility facade over atune.
+"""Optuna 5 compatible API backed by atune where supported.
 
-Replace ``import optuna`` with ``import atune.optuna as optuna``. Supported
-studies, trials, samplers, pruners and distributions run natively; importing
-this package does not import Optuna. A configuration atune cannot run (for
-example, a custom sampler or Optuna database) falls back to installed Optuna
-and emits :class:`~atune.optuna.exceptions.OptunaFallbackWarning`. Use
-:func:`set_fallback` to forbid fallback. Undefined modules resolve from
-installed Optuna when available.
+Use ``import atune.optuna as optuna`` in place of ``import optuna``. Importing
+the facade does not import Optuna. Supported studies, trials, samplers,
+pruners and distributions run on atune. Configurations that need features
+atune does not provide, such as a custom sampler or an Optuna database, run on
+installed Optuna and emit :class:`~atune.optuna.exceptions.OptunaFallbackWarning`.
+Call :func:`set_fallback` to forbid this fallback. Names the facade does not
+define resolve from installed Optuna when available.
 
-Facade objects expose atune-only attributes, and ``create_study`` accepts
-atune keywords and sampler/scheduler handles. See the migration guide for
-behavioral differences: ``docs/howto/migrate-from-optuna.md``.
+Facade objects also expose atune-specific attributes. ``create_study`` accepts
+atune keywords and sampler or scheduler handles. See
+``docs/howto/migrate-from-optuna.md`` for behavioral differences.
 """
 
 from __future__ import annotations

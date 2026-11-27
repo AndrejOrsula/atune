@@ -21,17 +21,17 @@ pub(crate) fn canvas_label(session: &Session) -> String {
     let model = canvas_model(session.view.map);
     let chart = canvas_chart(session);
     let policy = if problem.is_learner() {
-        ", and an animation of the best completed trial's policy balancing the pole"
+        " The animation shows the best completed trial's policy balancing the pole."
     } else {
         ""
     };
     let drawing = if problem.landscape().is_some() && session.brush.kind.is_some() {
-        " With drawing on, a click or drag on the heatmap adds valleys or hills to the formula."
+        " With drawing on, click or drag on the heatmap to add a hill or valley to the formula."
     } else {
         ""
     };
     format!(
-        "Heatmap of {function} with the sampled points{model}, and {chart}{policy}. The same values are listed in the trial table below.{drawing}"
+        "Heatmap of {function}. Sampled points are shown{model}. {chart}{policy} Trial values are listed below.{drawing}"
     )
 }
 
@@ -40,7 +40,7 @@ fn canvas_function(problem: &Problem) -> String {
         "your custom function".to_owned()
     } else if problem.is_learner() {
         format!(
-            "the {} landscape, each cell the value of one full training run,",
+            "the {} landscape, where each cell shows the value from a full training run",
             problem.label()
         )
     } else {
@@ -52,10 +52,10 @@ fn canvas_model(map: ModelMap) -> String {
     match map {
         ModelMap::Off => String::new(),
         ModelMap::Mean => {
-            ", a map of the values a Gaussian process fitted to the trials predicts".to_owned()
+            " alongside a Gaussian process map of values predicted from the trials".to_owned()
         }
-        ModelMap::Deviation => ", a map of that model's uncertainty".to_owned(),
-        ModelMap::Improvement => ", a map of that model's expected improvement".to_owned(),
+        ModelMap::Deviation => " alongside a map of that model's uncertainty".to_owned(),
+        ModelMap::Improvement => " alongside a map of that model's expected improvement".to_owned(),
     }
 }
 
@@ -64,14 +64,14 @@ fn canvas_chart(session: &Session) -> &'static str {
     let problem = &config.problem;
     match session.view.chart {
         ChartKind::Values if config.sampler.has_cost() => {
-            "a chart of each trial's value against its cost with the Pareto front"
+            "The chart compares each trial's value and cost and shows the Pareto front."
         }
-        ChartKind::Values => "a chart of each trial's value with the best value so far",
-        ChartKind::Gap => "a log-scale chart of each trial's gap to the minimum",
+        ChartKind::Values => "The chart shows each trial's value and the best value so far.",
+        ChartKind::Gap => "A log-scale chart shows each trial's gap to the minimum.",
         ChartKind::Params if problem.is_learner() => {
-            "a chart of each trial's log10 step size and log10 noise"
+            "The chart shows each trial's log10 step size and log10 noise."
         }
-        ChartKind::Params => "a chart of each trial's x and y",
+        ChartKind::Params => "The chart shows each trial's x and y.",
     }
 }
 
@@ -88,11 +88,11 @@ fn model_base(config: &RunConfig, map: ModelMap, sampler: &str) -> String {
     match map {
         ModelMap::Off => "The model map is off.".to_owned(),
         _ if config.sampler == SamplerChoice::GpEi => format!(
-            "The model map is the Gaussian process GP-EI fits to the completed trials: once {} have completed, GP-EI proposes each next point from it.",
+            "GP-EI fits a Gaussian process to completed trials. After {} trials have completed, it uses the fit to choose each next point.",
             belief::GP_WARMUP
         ),
         _ => format!(
-            "The model map fits atune's Gaussian process, the model behind GP-EI, to this run's completed trials. {sampler} does not use it; the map shows what that model infers from {sampler}'s points."
+            "The map shows GP-EI's Gaussian process predictions from this run's completed trials. {sampler} does not use that model."
         ),
     }
 }
@@ -102,42 +102,42 @@ fn model_overlay(config: &RunConfig, map: ModelMap) -> &'static str {
         ModelMap::Off => "",
         ModelMap::Mean => {
             if config.problem.is_learner() {
-                " It shows the predicted value in the heatmap's colors; the diamond marks the predicted lowest point."
+                " Colors show the predicted value; the diamond marks the lowest prediction."
             } else {
-                " It shows the predicted value in the colors of f(x, y); the diamond marks the predicted lowest point."
+                " Colors show the predicted value of f(x, y); the diamond marks the lowest prediction."
             }
         }
         ModelMap::Deviation => {
-            " It shows the model's standard deviation, which is largest far from every trial."
+            " Colors show the model's standard deviation, which is highest far from the sampled trials."
         }
         ModelMap::Improvement => {
-            " It shows the expected improvement over the lowest completed value, on a log scale; the diamond marks its highest point."
+            " Colors show expected improvement over the lowest completed value on a log scale; the diamond marks its highest point."
         }
     }
 }
 
 fn append_sampler_note(config: &RunConfig, map: ModelMap, note: &mut String) {
     if map != ModelMap::Off && config.sampler.has_cost() {
-        note.push_str(" For CARBS the model fits the value, not the cost.");
+        note.push_str(" For CARBS, the model fits value; cost is a separate objective.");
     }
     if config.sampler == SamplerChoice::Tpe {
         if config.scheduler == SchedulerChoice::None {
             let _ = write!(
                 note,
-                " Gold rings mark TPE's good set, the min(⌈n/{}⌉, {}) lowest values its density l(x) is fitted to, from trial {} on.",
+                " Gold rings mark TPE's good set: the min(⌈n/{}⌉, {}) lowest values used to fit its l(x) density, starting with trial {}.",
                 belief::TPE_SPLIT_DIVISOR,
                 belief::TPE_SPLIT_CAP,
                 belief::TPE_STARTUP + 1
             );
         } else {
             note.push_str(
-                " TPE's good set is drawn only without a scheduler, when every trial completes.",
+                " TPE's good set appears only without a scheduler, when every trial completes.",
             );
         }
     }
     if config.sampler == SamplerChoice::Cmaes {
         note.push_str(
-            " Pink ellipses trace CMA-ES's search distribution one (solid) and two (dashed) standard deviations around its mean (the pink dot).",
+            " Pink ellipses show CMA-ES's search distribution one (solid) and two (dashed) standard deviations from its mean (the pink dot).",
         );
     }
 }
@@ -160,7 +160,33 @@ pub(crate) fn row_cells(record: &TrialRecord) -> Vec<String> {
 pub(crate) fn status_sentence(controller: &Controller) -> String {
     let config = controller.config();
     let done = controller.trials_created();
-    let sampler = format!(
+    let sampler = run_description(config);
+    match controller.status() {
+        Status::Ready => format!(
+            "Ready to run {sampler}. Seed {}, {} trials. Press Start or Step.",
+            config.seed, config.budget
+        ),
+        Status::Running => format!("Running: {sampler}."),
+        Status::Paused(reason) => pause_sentence(*reason, done, config.budget),
+        Status::Done => format!(
+            "Finished {sampler} after {done} trials. {}",
+            best_sentence(controller)
+        ),
+        Status::Failed(message) => format!("Stopped after {done} trials: {message}"),
+    }
+}
+
+fn pause_sentence(reason: PauseReason, done: u64, budget: u64) -> String {
+    match reason {
+        PauseReason::User => format!("Paused after {done} of {budget} trials."),
+        PauseReason::Hidden => format!(
+            "The page was hidden, so the run paused after {done} of {budget} trials. Press Resume to continue."
+        ),
+    }
+}
+
+fn run_description(config: &RunConfig) -> String {
+    format!(
         "{} on {} with {}",
         config.sampler.label(),
         config.problem.label(),
@@ -168,26 +194,7 @@ pub(crate) fn status_sentence(controller: &Controller) -> String {
             SchedulerChoice::None => "no scheduler".to_owned(),
             scheduler => scheduler.label().to_owned(),
         }
-    );
-    match controller.status() {
-        Status::Ready => format!(
-            "Ready: {sampler}, seed {}, {} trials. Press Start or Step.",
-            config.seed, config.budget
-        ),
-        Status::Running => format!("Running {sampler}."),
-        Status::Paused(PauseReason::User) => {
-            format!("Paused after {done} of {} trials.", config.budget)
-        }
-        Status::Paused(PauseReason::Hidden) => format!(
-            "Paused after {done} of {} trials because the page was hidden. Press Resume to continue.",
-            config.budget
-        ),
-        Status::Done => format!(
-            "Done: {sampler} ran {done} trials. {}",
-            best_sentence(controller)
-        ),
-        Status::Failed(message) => format!("Stopped after {done} trials: {message}"),
-    }
+    )
 }
 
 pub(crate) fn summary_sentence(controller: &Controller) -> String {
@@ -237,7 +244,7 @@ fn best_sentence(controller: &Controller) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "Lowest completed value so far: {:.4} (trial {}, {at}). {reference}",
+                "Best completed trial: value {:.4} (trial {}, {at}). {reference}",
                 best.value, best.number
             )
         },
@@ -302,7 +309,7 @@ mod tests {
         ));
         assert_eq!(
             label,
-            "Heatmap of the Rastrigin function with the sampled points, and a chart of each trial's value with the best value so far. The same values are listed in the trial table below."
+            "Heatmap of the Rastrigin function. Sampled points are shown. The chart shows each trial's value and the best value so far. Trial values are listed below."
         );
         let label = canvas_label(&session(
             Problem::Cartpole,
@@ -312,7 +319,7 @@ mod tests {
         ));
         assert_eq!(
             label,
-            "Heatmap of the CartPole landscape, each cell the value of one full training run, with the sampled points, a map of the values a Gaussian process fitted to the trials predicts, and a chart of each trial's log10 step size and log10 noise, and an animation of the best completed trial's policy balancing the pole. The same values are listed in the trial table below."
+            "Heatmap of the CartPole landscape, where each cell shows the value from a full training run. Sampled points are shown alongside a Gaussian process map of values predicted from the trials. The chart shows each trial's log10 step size and log10 noise. The animation shows the best completed trial's policy balancing the pole. Trial values are listed below."
         );
     }
 
@@ -323,28 +330,28 @@ mod tests {
                 ModelMap::Deviation,
                 ChartKind::Gap,
                 SamplerChoice::Tpe,
-                ", a map of that model's uncertainty, and a log-scale chart of each trial's gap to the minimum.",
+                " alongside a map of that model's uncertainty. A log-scale chart shows each trial's gap to the minimum.",
             ),
             (
                 ModelMap::Improvement,
                 ChartKind::Params,
                 SamplerChoice::Tpe,
-                ", a map of that model's expected improvement, and a chart of each trial's x and y.",
+                " alongside a map of that model's expected improvement. The chart shows each trial's x and y.",
             ),
             (
                 ModelMap::Off,
                 ChartKind::Values,
                 SamplerChoice::Carbs,
-                ", and a chart of each trial's value against its cost with the Pareto front.",
+                ". The chart compares each trial's value and cost and shows the Pareto front.",
             ),
         ];
         for (map, chart, sampler, expected) in cases {
             let label = canvas_label(&session(Problem::Ackley, sampler, chart, map));
             let shown = label
-                .strip_prefix("Heatmap of the Ackley function with the sampled points")
+                .strip_prefix("Heatmap of the Ackley function. Sampled points are shown")
                 .unwrap();
             assert_eq!(
-                shown.strip_suffix(" The same values are listed in the trial table below."),
+                shown.strip_suffix(" Trial values are listed below."),
                 Some(expected)
             );
         }
@@ -352,14 +359,14 @@ mod tests {
 
     #[test]
     fn only_a_custom_function_with_drawing_on_mentions_the_brush() {
-        const DRAWING: &str = " With drawing on, a click or drag on the heatmap adds valleys or hills to the formula.";
+        const DRAWING: &str = " With drawing on, click or drag on the heatmap to add a hill or valley to the formula.";
         let mut drawing = session(
             custom(),
             SamplerChoice::Tpe,
             ChartKind::Values,
             ModelMap::Off,
         );
-        assert!(canvas_label(&drawing).starts_with("Heatmap of your custom function with"));
+        assert!(canvas_label(&drawing).starts_with("Heatmap of your custom function."));
         assert!(!canvas_label(&drawing).ends_with(DRAWING));
         drawing.brush.kind = Some(BrushKind::Hill);
         assert!(canvas_label(&drawing).ends_with(DRAWING));
@@ -396,7 +403,7 @@ mod tests {
                 Problem::Ackley
             ),
             format!(
-                "The model map is the Gaussian process GP-EI fits to the completed trials: once {} have completed, GP-EI proposes each next point from it. It shows the model's standard deviation, which is largest far from every trial.",
+                "GP-EI fits a Gaussian process to completed trials. After {} trials have completed, it uses the fit to choose each next point. Colors show the model's standard deviation, which is highest far from the sampled trials.",
                 belief::GP_WARMUP
             )
         );
@@ -407,21 +414,28 @@ mod tests {
                 ModelMap::Mean,
                 Problem::Ackley
             ),
-            "The model map fits atune's Gaussian process, the model behind GP-EI, to this run's completed trials. Random does not use it; the map shows what that model infers from Random's points. It shows the predicted value in the colors of f(x, y); the diamond marks the predicted lowest point."
+            "The map shows GP-EI's Gaussian process predictions from this run's completed trials. Random does not use that model. Colors show the predicted value of f(x, y); the diamond marks the lowest prediction."
         );
         assert!(
-            note(SamplerChoice::Random, SchedulerChoice::None, ModelMap::Mean, Problem::Cartpole)
-                .ends_with(" It shows the predicted value in the heatmap's colors; the diamond marks the predicted lowest point.")
+            note(
+                SamplerChoice::Random,
+                SchedulerChoice::None,
+                ModelMap::Mean,
+                Problem::Cartpole
+            )
+            .ends_with(
+                " Colors show the predicted value; the diamond marks the lowest prediction."
+            )
         );
         assert!(
             note(SamplerChoice::Random, SchedulerChoice::None, ModelMap::Improvement, Problem::Ackley)
-                .ends_with(" It shows the expected improvement over the lowest completed value, on a log scale; the diamond marks its highest point.")
+                .ends_with(" Colors show expected improvement over the lowest completed value on a log scale; the diamond marks its highest point.")
         );
     }
 
     #[test]
     fn the_model_note_adds_each_samplers_overlay() {
-        const CARBS: &str = " For CARBS the model fits the value, not the cost.";
+        const CARBS: &str = " For CARBS, the model fits value; cost is a separate objective.";
         let note =
             |sampler, scheduler, map| model_note(&config(Problem::Ackley, sampler, scheduler), map);
         assert!(note(SamplerChoice::Carbs, SchedulerChoice::None, ModelMap::Mean).ends_with(CARBS));
@@ -433,23 +447,23 @@ mod tests {
             !note(SamplerChoice::Random, SchedulerChoice::None, ModelMap::Mean).contains(CARBS)
         );
 
-        let rings = format!(
-            " Gold rings mark TPE's good set, the min(⌈n/{}⌉, {}) lowest values its density l(x) is fitted to, from trial {} on.",
+        let rings = note(SamplerChoice::Tpe, SchedulerChoice::None, ModelMap::Off);
+        let split = format!(
+            "min(⌈n/{}⌉, {}) lowest values",
             belief::TPE_SPLIT_DIVISOR,
-            belief::TPE_SPLIT_CAP,
-            belief::TPE_STARTUP + 1
+            belief::TPE_SPLIT_CAP
         );
-        assert_eq!(
-            note(SamplerChoice::Tpe, SchedulerChoice::None, ModelMap::Off),
-            format!("The model map is off.{rings}")
-        );
+        assert!(rings.starts_with("The model map is off. Gold rings mark TPE's good set"));
+        assert!(rings.contains(&split));
+        assert!(rings.contains("l(x) density"));
+        assert!(rings.contains(&format!("trial {}", belief::TPE_STARTUP + 1)));
         assert_eq!(
             note(SamplerChoice::Tpe, SchedulerChoice::Median, ModelMap::Off),
-            "The model map is off. TPE's good set is drawn only without a scheduler, when every trial completes."
+            "The model map is off. TPE's good set appears only without a scheduler, when every trial completes."
         );
         assert_eq!(
             note(SamplerChoice::Cmaes, SchedulerChoice::None, ModelMap::Off),
-            "The model map is off. Pink ellipses trace CMA-ES's search distribution one (solid) and two (dashed) standard deviations around its mean (the pink dot)."
+            "The model map is off. Pink ellipses show CMA-ES's search distribution one (solid) and two (dashed) standard deviations from its mean (the pink dot)."
         );
     }
 
@@ -486,13 +500,13 @@ mod tests {
         assert_eq!(
             status_sentence(&controller),
             format!(
-                "Ready: TPE on Ackley with Median, seed {seed}, {MIN_BUDGET} trials. Press Start or Step."
+                "Ready to run TPE on Ackley with Median. Seed {seed}, {MIN_BUDGET} trials. Press Start or Step."
             )
         );
         assert!(controller.start());
         assert_eq!(
             status_sentence(&controller),
-            "Running TPE on Ackley with Median."
+            "Running: TPE on Ackley with Median."
         );
         assert!(controller.tick());
         assert!(controller.pause(PauseReason::User));
@@ -505,14 +519,14 @@ mod tests {
         assert_eq!(
             status_sentence(&controller),
             format!(
-                "Paused after 1 of {MIN_BUDGET} trials because the page was hidden. Press Resume to continue."
+                "The page was hidden, so the run paused after 1 of {MIN_BUDGET} trials. Press Resume to continue."
             )
         );
 
         let done = finished(Problem::Ackley);
         let sentence = status_sentence(&done);
         assert!(
-            sentence.starts_with(&format!("Done: Random on Ackley with no scheduler ran {MIN_BUDGET} trials. Lowest completed value so far: ")),
+            sentence.starts_with(&format!("Finished Random on Ackley with no scheduler after {MIN_BUDGET} trials. Best completed trial: value ")),
             "{sentence}"
         );
     }
@@ -535,7 +549,7 @@ mod tests {
         assert_eq!(
             summary_sentence(&done),
             format!(
-                "Trials: {MIN_BUDGET} of {MIN_BUDGET}. Lowest completed value so far: {:.4} (trial {}, x = {:.4}, y = {:.4}). The global minimum is 0 at (0, 0).",
+                "Trials: {MIN_BUDGET} of {MIN_BUDGET}. Best completed trial: value {:.4} (trial {}, x = {:.4}, y = {:.4}). The global minimum is 0 at (0, 0).",
                 best.value, best.number, best.params[0], best.params[1]
             )
         );

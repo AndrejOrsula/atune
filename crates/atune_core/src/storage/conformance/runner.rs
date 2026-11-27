@@ -115,8 +115,8 @@ pub fn check_absurd_inputs_do_not_panic(new_storage: &dyn Fn() -> Box<dyn Storag
 ///
 /// Prefer [`storage_conformance_tests!`](crate::storage_conformance_tests),
 /// which gives one `#[test]` per invariant and therefore a far better failure
-/// report. This entry point exists for smoke checks and for callers that want
-/// the suite inside a single test.
+/// report. Use this entry point for a quick check or when the suite must run
+/// inside one test.
 ///
 /// ```
 /// use atune_core::storage::{MemStorage, Storage};
@@ -167,9 +167,8 @@ pub fn run_all(new_storage: &dyn Fn() -> Box<dyn Storage>) {
 /// `true` if the concurrent checks have a thread implementation on this
 /// target and feature set.
 ///
-/// Useful in a backend's own test suite to assert that CI is exercising the
-/// racy invariants rather than skipping them: assert it is `true` in whichever
-/// build you consider your release gate.
+/// Backend tests can assert this is `true` in builds that must exercise the
+/// concurrent invariants.
 ///
 /// ```
 /// use atune_core::storage::conformance::runs_concurrent_checks;

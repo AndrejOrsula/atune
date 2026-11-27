@@ -276,7 +276,7 @@ mod tests {
     }
 
     /// Independent copy of the original bounded ancestor walk, used as the
-    /// behavior oracle for varied parent graphs.
+    /// regression check for varied parent graphs.
     fn reference_depths(entries: &[LineageEntry]) -> Vec<usize> {
         let index: BTreeMap<_, _> = entries
             .iter()

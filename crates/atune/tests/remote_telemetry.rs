@@ -1,10 +1,4 @@
-//! The remote client's metric call sites, captured.
-//!
-//! `atune_core`'s own tests pin the *shape* of a metric event — its names and
-//! its field set. What they cannot show is that anything ever emits one, or
-//! that the two halves of a call can be joined back together, which is the
-//! only reason the operation id is on the event at all. That is what this
-//! file checks, over a real socket.
+//! Captures metrics emitted by remote calls over a real socket.
 #![cfg(feature = "remote")]
 
 use atune::remote;
@@ -24,8 +18,7 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Record};
 use tracing::{Subscriber, span, subscriber};
 
-/// One captured metric event, as an exporter would see it: two label strings,
-/// a value, and the operation it belongs to.
+/// Fields captured from one metric event.
 #[derive(Debug, Default, Clone)]
 struct Event {
     fields: BTreeMap<String, String>,
@@ -97,32 +90,10 @@ impl Subscriber for Capture {
     fn exit(&self, _span: &span::Id) {}
 }
 
-/// Raises the process-global `tracing` state once, so a *scoped* subscriber can
-/// be heard at all.
-///
-/// `tracing`'s macros consult the global max-level filter and the cached
-/// per-callsite `Interest` before they consult any subscriber, and both are
-/// derived from the **global** default — which, with only `with_default` in
-/// play, is `NoSubscriber`. A permissive global default installed once puts
-/// those two gates in a state where the scoped subscribers below are actually
-/// asked.
-///
-/// Without it the first scoped capture in a fresh process sees nothing:
-/// `a_remote_call_emits_a_joinable_queue_time_and_latency` failed **10 runs out
-/// of 10** under `--test-threads=1`, where it is the one that runs first, and
-/// about 1 in 10 with the default thread count, where its sibling sometimes
-/// warms the gates first. The claim was never wrong — the events are emitted —
-/// but nothing could hear them.
-///
-/// The same fix, for the same mechanism, as `atune_core`'s
-/// `telemetry::tests::open_global_gates` (first measured in `study::handle`), which measured 0
-/// failures in 80 after it. This file is the copy that missed it; the two
-/// cannot share one helper, because they are different binaries.
-///
-/// A permissive default changes nothing either test asserts: it answers `true`
-/// and discards, so the "no subscriber installed" half below still runs with no
-/// *capturing* subscriber, and now genuinely emits rather than being filtered
-/// out before it can — which is the stronger version of that equivalence claim.
+/// Installs a process-wide subscriber so `tracing` callsites register interest
+/// before scoped captures run. It accepts and discards events; only the scoped
+/// `Capture` subscriber records them. Integration tests run in a separate
+/// binary from `atune_core`'s telemetry tests, so each binary needs this setup.
 fn open_the_global_gates() {
     struct Permissive;
     impl Subscriber for Permissive {
@@ -146,9 +117,7 @@ fn open_the_global_gates() {
     });
 }
 
-/// Every remote call emits its queue time and its latency, and the two carry
-/// the same operation id so an operator can tell "waiting for the handle" from
-/// "waiting for the server" *for one call* rather than in aggregate.
+/// Queue-time and latency events from one call carry the same operation id.
 #[test]
 fn a_remote_call_emits_a_joinable_queue_time_and_latency() -> Result<(), &'static str> {
     open_the_global_gates();
@@ -452,9 +421,8 @@ fn sync_restarts_an_expired_walk_once_then_returns_the_session_error() -> Result
     Ok(())
 }
 
-/// An expired pinned page produces one explicit, bounded restart event. The
-/// event carries only its closed reason and a join value; study/trial payloads
-/// never enter the telemetry record.
+/// An expired pinned page emits one restart event with its reason and operation
+/// id, without study or trial data.
 #[test]
 fn an_expired_page_emits_a_distinct_restart_event() -> Result<(), &'static str> {
     open_the_global_gates();
@@ -519,9 +487,7 @@ fn an_expired_page_emits_a_distinct_restart_event() -> Result<(), &'static str> 
     Ok(())
 }
 
-/// Telemetry-off equivalence: with no subscriber installed, the same calls
-/// return the same answers. A metric that could change a result would not be a
-/// measurement.
+/// Calls return the same results with and without a capturing subscriber.
 #[test]
 fn the_same_calls_behave_identically_with_no_subscriber_installed() -> Result<(), &'static str> {
     open_the_global_gates();

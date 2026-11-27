@@ -1,6 +1,6 @@
 //! Forest-fANOVA importance, for cross-checking the in-house PED-ANOVA ranking.
 //!
-//! The oracle helper. It fits the [`fanova`] crate's random-forest fANOVA
+//! This cross-check fits the [`fanova`] crate's random-forest fANOVA
 //! to a study's completed trials and returns a per-parameter importance ranking
 //! — an estimator **independent** of atune's own PED-ANOVA (a random-forest
 //! variance decomposition versus a closed-form Parzen-density divergence), so

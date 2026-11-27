@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Fail-closed offline classifier for Python ASan/LSan reports.
 
-The checker has no suppression database and never writes a baseline. The
+The checker has no suppression database and never writes a baseline.  The
 caller supplies the complete run identity and an explicitly reviewed
-baseline. An empty baseline accepts only a genuinely clean process with a
-successful exit status. An unsuppressed leak report keeps LeakSanitizer's
+baseline.  An empty baseline accepts only a genuinely clean process with a
+successful exit status.  An unsuppressed leak report keeps LeakSanitizer's
 ordinary non-zero status; accepting it requires a reviewed bounded baseline
-and separate, identity-bound workload-completion evidence. No sanitizer
+and separate, identity-bound workload-completion evidence.  No sanitizer
 ``exitcode`` override is part of this contract: an ASan address error or a
 crash remains a failure even if a caller supplies misleading completion data.
 
 Control and completion evidence contain an immutable artifact SHA and an
-explicit independent-review assertion. This checker validates their shape
+explicit independent-review assertion.  This checker validates their shape
 and binds the supplied hashes to the capture, but it does not read those
 external artifacts or replace the required human-independent review.
 
@@ -20,9 +20,9 @@ baseline when a control process from the same job reproduces it: the
 installed-wheel lifecycle probe's own file, run on the same sanitizer
 interpreter with ``--atune-free-control``, which imports NumPy through the
 probe's call chain, holds the NumPy capsule references rust-numpy holds, and
-never imports atune. Every probe leak stack must appear in the control's
+never imports atune.  Every probe leak stack must appear in the control's
 report with the same kind and the same full normalized frames, and with no
-more bytes or objects. No totals are subtracted, nothing matches by library
+more bytes or objects.  No totals are subtracted, nothing matches by library
 or function name, and a stack with an unresolved frame or a frame in atune's
 package never passes.
 """
@@ -141,7 +141,7 @@ def normalize_frame(frame: str) -> str:
     """Normalize one raw frame while retaining identity-bearing text.
 
     Only a leading sanitizer PID marker and the leading program counter are
-    removed. Function names, source paths, module paths, module offsets,
+    removed.  Function names, source paths, module paths, module offsets,
     build IDs, and frame order remain part of the signature.
     """
 
@@ -161,7 +161,7 @@ def _normalize_report_frame(frame: str) -> str:
     """Normalize a report frame while retaining unresolved raw evidence.
 
     The actual sanitizer can emit an unknown-module tail frame containing a
-    valid raw PC. Keep that frame in the parsed report so diagnostics remain
+    valid raw PC.  Keep that frame in the parsed report so diagnostics remain
     reviewable; :func:`normalize_frame` and baseline validation still reject
     the unresolved identity, so it can never establish acceptance.
     """
@@ -1111,7 +1111,7 @@ def classify_against_control(
 ) -> dict[str, Any]:
     """Classify one probe log against its same-job atune-free control.
 
-    A clean status-zero probe is accepted. A leak report must keep status
+    A clean status-zero probe is accepted.  A leak report must keep status
     one, and each of its exact stacks must appear in the control's report
     with no more bytes or objects.
     """

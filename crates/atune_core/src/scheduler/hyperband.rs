@@ -73,7 +73,7 @@ pub struct HyperbandPruner {
     min_resource: u64,
     max_resource: u64,
     reduction_factor: u32,
-    /// Which objective dimension to gate on.
+    /// Objective dimension used for rung comparisons.
     obj: usize,
 }
 
@@ -123,7 +123,7 @@ impl HyperbandPruner {
         Self::try_new(min_resource, max_resource, super::DEFAULT_REDUCTION_FACTOR)
     }
 
-    /// Selects which objective dimension to gate on (default `0`), propagating it
+    /// Selects the objective dimension used for rung comparisons (default `0`), propagating it
     /// to every bracket.
     #[must_use]
     pub fn with_objective(mut self, objective_index: usize) -> Self {
@@ -255,8 +255,8 @@ mod tests {
         }
     }
 
-    /// A trial in bracket 0 is gated at that bracket's first rung; a trial that
-    /// crc32 places in a different bracket is not gated at the same step.
+    /// Bracket 0 compares trials at its first rung. A trial that crc32 places
+    /// in another bracket is not compared at that step.
     #[test]
     fn gating_happens_only_at_the_trials_own_bracket_rungs() {
         let hb = HyperbandPruner::try_new(1, 27, 3).unwrap();
@@ -280,7 +280,7 @@ mod tests {
             Decision::Continue
         );
 
-        // A trial whose bracket starts above 1 is not gated at step 1 at all.
+        // A trial whose bracket starts above 1 is not compared at step 1.
         let bracket = rung::bracket_of(STUDY, higher, 4);
         let first_rung = hb_first_rung(&hb, bracket);
         if first_rung > 1 {

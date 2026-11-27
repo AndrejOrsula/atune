@@ -4,9 +4,8 @@ Why this file exists: a site build exercises the *happy* path of every macro on
 every page, and none of the failures the module was written to raise. The link
 resolver made that gap load-bearing — an unknown symbol, an ambiguous one and a
 crate on neither policy list are all unreachable from `mkdocs build`, and so is
-**the released branch of the Rust-link rule**, because nothing is released.
-Publishing `atune 0.1` is supposed to change which branch runs and no line of
-any page; this is the only place that claim is checked.
+**the released branch of the Rust-link policy**, which an unreleased local build
+may not exercise. The branch selection must change without changing page source.
 
 `macros.py` is imported the way `mkdocs-macros` imports it — by path, and
 **never registered in `sys.modules`** (see that module's `Language` docstring:
@@ -40,12 +39,12 @@ SITE_URL = "https://andrejorsula.github.io/atune/"
 
 @pytest.fixture(autouse=True)
 def _unreleased(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every test starts from "nothing is released", whatever the shell says.
+    """Every test starts from the default site version, whatever the shell says.
 
     `$ATUNE_DOCS_VERSION` is the resolver's only environmental input, so a
     developer who happens to have it exported would otherwise send half of these
     tests down the docs.rs branch. Measured before this fixture existed:
-    `ATUNE_DOCS_VERSION=0.1 pytest docs/_build` failed two tests that say nothing
+    `ATUNE_DOCS_VERSION=1.0 pytest docs/_build` failed two tests that say nothing
     about versions. The released-branch tests set it themselves.
     """
     monkeypatch.delenv("ATUNE_DOCS_VERSION", raising=False)
@@ -187,14 +186,7 @@ def test_the_one_colliding_key_is_ambiguous_and_lang_resolves_it() -> None:
 
 
 def test_the_rust_section_now_reaches_unpublished_crates() -> None:
-    """The Rust-link rule's second branch has real data since the crate-root keys were added.
-
-    Until the crate-root keys existed, every `rust:` value began with `atune` or
-    `atune_core` — both published — so `policy.unpublished_crates` was policy with
-    nothing behind it. `atune_py` is the one crate that stays out: its
-    lib target is named `atune`, so `cargo doc` writes it into the facade's
-    directory and it has no tree of its own.
-    """
+    """The link map covers crates whose reference pages are not on docs.rs."""
     macros = macros_for()
     api_map = macros._api_map()
     crates = {path.split("/", 1)[0] for path in api_map["rust"].values()}
@@ -238,11 +230,11 @@ def test_a_missing_section_is_an_error(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# The Rust-link rule, both branches
+# Rust-link policy, both branches
 # ---------------------------------------------------------------------------
 
 
-def test_a_rust_symbol_resolves_self_hosted_when_nothing_is_released() -> None:
+def test_an_unreleased_rust_symbol_resolves_to_the_versioned_site_reference() -> None:
     macros = macros_for()
     assert macros.api("atune::Study") == (
         "[`atune::Study`](https://andrejorsula.github.io/atune/dev/api/rust/atune/"
@@ -250,14 +242,14 @@ def test_a_rust_symbol_resolves_self_hosted_when_nothing_is_released() -> None:
     )
 
 
-def test_a_released_version_sends_a_published_crate_to_docs_rs(
+def test_a_released_site_version_sends_a_published_crate_to_docs_rs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The branch turns on at release, which no site build can reach."""
-    monkeypatch.setenv("ATUNE_DOCS_VERSION", "0.1")
+    """Exercise the released-site branch with an explicit version."""
+    monkeypatch.setenv("ATUNE_DOCS_VERSION", "1.2.3")
     macros = macros_for()
     assert macros.api("atune::Study") == (
-        "[`atune::Study`](https://docs.rs/atune/0.1/atune/struct.Study.html)"
+        "[`atune::Study`](https://docs.rs/atune/1.2.3/atune/struct.Study.html)"
     )
 
 
@@ -266,19 +258,19 @@ def test_a_released_version_keeps_an_unpublished_crate_self_hosted(
     tmp_path: Path,
 ) -> None:
     """Spliced: see `spliced_map` — the committed map has no such path."""
-    monkeypatch.setenv("ATUNE_DOCS_VERSION", "0.1")
+    monkeypatch.setenv("ATUNE_DOCS_VERSION", "1.2.3")
     macros = macros_for()
     macros.API_LINKS = spliced_map(
         tmp_path,
         rust={"atune_gui::Demo": "atune_gui/struct.Demo.html"},
     )
     assert macros.api("atune_gui::Demo") == (
-        "[`atune_gui::Demo`](https://andrejorsula.github.io/atune/0.1/api/rust/atune_gui/"
+        "[`atune_gui::Demo`](https://andrejorsula.github.io/atune/1.2.3/api/rust/atune_gui/"
         "struct.Demo.html)"
     )
     # Same map, same version: the published crate still goes to docs.rs, so the
     # two branches are decided per symbol and not per build.
-    assert "docs.rs/atune/0.1/" in macros.api("atune::Study")
+    assert "docs.rs/atune/1.2.3/" in macros.api("atune::Study")
 
 
 def test_a_crate_on_neither_policy_list_is_an_error(tmp_path: Path) -> None:
@@ -513,9 +505,7 @@ def test_two_arms_render_two_linked_tabs(tmp_path: Path) -> None:
 
 def test_an_absent_arm_degrades_instead_of_failing(tmp_path: Path) -> None:
     """A missing Python arm gives a Rust-only group, not a fake one."""
-    macros = macros_with_examples(tmp_path)
-    (tmp_path / "examples" / "rust").mkdir(parents=True)
-    (tmp_path / "examples" / "rust" / "solo.rs").write_text("fn main() {}\n")
+    macros = macros_with_examples(tmp_path, rust__solo="fn main() {}\n")
 
     rendered = macros.code_block("solo")
     assert rendered.count('=== "') == 1
@@ -523,9 +513,7 @@ def test_an_absent_arm_degrades_instead_of_failing(tmp_path: Path) -> None:
 
 
 def test_a_language_the_page_named_explicitly_must_exist(tmp_path: Path) -> None:
-    macros = macros_with_examples(tmp_path)
-    (tmp_path / "examples" / "rust").mkdir(parents=True)
-    (tmp_path / "examples" / "rust" / "solo.rs").write_text("fn main() {}\n")
+    macros = macros_with_examples(tmp_path, rust__solo="fn main() {}\n")
 
     with pytest.raises(
         macros.MacroError, match="examples/python/solo.py does not exist"
@@ -541,34 +529,26 @@ def test_an_example_with_no_arm_at_all_is_an_error(tmp_path: Path) -> None:
 
 def test_an_empty_file_is_an_error(tmp_path: Path) -> None:
     """An empty tab reads as 'this needs no code' — a claim no example should make."""
-    macros = macros_with_examples(tmp_path)
-    (tmp_path / "examples" / "rust").mkdir(parents=True)
-    (tmp_path / "examples" / "rust" / "hollow.rs").write_text("\n\n")
+    macros = macros_with_examples(tmp_path, rust__hollow="\n\n")
 
     with pytest.raises(macros.MacroError, match="is empty"):
         macros.code_block("hollow")
 
 
-def _regioned(tmp_path: Path, body: str) -> str:
+def _regioned(body: str) -> str:
     return f"fn main() {{}}\n// --8<-- [start:core]\n{body}// --8<-- [end:core]\n"
 
 
 def test_a_region_the_file_does_not_carry_is_an_error(tmp_path: Path) -> None:
-    macros = macros_with_examples(tmp_path)
-    (tmp_path / "examples" / "rust").mkdir(parents=True)
-    (tmp_path / "examples" / "rust" / "r.rs").write_text(
-        _regioned(tmp_path, "let x = 1;\n")
-    )
+    macros = macros_with_examples(tmp_path, rust__r=_regioned("let x = 1;\n"))
 
     with pytest.raises(macros.MacroError, match=r"0 `--8<-- \[start:absent\]` markers"):
         macros.code_block("r", section="absent")
 
 
 def test_a_region_delimited_twice_is_an_error(tmp_path: Path) -> None:
-    macros = macros_with_examples(tmp_path)
-    (tmp_path / "examples" / "rust").mkdir(parents=True)
-    doubled = _regioned(tmp_path, "let x = 1;\n") + _regioned(tmp_path, "let y = 2;\n")
-    (tmp_path / "examples" / "rust" / "r.rs").write_text(doubled)
+    doubled = _regioned("let x = 1;\n") + _regioned("let y = 2;\n")
+    macros = macros_with_examples(tmp_path, rust__r=doubled)
 
     with pytest.raises(macros.MacroError, match="expected exactly 1"):
         macros.code_block("r", section="core")
@@ -581,19 +561,16 @@ def test_an_empty_region_is_an_error(tmp_path: Path) -> None:
     heading over an empty code box. Reached by moving code out of a region and
     leaving the markers behind, which is the ordinary way to reach it.
     """
-    macros = macros_with_examples(tmp_path)
-    (tmp_path / "examples" / "rust").mkdir(parents=True)
-    (tmp_path / "examples" / "rust" / "r.rs").write_text(_regioned(tmp_path, "\n"))
+    macros = macros_with_examples(tmp_path, rust__r=_regioned("\n"))
 
     with pytest.raises(macros.MacroError, match="nothing inside it"):
         macros.code_block("r", section="core")
 
 
 def test_a_region_whose_markers_are_reversed_is_an_error(tmp_path: Path) -> None:
-    macros = macros_with_examples(tmp_path)
-    (tmp_path / "examples" / "rust").mkdir(parents=True)
-    (tmp_path / "examples" / "rust" / "r.rs").write_text(
-        "// --8<-- [end:core]\nlet x = 1;\n// --8<-- [start:core]\n"
+    macros = macros_with_examples(
+        tmp_path,
+        rust__r="// --8<-- [end:core]\nlet x = 1;\n// --8<-- [start:core]\n",
     )
 
     with pytest.raises(macros.MacroError, match="before the"):
@@ -606,11 +583,9 @@ def test_the_fence_grows_past_any_fence_inside_the_file(tmp_path: Path) -> None:
     `examples/rust/rastrigin.rs` is one edit from this: its `//!` header carries a
     fenced block, and it only survives because every line is `//! `-prefixed.
     """
-    macros = macros_with_examples(tmp_path)
-    (tmp_path / "examples" / "rust").mkdir(parents=True)
     # Unprefixed on purpose. The real file survives only because every line of its
     # header is `//! `-prefixed, which is what makes it one edit from this.
-    (tmp_path / "examples" / "rust" / "f.rs").write_text("```\nlet x = 1;\n```\n")
+    macros = macros_with_examples(tmp_path, rust__f="```\nlet x = 1;\n```\n")
 
     rendered = macros.code_block("f")
     assert "````rust" in rendered
@@ -637,11 +612,7 @@ def test_an_unknown_language_names_the_registry(tmp_path: Path) -> None:
 
 def test_the_cli_arm_is_included_without_a_fence(tmp_path: Path) -> None:
     """`examples/cli/*.md` are `trycmd` cases carrying their own console fences."""
-    macros = macros_with_examples(tmp_path)
-    (tmp_path / "examples" / "cli").mkdir(parents=True)
-    (tmp_path / "examples" / "cli" / "c.md").write_text(
-        "```console\n$ atune --help\n```\n"
-    )
+    macros = macros_with_examples(tmp_path, cli__c="```console\n$ atune --help\n```\n")
 
     rendered = macros.code_block("c", languages=["cli"])
     assert '--8<-- "examples/cli/c.md"' in rendered
@@ -654,7 +625,7 @@ def test_the_cli_arm_is_included_without_a_fence(tmp_path: Path) -> None:
 
 
 def test_a_site_url_for_a_sibling_repository_is_an_error() -> None:
-    """The site URL assertion has to compare path segments, not characters.
+    """The assertion has to compare path segments, not characters.
 
     `…/atune` is a raw string prefix of `…/atune-internal` and `…/atune-docs`, so
     the check that exists to catch "`site_url` changed and the map was not
@@ -673,10 +644,10 @@ def test_a_site_url_for_a_sibling_repository_is_an_error() -> None:
 
 
 def test_a_version_segment_added_by_mike_still_passes() -> None:
-    """The other half of the same check: `mike` rewrites `site_url` before building."""
+    """`mike` rewrites `site_url` before building."""
     for versioned in (
         "https://andrejorsula.github.io/atune/latest",
-        "https://andrejorsula.github.io/atune/0.1/",
+        "https://andrejorsula.github.io/atune/1.2.3/",
     ):
         macros = macros_for(site_url=versioned)
         # The link is built from `policy.site_base`, never from `site_url`, so it

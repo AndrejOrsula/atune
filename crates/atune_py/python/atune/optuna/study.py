@@ -1,13 +1,12 @@
-"""Optuna-style study API backed by an :class:`atune.Study`.
+"""Optuna-style study API backed by :class:`atune.Study`.
 
-The wrapper supplies Optuna's names, types and errors; unknown attributes
-forward to atune, so methods such as ``param_importance()`` remain available.
-Concurrent outstanding trials on an in-memory study use a private temporary
-SQLite file. Joint samplers and pruners with ``"auto"`` resources infer their
-space or resource range from the first completed trial. Categorical enqueued
-values unsupported by atune run as detached trials.
+Methods and properties use Optuna's names and types; other attributes, such as
+``param_importance()``, forward to atune. A rebuildable in-memory study moves
+to a private temporary SQLite file when a second trial opens. Joint samplers
+and pruners with ``"auto"`` resources infer settings from completed trials.
+Enqueued categorical values not yet known to atune run as detached trials.
 
-Unsupported configurations use installed Optuna when fallback is enabled; see
+Unsupported configurations can use installed Optuna through
 :func:`atune.optuna.set_fallback`.
 """
 
@@ -278,13 +277,13 @@ class Study(metaclass=OptunaCompatMeta):
         return list(named) if named is not None else self._atune_study.metric_names
 
     def set_metric_names(self, metric_names: list[str]) -> None:
-        """Name the objectives.
+        """Set names for the study's objectives.
 
-        atune records metric names when a study is created, so an in-memory
-        study is rebuilt with the names (and its history). Any other study
-        keeps them in the reserved study attribute ``optuna:metric_names``, as
-        Optuna keeps them in a system attribute; the facade hides that key
-        from :attr:`user_attrs`.
+        atune records metric names when creating a study. Rebuilding an
+        in-memory study retains the names and history. Other studies store the
+        names in the reserved study attribute ``optuna:metric_names``, matching
+        Optuna's use of a system attribute. The facade hides this key from
+        :attr:`user_attrs`.
         """
         names = list(metric_names)
         if len(names) != len(self._atune_study.directions):
@@ -552,11 +551,9 @@ class Study(metaclass=OptunaCompatMeta):
     ) -> None:
         """Run ``func`` for ``n_trials`` trials or until ``timeout`` seconds pass.
 
-        An exception outside ``catch`` stops the study after the failing trial
-        (recorded ``FAIL``) and propagates, as Optuna's does; with
-        ``n_jobs > 1`` the trials already running finish first, and the
-        remaining ones still run. ``n_jobs=-1`` uses every CPU. ``callbacks``
-        and the progress bar run the study with one worker.
+        Uncaught exceptions record ``FAIL`` and propagate. With multiple
+        workers, active trials finish and remaining trials continue. ``n_jobs=-1``
+        uses every CPU. Callbacks or a progress bar require one worker.
         """
         caught = _caught(catch)
         callbacks = list(callbacks or [])
@@ -1260,12 +1257,11 @@ def create_study(
 ) -> Study:
     """Create a study, as :func:`optuna.create_study` does.
 
-    The default sampler is TPE and the default pruner is the median rule, as in
-    Optuna. Beyond Optuna's keywords: ``search_space`` declares a fixed space
-    of distributions up front, ``seed`` sets the study seed, and any other
-    keyword is passed to :func:`atune.create_study` (for example
-    ``metric_names`` or ``n_seeds``). A configuration that needs a feature
-    atune lacks runs on real Optuna (see :func:`atune.optuna.set_fallback`).
+    Defaults are TPE and median pruning. ``search_space`` declares fixed
+    distributions before the first trial; ``seed`` sets the study seed. Other
+    keywords go to :func:`atune.create_study`, such as ``metric_names`` and
+    ``n_seeds``. Unsupported configurations can use installed Optuna through
+    :func:`atune.optuna.set_fallback`.
     """
     reason = _fallback.needs_optuna(sampler=sampler, pruner=pruner, storage=storage)
     if reason is not None:
@@ -1331,9 +1327,8 @@ def load_study(
 ) -> Study:
     """Load a study, as :func:`optuna.load_study` does.
 
-    The study keeps the seed it was created with, so a sampler's ``seed`` is
-    not used here: the continued study is deterministic either way. A
-    scrambled ``QMCSampler`` needs its own ``seed``.
+    The saved study seed controls resumed sampling; a sampler's ``seed`` is
+    ignored. Set ``QMCSampler(seed=...)`` separately for scrambled QMC.
     """
     reason = _fallback.needs_optuna(sampler=sampler, pruner=pruner, storage=storage)
     if reason is not None:
@@ -1605,11 +1600,11 @@ def copy_study(
     to_storage: Any,
     to_study_name: str | None = None,
 ) -> None:
-    """Copy a study's history into another storage, as :func:`optuna.copy_study` does.
+    """Copy study history between storages, as :func:`optuna.copy_study` does.
 
-    Either side may be an Optuna storage (it then runs on real Optuna), which
-    makes this the way to move an Optuna study into an atune file. Running
-    trials are not copied; waiting ones are enqueued.
+    An Optuna storage runs the copy through real Optuna, so this can move an
+    Optuna study into an atune file. Running trials are skipped; waiting trials
+    are enqueued.
     """
     source = load_study(study_name=from_study_name, storage=from_storage)
     target = _copy_target(source, to_storage, to_study_name or from_study_name)

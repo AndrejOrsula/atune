@@ -1,41 +1,53 @@
 # atune
 
-Tune hyperparameters from Rust, Python, or the command line. Give atune a search
-space and an objective, such as a training score. It proposes configurations
-and records the result of each trial.
+Tune hyperparameters in Rust or Python. The CLI passes parameters to your program and reads its score.
 
 [Try the browser demo](https://andrejorsula.github.io/atune/latest/demo/)
-or [build from a source checkout](docs/tutorial/install.md).
-atune is pre-release. Crates.io and PyPI packages are pending.
+
+<img src="docs/assets/rastrigin-search.png" width="600" alt="Across 256 trials, the best Rastrigin score drops from 23.37 to 1.865 at trial 151 and stays there.">
 
 ## Quickstart
 
-From a source checkout, run a seeded, 256-trial search:
+Run the 256-trial search from the root of a source checkout. The crates.io and PyPI releases are pending.
+
+**[Rust](examples/rust/rastrigin.rs)** (1.92 or newer)
 
 ```sh
 cargo run -p atune --example rastrigin
 ```
 
-The output gives the best trial, its value, and its parameters. Compare the
-[Rust](examples/rust/rastrigin.rs) and [Python](examples/python/rastrigin.py)
-examples, or [tune a shell command](examples/cli/tune_a_script.md).
+**[Python](examples/python/rastrigin.py)** · [Install the bindings](docs/tutorial/install.md#the-python-package)
+
+```sh
+python examples/python/rastrigin.py
+```
+
+Both examples use seed `42` and print `best trial #151: f = 1.865055`.
 
 ## Documentation
 
-Read the [guide](https://andrejorsula.github.io/atune/) or its
-[Markdown source](docs/index.md). See [Why atune](docs/explanation/why-atune.md)
-and [Prior art](docs/explanation/prior-art.md) for trade-offs.
+- [Change the search space or trial budget](https://andrejorsula.github.io/atune/latest/tutorial/first-study/).
+- [Run a CLI study](examples/cli/tune_a_script.md#one-command) on the [thermostat script](examples/cli/tune_a_script.in/thermostat.sh).
+- [Read the user guide](https://andrejorsula.github.io/atune/).
 
-## Repository layout
+<details>
+<summary>More guides and project links</summary>
 
-- [`atune`](crates/atune/) provides the Rust API. [`atune_core`](crates/atune_core/) holds the model and traits. [`atune_derive`](crates/atune_derive/) implements `#[derive(Space)]`.
-- [`atune_py`](crates/atune_py/) and [`atune_cli`](crates/atune_cli/) provide Python and CLI access. [Examples](examples/) cover all three interfaces.
-- [Other crates](crates/) provide the viewer, demo, benchmarks, documentation tools, and example plugin.
+[Build from source](docs/tutorial/install.md) ·
+[Multi-seed evaluation](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/) ·
+[Why atune](https://andrejorsula.github.io/atune/latest/explanation/why-atune/) ·
+[Prior art](https://andrejorsula.github.io/atune/latest/explanation/prior-art/)
 
-## Versioning
+### Repository layout
 
-Read the [stability policy](docs/project/versioning-and-stability.md) or the [changelog](CHANGELOG.md).
+[Crates](crates/) · [Examples](examples/) · [Guide source](docs/index.md)
+
+### Versioning
+
+[Stability policy](docs/project/versioning-and-stability.md) · [Changelog](CHANGELOG.md)
+
+</details>
 
 ## License
 
-Choose [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
+Licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).

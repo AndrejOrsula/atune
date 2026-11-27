@@ -358,10 +358,8 @@ fn fail_stale_candidate(
     let intent = failover_intent(trial, requeue);
     let request =
         FailStaleRequest::new(*observation, now_millis, grace, message).with_intent(intent);
-    // Both outcomes are recorded. Losing the adjudication is the *normal*
-    // case under concurrency — the trial was alive after all, or another
-    // sweep won it — and a series that only counts the wins cannot show an
-    // operator that failover is thrashing.
+    // Record lost adjudications too; the outcome series helps operators spot
+    // failover thrashing.
     if !lifecycle.fail_stale(request)? {
         // Losing adjudication is normal under concurrency; retain its outcome
         // and clear the probe before trying the next candidate.
@@ -380,11 +378,6 @@ fn fail_stale_candidate(
         observation.epoch(),
         OperationId::NONE,
     );
-    // The trial is failed from here on, so it is logged before this sweep
-    // can stop: an error below or on a later trial loses only the
-    // caller's report, never the record of a committed fail-over.
-    // The durable outbox creates a replacement the error left uncreated
-    // on the next sweep.
     let finished = finish_fail_over(
         lifecycle,
         policy,
@@ -394,10 +387,8 @@ fn fail_stale_candidate(
         *observation,
         requeue,
     );
-    // The trial is failed from here on, so log it before this sweep can stop:
-    // an error below or on a later trial loses only the caller's report, never
-    // the record of a committed fail-over. The durable outbox creates a
-    // replacement the error left uncreated on the next sweep.
+    // Log the committed failure before returning an error or processing the
+    // next trial. The outbox lets a later sweep retry replacement creation.
     log_failover_finish(study, trial.id, previous_owner, &finished);
     Ok(Some(FailedOver {
         trial: trial.id,
@@ -467,8 +458,6 @@ fn finish_fail_over(
         ));
     }
     let key = OutboxKey::new(trial.id, previous_owner, observation.epoch());
-    // Whether a replacement exists is unknown here: a backend may have
-    // created it before reporting the error.
     let replacement = match lifecycle.create_replacement(OutboxEffectKey::new(key, 0))? {
         ReplacementOutcome::Created(reservation)
         | ReplacementOutcome::AlreadyCreated(reservation) => Some(reservation.trial_id()),
@@ -479,8 +468,9 @@ fn finish_fail_over(
 
 /// Reads all study outbox pages into a compact set of replacement effect keys.
 ///
-/// Recovery must not use the legacy whole-history listing: that would defeat
-/// the bounded backend seam and could make a large history unserviceable. The
+/// Recovery must not use the legacy whole-history listing: that would bypass
+/// the backend's bounded paging interface and could make a large history
+/// unserviceable. The
 /// records themselves are inspected while each page is live, but only stable
 /// effect identities survive the read so replay still happens after the full
 /// preflight. Done records and already-completed effects are retained in the

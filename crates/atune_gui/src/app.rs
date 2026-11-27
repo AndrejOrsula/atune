@@ -1,14 +1,5 @@
-//! The eframe application shell.
-//!
-//! Deliberately thin: it owns the study/view selection state and maps the
-//! **pure** geometry from [`crate::geometry`] onto a screen [`egui::Rect`] with
-//! an [`egui::Painter`]. All data→geometry logic lives in the tested geometry
-//! functions; nothing here computes a chart coordinate itself, so the untested
-//! surface is only the pixel mapping and the widget wiring.
-//!
-//! Charts are hand-drawn (no `egui_plot`) with the most stable painter
-//! primitives — line segments, polylines, filled convex polygons, circles and
-//! text — so the crate carries no extra plotting dependency.
+//! egui shell for study selection and chart painting. Chart geometry lives in
+//! [`crate::geometry`].
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
 
@@ -63,14 +54,11 @@ pub(crate) struct GuiApp {
 }
 
 impl GuiApp {
-    /// Builds the viewer over the given studies (at least one — the demo bundles
-    /// three).
     #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn new(studies: Vec<StudyData>) -> Self {
         Self::new_with_selection(studies, Selection::default())
     }
 
-    /// Builds the viewer with a validated visual selection.
     pub(crate) fn new_with_selection(studies: Vec<StudyData>, selection: Selection) -> Self {
         Self {
             derived: studies.iter().map(|_| Derived::default()).collect(),
@@ -83,27 +71,19 @@ impl GuiApp {
         }
     }
 
-    /// The currently selected study's index.
     fn active_index(&self) -> usize {
-        // `study` is only ever set from a bounded selector, but guard anyway so a
-        // stray index can never panic.
         self.study.min(self.studies.len().saturating_sub(1))
     }
 
-    /// The currently selected study.
     fn active(&self) -> &StudyData {
         &self.studies[self.active_index()]
     }
 
-    /// The currently selected study's chart geometry.
     fn active_derived(&self) -> &Derived {
         &self.derived[self.active_index()]
     }
 
-    /// Draws the whole UI into the root `ui`. Split out from
-    /// [`eframe::App::ui`] so it can be driven headless by
-    /// [`egui::Context::run_ui`] in tests (no window, no GPU, no
-    /// `eframe::Frame`).
+    /// Draws the UI into `ui`; tests can call this without a window or GPU.
     pub(crate) fn render(&mut self, ui: &mut Ui) {
         let palette = Palette::new(ui);
         Panel::left("controls")
@@ -121,12 +101,9 @@ impl GuiApp {
         });
     }
 
-    /// Fills the left control panel: study selector, view list and per-view
-    /// controls.
     fn sidebar(&mut self, ui: &mut Ui) {
         ui.add_space(6.0);
         ui.heading("atune");
-        ui.label("study viewer");
         ui.separator();
 
         ComboBox::from_id_salt("study")
@@ -151,8 +128,6 @@ impl GuiApp {
         self.summary(ui);
     }
 
-    /// The per-view control (a trial picker for bands, a parameter picker for
-    /// slices and growth); nothing for the views that need no selection.
     fn view_controls(&mut self, ui: &mut Ui) {
         match self.view {
             ViewKind::Bands => self.band_trial_control(ui),
@@ -168,11 +143,10 @@ impl GuiApp {
         }
     }
 
-    /// The multi-seed trial picker of the bands view.
     fn band_trial_control(&mut self, ui: &mut Ui) {
         let fanned = self.active_derived().fanned_trials(self.active()).to_vec();
         let Some(&first) = fanned.first() else {
-            ui.label("no multi-seed trials");
+            ui.label("No multi-seed trials.");
             return;
         };
         if !fanned.contains(&self.band_trial) {
@@ -188,14 +162,12 @@ impl GuiApp {
             });
     }
 
-    /// The active study's parameter names, owned so a picker can mutate `self`.
     fn active_parameter_names(&self) -> Vec<String> {
         self.active_derived()
             .parameter_names(self.active())
             .to_vec()
     }
 
-    /// A short textual summary of the active study.
     fn summary(&self, ui: &mut Ui) {
         let data = self.active();
         ui.label(format!("objectives: {}", data.view.directions().len()));
@@ -215,7 +187,6 @@ impl GuiApp {
         ui.label(RichText::new(source_caption(data)).small().weak());
     }
 
-    /// Dispatches to the active view's drawing routine.
     fn draw_view(&self, painter: &Painter, plot: Rect, palette: &Palette) {
         frame(painter, plot, palette);
         let data = self.active();
@@ -235,7 +206,7 @@ impl GuiApp {
 
     fn draw_bands(&self, painter: &Painter, plot: Rect, palette: &Palette, data: &StudyData) {
         let Some(trial) = data.view.get(TrialNumber::new(self.band_trial)) else {
-            note(painter, plot, palette, "Select a multi-seed trial.");
+            note(painter, plot, palette, "Select a trial.");
             return;
         };
         let curves = bands::seed_curves(trial, 0);
@@ -290,12 +261,9 @@ impl GuiApp {
         let parameters = derived.parameter_names(data);
         if !parameters.contains(&self.slice_param) {
             let message = if self.slice_param.is_empty() {
-                "No parameters available.".to_owned()
+                "No parameters.".to_owned()
             } else {
-                format!(
-                    "parameter `{}` is not present in this study",
-                    self.slice_param
-                )
+                format!("Parameter `{}` unavailable.", self.slice_param)
             };
             note(painter, plot, palette, &message);
             return;
@@ -324,11 +292,6 @@ impl GuiApp {
         );
     }
 
-    /// View 8 — bounds over time: the range each
-    /// trial was drawn from, as two step lines over the trial number. A study
-    /// that never grew draws two flat lines; a grown one shows each move at
-    /// the trial where it landed. The band between the lines is filled
-    /// per-segment so the strip reads as the search box itself.
     fn draw_growth(
         &self,
         painter: &Painter,
@@ -340,12 +303,9 @@ impl GuiApp {
         let parameters = derived.parameter_names(data);
         if !parameters.contains(&self.growth_param) {
             let message = if self.growth_param.is_empty() {
-                "No parameters available.".to_owned()
+                "No parameters.".to_owned()
             } else {
-                format!(
-                    "parameter `{}` is not present in this study",
-                    self.growth_param
-                )
+                format!("Parameter `{}` unavailable.", self.growth_param)
             };
             note(painter, plot, palette, &message);
             return;
@@ -356,7 +316,7 @@ impl GuiApp {
                 painter,
                 plot,
                 palette,
-                "No finished trial recorded this range.",
+                "No finished trial has a recorded range.",
             );
             return;
         };
@@ -390,8 +350,6 @@ impl GuiApp {
     }
 }
 
-/// Paints the optimization-history chart for `data` into `rect`, with the same
-/// axis insets, palette and geometry the viewer's history view uses.
 pub(crate) fn paint_history(ui: &Ui, rect: Rect, data: &StudyData, derived: &Derived) {
     let palette = Palette::new(ui);
     let painter = ui.painter_at(rect);
@@ -402,8 +360,6 @@ pub(crate) fn paint_history(ui: &Ui, rect: Rect, data: &StudyData, derived: &Der
     }
 }
 
-/// Paints the two-objective Pareto chart for `data` into `rect`, with the same
-/// axis insets, palette and geometry the viewer's Pareto view uses.
 pub(crate) fn paint_pareto(ui: &Ui, rect: Rect, data: &StudyData, derived: &Derived) {
     let palette = Palette::new(ui);
     let painter = ui.painter_at(rect);
@@ -420,8 +376,7 @@ impl App for GuiApp {
     }
 }
 
-/// A parameter picker that defaults an empty `selected` to the first name
-/// and labels a selection the active study does not have as unavailable.
+/// Picks a parameter and marks selections missing from the active study.
 fn parameter_control(ui: &mut Ui, params: Vec<String>, selected: &mut String, id: &str) {
     let Some(first) = params.first() else {
         ui.label("No parameters.");
@@ -432,14 +387,14 @@ fn parameter_control(ui: &mut Ui, params: Vec<String>, selected: &mut String, id
     }
     let available = params.contains(selected);
     if !available {
-        ui.label(format!("parameter `{selected}` unavailable in this study"));
+        ui.label(format!("Parameter `{selected}` unavailable."));
     }
     ui.label("parameter");
     ComboBox::from_id_salt(id)
         .selected_text(if available {
             selected.clone()
         } else {
-            format!("unavailable: {selected}")
+            format!("{selected} (unavailable)")
         })
         .show_ui(ui, |ui| {
             for name in params {
@@ -450,11 +405,7 @@ fn parameter_control(ui: &mut Ui, params: Vec<String>, selected: &mut String, id
 
 // ------------------------------------------------------- per-view drawing ---
 
-/// View 9 — the doctor's advisory findings, precomputed into
-/// [`StudyData::findings`], drawn as text lines: finding stanzas in the
-/// foreground colour, the `fix:`/`try:` continuation lines and the closing
-/// caption weak. Text only on purpose — this is `atune doctor` in a window,
-/// not a chart.
+/// Draws precomputed doctor findings and their `fix:` and `try:` lines.
 fn draw_findings(painter: &Painter, plot: Rect, palette: &Palette, data: &StudyData) {
     if data.findings.is_empty() {
         note(painter, plot, palette, "No findings.");
@@ -496,12 +447,7 @@ fn draw_history(
     derived: &Derived,
 ) {
     if data.view.directions().len() != 1 {
-        note(
-            painter,
-            plot,
-            palette,
-            "optimization history needs a single objective",
-        );
+        note(painter, plot, palette, "History needs one objective.");
         return;
     }
     let Some(History {
@@ -548,7 +494,6 @@ fn draw_parallel(
         return;
     }
     let n = pc.axes.len();
-    // Vertical axes.
     for (i, axis) in pc.axes.iter().enumerate() {
         let x = axis_x(i, n);
         let top = map(plot, P::new(x, 1.0));
@@ -562,7 +507,6 @@ fn draw_parallel(
             palette.fg,
         );
     }
-    // One polyline per trial, coloured by objective.
     for line in &pc.lines {
         let pts: Vec<Pos2> = line
             .coords
@@ -668,7 +612,6 @@ fn draw_lineage(
         note(painter, plot, palette, "No trials for lineage.");
         return;
     }
-    // Edges first, so nodes sit on top.
     for &(parent, child) in &tree.edges {
         let a = map(plot, tree.nodes[parent].pos);
         let b = map(plot, tree.nodes[child].pos);
@@ -694,8 +637,6 @@ fn draw_lineage(
 
 // -------------------------------------------------------------- painting ----
 
-/// Maps a normalized plot point onto the screen rect (y flipped so `1` is the
-/// top).
 fn map(plot: Rect, p: P) -> Pos2 {
     egui::pos2(
         plot.left() + xf(p.x) * plot.width(),
@@ -703,19 +644,16 @@ fn map(plot: Rect, p: P) -> Pos2 {
     )
 }
 
-/// Maps a whole polyline.
 fn screen(plot: Rect, points: &[P]) -> Vec<Pos2> {
     points.iter().map(|p| map(plot, *p)).collect()
 }
 
-/// Draws the plot's left and bottom axes plus a faint border.
 fn frame(painter: &Painter, plot: Rect, palette: &Palette) {
     let stroke = Stroke::new(1.0, palette.fg);
     painter.line_segment([plot.left_bottom(), plot.right_bottom()], stroke);
     painter.line_segment([plot.left_top(), plot.left_bottom()], stroke);
 }
 
-/// Writes semantic axis titles and the `x`/`y` min-max values.
 fn axis_labels(
     painter: &Painter,
     plot: Rect,
@@ -774,7 +712,6 @@ fn axis_titles(painter: &Painter, plot: Rect, palette: &Palette, x_title: &str, 
     );
 }
 
-/// Reserves enough room around the plot for endpoint ticks and semantic titles.
 fn chart_plot_rect(rect: Rect) -> Rect {
     Rect::from_min_max(
         egui::pos2(rect.left() + 52.0, rect.top() + 24.0),
@@ -782,8 +719,6 @@ fn chart_plot_rect(rect: Rect) -> Rect {
     )
 }
 
-/// Places the horizontal title below its endpoint values and the vertical title
-/// above the plot, within the space reserved by [`chart_plot_rect`].
 fn axis_title_positions(plot: Rect) -> (Pos2, Pos2) {
     (
         egui::pos2(plot.center().x, plot.bottom() + 34.0),
@@ -791,7 +726,6 @@ fn axis_title_positions(plot: Rect) -> (Pos2, Pos2) {
     )
 }
 
-/// Centres a short message in the plot area.
 fn note(painter: &Painter, plot: Rect, palette: &Palette, text: &str) {
     painter.text(
         plot.center(),
@@ -802,37 +736,29 @@ fn note(painter: &Painter, plot: Rect, palette: &Palette, text: &str) {
     );
 }
 
-/// The x fraction of parallel-coordinates / lineage axis `i` of `n`.
-///
-/// Keep a small inset at both edges so the categorical axis labels (especially
-/// the trailing `objective` axis) remain fully visible at the plot boundary.
+/// Returns the x fraction for axis `i`, inset so labels fit at either edge.
 fn axis_x(i: usize, n: usize) -> f64 {
     0.03 + 0.94 * geometry::index_fraction(i, n)
 }
 
-/// The vertical centre of importance-bar row `i` of `rows`.
 fn row_center(plot: Rect, i: usize, rows: usize) -> f32 {
     let step = plot.height() / row_count(rows);
     plot.top() + step * (rowf(i) + 0.5)
 }
 
-/// A tiny proportional font for axis and node labels.
 fn small() -> FontId {
     FontId::proportional(11.0)
 }
 
-/// The last-index bound `n - 1` as an `f64`, for the history x-axis label.
 #[expect(clippy::cast_precision_loss, reason = "trial counts are tiny")]
 fn points_len_minus_one(n: usize) -> f64 {
     n.saturating_sub(1) as f64
 }
 
-/// `objective`'s position in `(lo, hi)`, clamped to `[0, 1]`.
 fn frac_in(value: f64, range: (f64, f64)) -> f64 {
     geometry::norm(value, range.0, range.1).clamp(0.0, 1.0)
 }
 
-/// A blue→red heat colour for a fraction in `[0, 1]`.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -846,7 +772,6 @@ fn heat(frac: f64) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-/// `f64` narrowing helper for the egui `f32` boundary.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "plot coordinates are bounded"
@@ -855,7 +780,6 @@ fn xf(x: f64) -> f32 {
     x as f32
 }
 
-/// Row count / index as `f32`, for bar layout.
 #[expect(clippy::cast_precision_loss, reason = "importance-bar counts are tiny")]
 fn row_count(rows: usize) -> f32 {
     rows.max(1) as f32
@@ -871,14 +795,10 @@ fn rowf(i: usize) -> f32 {
 
 // ------------------------------------------------------------- selectors ----
 
-/// The status line distinguishes bundled fixtures from an explicitly loaded
-/// storage spec; a loaded study must never present itself as demo data.
 fn source_caption(data: &StudyData) -> String {
     format!("read-only · {}", data.source)
 }
 
-/// Status lines that make observer guarantees and incomplete terminal work
-/// visible in every loaded study, including the findings view.
 fn summary_status_lines(data: &StudyData) -> Vec<String> {
     let consistency = match data.consistency {
         SnapshotConsistency::Atomic => "snapshot: atomic".to_owned(),
@@ -922,18 +842,15 @@ mod tests {
     use egui::{Context, FullOutput, RawInput, Rect};
     use std::collections::BTreeMap;
 
-    /// One headless pass over the viewer. No renderer consumes its texture
-    /// updates (the font atlas), so they are discarded on purpose: since egui
-    /// 0.36 dropping an unapplied `TexturesDelta` fails a debug assertion.
+    /// Runs one headless frame and discards texture updates the test renderer
+    /// does not consume.
     fn run_headless(ctx: &Context, input: RawInput, app: &mut GuiApp) -> FullOutput {
         let mut output = ctx.run_ui(input, |ui| app.render(ui));
         output.textures_delta.clear();
         output
     }
 
-    /// A headless frame with a real screen rect (no window, no GPU): every view,
-    /// on every demo study, must render without panicking. This exercises the
-    /// full paint path — the pixel mapping the geometry tests do not cover.
+    /// Every view renders headlessly for every demo study.
     #[test]
     fn every_view_renders_headless_without_panicking() {
         for study in 0..demo::demo_studies().len() {
@@ -1091,7 +1008,7 @@ mod tests {
             output
                 .shapes
                 .iter()
-                .any(|clipped| painted_text(&clipped.shape, "parameter `missing` is not present")),
+                .any(|clipped| painted_text(&clipped.shape, "Parameter `missing` unavailable.")),
             "an unavailable selection must be visible instead of silently switching"
         );
         assert_eq!(app.slice_param, "missing");
@@ -1217,7 +1134,6 @@ mod tests {
         }
     }
 
-    /// One headless frame of `app` at a desktop size, as a user first sees it.
     fn render_frame(app: &mut GuiApp) -> FullOutput {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(
@@ -1236,8 +1152,6 @@ mod tests {
             .any(|clipped| painted_text(&clipped.shape, needle))
     }
 
-    /// The bands picker replaces a trial the study did not fan out with its
-    /// first fanned trial, and keeps one it did.
     #[test]
     fn the_bands_picker_keeps_a_fanned_trial_and_replaces_any_other() {
         let studies = demo::demo_studies();
@@ -1267,8 +1181,6 @@ mod tests {
         }
     }
 
-    /// Both parameter pickers default an empty selection to the study's first
-    /// parameter, which is available, so no unavailable warning is shown.
     #[test]
     fn the_parameter_pickers_default_to_the_first_parameter() {
         let studies = demo::demo_studies();
@@ -1293,8 +1205,6 @@ mod tests {
         }
     }
 
-    /// Both parameter pickers keep a selection the study does not have and say
-    /// so in the sidebar, rather than silently switching.
     #[test]
     fn the_parameter_pickers_label_an_unavailable_selection() {
         for view in [ViewKind::Slice, ViewKind::Growth] {
@@ -1304,11 +1214,11 @@ mod tests {
             app.growth_param = String::from("missing");
             let output = render_frame(&mut app);
             assert!(
-                painted(&output, "parameter `missing` unavailable in this study"),
+                painted(&output, "Parameter `missing` unavailable."),
                 "{view:?} labels the unavailable selection"
             );
             assert!(
-                painted(&output, "unavailable: missing"),
+                painted(&output, "missing (unavailable)"),
                 "{view:?} shows the unavailable selection in its picker"
             );
         }

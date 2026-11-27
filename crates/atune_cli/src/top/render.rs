@@ -151,7 +151,7 @@ fn render_best(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
     } else {
         lines.push(Line::from(if summary.is_multi_objective() {
             format!(
-                "multi-objective study ({} objectives) — no single best; see the trials",
+                "{} objectives: no single best trial. See Pareto front.",
                 summary.directions.len()
             )
         } else {
@@ -200,7 +200,7 @@ fn render_pareto_lines(lines: &mut Vec<Line<'static>>, summary: &StudySummary) {
 fn render_history(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
     Paragraph::new(Line::from(
-        Span::raw("optimization history (best-so-far)").bold(),
+        Span::raw("optimization history (best so far)").bold(),
     ))
     .render(rows[0], buf);
 
@@ -244,7 +244,7 @@ fn render_growth(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
     let total = summary.growth.len();
     let shown = total.min(MAX_GROWTH_LINES);
     let mut lines = vec![Line::from(
-        format!("growth — {total} decision(s)").bold().cyan(),
+        format!("growth decisions: {total}").bold().cyan(),
     )];
     for text in &summary.growth[total - shown..] {
         lines.push(Line::from(text.as_str()));
@@ -270,7 +270,7 @@ fn render_pending(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
     let total = summary.pending_finalizations.len();
     let shown = total.min(MAX_PENDING_LINES);
     let mut lines = vec![Line::from(
-        format!("pending finalizations — {total}").bold().yellow(),
+        format!("Pending finalizations: {total}").bold().yellow(),
     )];
     for record in &summary.pending_finalizations[total - shown..] {
         lines.push(Line::from(summary::pending_finalization_text(record)));
@@ -332,10 +332,7 @@ fn render_trials(buf: &mut Buffer, area: Rect, summary: &StudySummary) {
 /// The footer hint line.
 fn render_footer(buf: &mut Buffer, area: Rect, interval_ms: u64) {
     Paragraph::new(Line::from(
-        Span::raw(format!(
-            "q quit · refresh {interval_ms}ms · read-only viewer"
-        ))
-        .dim(),
+        Span::raw(format!("q quit · {interval_ms}ms refresh · read-only")).dim(),
     ))
     .render(area, buf);
 }

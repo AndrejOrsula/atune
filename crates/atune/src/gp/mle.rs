@@ -49,7 +49,6 @@
 //! the floor of the search, so the fit can never return a *worse* LML than the
 //! heuristic — an exact monotonic guarantee, tested.
 // Design provenance: the determinism contract — `docs/concepts/determinism.md`;
-// the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
 use super::linalg::Cholesky;
 use super::logei::HALF_LN_2PI;
@@ -307,7 +306,7 @@ fn gradient(evaluation: Evaluation, dists: &[f64], n: usize) -> [f64; 3] {
 /// The log marginal likelihood of `targets` under a GP with the given
 /// hyperparameters over `inputs` (both in the standardized/unit frame).
 ///
-/// The exact golden and the monotonic-improvement check drive this directly.
+/// Fixed-value and monotonic-improvement tests cover this function.
 /// `None` on a shape mismatch or a non-factorable `K`.
 #[cfg(test)]
 pub(crate) fn log_marginal_likelihood(
@@ -325,8 +324,8 @@ pub(crate) fn log_marginal_likelihood(
     lml_value_dists(&dists, targets, n, l, sf2, sn2)
 }
 
-/// The log marginal likelihood and its log-hyperparameter gradient (the exact
-/// gradient golden's entry point). `None` as `log_marginal_likelihood`.
+/// The log marginal likelihood and its log-hyperparameter gradient. `None` as
+/// `log_marginal_likelihood`.
 #[cfg(test)]
 pub(crate) fn lml_and_gradient(
     inputs: &[Vec<f64>],
@@ -536,7 +535,7 @@ mod tests {
         );
     }
 
-    /// The three fixed inputs / targets / hyperparameters of the LML golden.
+    /// The fixed inputs, targets, and hyperparameters used by LML tests.
     fn golden_case() -> (Vec<Vec<f64>>, Vec<f64>, f64, f64, f64) {
         (
             vec![vec![0.2, 0.8], vec![0.6, 0.1], vec![0.9, 0.5]],
@@ -547,7 +546,7 @@ mod tests {
         )
     }
 
-    /// THE LML GOLDEN.
+    /// Checks the LML against a fixed reference value.
     ///
     /// A fixed 3-point, 2-D case with fixed hyperparameters, asserted against a
     /// 60-dps `mpmath` evaluation of `LML = −½·yᵀK⁻¹y − Σ ln L_ii − (n/2)·ln(2π)`
@@ -565,9 +564,9 @@ mod tests {
         close(lml, -4.051_919_403_325_333_1, 1e-9, "LML");
     }
 
-    /// THE GRADIENT GOLDEN (exact) plus a finite-difference cross-check.
+    /// Checks the gradient against fixed values and a finite-difference result.
     ///
-    /// The analytic log-hyperparameter gradient at the golden point against the
+    /// The analytic log-hyperparameter gradient at the fixed input against the
     /// same 60-dps `mpmath` reference (which forms `∂K/∂θ` and the trace
     /// `½·tr((ααᵀ − K⁻¹)·∂K/∂θ)` symbolically), to `1e-9`. A **second,
     /// independent** detector — a central finite difference of the LML in log
@@ -581,7 +580,7 @@ mod tests {
     fn gradient_matches_the_reference_and_finite_difference() {
         let (x, y, l, sf2, sn2) = golden_case();
         let (lml, grad) = super::lml_and_gradient(&x, &y, l, sf2, sn2).unwrap();
-        // The value is the same as the LML golden.
+        // The LML matches the reference value above.
         close(lml, -4.051_919_403_325_333_1, 1e-9, "LML(grad)");
 
         let reference = [
@@ -593,7 +592,8 @@ mod tests {
             close(g, r, 1e-9, &format!("grad[{k}] vs mpmath"));
         }
 
-        // Central finite difference in log space: an independent gradient oracle.
+        // Central finite difference in log space provides an independent
+        // gradient reference.
         let base = [l.ln(), sf2.ln(), sn2.ln()];
         let h = 1e-6;
         for k in 0..3 {
@@ -611,7 +611,7 @@ mod tests {
         }
     }
 
-    /// `∂K/∂θ` in a form the golden can't sneak past: a wrong sign on the
+    /// `∂K/∂θ` is also checked directly: a wrong sign on the
     /// lengthscale partial (a classic transcription error) flips `grad[0]`, so its
     /// finite-difference cross-check would fail — asserted here directly so the
     /// bite is explicit.
@@ -636,7 +636,7 @@ mod tests {
         assert!((-grad[0] - numeric).abs() > 1e-3);
     }
 
-    /// The 14-point fixed dataset of the fitted-θ golden. Its LML has a **clear,
+    /// The 14-point fixed dataset for the fitted-θ test. Its LML has a **clear,
     /// dominant** optimum (a `scipy` L-BFGS-B multi-start finds it from 94% of
     /// random starts), and the median heuristic is genuinely bad on it: with
     /// `ℓ = 0.434` the covariance is near-singular, so the heuristic LML is a
@@ -849,7 +849,7 @@ mod tests {
     }
 
     /// The monotonic guarantee holds as a HARD `≥` across a spread of seeds, not
-    /// just the one in the fitted-θ golden — the fit never scores below the raw
+    /// just the one in the fitted-θ test — the fit never scores below the raw
     /// heuristic floor regardless of which start wins.
     #[test]
     fn the_fit_never_scores_below_the_heuristic_floor() {

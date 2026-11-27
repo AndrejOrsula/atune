@@ -185,8 +185,8 @@ fn raw_malformed(
         )
         .expect("write malformed fixture parameters");
     // `report` intentionally accepts an arbitrary vector.  A pruned trial
-    // therefore supplies the persisted malformed objective without bypassing
-    // the writer's valid-final-value arity gate.
+    // therefore supplies the persisted malformed objective while preserving
+    // the writer's valid-final-value arity check.
     storage
         .report(record.id, 1, values)
         .expect("write malformed fixture report");
@@ -676,14 +676,13 @@ fn canonical_fixture_sources_are_not_mutated_by_reading() {
     }
 }
 
-/// The switch that rewrites this file's golden: set it to `1`.
+/// Set to `1` to rewrite this file's saved fixtures.
 const BLESS_CANONICAL_FIXTURES: &str = "ATUNE_BLESS_CANONICAL_FIXTURES";
 
-/// Whether [`BLESS_CANONICAL_FIXTURES`] asks this run to rewrite the golden.
+/// Whether [`BLESS_CANONICAL_FIXTURES`] asks this run to rewrite the fixtures.
 ///
-/// Any value but `1` fails, and so does blessing under CI: a leaked or
-/// mistyped variable must not turn a golden gate into a pass that compares
-/// nothing.
+/// Any value but `1` fails, and blessing under CI is refused. A leaked or
+/// mistyped variable cannot skip the comparison.
 fn bless_requested() -> bool {
     let Some(value) = env::var_os(BLESS_CANONICAL_FIXTURES) else {
         return false;

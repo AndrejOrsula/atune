@@ -222,8 +222,8 @@ fn a_shrink_perturb_restart_inherits_the_checkpoint() {
     );
 }
 
-/// a trial is charged its highest step less the step it forked at, so a
-/// fork's inherited prefix is charged once — whatever its state, however many
+/// A trial is charged its highest step less the step it forked at, so a fork's
+/// inherited prefix is charged once — whatever its state, however many
 /// descendants share it, and however far the parent continues.
 #[test]
 fn the_fidelity_charge_subtracts_each_fork_base() {
@@ -271,7 +271,7 @@ fn the_fidelity_charge_subtracts_each_fork_base() {
 fn the_fidelity_budget_charges_a_fork_prefix_once_across_a_reopen() {
     use crate::storage::JournalStorage;
 
-    let dir = TempDir::new("lineage");
+    let dir = TempDir::new("fidelity-budget");
     let path = dir.join("study.atj");
     let builder = |limit: u64, scheduler: Arc<dyn Scheduler>| {
         Study::builder()
@@ -293,7 +293,7 @@ fn the_fidelity_budget_charges_a_fork_prefix_once_across_a_reopen() {
         });
         let study = builder(25, fork)
             .create(
-                StudyConfig::new("lineage")
+                StudyConfig::new("fidelity-budget")
                     .with_seed(5)
                     .with_space(x_space()),
             )
@@ -305,7 +305,7 @@ fn the_fidelity_budget_charges_a_fork_prefix_once_across_a_reopen() {
 
     // 32 used; a limit of 33 admits exactly one more only if the reopened
     // handle still subtracts the fork's base. No scheduler forks this time:
-    // a fork child is an already-reserved replacement, which the fidelity gate
+    // a fork child is an already-reserved replacement, which the fidelity limit
     // does not hold back.
     let study = builder(33, Arc::new(NopScheduler)).load(id).unwrap();
     study.optimize(segment_objective(&inherited)).unwrap();
@@ -707,12 +707,12 @@ fn estimates_persist_across_a_journal_reopen() {
     use crate::storage::JournalStorage;
     use crate::study::Evaluation;
 
-    let dir = TempDir::new("estimand");
+    let dir = TempDir::new("estimate-reopen");
     let path = dir.join("study.atj");
     let open = || Arc::new(JournalStorage::try_new(&path).unwrap()) as Arc<dyn Storage>;
     let replays = Replays::default();
     let (id, child, reports) = {
-        let study = forked_estimand_study(open(), "estimand");
+        let study = forked_estimand_study(open(), "estimate-reopen");
         let checkpoint = study
             .evaluate_checkpoints(replay_objective(&replays), 2)
             .unwrap();
@@ -805,7 +805,7 @@ fn overlapping_estimands_keep_each_others_records() {
 /// Through the loop: a fork child is charged only what it trained, ages
 /// along its donor's chain, and lists each evaluation stage; a
 /// shrink-and-perturb child's age restarts at its fork step; the total is the
-/// fidelity-budget charge.
+/// fidelity charge.
 #[test]
 fn the_resource_ledger_reports_charge_lineage_age_and_evaluations() {
     use crate::study::{Evaluation, EvaluationStage};

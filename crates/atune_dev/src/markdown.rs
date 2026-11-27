@@ -244,59 +244,61 @@ fn link_targets_in_line(
         let label_end = label_start + label_end_rel;
         let label = &line[label_start..label_end];
         let after_label = label_end + 1;
-        if let Some(after_open) = line[after_label..].strip_prefix('(') {
-            if let Some(target) = inline_destination(after_open) {
-                if !target.is_empty() {
-                    targets.push(target);
-                }
-            }
-            at = after_label + 1;
-            continue;
+        let (target, after_link) = target_after_label(line, label, after_label, definitions);
+        if let Some(target) = target {
+            targets.push(target);
         }
+        at = after_link.max(after_label);
+    }
+}
 
-        let (reference, after_reference) = if let Some(after_space) = line[after_label..]
-            .strip_prefix(' ')
-            .or_else(|| line[after_label..].strip_prefix('\t'))
-        {
-            let whitespace = line[after_label..].len() - after_space.len();
-            let position = after_label + whitespace;
-            if let Some(after_open) = line[position..].strip_prefix('[') {
-                if let Some(close) = after_open.find(']') {
-                    let reference = &after_open[..close];
-                    let reference = if reference.is_empty() {
-                        label
-                    } else {
-                        reference
-                    };
-                    (Some(reference), position + 1 + close + 1)
-                } else {
-                    (None, after_label)
-                }
-            } else {
-                (None, after_label)
-            }
-        } else if let Some(after_open) = line[after_label..].strip_prefix('[') {
-            if let Some(close) = after_open.find(']') {
-                let reference = &after_open[..close];
-                let reference = if reference.is_empty() {
-                    label
-                } else {
-                    reference
-                };
-                (Some(reference), after_label + 1 + close + 1)
-            } else {
-                (None, after_label)
-            }
+fn target_after_label(
+    line: &str,
+    label: &str,
+    after_label: usize,
+    definitions: &BTreeMap<String, String>,
+) -> (Option<String>, usize) {
+    if let Some(after_open) = line[after_label..].strip_prefix('(') {
+        let target = inline_destination(after_open).filter(|target| !target.is_empty());
+        return (target, after_label + 1);
+    }
+
+    let (reference, after_reference) = reference_after_label(line, label, after_label);
+    let target = reference.and_then(|reference| {
+        definitions
+            .get(&normalize_reference_label(reference))
+            .cloned()
+    });
+    (target, after_reference)
+}
+
+fn reference_after_label<'a>(
+    line: &'a str,
+    label: &'a str,
+    after_label: usize,
+) -> (Option<&'a str>, usize) {
+    let tail = &line[after_label..];
+    let (tail, had_space) = match tail.as_bytes().first().copied() {
+        Some(b' ' | b'\t') => (&tail[1..], true),
+        _ => (tail, false),
+    };
+    let Some(after_open) = tail.strip_prefix('[') else {
+        return if had_space {
+            (None, after_label)
         } else {
             (Some(label), after_label)
         };
-        if let Some(reference) = reference
-            && let Some(target) = definitions.get(&normalize_reference_label(reference))
-        {
-            targets.push(target.clone());
-        }
-        at = after_reference.max(after_label);
-    }
+    };
+    let Some(close) = after_open.find(']') else {
+        return (None, after_label);
+    };
+    let reference = if close == 0 {
+        label
+    } else {
+        &after_open[..close]
+    };
+    let consumed = usize::from(had_space) + 1 + close + 1;
+    (Some(reference), after_label + consumed)
 }
 
 fn inline_destination(after_open: &str) -> Option<String> {
@@ -954,6 +956,28 @@ mod tests {
         assert_eq!(
             super::explicit_link_targets(text),
             ["../docs/guide.md#start", "../docs/reference.md"]
+        );
+    }
+
+    #[test]
+    fn explicit_link_targets_resolve_reference_spacing_shortcuts_and_escapes() {
+        let text = "[full][guide] [spaced] [guide] [tabbed]\t[guide] [shortcut], [collapsed][]\n\
+                    \\[escaped][guide] ` [code][guide] `\n\
+                    ```md\n[fenced][guide]\n```\n\
+                    [guide]: https://example.org/guide\n\
+                    [shortcut]: https://example.org/shortcut\n\
+                    [collapsed]: https://example.org/collapsed\n\
+                    [café][guide]";
+        assert_eq!(
+            super::explicit_link_targets(text),
+            [
+                "https://example.org/guide",
+                "https://example.org/guide",
+                "https://example.org/guide",
+                "https://example.org/shortcut",
+                "https://example.org/collapsed",
+                "https://example.org/guide",
+            ]
         );
     }
 

@@ -1,26 +1,8 @@
 name: Benchmark
 
-# The sampler-quality gate (see docs/explanation/benchmarks.md).
-#
-# Benchmarks are slow and noisy, so this workflow runs on a **schedule** and on
-# **manual dispatch only** — never on push or pull_request, mirroring how oniro
-# gates its slow model-based solves. The fast, deterministic in-repo regression
-# also runs in the normal release gate (rust.yml, `cargo test --workspace`), so
-# a sampler-quality regression is caught on every push too; this job is the
-# standing nightly oracle that additionally publishes curves and, where it can,
-# drives atune through the real kurobako harness.
 on:
   schedule:
-    # 04:17 UTC daily — an odd minute so it does not pile onto the hour.
     - cron: "17 4 * * *"
-    # 03:17 UTC on Sundays — the published-page regeneration.
-    # Weekly rather than nightly because it runs the suite at its *publishing*
-    # budget (the script's own defaults, `BUDGET=100 REPEATS=20`, which is the
-    # 2840-study run the committed page came from) rather than the 20/2 smoke
-    # budget the protocol check above uses. A nightly run at the publishing
-    # budget would spend hours a day re-measuring code that did not change; a
-    # nightly run at the smoke budget would replace a good measurement with a
-    # worse one.
     - cron: "17 3 * * 0"
   workflow_dispatch:
 
@@ -35,96 +17,74 @@ env:
   MSRV: "1.92.0"
   CURRENT_RUST: "1.100.0"
   CARGO_TERM_COLOR: always
-  # The Python half of the measurement uses the universal hash lock at
-  # `.github/release/python-benchmark-requirements.txt`. Its direct pins match
-  # the versions named by the committed artifact where they were recorded;
-  # transitive wheels are locked too, so a runner cannot silently resolve a
-  # different numerical stack.
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # The in-repo oracle. ALWAYS runs, and is the gate: it needs no external
-  # binary, so it must never be skipped or allowed to fail silently.
-  # ---------------------------------------------------------------------------
   regression:
-    # Not on the weekly page-regeneration cron: that schedule exists to re-measure
-    # the published page, and the `page` job below runs the same suite at a much
-    # larger budget. Running this too would spend a second build to re-assert what
-    # every push already asserts.
     if: github.event.schedule != '17 3 * * 0'
-    runs-on: [self-hosted, Linux, X64]
-    # A bound, because the default is GitHub's six hours and this is a nightly
-    # schedule: a hung job holds a runner and reports nothing until then, and on a
-    # schedule nobody is watching for it. Generous against the observed cost — the
-    # smoke budget is minutes — so it fires on a hang rather than on a slow runner.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
-      # The quality gate: determinism, the quality ordering, and the pinned TPE
-      # baseline (crates/atune_bench/tests/regression.rs), plus the solver-adapter
-      # protocol tests. This is the same test the release gate runs.
       - name: sampler-quality regression
         run: cargo test --locked -p atune_bench --all-targets
 
       - name: doctests
         run: cargo test --locked -p atune_bench --doc
 
-      # Human-readable curves, published as an artifact for a person to inspect.
       - name: print benchmark curves
         run: |
           set -o pipefail
           cargo run --locked -p atune_bench --bin atune-bench -- 300 12 | tee curves.txt
 
-      - name: retain curves
-        run: bash .github/release/retain_outputs.sh sampler-curves curves.txt
+      - name: prepare benchmark evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf benchmark-evidence/regression
+          mkdir -p benchmark-evidence/regression
+          if [[ -s curves.txt ]]; then
+            cp curves.txt benchmark-evidence/regression/curves.txt
+            (cd benchmark-evidence/regression && sha256sum curves.txt > SHA256SUMS)
+          else
+            printf '%s\n' 'Benchmark curves were not produced.' > benchmark-evidence/regression/STATUS.txt
+            echo "::error::Benchmark curves are missing."
+            exit 1
+          fi
 
-  # ---------------------------------------------------------------------------
-  # Best-effort: install kurobako and drive atune as a real solver over the
-  # suite script. kurobako is not guaranteed to build/install on the CI
-  # toolchain, so the *install* is continue-on-error and the job never gates the
-  # workflow — the in-repo `regression` job above is the gate. But once kurobako
-  # IS installed, the run itself is allowed to fail: a job that cannot go red is
-  # a job nobody reads.
-  # ---------------------------------------------------------------------------
+      - name: upload benchmark curves
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sampler-curves-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmark-evidence/regression/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: upload failure diagnostics
+        if: failure() || cancelled()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sampler-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmark-evidence/regression/*
+          if-no-files-found: warn
+          retention-days: 30
+
   kurobako:
-    # Same reason as `regression`: this is the nightly protocol smoke test at
-    # `BUDGET=20 REPEATS=2`, and the weekly cron's `page` job drives the same
-    # script at the publishing budget.
     if: github.event.schedule != '17 3 * * 0'
-    runs-on: [self-hosted, Linux, X64]
-    # `cargo install kurobako --locked` from source is the long pole; 90 minutes
-    # bounds it and the smoke suite together. Same reason as `regression`'s.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
-    # NOT `continue-on-error` at the job level. That setting lets the workflow
-    # run conclude green while this job fails, and a scheduled workflow only
-    # notifies on the run's conclusion — so the failure reaches nobody, which is
-    # the state the protocol bugs survived in. The install step below is still
-    # best-effort (kurobako is an external crate that may stop building), and
-    # every later step is gated on it, so an unbuildable kurobako skips the job
-    # rather than reddening it. Anything after a successful install is a real
-    # finding and is allowed to fail the run.
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Use the workflow's declared interpreter for candidate runs.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10.22"
-
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
@@ -138,23 +98,13 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          echo "Attempting to install kurobako (Optuna's benchmark harness)."
-          # Pinned recipe for candidate refreshes: kurobako's scheduling, seeding
-          # and problem definitions are part of the measurement, so an unpinned
-          # harness is a different experiment. The committed legacy summary does
-          # not record its native harness version.
           kurobako_root="$RUNNER_TEMP/atune-kurobako"
           if cargo install kurobako --version 0.2.10 --locked --root "$kurobako_root"; then
-            # GITHUB_PATH takes effect in subsequent steps. Keep this task-local
-            # path ahead of any stale ambient cargo installation on the runner.
             printf '%s\n' "$kurobako_root/bin" >> "${GITHUB_PATH:?}"
-            echo "installed=true" >> "$GITHUB_OUTPUT"
+            echo "installed=true" >> "${GITHUB_OUTPUT:?}"
           else
-            echo "installed=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::kurobako failed to install; skipping the live benchmark. The in-repo regression job is the authoritative gate."
-            # The summary, not only an annotation, so a run of skips shows on
-            # every run page rather than passing as green.
-            echo "**Live benchmark skipped:** kurobako 0.2.10 failed to install on this runner." >> "${GITHUB_STEP_SUMMARY:?}"
+            echo "installed=false" >> "${GITHUB_OUTPUT:?}"
+            echo "**Live benchmark skipped:** kurobako 0.2.10 failed to install; no live result is available." >> "${GITHUB_STEP_SUMMARY:?}"
           fi
 
       - name: verify kurobako installation
@@ -166,23 +116,11 @@ jobs:
           test "$(command -v kurobako)" = "$kurobako_root/bin/kurobako"
           test "$(kurobako --version)" = "kurobako 0.2.10"
 
-      # The Optuna reference arm is the most drift-prone thing in the suite: the
-      # bridge neutralizes a *private* Optuna method whose signature already
-      # changed once, and it leans on `suggest_uniform`, deprecated in Optuna 3
-      # and scheduled for removal in 6. Installing Optuna here is what makes this
-      # job notice — a suite run without a Python silently drops those arms and
-      # stays green.
-      #
-      # Not `continue-on-error`: it runs only after a successful kurobako install,
-      # and a swallowed failure would run the suite with `PYTHON=` and silently
-      # drop the Optuna arms this job exists to exercise.
       - name: install the Optuna reference arm
         id: optuna
         if: steps.install.outputs.installed == 'true'
         run: |
           set -euxo pipefail
-          test -n "${RUNNER_TEMP:-}"
-          test -d "$RUNNER_TEMP"
           atune_bench_venv_parent="$(mktemp -d "$RUNNER_TEMP/atune-bench-venv.XXXXXXXX")"
           bench_venv="$atune_bench_venv_parent/venv"
           python -m venv "$bench_venv"
@@ -191,17 +129,6 @@ jobs:
           "$bench_venv/bin/python" -c "import optuna, kurobako, cmaes, scipy, numpy"
           echo "python=$bench_venv/bin/python" >> "$GITHUB_OUTPUT"
 
-      # Deliberately NOT continue-on-error: once kurobako is actually installed,
-      # a failure here is a real finding and must be visible. The previous
-      # version of this step hand-rolled its own recipe commands AND swallowed
-      # every error — so three wrong invocations (a missing `--`, `--dim` after
-      # the subcommand, and Rastrigin at a dimension it is not defined at) sat
-      # here failing silently, which is exactly why the adapter went so long
-      # without meeting a real kurobako. Call the suite script instead: one
-      # source of truth for how the harness is invoked, so CI cannot drift from
-      # the run that produces the published page.
-      # The script distils its own run, so the artifact pipeline is guarded too:
-      # a suite that runs but cannot be turned into the page is still broken.
       - name: run the kurobako suite (short)
         if: steps.install.outputs.installed == 'true'
         run: |
@@ -209,50 +136,65 @@ jobs:
           SOLVER="${GITHUB_WORKSPACE}/target/release/atune-solver" PYTHON="${{ steps.optuna.outputs.python }}" \
           ARTIFACTS="$RUNNER_TEMP/kurobako-out" BUDGET=20 REPEATS=2 PARALLELISM=2 \
             crates/atune_bench/bench/run_suite.sh "$RUNNER_TEMP/kurobako-out"
-
-          echo "----- kurobako report -----"
           cat "$RUNNER_TEMP/kurobako-out/report.md"
 
-      - name: retain kurobako results (best-effort)
-        if: steps.install.outputs.installed == 'true'
-        continue-on-error: true
+      - name: prepare kurobako evidence
+        if: always()
         run: |
-          bash .github/release/retain_outputs.sh --allow-missing kurobako-report "$RUNNER_TEMP/kurobako-out/report.md" \
-            "$RUNNER_TEMP/kurobako-out/summary.json" "$RUNNER_TEMP/kurobako-out/benchmark.html"
+          set -euo pipefail
+          evidence=benchmark-evidence/kurobako
+          rm -rf "$evidence"
+          mkdir -p "$evidence"
+          if [[ "${{ steps.install.outputs.installed }}" != true ]]; then
+            printf '%s\n' 'kurobako was not installed; no live benchmark evidence is available.' > "$evidence/STATUS.txt"
+          else
+            missing=0
+            for file in report.md summary.json benchmark.html; do
+              if [[ -s "$RUNNER_TEMP/kurobako-out/$file" ]]; then
+                cp "$RUNNER_TEMP/kurobako-out/$file" "$evidence/$file"
+              else
+                printf 'Missing expected output: %s\n' "$RUNNER_TEMP/kurobako-out/$file" >> "$evidence/STATUS.txt"
+                missing=1
+              fi
+            done
+            if [[ -f "$evidence/report.md" && -f "$evidence/summary.json" && -f "$evidence/benchmark.html" ]]; then
+              (cd "$evidence" && sha256sum report.md summary.json benchmark.html > SHA256SUMS)
+            fi
+            if [[ "$missing" -ne 0 ]]; then
+              echo "::error::Kurobako completed without producing every expected output."
+              exit 1
+            fi
+          fi
 
-  # ---------------------------------------------------------------------------
-  # Regenerate the benchmark page as a candidate.
-  #
-  # `docs.yml` serves the committed `crates/atune_bench/bench/benchmark.html` at
-  # `/<version>/bench/`. This job runs the suite at its publishing budget and
-  # produces the candidate page and a comparison against every committed
-  # generated output; it never commits, so updating what readers see is a
-  # reviewed copy plus one commit.
-  # ---------------------------------------------------------------------------
+      - name: upload kurobako results
+        if: success() && steps.install.outputs.installed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kurobako-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmark-evidence/kurobako/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: upload kurobako status or failure diagnostics
+        if: always() && (steps.install.outputs.installed != 'true' || failure() || cancelled())
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kurobako-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmark-evidence/kurobako/*
+          if-no-files-found: warn
+          retention-days: 30
+
   page:
-    # Only the weekly schedule and manual dispatch. The nightly cron above is the
-    # protocol check; this is the measurement.
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '17 3 * * 0'
-    runs-on: [self-hosted, Linux, X64]
-    # The suite is 2840 studies at the publishing budget, and 330 minutes is an
-    # estimate rather than a measurement — the only local run of this pipeline was
-    # 180 studies. On expiry the job is **cancelled**, not failed, so the two
-    # reporting steps below carry `if: always`: without them a timeout would
-    # discard a partial run *and* the summary explaining why, which is the
-    # opposite of a useful failure mode. The committed page stands either way.
+    runs-on: ubuntu-24.04
     timeout-minutes: 330
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Use the workflow's declared interpreter for candidate runs.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10.22"
-
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
@@ -261,19 +203,11 @@ jobs:
       - name: build the atune-solver adapter
         run: cargo build --locked --release -p atune_bench --bin atune-solver
 
-      # Pinned recipe for the same reason as the job above: kurobako's scheduling,
-      # seeding and problem definitions are part of the measurement, so an
-      # unpinned harness is a different experiment. NOT best-effort here — a page
-      # regenerated without the harness it records would be a false provenance
-      # line on a published page.
       - name: install kurobako
-        id: install
         run: |
           set -euo pipefail
           kurobako_root="$RUNNER_TEMP/atune-kurobako"
           cargo install kurobako --version 0.2.10 --locked --root "$kurobako_root"
-          # GITHUB_PATH takes effect in subsequent steps. Keep this task-local
-          # path ahead of any stale ambient cargo installation on the runner.
           printf '%s\n' "$kurobako_root/bin" >> "${GITHUB_PATH:?}"
 
       - name: verify kurobako installation
@@ -284,16 +218,10 @@ jobs:
           test "$(command -v kurobako)" = "$kurobako_root/bin/kurobako"
           test "$(kurobako --version)" = "kurobako 0.2.10"
 
-      # The Optuna reference arm is part of the published comparison, so its
-      # absence changes what the page says. Also not best-effort: a suite run
-      # without a Python silently drops those arms, and a published page that
-      # quietly lost its reference arm states a false comparison.
       - name: install the Optuna reference arm
         id: optuna
         run: |
           set -euxo pipefail
-          test -n "${RUNNER_TEMP:-}"
-          test -d "$RUNNER_TEMP"
           atune_bench_venv_parent="$(mktemp -d "$RUNNER_TEMP/atune-bench-venv.XXXXXXXX")"
           bench_venv="$atune_bench_venv_parent/venv"
           python -m venv "$bench_venv"
@@ -302,30 +230,18 @@ jobs:
           "$bench_venv/bin/python" -c "import optuna, kurobako, cmaes, scipy, numpy"
           echo "python=$bench_venv/bin/python" >> "$GITHUB_OUTPUT"
 
-      # No BUDGET/REPEATS override: the script's own defaults are the publishing
-      # budget, and naming them here would be a second place for them to drift
-      # from the reproduction command in `docs/explanation/benchmarks.md`.
       - name: run the kurobako suite (publishing budget)
         run: |
           set -euxo pipefail
           SOLVER="${GITHUB_WORKSPACE}/target/release/atune-solver" PYTHON="${{ steps.optuna.outputs.python }}" \
           ARTIFACTS="$RUNNER_TEMP/atune-benchmark-page" \
             crates/atune_bench/bench/run_suite.sh "$RUNNER_TEMP/atune-benchmark-page"
-
           cp docs/explanation/benchmarks.md "$RUNNER_TEMP/atune-benchmark-docs.md"
           python crates/atune_bench/bench/summarize.py --summary "$RUNNER_TEMP/atune-benchmark-page/summary.json" \
             --docs "$RUNNER_TEMP/atune-benchmark-docs.md" --write
           python crates/atune_bench/bench/summarize.py --summary "$RUNNER_TEMP/atune-benchmark-page/summary.json" \
             --docs "$RUNNER_TEMP/atune-benchmark-docs.md" --check
 
-      # What changed, in the job summary, so a person can see at a glance whether
-      # the regenerated page is worth committing.
-      # `if: always` means this runs in the case it was added for — the 330-minute
-      # timeout, which *cancels* the job — and in that case there is no candidate
-      # at all. The first version compared anyway: `cmp` against a missing file is
-      # non-zero, so it took the "Differs" branch and told the reader to `cp` a file
-      # that does not exist, at exit 0, in precisely the situation the `always`
-      # exists for. The absent case is now its own branch and says what happened.
       - name: compare generated outputs against the committed set
         if: always()
         run: |
@@ -336,11 +252,8 @@ jobs:
           {
             echo "## Benchmark page regeneration"
             echo
-            if [ ! -s "$candidate_dir/summary.json" ]; then
-              echo "**No summary was produced.** \`$candidate_dir/summary.json\` is missing or empty, so the"
-              echo "suite did not finish — a cancelled run (the 330-minute timeout) or a"
-              echo "failure before \`summarize.py\`. The committed generated set stands; the"
-              echo "\`run the kurobako suite\` step above says why."
+            if [[ ! -s "$candidate_dir/summary.json" ]]; then
+              echo "**No summary was produced.** The suite did not finish or failed before summarization. The committed generated set stands."
             else
               echo "| output | committed | regenerated | status |"
               echo "|---|---:|---:|---|"
@@ -348,52 +261,79 @@ jobs:
               for output in summary.json benchmark.html; do
                 committed_output="$committed_dir/$output"
                 candidate_output="$candidate_dir/$output"
-                if [ -f "$committed_output" ] && [ -f "$candidate_output" ]; then
-                  if cmp -s "$committed_output" "$candidate_output"; then
-                    status="byte-identical"
-                  else
-                    status="differs"
-                    differs=1
-                  fi
+                if [[ -f "$committed_output" && -f "$candidate_output" ]]; then
+                  if cmp -s "$committed_output" "$candidate_output"; then status=byte-identical; else status=differs; differs=1; fi
                   echo "| \`$output\` | $(wc -c < "$committed_output") | $(wc -c < "$candidate_output") | $status |"
                 else
-                  status="missing"
                   differs=1
-                  echo "| \`$output\` | present: $([ -f "$committed_output" ] && echo yes || echo no) | present: $([ -f "$candidate_output" ] && echo yes || echo no) | $status |"
+                  echo "| \`$output\` | present: $([[ -f "$committed_output" ]] && echo yes || echo no) | present: $([[ -f "$candidate_output" ]] && echo yes || echo no) | missing |"
                 fi
               done
-              if [ -f "$candidate_docs" ]; then
-                if cmp -s docs/explanation/benchmarks.md "$candidate_docs"; then
-                  status="byte-identical"
-                else
-                  status="differs"
-                  differs=1
-                fi
+              if [[ -f "$candidate_docs" ]]; then
+                if cmp -s docs/explanation/benchmarks.md "$candidate_docs"; then status=byte-identical; else status=differs; differs=1; fi
                 echo "| \`docs/explanation/benchmarks.md\` | $(wc -c < docs/explanation/benchmarks.md) | $(wc -c < "$candidate_docs") | $status |"
               else
                 differs=1
                 echo "| \`docs/explanation/benchmarks.md\` | present | missing | missing |"
               fi
               echo
-              if [ "$differs" -eq 0 ]; then
+              if [[ "$differs" -eq 0 ]]; then
                 echo "Byte-identical: no generated output needs review."
               else
-                echo "**Differs.** Review and copy the complete generated set:"
+                artifact_dir="benchmark-page-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+                echo "**Generated files differ.** From the repository root, download the files and copy them into place:"
                 echo
                 echo '```'
-                echo "cp \"$candidate_dir/summary.json\" crates/atune_bench/bench/summary.json"
-                echo "cp \"$candidate_dir/benchmark.html\" crates/atune_bench/bench/benchmark.html"
-                echo "cp \"$candidate_docs\" docs/explanation/benchmarks.md"
+                echo "gh run download \"$GITHUB_RUN_ID\" --name \"$artifact_dir\" --dir \"$artifact_dir\""
+                echo "cp \"$artifact_dir/summary.json\" \"$artifact_dir/benchmark.html\" crates/atune_bench/bench/"
+                echo "cp \"$artifact_dir/benchmarks.md\" docs/explanation/benchmarks.md"
                 echo '```'
               fi
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # `--allow-missing`: on a cancelled or partial run some of these do not
-      # exist, and the point of `if: always` is to keep whatever does.
-      - name: retain the regenerated page
+      - name: prepare generated page evidence
         if: always()
         run: |
-          bash .github/release/retain_outputs.sh --allow-missing benchmark-page \
-            "$RUNNER_TEMP/atune-benchmark-page/benchmark.html" "$RUNNER_TEMP/atune-benchmark-page/summary.json" \
-            "$RUNNER_TEMP/atune-benchmark-page/report.md" "$RUNNER_TEMP/atune-benchmark-docs.md"
+          set -euo pipefail
+          evidence=benchmark-evidence/page
+          candidate_dir="$RUNNER_TEMP/atune-benchmark-page"
+          candidate_docs="$RUNNER_TEMP/atune-benchmark-docs.md"
+          rm -rf "$evidence"
+          mkdir -p "$evidence"
+          missing=0
+          for file in summary.json benchmark.html report.md; do
+            if [[ -s "$candidate_dir/$file" ]]; then
+              cp "$candidate_dir/$file" "$evidence/$file"
+            else
+              printf 'Missing expected output: %s\n' "$candidate_dir/$file" >> "$evidence/STATUS.txt"
+              missing=1
+            fi
+          done
+          if [[ -s "$candidate_docs" ]]; then cp "$candidate_docs" "$evidence/benchmarks.md"; else printf 'Missing expected output: %s\n' "$candidate_docs" >> "$evidence/STATUS.txt"; missing=1; fi
+          if [[ -s "$evidence/summary.json" && -s "$evidence/benchmark.html" && -s "$evidence/report.md" && -s "$evidence/benchmarks.md" ]]; then
+            (cd "$evidence" && sha256sum summary.json benchmark.html report.md benchmarks.md > SHA256SUMS)
+          fi
+          if [[ "$missing" -ne 0 ]]; then
+            echo "::error::The generated benchmark page is missing expected evidence."
+            exit 1
+          fi
+
+      - name: upload generated page
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-page-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmark-evidence/page/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: upload page failure diagnostics
+        if: failure() || cancelled()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-page-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmark-evidence/page/*
+          if-no-files-found: warn
+          retention-days: 30

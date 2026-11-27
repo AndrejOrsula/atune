@@ -12,7 +12,7 @@ members = [
     "crates/atune_bench",
     # Python bindings, published to PyPI as a wheel.
     "crates/atune_py",
-    # Internal native and browser study viewer; GUI dependencies stay out of core.
+    # Native and browser study viewer; GUI dependencies stay out of the core crate.
     "crates/atune_gui",
     # Internal live browser demo.
     "crates/atune_showcase",
@@ -20,16 +20,15 @@ members = [
     "crates/atune_dev",
     # Internal compile-only example of an external sampler plugin.
     "crates/atune_plugin_example",
-    # `atune_macros` is not a member: its crates.io name is reserved.
 ]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 authors = ["Andrej Orsula <orsula.andrej@gmail.com>"]
 edition = "2024"
-# The published crates' MSRV. The `publish = false` GUI crates `atune_gui` and
-# `atune_showcase` override it with 1.95 for egui/eframe 0.37.
+# The published crates' MSRV. The GUI crates override it with 1.95 for
+# egui/eframe 0.37.
 rust-version = "1.92"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/AndrejOrsula/atune"
@@ -40,68 +39,40 @@ categories = ["science", "algorithms"]
 ## Internal crates (path + version so they are publishable)
 # Keep internal workspace entries default-free so isolated no-default-features
 # checks are not undone by feature unification. Dependents opt in as needed.
-atune = { path = "crates/atune", version = "0.1.0", default-features = false }
+atune = { path = "crates/atune", version = "0.2.0", default-features = false }
 # The facade owns feature forwarding to `atune_core`.
-atune_core = { path = "crates/atune_core", version = "0.1.0", default-features = false }
-atune_derive = { path = "crates/atune_derive", version = "0.1.0" }
+atune_core = { path = "crates/atune_core", version = "0.2.0", default-features = false }
+atune_derive = { path = "crates/atune_derive", version = "0.2.0" }
 
 ## External
-# `rand` is pulled with `default-features = false`: the default feature set
-# enables `sys_rng`/`thread_rng`, which drag in `getrandom` and break
-# `wasm32-unknown-unknown` (no backend without an explicit cfg). The RNG
-# algorithm is pinned to `rand_chacha::ChaCha8Rng` (`docs/concepts/determinism.md`),
-# so an OS entropy source is never needed inside the model layer.
+# Disable rand's OS-backed default RNGs to keep `wasm32-unknown-unknown`
+# builds clean. The model uses seeded `rand_chacha::ChaCha8Rng` instead.
 rand = { version = "0.10", default-features = false, features = ["std"] }
 rand_chacha = { version = "0.10", default-features = false, features = [
     "std",
 ] }
-# The derive parses arbitrary field types and range expressions. The developer
-# tools enable additional AST traits for their own source analysis.
+# The derive parses arbitrary fields and ranges; developer tools enable AST
+# traits for source analysis.
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "3", features = ["full"] }
 serde = { version = "1.0.229", features = ["derive"] }
-# `float_roundtrip` makes serde_json's PARSER exact: by default it uses a fast
-# approximate float parser that can land 1 ULP off, so a value written by ryu
-# (exact) reopens changed. That silently breaks the journal's "a resumed study
-# IS the interrupted one" guarantee and a history-dependent sampler's
-# determinism across a reopen. Measured: ~29% of random f64 drift 1 ULP without
-# it, 0% with. Pure-Rust, no new deps.
+# Exact float parsing preserves journal values and resumed sampler history.
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 thiserror = "2.0"
-# Structured library events. Libraries install no subscriber; binaries decide
-# formatting and filtering. Keeping only `std` avoids proc-macro and OS edges,
-# so the wasm-clean core can emit disabled events without gaining `system`.
+# Structured library events. Binaries choose formatting and filtering;
+# libraries install no subscriber. `std` keeps this usable without `system`.
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-# Host-binary subscriber. With defaults disabled, applications explicitly opt
-# into text formatting and RUST_LOG-style filtering; reusable core/facade
-# libraries never depend on this crate.
+# Host-binary subscriber. Defaults are off so applications choose formatting
+# and filtering; core and facade libraries do not depend on it.
 tracing-subscriber = { version = "0.3.23", default-features = false, features = [
     "env-filter",
     "fmt",
 ] }
-# Correct process-group signalling for the subprocess executor. The
-# `--timeout`/kill path must reach a child's *descendants* (a `train.sh` that
-# spawns `python`), which means signalling the child's whole process group, not
-# just its pid. `rustix::process::kill_process_group` is a SAFE wrapper — no
-# `unsafe`, no `libc`, no `pre_exec` — so `#![forbid(unsafe_code)]` holds. It is
-# pulled ONLY behind `atune_core`'s `system` feature and ONLY on Unix (see that
-# crate's `[target.'cfg(unix)'.dependencies]`); the wasm-clean core and every
-# `--no-default-features` build never compile it. `default-features = false`
-# keeps it to the `process` module (linux_raw backend on Linux, no `std`/fs/net
-# extras). Its licenses (rustix / linux-raw-sys / bitflags:
-# Apache-2.0/MIT/BSD-family) are already in deny.toml's allow set.
+# Safe Unix process-group signalling lets timeouts kill subprocess descendants;
+# it requires `atune_core/system`.
 rustix = { version = "1", features = ["process"], default-features = false }
-# Property-based testing, **dev-dependency only** — it never enters a shipped
-# dependency graph. It is pinned here rather than per crate because two members
-# use it (`atune_core`'s journal/storage properties and `atune`'s remote-wire
-# properties) and a version skew between them would mean two copies of the
-# engine in the test build and two shrinking behaviours to reason about.
-# `default-features = false` drops `fork` and `timeout`, which exist to run each
-# case in a subprocess with a watchdog: nothing here needs that isolation, and
-# leaving them on would pull `rusty-fork`, `wait-timeout` and `tempfile` into the
-# dev graph for no benefit. The generated collections use proptest's standard
-# vector-backed bit set; none requests its optional bit-set strategies.
+# Shared test support. Disabling `fork` and `timeout` keeps tests in process.
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 # Shared lint policy, inherited by members with `[lints] workspace = true`.
@@ -165,7 +136,7 @@ undocumented_unsafe_blocks = "warn"
 # on features, target, toolchain, tests, derive callers, or the unsafe inventory.
 allow_attributes_without_reason = "warn"
 
-# The live browser demo's size profile, selected only by the Trunk link
+# The browser demo's size profile, selected only by the Trunk link
 # in `crates/atune_showcase/index.html`; every other build keeps the default
 # `release` profile.
 [profile.wasm-release]

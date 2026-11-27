@@ -1,35 +1,31 @@
-//! `atune_gui` — an egui/eframe study-visualization GUI for atune.
+//! `atune_gui` provides a read-only study viewer and charts for atune.
 //!
-//! A **read-only rendering layer** over atune's existing
-//! [`StudyReader`](atune_core::study::StudyReader) /
-//! [`StudyView`](atune_core::study::StudyView)
-//! APIs — one crate, two entry points:
+//! It uses atune's [`StudyReader`](atune_core::study::StudyReader) and
+//! [`StudyView`](atune_core::study::StudyView) APIs. The crate has two entry
+//! points:
 //!
-//! - **Native** ([`run_native`]): a desktop window
-//!   ([`eframe::run_native`] on the glow/OpenGL backend) that opens the bundled
-//!   demo, or a study loaded from a storage spec through the facade's
-//!   [`open_storage_read_only`](atune::open_storage_read_only).
-//! - **Wasm** (`start_gallery`, compiled only for `wasm32-unknown-unknown`
-//!   and called by the `atune_gui_gallery` browser binary): the same app
-//!   mounted in the browser on glow → WebGL2, reading the embedded
-//!   deterministic fixture gallery. The library itself registers no start
-//!  hook, so linking it never starts a second app. It depends on
-//!   `atune_core` plus the facade's wasm-clean `importance` and `diagnose`
-//!   features only — no `system`, no `faer`, no `rusqlite` — so it needs (and
-//!   CI runs) its own wasm gate.
+//! - [`run_native`] opens the bundled demo or a study loaded through the
+//!   facade's [`open_storage_read_only`](atune::open_storage_read_only). It
+//!   runs in an `eframe` desktop window on glow/OpenGL.
+//! - `start_gallery`, compiled for `wasm32-unknown-unknown` and called by the
+//!   `atune_gui_gallery` browser binary, shows the same app with bundled,
+//!   deterministic studies on glow/WebGL2. The library registers no start hook,
+//!   so linking it does not start another app. Its browser build uses
+//!   `atune_core` and the facade's wasm-clean `importance` and `diagnose`
+//!   features. It does not enable `system`, `faer`, or `rusqlite`, and has its
+//!   own wasm build and test job in CI.
 //!
-//! Every chart's data→geometry is a **pure function** in the `geometry` module, unit
-//! tested with no window and no GPU (the `atune report` inline-SVG and
-//! `atune top` `render_into` precedent); the app shell only maps that geometry
-//! onto the screen. `egui`/`eframe` are confined entirely to this crate and
-//! never reach `atune_core`, keeping browser-specific dependencies out of the core.
+//! The `geometry` module maps chart data to geometry with pure functions. Unit
+//! tests cover those functions without a window or GPU, as with `atune report`
+//! inline SVG and `atune top`'s `render_into`. The app shell maps the geometry
+//! onto the screen. `egui` and `eframe` stay in this crate and do not reach
+//! `atune_core`, following the contributing guide's browser-clean rule.
 //!
-//! The views, in priority order: optimization history +
-//! running trials; per-seed band curves (the unique multi-seed view); parallel
-//! coordinates; PED-ANOVA parameter importance; the Pareto front; the PBT
-//! lineage tree (the unique fork-genealogy view); slice plots;
-//! open-search-space bounds over time; and sampler-independent findings. Each
-//! maps to an existing read API — see the `geometry` submodules.
+//! Views include optimization history and running trials, per-seed bands,
+//! parallel coordinates, PED-ANOVA parameter importance, the Pareto front, the
+//! PBT lineage tree, slice plots, open-search-space bounds over time, and
+//! sampler-independent findings. See the `geometry` submodules for the read
+//! APIs behind each view.
 
 mod app;
 mod data;

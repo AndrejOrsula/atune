@@ -1,10 +1,8 @@
-//! Final-stage estimands beyond configuration re-evaluation.
+//! Final-stage estimates for trained checkpoints and schedules.
 //!
-//! [`Study::reevaluate`](crate::study::Study::reevaluate) answers "how good is
-//! this configuration when trained afresh under held-out seeds". A
-//! population-based schedule produces a trained *artifact* and a *schedule*,
-//! not one fixed configuration, so two more estimands rank the same top-k
-//! trials under the same test seeds:
+//! [`Study::reevaluate`](crate::study::Study::reevaluate) retrains a
+//! configuration with held-out seeds. Population-based methods also produce a
+//! trained checkpoint or recipe, which can be evaluated on those same seeds:
 //!
 //! - [`Evaluation::Checkpoint`] evaluates the trial's latest checkpoint
 //!   without training ([`Study::evaluate_checkpoints`](crate::study::Study::evaluate_checkpoints));
@@ -12,11 +10,10 @@
 //!   [`Recipe`](crate::study::Recipe)
 //!   ([`Study::replay_recipes`](crate::study::Study::replay_recipes)).
 //!
-//! Their replicates persist in one version-1 `atune.estimate` record per trial
-//! ([`TrialEstimates`]), one optional [`EstimateRecord`] per estimand, each
-//! tagged with the [`EstimateSource`] it evaluated so a stored set is reused
-//! only for the same checkpoint or recipe. The trial's values and its fan's
-//! test replicates are never touched.
+//! Results are stored in a version-1 `atune.estimate` record per trial
+//! ([`TrialEstimates`]). Each estimate records the checkpoint or recipe it
+//! evaluated, so results are reused only for that same source. These estimates
+//! do not change the trial's values or training replicates.
 
 use crate::seed_protocol::ReplicateResult;
 use crate::storage::trial_state::TrialStateSpec;
@@ -35,7 +32,7 @@ pub(crate) const ESTIMATE_STATE: TrialStateSpec = TrialStateSpec::new(
     /* legacy_shared_scope */ false,
 );
 
-/// Which final-stage estimand an evaluation computes.
+/// Which final-stage evaluation to run.
 ///
 /// Read by the objective through
 /// [`TrialCtx::evaluation`](crate::objective::TrialCtx::evaluation); a

@@ -1,11 +1,7 @@
-//! The standard-normal special functions, one copy for the whole workspace.
-//!
-//! TPE's Parzen estimators, the Wilcoxon pruner, and the facade's GP, CMA-ES
-//! margin and PED-ANOVA importance all evaluate `Φ`, `ln Φ`, `ln φ` and `Φ⁻¹`
-//! through these functions. They used to carry five copies of
-//! three different approximations; the merge kept the most accurate one.
-//! This module is a hidden cross-crate seam rather than supported API: the
-//! facade's `atune::gp` re-exposes the documented subset.
+//! Shared standard-normal functions used by core samplers and pruners and by
+//! the facade's GP, CMA-ES margin, and PED-ANOVA importance code.
+//! This hidden module is a cross-crate implementation seam, not supported API.
+//! The facade exposes the documented subset through `atune::gp`.
 //!
 //! | Function | What it is | Accuracy |
 //! |---|---|---|
@@ -23,6 +19,9 @@
 //! built on these functions are pinned per platform. Every function is pure,
 //! total and NaN-free on non-NaN input, so no sampler decision reaches a panic
 //! path.
+// Tests compare against independently calculated values; see
+// `docs/project/contributing.md#numerical-validation`.
+
 use core::f64::consts::SQRT_2;
 
 /// `½·ln(2π)`, the additive constant of [`ln_norm_pdf`].
@@ -207,7 +206,7 @@ pub fn erfcx(x: f64) -> f64 {
 #[cfg(test)]
 #[expect(
     clippy::excessive_precision,
-    reason = "the erfcx goldens pin full-precision mpmath constants"
+    reason = "the erfcx tests compare against full-precision mpmath constants"
 )]
 mod tests {
     use super::ERFCX_ASYMPTOTIC_THRESHOLD;
@@ -418,7 +417,7 @@ mod tests {
         }
     }
 
-    /// THE erfcx GOLDEN (moved from `atune::gp` with the implementation).
+    /// EXPECTED erfcx VALUES (moved from `atune::gp` with the implementation).
     ///
     /// Reference values are `erfcx(x) = exp(x²)·erfc(x)` evaluated at 50 decimal
     /// digits with `mpmath` (equivalently `scipy.special.erfcx`), transcribed

@@ -3,8 +3,8 @@
 //! Each problem declares its box-bounded parameters, so model-based samplers
 //! (CMA-ES, GP-EI) see the whole search space up front. The test
 //! functions evaluate in closed form, so a test can recompute every reported
-//! value independently; the custom function is a user formula; and
-//! Cart-pole is a real training run of [`crate::cartpole`].
+//! value independently; the custom function is a user formula; and Cart-pole
+//! is a real training run of [`crate::cartpole`].
 
 use core::f64::consts::{E, PI};
 use std::borrow::Cow;
@@ -262,7 +262,7 @@ impl Problem {
     pub fn description(&self) -> Cow<'static, str> {
         Cow::Borrowed(match self {
             Self::Cartpole => {
-                "CartPole-v1 trains a linear policy with Augmented Random Search. Tune log10 step size α and log10 exploration noise ν in [−2.5, 0]². Each trial's value is the mean shortfall from 500 steps over 9 epochs (the area above its learning curve). Zero is a lower bound: reaching it requires 500 steps from the first epoch on. The page claims no location."
+                "CartPole-v1 trains a linear policy with Augmented Random Search. Tune log10 step size α and log10 exploration noise ν in [−2.5, 0]². Each trial's value is the mean shortfall from 500 steps over 9 epochs (the area above its learning curve). Zero is a lower bound: reaching it requires 500 steps from the first epoch. The minimum's location is unknown."
             }
             Self::Rastrigin => {
                 "Rastrigin on [−5.12, 5.12]²: the global minimum is 0 at the origin, surrounded by a regular grid of local minima."
@@ -280,7 +280,7 @@ impl Problem {
             Self::Custom(landscape) => {
                 let [x, y] = landscape.lowest().first().copied().unwrap_or_default();
                 return Cow::Owned(format!(
-                    "Your function on [−5, 5]²: its global minimum is not known; the lowest of a {n} × {n} grid of points is {} at ({}, {}).",
+                    "Your function on [−5, 5]²: its global minimum is unknown. The lowest point on a {n} × {n} grid is {} at ({}, {}).",
                     landscape::short(landscape.lowest_value()),
                     landscape::short(x),
                     landscape::short(y),
@@ -533,7 +533,10 @@ mod tests {
         );
         assert!(problem.formula().starts_with("f(x, y) = 0.1*(x^2"));
         let description = problem.description();
-        assert!(description.contains("not known"), "{description}");
+        assert!(
+            description.contains("global minimum is unknown"),
+            "{description}"
+        );
         assert!(description.contains("129 × 129"), "{description}");
         assert!(problem.ceiling() > 4.9);
         assert!(problem.shade(problem.optimum()).abs() < 1e-12);
@@ -548,7 +551,7 @@ mod tests {
         let [bx, by] = problem.bounds() else {
             panic!("two-dimensional");
         };
-        assert_eq!((bx.name, by.name), ("x", "y"), "Keeps x and y");
+        assert_eq!((bx.name, by.name), ("x", "y"), "x and y are fixed");
         assert_eq!((bx.label, by.label), ("log10 step size", "log10 noise"));
         assert_eq!((bx.low, bx.high, by.low, by.high), (-2.5, 0.0, -2.5, 0.0));
         assert!(problem.optimum_is_known());
@@ -562,7 +565,10 @@ mod tests {
         );
         assert!(problem.evaluate(&[0.0]).is_nan());
         let description = problem.description();
-        assert!(description.contains("claims no location"), "{description}");
+        assert!(
+            description.contains("minimum's location is unknown"),
+            "{description}"
+        );
     }
 
     #[test]

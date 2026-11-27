@@ -153,11 +153,10 @@ impl Study {
     /// a [`load`](crate::study::StudyBuilder::load) left recovery to (retry
     /// later); plus anything storage or the sampler reports.
     ///
-    /// **A failed `ask` does not consume a queued template.** Every error path
-    /// below returns the template to the front of the queue, so an
-    /// [`enqueue`](Study::enqueue)d configuration or a pending retry survives a
-    /// lost race, a backend fault or an exhausted sampler and is used by the
-    /// next successful `ask`.
+    /// If `ask` fails, it returns any queued template to the front of the
+    /// queue. An enqueued configuration or pending retry therefore survives a
+    /// lost race, backend fault, or exhausted sampler, and the next successful
+    /// `ask` can use it.
     pub fn ask(&self) -> Result<Option<TrialCtx<'_>>> {
         // ---- 0. a cooperative stop outranks every kind of new work ----------
         if self.stop.is_stopped() {
@@ -259,7 +258,7 @@ impl Study {
         // Until then any failure hands the template straight back, in order.
         //
         // The local claim is released on every path that does not return a
-        // started trial. This only reopens the cheap per-handle gate: the
+        // started trial. This only releases the per-handle budget claim: the
         // lifecycle backend remains authoritative and still counts any trial
         // record it durably created, including a record made terminal after a
         // post-create start failure.
@@ -568,7 +567,7 @@ impl Study {
         }
     }
 
-    /// Returns a claimed slot to this handle's local budget gate.
+    /// Returns a claimed slot to this handle's local budget count.
     ///
     /// Called only when an [`ask`](Study::ask) that claimed a slot then failed
     /// before starting a trial this handle owns. Releasing does not undo a
@@ -580,7 +579,7 @@ impl Study {
     /// stay balanced whether or not `max_trials` is set.
     ///
     /// The local claim is released on every path that does not return a started
-    /// trial. This only reopens the cheap per-handle gate: the lifecycle backend
+    /// trial. This only releases the per-handle budget claim: the lifecycle backend
     /// remains authoritative and still counts any trial record it durably
     /// created, including a record made terminal after a post-create start
     /// failure.

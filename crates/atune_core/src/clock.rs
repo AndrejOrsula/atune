@@ -1,17 +1,12 @@
-//! Time, injected rather than read.
+//! Clock implementations for study timestamps and deadlines.
 //!
-//! Study timestamps come from an injected [`Clock`]. Two reasons, both
-//! load-bearing:
+//! Studies receive a [`Clock`] instead of reading wall time directly. This
+//! supports `wasm32-unknown-unknown`, where `SystemTime::now()` panics, and
+//! lets tests use [`ManualClock`] to check heartbeat, deadline, and fail-over
+//! behavior without sleeping.
 //!
-//! - **wasm.** `wasm32-unknown-unknown` has no wall clock;
-//!   `SystemTime::now()` panics there. Keeping time behind a trait is what
-//!   lets `cargo check -p atune_core --target wasm32-unknown-unknown
-//!   --no-default-features` stay green.
-//! - **Determinism.** Tests drive [`ManualClock`] and get reproducible
-//!   heartbeat, deadline and fail-over behaviour instead of sleeping.
-//!
-//! [`SystemClock`] is the production implementation and lives behind the
-//! `system` feature. [`ManualClock`] is always available.
+//! [`SystemClock`] is available with the `system` feature. [`ManualClock`] is
+//! available on every target.
 
 use core::fmt::Debug;
 use core::sync::atomic::{AtomicU64, Ordering};

@@ -1,18 +1,18 @@
 # Tune any program
 
-Tune a command-line program with the `atune` binary. Use `atune run` to spawn it, or call `atune ask` and `atune tell` from your own script. The program can use any language; it must accept settings through arguments or environment variables and print its result to standard output for the spawned route.
+Use `atune run` with a program that accepts arguments or environment variables and prints its objective to stdout. To drive trials yourself, use `atune ask` and `atune tell`.
 
 Install the CLI with `cargo install --path crates/atune_cli` from a clone; nothing is published yet. See [Install](../tutorial/install.md).
 
 ## Safety and data handling
 
-`atune run` executes the objective directly; it is not a sandbox. Run untrusted objectives with least privilege inside an OS or container sandbox.
+`atune run` runs the objective with the current user's permissions; it does not sandbox it. Run untrusted programs with least privilege inside an OS or container sandbox.
 
-Journal (`*.atj`) and SQLite (`*.db`, `*.sqlite`, `*.sqlite3`) data are plaintext. Protect study files, backups, exports, logs, and output from `best`, `trials`, `top`, `report`, `doctor`, and `importance` accordingly.
+Journal (`*.atj`) and SQLite (`*.db`, `*.sqlite`, `*.sqlite3`) files are plaintext. Protect them, backups, exports, and logs or output from `best`, `trials`, `top`, `report`, `doctor`, and `importance`.
 
---8\<-- "examples/cli/tune_a_script.md"
+--8<-- "examples/cli/tune_a_script.md"
 
---8\<-- "examples/cli/ask_tell_handshake.md"
+--8<-- "examples/cli/ask_tell_handshake.md"
 
 ## Where to go next
 

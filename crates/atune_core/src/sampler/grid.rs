@@ -504,7 +504,7 @@ mod tests {
         assert_eq!(seen.len(), 18, "the whole cartesian product, once each");
     }
 
-    /// GOLDEN — the mixed-radix mapping is part of the reproducibility
+    /// EXPECTED VALUE — the mixed-radix mapping is part of the reproducibility
     /// contract: trial `n` must keep getting grid point `n`.
     #[test]
     fn the_mixed_radix_mapping_is_pinned() {

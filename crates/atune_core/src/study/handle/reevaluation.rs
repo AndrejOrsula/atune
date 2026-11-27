@@ -19,8 +19,6 @@ use core::{cmp, slice};
 const TEST_SEED_PREALLOC_CAP: usize = 1024;
 
 impl Study {
-    // ---------------------------------------------------------- reevaluation
-
     /// The final re-evaluation stage: re-rank the top configurations on the
     /// held-out **test seeds** ([re-evaluate on held-out
     /// seeds](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)).
@@ -94,7 +92,7 @@ impl Study {
     /// trials' **latest checkpoint** under the held-out test seeds, without
     /// training.
     ///
-    /// The candidates, test seeds, eligibility gate, ranking, and report are
+    /// The candidates, test seeds, eligibility rules, ranking, and report are
     /// exactly [`reevaluate`](Study::reevaluate)'s. Each replicate's context
     /// reports [`Evaluation::Checkpoint`] from
     /// [`TrialCtx::evaluation`], carries the trial's latest checkpoint as
@@ -141,7 +139,7 @@ impl Study {
     /// The recipe estimand: train each of the `top_k` tune-ranked trials
     /// afresh **following its recipe** under the held-out test seeds.
     ///
-    /// The candidates, test seeds, eligibility gate, ranking, and report are
+    /// The candidates, test seeds, eligibility rules, ranking, and report are
     /// exactly [`reevaluate`](Study::reevaluate)'s. Each replicate's context
     /// reports [`Evaluation::Recipe`] from [`TrialCtx::evaluation`] and the
     /// trial's [`Recipe`] from [`TrialCtx::recipe`]; `suggest` returns the
@@ -534,7 +532,7 @@ impl Study {
             // A failed test replicate has no objective vector to preserve, so
             // record the existing NaN sentinel. Successful outcomes retain
             // their exact vector, including wrong arity and non-finite values;
-            // final_stage applies the fail-closed eligibility gate before
+            // final_stage applies the eligibility rules before
             // any robust aggregate can inspect them.
             let values = match result {
                 Ok(outcome) => outcome.into_values(),

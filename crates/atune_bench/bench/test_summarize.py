@@ -5,6 +5,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import re
 import shutil
 import statistics
 import subprocess
@@ -347,7 +348,7 @@ class PublicBenchmarkTableTests(unittest.TestCase):
         args = type(
             "ReplayArgs",
             (),
-            {"kurobako_version": None, "run_date": "", "commit": ""},
+            {"kurobako_version": None, "run_date": ""},
         )()
 
         self.assertEqual(
@@ -362,7 +363,7 @@ class PublicBenchmarkTableTests(unittest.TestCase):
         args = type(
             "ReplayArgs",
             (),
-            {"kurobako_version": "0.2.10", "run_date": "", "commit": ""},
+            {"kurobako_version": "0.2.10", "run_date": ""},
         )()
 
         self.assertEqual(
@@ -474,7 +475,7 @@ RUST_WILCOXON_REFERENCE = (
 
 
 class WilcoxonTests(unittest.TestCase):
-    """the signed-rank test is a faithful port of the MO suite's."""
+    """The signed-rank test is a faithful port of the MO suite's."""
 
     def test_matches_the_rust_implementation(self):
         for diffs, (n, w_plus, w_minus, p_value, method) in RUST_WILCOXON_REFERENCE:
@@ -553,7 +554,7 @@ def outcome_of(win_rate, p_value, w_plus, w_minus):
 
 
 class PromotionVerdictTests(unittest.TestCase):
-    """ as reports it: lose no problem, win at least half."""
+    """Lose no problem; win at least half."""
 
     def test_a_problem_is_lost_when_significantly_worse_and_won_by_a_majority(self):
         cases = (
@@ -678,16 +679,24 @@ class PromotionVerdictTests(unittest.TestCase):
         aggregate, common, omitted, tied = SUMMARIZE.aggregate(summary)
         meta = SUMMARIZE.build_meta(summary, argparse.Namespace(run_date="", commit=""))
         page = SUMMARIZE.render_html(summary, aggregate, common, omitted, tied, meta)
-        self.assertIn("Promotion verdict", page)
+        self.assertIn("Paired comparison summary", page)
+        self.assertNotIn(" at commit ", page)
         self.assertIn(
             "<tr><td><code>arm-a</code></td><td>—</td>"
             "<td>promote (won 1/2, lost 0)</td></tr>",
             page,
         )
+        summary.setdefault("provenance", {})["run"] = {
+            "date": "2026-01-02",
+            "commit": "public-revision",
+        }
+        meta = SUMMARIZE.build_meta(summary, argparse.Namespace(run_date="", commit=""))
+        page = SUMMARIZE.render_html(summary, aggregate, common, omitted, tied, meta)
+        self.assertIn("at commit <code>public-revision</code>", page)
 
 
 class EmptyResultTests(unittest.TestCase):
-    """a run with no studies must not overwrite the committed artifacts."""
+    """A run with no studies must not overwrite the committed artifacts."""
 
     def run_main(self, root, result_text, out):
         result = root / "result.json"
@@ -889,7 +898,7 @@ class BuildMetaTests(unittest.TestCase):
         self.assertEqual(self.meta({})["optuna_version"], "(absent)")
 
     def test_fields_and_run_stamp_precedence(self):
-        meta = self.meta({"run": {"date": "d", "commit": ""}, "environment": {}})
+        meta = self.meta({"run": {"date": "d"}, "environment": {}})
         self.assertEqual(meta["repeats"], 5)
         self.assertEqual(meta["budget"], "10, 20")
         self.assertEqual(meta["problem_versions"], "?")
@@ -932,7 +941,7 @@ class UnmarkedTableBootstrapTests(unittest.TestCase):
 
 
 class BenchmarkWorkflowContractTests(unittest.TestCase):
-    def test_workflow_keeps_generated_outputs_outside_checkout_and_reports_all(self):
+    def test_workflow_uploads_the_candidate_generated_set_with_checksums(self):
         workflow = (HERE.parents[2] / ".github/workflows/bench.yml").read_text()
         suite = (HERE / "run_suite.sh").read_text()
 
@@ -940,18 +949,24 @@ class BenchmarkWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("candidate=page-out/benchmark.html", workflow)
         self.assertIn('git -C "$REPO_ROOT" rev-parse HEAD', suite)
         self.assertNotIn("rev-parse --short HEAD", suite)
-        self.assertIn("$RUNNER_TEMP/kurobako-out", workflow)
         self.assertIn("$RUNNER_TEMP/atune-benchmark-page", workflow)
-        self.assertIn('ARTIFACTS="$RUNNER_TEMP/kurobako-out"', workflow)
         self.assertIn('ARTIFACTS="$RUNNER_TEMP/atune-benchmark-page"', workflow)
         self.assertIn('"$RUNNER_TEMP/atune-benchmark-docs.md"', workflow)
-        self.assertIn("retain_outputs.sh --allow-missing benchmark-page", workflow)
+        self.assertIn(
+            "name: benchmark-page-${{ github.run_id }}-${{ github.run_attempt }}",
+            workflow,
+        )
+        self.assertIn("path: benchmark-evidence/page/*", workflow)
+        self.assertIn(
+            "sha256sum summary.json benchmark.html report.md benchmarks.md", workflow
+        )
+        self.assertIn("if-no-files-found: error", workflow)
+        self.assertIn("if-no-files-found: warn", workflow)
+        self.assertIn("name: upload page failure diagnostics", workflow)
         for output in ("summary.json", "benchmark.html"):
             self.assertIn(output, workflow)
-            self.assertIn(f'cp \\"$candidate_dir/{output}\\"', workflow)
-        self.assertIn(
-            'cp \\"$candidate_docs\\" docs/explanation/benchmarks.md', workflow
-        )
+        self.assertIn('if [[ -s "$candidate_dir/$file" ]]', workflow)
+        self.assertIn('cp "$candidate_docs" "$evidence/benchmarks.md"', workflow)
         self.assertIn("docs/explanation/benchmarks.md", workflow)
 
     def test_provenance_snapshot_precedes_output_creation(self):
@@ -963,6 +978,10 @@ class BenchmarkWorkflowContractTests(unittest.TestCase):
         self.assertLess(suite.index("SOURCE_GIT_SHA="), suite.index('mkdir -p "$OUT"'))
         self.assertIn("--source-git-sha", suite)
         self.assertIn("--source-git-dirty", suite)
+        parsed = SUMMARIZE._argument_parser().parse_args(
+            ["--result", "result.json", "--out", "out", "--commit", "public-revision"]
+        )
+        self.assertEqual(parsed.commit, "public-revision")
         collect_call = summarize.index(
             'summary.setdefault("provenance", {})["environment"] = collect_provenance('
         )
@@ -970,6 +989,7 @@ class BenchmarkWorkflowContractTests(unittest.TestCase):
             collect_call,
             summarize.index("args.out.mkdir"),
         )
+        self.assertIn("git -C \"$REPO_ROOT\" rev-parse HEAD", suite)
         self.assertNotIn("CI does not run it", suite)
         self.assertNotIn("KUROBAKO_PIN=${KUROBAKO_PIN:-0.2.10}", suite)
         self.assertNotIn("0.2.10", suite)
@@ -983,8 +1003,8 @@ class BenchmarkWorkflowContractTests(unittest.TestCase):
 
         self.assertIn("python-benchmark-requirements.txt", readme)
         self.assertIn("--require-hashes", readme)
-        self.assertIn("crate benchmark README", docs)
-        self.assertIn("#running-it", docs)
+        recipe = "https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/bench/README.md#running-it"
+        self.assertIn(f"]({recipe})", docs)
         for pin in (
             "optuna==5.1.0",
             "kurobako==0.2.1",

@@ -1,25 +1,13 @@
-"""Checks the API mappings in ``docs/howto/migrate-from-optuna.md``.
+"""Check the mappings in ``docs/howto/migrate-from-optuna.md``.
 
-The page's supported names, migration traps and errors are exercised here, so
-an API change cannot silently make its examples stale.
-
-From the checkout, with a virtual environment active, run::
+From a checkout with the virtual environment active::
 
     maturin develop --release -m crates/atune_py/Cargo.toml
     python examples/python/migrate.py
 
-Why this one is Python-only
---------------------------
-
-This example compares two Python APIs, so it has no Rust twin. Its
-``examples/parity.toml`` entry marks it ``[[unpaired]]`` for that reason.
-
-What it does *not* do
----------------------
-
-Optuna is optional: the wheel never imports it. If installed, the final check
-tests its real ``TrialPruned`` class. The installed-wheel gate pins Optuna
-5.1.0. Checks raise on mismatch and print one result line each.
+This Python-only example is listed as ``[[unpaired]]`` in
+``examples/parity.toml``. Optuna is optional; when installed, the final check
+uses its ``TrialPruned`` class. The wheel test uses Optuna 5.1.0.
 """
 
 import importlib.util
@@ -46,11 +34,10 @@ def require(condition: object, message: str) -> None:
 
 # --8<-- [start:pruning]
 def objective(trial: atune.Trial) -> float:
-    """Show both pruning idioms: raising ``report`` and ``should_prune``.
+    """Show report exceptions and ``should_prune``; both record a prune.
 
-    ``report`` raises ``atune.Pruned`` when pruning; ``TrialPruned`` is an alias
-    for that class. Both paths record a prune, not a failure. ``should_prune``
-    is Optuna's name for ``should_stop`` and also returns true for paused trials.
+    ``TrialPruned`` aliases ``atune.Pruned``. ``should_prune`` also returns
+    true for paused trials.
     """
     x = trial.suggest_float("x", 0.0, 10.0)
     for step in range(1, 4):
@@ -102,7 +89,8 @@ def run_pruning() -> str:
 # --8<-- [start:report]
 def run_report_order() -> str:
     """Keep Optuna's ``report(value, step)`` order. Rust uses ``(step, value)``;
-    swapping two integer arguments still type-checks, so review ported calls.
+    swapping two integer arguments still type-checks, so preserve this order
+    when translating calls.
     """
     study = atune.create_study(direction="maximize", seed=SEED)
 
@@ -145,7 +133,7 @@ def run_one_study(path: str) -> str:
     try:
         atune.create_study(direction="minimize", storage=path, name="one")
     except atune.AtuneError as error:
-        # The message names both reopens rather than only refusing.
+        # Check that the error suggests both supported reopen methods.
         require(
             "load_study" in str(error) and "load_if_exists" in str(error),
             f"the refusal does not name the reopen to use: {error}",
@@ -207,28 +195,10 @@ def run_seed() -> str:
 
 # --8<-- [start:names]
 def run_names() -> str:
-    """Constructs every sampler and scheduler that has an Optuna counterpart.
+    """Construct supported names and check keyword aliases.
 
-    Class names are **not** aliased — one name per concept — so this is the row
-    order of the migration page's name table, in code:
-
-    * ``Random`` / ``RandomSampler``, ``Tpe`` / ``TPESampler``,
-      ``Qmc`` / ``QMCSampler``, ``Grid`` / ``GridSampler``,
-      ``CmaEs`` / ``CmaEsSampler``, ``Nsga2`` / ``NSGAIISampler``,
-      ``Nsga3`` / ``NSGAIIISampler``;
-    * ``Median`` / ``MedianPruner``, ``Percentile`` / ``PercentilePruner``,
-      ``Asha`` / ``SuccessiveHalvingPruner``,
-      ``Hyperband`` / ``HyperbandPruner``, ``Patient`` / ``PatientPruner``,
-      ``Wilcoxon`` / ``WilcoxonPruner``.
-
-    Where a *keyword* means exactly what Optuna's means it is spelled Optuna's
-    way — ``sigma0``, ``popsize``, ``mutation_prob``, ``n_min_trials``,
-    ``n_startup_trials``, ``n_warmup_steps``, ``n_ei_candidates``, TPE's
-    ``multivariate``, CMA-ES's ``use_separable_cma`` and ``with_margin``, QMC's
-    ``qmc_type``, ``scramble`` and ``seed``, NSGA-III's ``dividing_parameter`` —
-    and where the
-    quantity is different it keeps atune's name, because an identical spelling for
-    a different number is the one outcome worse than a rename.
+    See the migration page's sampler and scheduler tables. Optuna spellings
+    carry over when meanings match; atune names differ when quantities do.
     """
     samplers = [
         atune.samplers.Random(),
@@ -268,8 +238,8 @@ def run_names() -> str:
         atune.samplers.Qmc(qmc_type="halton", scramble=True, seed=0),
     ]
 
-    # Two keywords that are deliberately *not* Optuna's, checked as refusals so
-    # the page's "do not alias these" rows cannot quietly become aliases.
+    # These keywords are not Optuna aliases. Keep the checks aligned with the
+    # migration page's "do not alias these" rows.
     for factory, keyword in (
         (atune.schedulers.Wilcoxon, "p_threshold"),
         (atune.samplers.CmaEs, "initial_sigma"),

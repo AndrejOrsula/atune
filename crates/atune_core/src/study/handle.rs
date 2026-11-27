@@ -1,15 +1,10 @@
 //! The study handle: ask/tell, budgets, retries and `optimize`.
 //!
-//! [`Study`] binds the four seams together and is the only place in the crate
-//! that drives them. Everything it offers is ask/tell underneath
-//! [`optimize`](Study::optimize) is a
-//! convenience loop over [`ask`](Study::ask) and [`tell`](Study::tell), which
-//! is what keeps in-process threads, CLI workers and (later) remote workers on
+//! [`Study`] connects storage, sampling, scheduling, and objective evaluation.
+//! Its methods use ask/tell.
+//! [`optimize`](Study::optimize) is a convenience loop over [`ask`](Study::ask)
+//! and [`tell`](Study::tell), keeping in-process threads and CLI workers on
 //! one code path.
-// Design provenance:
-// the execution model, the storage seam and the trial lifecycle —
-// `docs/extending/objective-and-executor.md`, `docs/concepts/storage.md`, `docs/concepts/study-and-trial.md`;
-// the determinism contract — `docs/concepts/determinism.md`.
 
 use crate::clock::Clock;
 use crate::error::{Error, Result};

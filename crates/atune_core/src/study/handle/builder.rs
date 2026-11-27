@@ -1,4 +1,4 @@
-//! The study builder: seam injection, defaults, and `create`/`load`.
+//! The study builder: dependency choices, defaults, and `create`/`load`.
 
 use super::{
     Arc, AtomicU64, BTreeMap, Budget, CachedView, Clock, Error, FanReportMode, FinalizationRuntime,
@@ -18,17 +18,16 @@ use core::fmt::{Debug, Formatter};
 use core::{fmt, mem};
 use std::sync::atomic::AtomicBool;
 
-/// Builds a [`Study`], injecting the handles it drives.
+/// Builds a [`Study`] and supplies the handles it uses.
 ///
-/// Every seam is injected and every default is stated: a study never
-/// constructs a clock, reaches for the system time, or picks a storage backend
-/// on the caller's behalf.
+/// The builder accepts each dependency explicitly. By default, it uses the
+/// choices below; it does not choose a storage backend or clock for you.
 ///
 /// | Knob | Default |
 /// |---|---|
-/// | storage | [`MemStorage`](crate::storage::MemStorage) — in memory, nothing survives the process |
+/// | storage | [`MemStorage`](crate::storage::MemStorage), in memory; data lasts only for the process |
 /// | sampler | [`Random`] |
-/// | scheduler | [`NopScheduler`] — nothing is ever pruned |
+/// | scheduler | [`NopScheduler`], which does not prune trials |
 /// | clock | [`SystemClock`](crate::clock::SystemClock) with the `system` feature, otherwise a [`ManualClock`](crate::clock::ManualClock) frozen at `0` |
 /// | observer | none (structured tracing events are still emitted) |
 /// | worker | `WorkerId(0)` |
@@ -55,23 +54,14 @@ use std::sync::atomic::AtomicBool;
 /// # Ok::<(), atune_core::Error>(())
 /// ```
 pub struct StudyBuilder {
-    /// The backend the study is created in or loaded from; in-memory if unset.
     storage: Option<Arc<dyn Storage>>,
-    /// Overrides the default [`Random`] sampler.
     sampler: Option<Arc<dyn Sampler>>,
-    /// Overrides the default [`NopScheduler`].
     scheduler: Option<Arc<dyn Scheduler>>,
-    /// Overrides the default clock.
     clock: Option<Arc<dyn Clock>>,
-    /// Receives typed lifecycle events from the assembled handle.
     observer: Option<Arc<dyn StudyObserver>>,
-    /// This handle's worker identity.
     worker: WorkerId,
-    /// What the study may spend.
     budget: Budget,
-    /// How many trials to evaluate at once.
     parallelism: usize,
-    /// What a failed trial costs before it is abandoned.
     retry: RetryPolicy,
     /// A multi-seed protocol to write into a **newly created** study's config.
     ///
@@ -117,7 +107,7 @@ struct SharedFinalization {
 }
 
 impl Debug for StudyBuilder {
-    /// The knobs; the seam handles are opaque by design.
+    /// The options; injected dependencies are omitted because they cannot be displayed.
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("StudyBuilder")
             .field("worker", &self.worker)
@@ -140,7 +130,7 @@ impl Default for StudyBuilder {
 }
 
 impl StudyBuilder {
-    /// Starts a builder with every seam at its default.
+    /// Starts a builder with every dependency set to its default.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -301,7 +291,7 @@ impl StudyBuilder {
     /// This is an explicit companion to [`share_queue_from`](Self::share_queue_from)
     /// for adapters that rebuild a handle while reusing the same underlying
     /// mutable sampler and scheduler state. Transparent wrappers may delegate
-    /// to those seams; this method does not select or verify the seam objects.
+    /// to those dependencies; this method does not select or verify them.
     /// It shares only the local finalization runtime, and queue ownership
     /// remains independent unless [`share_queue_from`](Self::share_queue_from)
     /// is also used. A subsequent [`load`](Self::load) must name the same study
@@ -410,7 +400,9 @@ impl StudyBuilder {
     /// protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)). See
     /// [`Study::reevaluate`] for the final held-out-seed stage.
     ///
-    /// # This applies only when [`create`](StudyBuilder::create)-ing
+    /// <a id="this-applies-only-when-create-ing"></a>
+    ///
+    /// # Applies to new studies
     ///
     /// The protocol is a persisted property of the study
     /// ([`StudyConfig::seed_protocol`]): `create` writes what you set here into
@@ -434,10 +426,6 @@ impl StudyBuilder {
     /// is taken; [`Error::Storage`] on a backend fault.
     pub fn create(mut self, cfg: StudyConfig) -> Result<Study> {
         self.validate_create()?;
-        // The protocol is a persisted property of the study: fold a builder-set
-        // protocol into the config *before* it is stored, so it is written to
-        // the backend and restored on every later resume. If none was set here,
-        // the config keeps whatever protocol it already carries.
         let cfg = match self.protocol.take() {
             Some(protocol) => cfg.with_seed_protocol(protocol),
             None => cfg,
@@ -482,14 +470,12 @@ impl StudyBuilder {
 
     /// Loads an existing study — the resume path.
     ///
-    /// The configuration (and therefore the seed **and the
-    /// [`SeedProtocol`](crate::seed_protocol::SeedProtocol)**) comes from
-    /// storage, so a second handle reproduces the first one's sampling *and* its
-    /// per-trial fan: a study created with a `k`-seed fan resumes as a `k`-seed
-    /// fan even from a plain builder that set no protocol. Any protocol passed to
-    /// this builder via [`seed_protocol`](StudyBuilder::seed_protocol) is
-    /// ignored. Trial numbering continues where storage left it, and the trial
-    /// budget counts the trials already in the study.
+    /// Load reads the configuration from storage, including its seed and
+    /// [`SeedProtocol`](crate::seed_protocol::SeedProtocol). A study created
+    /// with a `k`-seed fan resumes with that fan, even if this builder sets no
+    /// protocol. Any protocol passed through
+    /// [`seed_protocol`](StudyBuilder::seed_protocol) is ignored. Trial numbers
+    /// continue from storage, and the trial budget includes existing trials.
     ///
     /// Writable load also recovers durable finalization outboxes before it
     /// returns. If another owner holds the study-wide finalization claim, a
@@ -566,9 +552,6 @@ impl StudyBuilder {
         {
             super::queries::attach_finished_constraints(storage.as_ref(), id, &mut page.deltas)?;
         }
-        // Fold complete snapshots into the warm view. From BEGIN the resolved
-        // sync contract yields one latest snapshot per trial, while later
-        // cursors may return only the changed subset.
         view.apply(page.deltas, page.cursor)?;
         let existing = u64::try_from(view.len()).unwrap_or(u64::MAX);
         let study = self.assemble(id, cfg, view, existing);
@@ -662,9 +645,6 @@ impl StudyBuilder {
             budget: self.budget,
             parallelism: self.parallelism,
             retry: self.retry,
-            // The config is the source of truth for the protocol; a builder-set
-            // protocol was already folded into `cfg` by `create`, and `load`
-            // took `cfg` from storage. Either way it rides the config from here.
             protocol: cfg.seed_protocol(),
             config: cfg,
             view: Mutex::new(view),

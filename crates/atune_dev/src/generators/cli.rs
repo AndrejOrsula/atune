@@ -113,7 +113,7 @@ fn render_command(out: &mut String, command: &mut Command, ancestry: &str) {
     if !subcommands.is_empty() {
         let _ = writeln!(out, "**Commands**\n");
         for (path, summary) in &subcommands {
-            let _ = writeln!(out, "- `{path}` — {summary}");
+            let _ = writeln!(out, "- `{path}`: {summary}");
         }
         out.push('\n');
     }
@@ -160,7 +160,7 @@ fn render_argument(out: &mut String, arg: &Arg) {
     if summary.is_empty() {
         let _ = writeln!(out, "- `{}`", spelling(arg));
     } else {
-        let _ = writeln!(out, "- `{}` — {summary}", spelling(arg));
+        let _ = writeln!(out, "- `{}`: {summary}", spelling(arg));
     }
     for block in blocks {
         let _ = writeln!(out, "\n    {block}");
@@ -226,7 +226,7 @@ fn render_possible_values(
         for (name, help) in values {
             match help {
                 Some(help) => {
-                    let _ = writeln!(out, "    - `{name}` — {}", markdown::one_line(help));
+                    let _ = writeln!(out, "    - `{name}`: {}", markdown::one_line(help));
                 }
                 None => {
                     let _ = writeln!(out, "    - `{name}`");
@@ -277,7 +277,7 @@ mod tests {
 
         assert_eq!(
             markdown,
-            "\n    Default: `fast`.\n\n    One of:\n\n    - `fast` — Quick path\n    - `safe`\n"
+            "\n    Default: `fast`.\n\n    One of:\n\n    - `fast`: Quick path\n    - `safe`\n"
         );
     }
 
@@ -315,15 +315,15 @@ mod tests {
             "{markdown}"
         );
         assert!(
-            markdown.contains("**Commands**\n\n- `atune run` — Run a study"),
+            markdown.contains("**Commands**\n\n- `atune run`: Run a study"),
             "{markdown}"
         );
         assert!(
-            markdown.contains("**Arguments**\n\n- `<study>` — Study name"),
+            markdown.contains("**Arguments**\n\n- `<study>`: Study name"),
             "{markdown}"
         );
         assert!(
-            markdown.contains("**Options**\n\n- `-f, --format <format>` — Output format"),
+            markdown.contains("**Options**\n\n- `-f, --format <format>`: Output format"),
             "{markdown}"
         );
         assert!(markdown.contains("Default: `text`."), "{markdown}");

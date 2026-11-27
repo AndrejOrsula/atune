@@ -1,40 +1,27 @@
 # Publish a plugin crate
 
-atune has no contrib directory and no plugin monorepo, and it is not going to grow
-one. **A sampler, a scheduler or a storage backend is a crate**, written against
-the same public traits the built-ins use, published under its own name, versioned
-on its own schedule. This page is about that packaging step: what your crate should
-depend on, what its manifest should declare, and what a user does to reach it.
+Implement a sampler, scheduler, or storage backend in a crate against the public
+traits. This page covers dependencies, manifest metadata, and registration.
 
-!!! warning "Nothing is published yet"
-    No version of atune has been released, so the version numbers below are the
-    ones a manifest *will* carry; until the first release a plugin crate depends on
-    a path or a git revision. [Install](../tutorial/install.md) says which routes
-    work today.
-
-The release-staging rehearsal builds `atune_plugin_example` against an extracted
-`atune_core` archive with default features off. Its receipt records the source,
-lockfile, archive hashes, and resolved features; it is not a crates.io release.
+Check [Install](../tutorial/install.md) for the current dependency options.
 
 ## Depend on the traits, not on the world
 
-There are two crates you could point at, and the choice is not a matter of taste:
+Choose between two crates based on what your plugin needs:
 
 | Depend on | When | What it costs your users |
 |---|---|---|
-| `atune_core` | You need the traits and the model, which is the normal case for a sampler, a scheduler or a storage backend | Seven required direct dependencies (plus `rustix` on Unix under `system`), and a crate that compiles to `wasm32` |
-| `atune` (the facade) | You need something the facade owns — a feature-gated backend, or one of the heavier algorithms to build on | The facade's feature graph, resolved in your users' builds as well as yours |
+| `atune_core` | You need the traits and the model, which is the normal case for a sampler, a scheduler or a storage backend | Lightweight dependency surface; builds for `wasm32` without default features |
+| `atune` (the facade) | You need something the facade owns — a backend behind an optional feature, or one of the heavier algorithms to build on | The facade's feature graph, resolved in your users' builds as well as yours |
 
-`atune_core` is wasm32-clean and CI checks it with default features off. A plugin
-that depends on core can preserve that property; a facade dependency brings its
-selected feature graph into the consumer's build.
+CI checks `atune_core` for `wasm32` with default features off. A plugin that
+depends on core can preserve that property. A facade dependency adds its
+selected features to the consumer's build.
 
-Two manifest details follow from it. Set `default-features = false` on an
-`atune_core` dependency and opt back into what you need, so you do not force the
-operating-system surface on a consumer who is building for the browser. And put
-anything OS-shaped or dependency-heavy in your crate behind a cargo feature of your
-own, off by default — a clock, a filesystem, a thread pool or a linear-algebra
-library is exactly the kind of thing a user should be able to decline.
+Set `default-features = false` on an `atune_core` dependency, then opt into what
+you need. This keeps operating-system code out of browser builds. Put other
+OS-dependent or heavy dependencies behind your own cargo features, off by
+default, such as clocks, filesystems, thread pools, or linear-algebra libraries.
 
 If your crate also wants `#[derive(Space)]` for a struct-shaped search space, that
 lives in `atune_derive`.
@@ -43,22 +30,19 @@ lives in `atune_derive`.
 
 Beyond the usual name, description and license:
 
-- **`rust-version`.** atune's workspace is **1.92** and the crates are edition
-  2024\. A plugin cannot be older than what it compiles against, and saying so
-  turns a confusing mid-build failure into a clear refusal.
-- **Keywords and categories.** The dependency graph is the only registry there is
-  (see below), so discovery is search. atune itself uses `hyperparameter`,
+- **`rust-version`.** atune's workspace uses **1.92** and edition **2024**. Declare
+  at least the Rust version required by atune and your dependencies.
+- **Keywords and categories.** Users find crates through registry search.
+  atune uses `hyperparameter`,
   `optimization`, `tuning`, `hpo`, `search`.
-- **docs.rs metadata, if you have feature-gated items.** The published crates here
-  set `all-features = true` and pass `--cfg docsrs`, so every gated item appears
+- **docs.rs metadata, if you have items behind features.** The published crates here
+  set `all-features = true` and pass `--cfg docsrs`, so every optional item appears
   on docs.rs carrying a badge that names the feature it needs. A plugin with an
-  optional sampler behind a feature wants the same treatment; without it, docs.rs
-  simply does not show the thing you gated.
-- **A version bound you can defend.** The traits are the contract, and the shape
-  of that contract is that new capability arrives as a **defaulted** method — the
-  sampler trait carries five of them and the scheduler trait eight, and most
-  built-ins inherit those defaults untouched. Adding a defaulted method does not
-  break an implementer; adding a required one does.
+  optional sampler wants the same treatment. Without it, docs.rs omits that item.
+- **A version bound you can defend.** New trait capabilities arrive as
+  **defaulted** methods. The sampler has five and the scheduler eight, and most
+  built-ins use those defaults. A defaulted method preserves compatibility. A
+  required method does not.
   [Versioning and stability](../project/versioning-and-stability.md) is where the
   promise itself is stated.
 
@@ -71,35 +55,28 @@ own:
   [Write a sampler](sampler.md#say-which-determinism-grade-you-are), in the
   type's own documentation, not only in a README.
 - **Which cargo features change behaviour**, and which of them are on by default.
-- **For a storage backend, that it passes the conformance suite** the built-in
-  backends pass ([Write a storage backend](storage.md)). That is the single most
-  useful sentence such a crate can contain.
+- **For a storage backend, whether it passes the conformance suite** used by
+  built-in backends ([Write a storage backend](storage.md)).
 
 ## How a user reaches your crate
 
-Once both your crate and its atune dependency are published, add it to an
-application with `cargo add`; before then, use a path or git dependency as
-[Install](../tutorial/install.md) explains. Pass it at the study builder — the
-same line a built-in occupies, because the builder takes an `Arc<dyn Sampler>`,
-`Arc<dyn Scheduler>` or `Arc<dyn Storage>` and does not care where the
-implementation came from. There is no registry to enrol in, no plugin directory to
-drop a file into, and no dynamic loading anywhere in the system.
+After publishing both crates, add the plugin with `cargo add`; before then, use
+a path or git dependency ([Install](../tutorial/install.md)). Pass it to the
+study builder as `Arc<dyn Sampler>`, `Arc<dyn Scheduler>` or `Arc<dyn Storage>`.
+There is no registry, plugin directory, or dynamic loading.
 
-Compiled registration type-checks and versions a plugin like any other
-dependency. Plugins are a **Rust-side** extension mechanism: Python cannot select
+Compiled registration type-checks and versions a plugin like any dependency.
+Plugins are a **Rust-side** extension mechanism: Python cannot select
 a third-party sampler
 ([Write a sampler](sampler.md)), and CLI storage specs cannot name a
 third-party backend ([Write a storage backend](storage.md)).
-
-Know that before promising a Python or CLI audience. Everything a Rust user does
-with `Tpe`, they can do with yours.
 
 ## Where to go next
 
 | If you want to | Go to |
 |---|---|
-| Implement the sampler seam | [Write a sampler](sampler.md) |
-| Implement the scheduler seam | [Write a scheduler](scheduler.md) |
+| Implement a sampler | [Write a sampler](sampler.md) |
+| Implement a scheduler | [Write a scheduler](scheduler.md) |
 | Implement and validate a storage backend | [Write a storage backend](storage.md) |
 | Control how a trial is evaluated | [Write an objective or an executor](objective-and-executor.md) |
 | Know which feature carries what | [Feature reference](../reference/features.md) |

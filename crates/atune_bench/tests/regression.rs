@@ -1,22 +1,22 @@
-//! The sampler-quality gate — a normal `cargo test`, so it runs in the release
-//! gate as well as the nightly benchmark job.
+//! Normal `cargo test` compares sampler scores in release CI and the nightly
+//! benchmark job.
 //!
 //! Three things are asserted, from most to least robust:
 //!
 //! 1. **Determinism.** Every sampler's curve is a pure function of
 //!    `(seed, budget)`: run it twice, byte-identical. This holds on any single
-//!    machine and is the reproducibility the whole gate rests on.
+//!    machine and is the reproducibility the whole test rests on.
 //! 2. **Quality ordering.** At a matched budget, averaged over a fan of seeds,
 //!    the learning sampler (TPE) and the quasi-random sampler (Sobol) beat
 //!    uniform Random on *smooth* problems, by a documented margin. The claims
 //!    are scoped to where they are genuinely true — see [`quality_ordering`].
 //! 3. **A pinned TPE baseline.** The TPE best-value curve on the sphere is
-//!    stored as a golden, for the default and for the earlier default (every
+//!    stored as a baseline for the default and earlier default (every
 //!    promoted setting off, keys `tpe-legacy/…`); the test fails if a change
 //!    makes either **worse** than its baseline by more than a tolerance. This is
 //!    what turns a silent quality regression in the sampler into a red build.
 //!
-//! # Regenerating the baseline (like the journal golden)
+//! # Regenerating the saved baseline
 //!
 //! The baseline is machine-independent to within the tolerance below, and is
 //! regenerated deliberately — never automatically — with:
@@ -198,7 +198,7 @@ fn baseline_cases() -> Vec<(String, Problem, MakeSampler)> {
     cases
 }
 
-/// The golden path, next to this test.
+/// Path to the saved baseline beside this test.
 fn baseline_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/tpe_baseline.json")
 }
@@ -265,13 +265,13 @@ fn tpe_curve_is_no_worse_than_the_pinned_baseline() {
     }
 }
 
-/// The switch that rewrites this file's golden: set it to `1`.
+/// The switch that rewrites this file's saved value: set it to `1`.
 const BENCH_BLESS: &str = "ATUNE_BENCH_BLESS";
 
-/// Whether [`BENCH_BLESS`] asks this run to rewrite the golden.
+/// Whether [`BENCH_BLESS`] asks this run to rewrite the saved value.
 ///
 /// Any value but `1` fails, and so does blessing under CI: a leaked or
-/// mistyped variable must not turn a golden gate into a pass that compares
+/// mistyped variable must not turn a baseline comparison into a pass that checks
 /// nothing.
 fn bless_requested() -> bool {
     let Some(value) = env::var_os(BENCH_BLESS) else {
@@ -284,7 +284,7 @@ fn bless_requested() -> bool {
     );
     assert!(
         env::var_os("CI").is_none(),
-        "{BENCH_BLESS}=1 rewrites a committed golden; CI compares and never blesses"
+        "{BENCH_BLESS}=1 rewrites the committed baseline; CI only compares"
     );
     true
 }

@@ -1,34 +1,24 @@
 # Which environment variables `docs/reference/environment.md` publishes.
 #
-# The `environment` generator collects every environment variable the workspace
-# declares as a constant, reads with `env::var`/`env::var_os`, or sets on a child
-# process, and then requires each one to appear *exactly once* below: either as a
-# `[[public]]` entry, which puts it on the page, or in `internal`, which keeps it
-# off. A variable in neither fails the build. So does an entry here that the code
-# no longer touches. That is the whole point: most currently classified values
-# are test-harness switches, and a generator that dumped every call site would
-# publish `ATUNE_BLESS_JOURNAL_GOLDEN` as public API.
+# The generator finds names declared as constants, read with `env::var` or
+# `env::var_os`, and set on child processes. Each name must appear once below:
+# `[[public]]` publishes it; `internal` keeps it off the page. Missing names and
+# stale entries fail the check. Most internal names belong to tests and tools;
+# publishing every call site would expose `ATUNE_BLESS_JOURNAL_GOLDEN`.
 #
-# Descriptions are NOT written here. Where a documented constant declares the
-# variable — `atune_core::exec`'s `ENV_*` — that constant's doc comment is the
-# description, and a `summary` key beside it is an error rather than an override:
-# a second copy of the prose is the copy that goes stale. `summary` exists for a
-# variable no constant declares, and is the only prose in this file.
+# Descriptions live beside documented `ENV_*` constants in `atune_core::exec`.
+# A `summary` beside one of those constants is an error; it would duplicate the
+# text. Use `summary` only when no constant declares the name.
 
-# Read, set or declared, and deliberately not published.
+# Internal names: read, set, or declared by the code, but not published.
 #
-# Four families, all of them test harness:
-#   *_BLESS / *_BLESS_*  regenerate a committed golden (journal bytes, bench
-#                        numbers, a parity block). Running the suite must never
-#                        depend on one, and a user has no golden to bless.
-#   ATUNE_NFS_* /        the multi-process journal tests' fixtures: the parent
-#   ATUNE_CONC_*         re-executes its own test binary as N workers and hands
-#                        them their role this way. Not a way to configure a study.
-#   ATUNE_JOURNAL_KILL9_*  the crash-recovery test's kill switches, same shape;
-#  ATUNE_JOURNAL_RELATIVE_NAME the bare name its relative-open child opens.
-# Also internal: tool variables read about the test harness's own environment
-# (`CARGO`, `RUSTC`, `PYTHON`), child-process doubles for executor tests (`CHILD_*`),
-# and visual capture inputs (`EFRAME_SCREENSHOT_TO`, `ATUNE_GUI_*`).
+#   *_BLESS / *_BLESS_* refresh saved journal, benchmark, and parity data.
+#   ATUNE_NFS_* / ATUNE_CONC_* configure multi-process journal test workers.
+#   ATUNE_JOURNAL_KILL9_* configure crash-recovery tests.
+#   ATUNE_JOURNAL_RELATIVE_NAME names a file opened by a test child.
+# Other internal names support test tools (`CARGO`, `RUSTC`, `PYTHON`), child
+# process doubles (`CHILD_*`), and visual test capture (`EFRAME_SCREENSHOT_TO`,
+# `ATUNE_GUI_*`).
 internal = [
     "ATUNE_BENCH_BLESS",
     "ATUNE_BENCH_HITS",
@@ -82,7 +72,7 @@ internal = [
     "ATUNE_SQLITE_CATALOG_START",
     "ATUNE_TOP_BIN",
     "ATUNE_TOP_STUDY",
-    # The CLI's debug-only scripted-handshake fault hooks.
+    # The CLI's debug-only scripted-handshake fault hooks (fault hooks).
     "ATUNE_HANDOFF_TOKEN_FAIL",
     "ATUNE_SESSION_NO_HARD_LINK",
     "ATUNE_SESSION_WRITE_FAIL",
@@ -100,7 +90,7 @@ internal = [
     "CHILD_STDOUT",
     "CHILD_STDOUT_BYTES",
     "CHILD_SURVIVED",
-    # The marker CI runners set; golden tests refuse to bless under it.
+    # CI sets this marker; tests refuse to rewrite saved data while it is set.
     "CI",
     # Fixed child-test fixture key proving arbitrary custom entries survive executor setup.
     "CUSTOM_CONTROL",
@@ -206,9 +196,9 @@ name = "SPACEDECK_CLI"
 [[public]]
 name = "ATUNE_JOURNAL"
 summary = """
-Implicit study path for `atune ask` and `atune tell` when `--study` is omitted. \
-`atune run` passes it to each trial child; read commands still require `--study`. \
-The CLI defines this default in `crates/atune_cli/src/common.rs`."""
+Default study path for `atune ask` and `atune tell` when `--study` is omitted. \
+`atune run` passes it to each trial child. Read commands require `--study`. \
+Defined in `crates/atune_cli/src/common.rs`."""
 
 [[public]]
 name = "ATUNE_SAMPLER"

@@ -106,15 +106,15 @@ impl RunConfig {
         let fit = match points.cmp(&self.budget) {
             cmp::Ordering::Equal => "the whole budget".to_owned(),
             cmp::Ordering::Less if self.budget.isqrt() > MAX_GRID_SIDE => format!(
-                "the most atune's Grid enumerates, fewer than the {}-trial budget, so the run ends after them",
+                "the largest lattice atune's Grid supports, fewer than the {}-trial budget, so the run ends after those points",
                 self.budget
             ),
             cmp::Ordering::Less => format!(
-                "the largest square lattice within the {}-trial budget, so the run ends after them",
+                "the largest square lattice that fits the {}-trial budget, so the run ends after those points",
                 self.budget
             ),
             cmp::Ordering::Greater => format!(
-                "more than the {}-trial budget, so the run stops before the lattice is complete",
+                "more than the {}-trial budget, so the run stops before it visits every point",
                 self.budget
             ),
         };
@@ -124,7 +124,7 @@ impl RunConfig {
             ""
         };
         format!(
-            "Grid walks a {side} × {side} lattice over the box in a fixed order, one point per trial; the {points} points are {fit}.{forks}"
+            "Grid visits a {side} × {side} lattice over the search space in a fixed order, one point per trial. Its {points} points are {fit}.{forks}"
         )
     }
 
@@ -156,7 +156,8 @@ impl RunConfig {
             return self.policy_trial_note();
         }
         if !self.trains() {
-            return "Each trial evaluates f(x, y) once, so its value is exact.".to_owned();
+            return "Each trial evaluates f(x, y) once. That result is the trial's value."
+                .to_owned();
         }
         let ceiling = self.problem.ceiling();
         let start = if ceiling.abs() >= 10.0 {
@@ -165,13 +166,13 @@ impl RunConfig {
             landscape::short(ceiling)
         };
         let mut note = format!(
-            "Each trial is a simulated {STEPS}-step training run at its point: the loss starts near {start} and falls, with seeded noise, to exactly f(x, y) at step {STEPS}. A trial stopped early keeps its last reported loss, which lies above f(x, y); the heatmap draws it hollow."
+            "Each trial simulates {STEPS} training steps at its point. Its loss starts near {start} and falls with seeded noise to exactly f(x, y) at step {STEPS}. If a scheduler stops it early, the trial keeps its last reported loss, which is above f(x, y); the heatmap marks it with a hollow point."
         );
         if self.sampler.has_cost() && self.scheduler != SchedulerChoice::None {
             note.push(' ');
             note.push_str(self.scheduler.label());
             note.push_str(
-                " ranks a single objective, so it leaves this two-objective CARBS study alone: every trial trains to the end.",
+                " ranks one objective, while CARBS optimizes both value and cost. It leaves CARBS's cost objective alone, so every trial trains to the end.",
             );
         }
         note
@@ -181,23 +182,23 @@ impl RunConfig {
     fn policy_trial_note(&self) -> String {
         let episodes = 2 * cartpole::DIRECTIONS;
         let mut note = format!(
-            "Each trial is a full training run: Augmented Random Search trains a fresh linear policy for {STEPS} epochs. Each of its {} iterations runs {episodes} episodes across {} random directions at the trial's step size and noise; each epoch evaluates the policy on {} fixed episodes. Its value is the mean shortfall from 500 steps over epochs: the area above its learning curve.",
+            "Each trial trains a new linear policy with Augmented Random Search for {STEPS} epochs. In each of its {} iterations, it runs {episodes} episodes across {} random directions using the trial's step size and noise. Each epoch evaluates the policy on {} fixed episodes. The trial's value is the average shortfall from 500 steps across epochs, or the area above its learning curve.",
             cartpole::ITERATIONS,
             cartpole::DIRECTIONS,
             cartpole::EVAL_EPISODES,
         );
         if self.trains() {
             note.push_str(
-                " Each epoch reports the running mean and checkpoints the policy weights for scheduler decisions. Pruned trials stop; PBT/PB2 forks continue from a parent's weights and mean with new parameters; Freeze-thaw resumes saved weights. Early stops keep their last reported value and appear hollow on the heatmap.",
+                " Each epoch reports the running mean and saves the policy weights for scheduler decisions. Pruned trials stop. PBT and PB2 continue from a parent's weights and mean with new parameters; Freeze-thaw resumes saved weights. Early stops keep their last reported value and appear as hollow points on the heatmap.",
             );
         } else {
-            note.push_str(" It reports once, after the last epoch.");
+            note.push_str(" The trial reports its value after the final epoch.");
         }
         if self.sampler.has_cost() && self.scheduler != SchedulerChoice::None {
             note.push(' ');
             note.push_str(self.scheduler.label());
             note.push_str(
-                " ranks a single objective, so it leaves this two-objective CARBS study alone: every trial trains to the end.",
+                " ranks one objective, while CARBS optimizes both value and cost. It leaves CARBS's cost objective alone, so every trial trains to the end.",
             );
         }
         note

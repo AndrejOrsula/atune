@@ -11,14 +11,8 @@ use std::ffi::OsString;
 use std::{env, fs, io};
 use toml_edit::DocumentMut;
 
-/// Runs every example under `examples/rust/`.
-///
-/// **Every** one, not only the `parity.toml` pairs: running only the paired ones
-/// would leave the unpaired examples compiled but never executed, which is
-/// exactly the state the tree's single example was once in.
-///
-/// The listing descends into subdirectories, and finding nothing is a failure —
-/// see [`manifest::rust_sources`] and the empty check below.
+/// Runs every Rust example, including examples not listed in a pair.
+/// The listing descends into subdirectories; an empty directory is an error.
 ///
 /// # Errors
 ///
@@ -35,18 +29,13 @@ pub fn run_examples() -> result::Result<(), Vec<Error>> {
     };
     names.sort();
 
-    // This runner exists because the tree's single example was compiled and never
-    // run. A runner that finds no example and reports "0 example(s) ran" at exit 0
-    // puts it straight back into that state while reading, in a CI log, as the gate
-    // having held.
+    // Do not report success when there are no examples to run.
     if names.is_empty() {
         return Err(vec![Error::io(
             Path::new(manifest::RUST_DIR),
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "holds no `.rs` example, so `run-examples` would pass by having nothing to \
-                 run. Every example is executed on every push precisely so that none of them \
-                 is merely compiled.",
+                "no Rust examples found; `run-examples` needs at least one.",
             ),
         )]);
     }
@@ -66,17 +55,17 @@ pub fn run_examples() -> result::Result<(), Vec<Error>> {
     }
 }
 
-/// How a Rust arm's failure names itself.
+/// Command used to run a Rust example.
 pub(super) fn rust_origin(pair: &Pair) -> String {
     format!("cargo run -p atune --example {}", pair.rust)
 }
 
-/// How a Python arm's failure names itself.
+/// Command used to run a Python example.
 pub(super) fn python_origin(pair: &Pair) -> String {
     format!("python {}/{}", manifest::PYTHON_DIR, pair.python)
 }
 
-/// Runs a Rust arm and returns its stdout.
+/// Runs a Rust example and returns its output.
 pub(super) fn run_rust_arm(root: &Path, pair: &Pair) -> Result<String> {
     cargo_example(root, &pair.rust, &pair.args)
 }
@@ -87,12 +76,11 @@ const FACADE_MANIFEST: &str = "crates/atune/Cargo.toml";
 /// The features an example declares through `[[example]] required-features`.
 ///
 /// An example needing a feature declares it with `required-features` in
-/// `crates/atune/Cargo.toml`, and that mechanism only works if the runner passes
-/// them: `cargo run --example <name>` on a gated example fails outright with
+/// `crates/atune/Cargo.toml`, and the runner must pass them. Running an example
+/// that requires features without them fails with
 /// `target '<name>' in package 'atune' requires the features: '<feature>'`.
-/// Reading the manifest keeps the build light — the alternative,
-/// `--all-features` for every example, drags `faer` and a bundled `SQLite` C
-/// compile into a run that may need neither.
+/// Reading the manifest avoids enabling unrelated features such as `faer` or
+/// compiling bundled `SQLite` when an example needs neither.
 ///
 /// A manifest that cannot be read or parsed yields no features rather than an
 /// error: the caller is about to run `cargo`, which will produce a far better
@@ -153,7 +141,7 @@ fn cargo_example(root: &Path, name: &str, args: &[String]) -> Result<String> {
     capture(command, &origin)
 }
 
-/// Runs a Python arm and returns its stdout.
+/// Runs a Python example and returns its output.
 pub(super) fn run_python_arm(root: &Path, pair: &Pair) -> Result<String> {
     let origin = python_origin(pair);
     let mut command = Command::new(python_program());
@@ -164,10 +152,9 @@ pub(super) fn run_python_arm(root: &Path, pair: &Pair) -> Result<String> {
     capture(command, &origin)
 }
 
-/// The Python interpreter to drive the Python arms with.
+/// The Python interpreter used for the examples.
 ///
-/// `PYTHON` first so a caller can point the gate at the interpreter that has the
-/// wheel installed without activating anything.
+/// Uses `PYTHON` when set, so a caller can select the interpreter with the wheel.
 fn python_program() -> OsString {
     env::var_os("PYTHON").unwrap_or_else(|| "python3".into())
 }

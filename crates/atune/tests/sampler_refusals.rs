@@ -39,7 +39,7 @@ fn refused(sampler: &dyn Sampler) -> bool {
 fn registry() -> Vec<(&'static str, Arc<dyn Sampler>)> {
     #[allow(
         unused_mut,
-        reason = "the pushes below are feature-gated; a featureless build never mutates"
+        reason = "without sampler features, no conditional push is compiled"
     )]
     let mut all: Vec<(&'static str, Arc<dyn Sampler>)> = vec![
         ("Random", Arc::new(Random::new())),

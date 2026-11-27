@@ -8,7 +8,7 @@ use std::thread;
 /// The default problem list: the whole continuous ZDT/DTLZ family.
 const DEFAULT_PROBLEMS: &str = "zdt1,zdt2,zdt3,zdt4,zdt6,dtlz1,dtlz2,dtlz3,dtlz4,dtlz5,dtlz6,dtlz7";
 
-/// The default arm list.
+/// The default sampler list.
 const DEFAULT_ARMS: &str = "random,tpe,tpe-hssp,nsga2,nsga3";
 
 /// The default evaluation budget per cell.
@@ -30,12 +30,12 @@ pub(super) const USAGE: &str =
 
   --problems     comma-separated NAME or NAME:DIM (default: zdt1,zdt2,zdt3,zdt4,zdt6,
                  dtlz1..dtlz7 at the papers' canonical dimensions)
-  --arms         comma-separated arms: random, tpe, tpe-hssp, nsga2, nsga3,
+  --arms         comma-separated sampler names: random, tpe, tpe-hssp, nsga2, nsga3,
                  nsga2-no-crowding (default: random,tpe,tpe-hssp,nsga2,nsga3)
   --evaluations  trials per cell (default: 200)
   --seeds        first study seed and seed count (default: 20260725,20)
   --population   NSGA-II/NSGA-III population size (default: 16)
-  --jobs         worker threads over (problem, arm, seed) cells
+  --jobs         worker threads over (problem, sampler, seed) cells
                  (default: available parallelism)
   --out          write the JSON report to PATH";
 
@@ -46,7 +46,7 @@ pub(super) const USAGE: &str =
 pub(super) struct Config {
     /// The problems, built.
     pub(super) problems: Vec<MoProblem>,
-    /// The arms, in the requested order.
+    /// The samplers, in the requested order.
     pub(super) arms: Vec<MoSearcher>,
     /// Trials per cell.
     pub(super) evaluations: u64,
@@ -196,9 +196,9 @@ fn parse_arms(raw: &str) -> Result<Vec<MoSearcher>, String> {
     let mut parsed_arms = Vec::new();
     for label in list(raw, "--arms")? {
         let arm = MoSearcher::from_label(&label)
-            .ok_or_else(|| format!("unknown arm `{label}`\n{USAGE}"))?;
+            .ok_or_else(|| format!("unknown sampler `{label}`\n{USAGE}"))?;
         if parsed_arms.contains(&arm) {
-            return Err(format!("arm `{label}` listed twice"));
+            return Err(format!("sampler `{label}` listed twice"));
         }
         parsed_arms.push(arm);
     }

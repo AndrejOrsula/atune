@@ -1,36 +1,39 @@
-//! Rule-based sampler selection from a study's space, budget, and objective
-//! directions. [`auto_sampler`] is deterministic and opt-in; the study default
-//! remains [`Random`]. Pass its returned sampler to
+//! Select a sampler from a study's search space, trial budget, and objective
+//! directions. [`auto_sampler`] is deterministic and opt-in; studies still use
+//! [`Random`] by default. Pass the returned sampler to
 //! [`StudyBuilder::sampler`](crate::study::StudyBuilder::sampler).
 //!
 //! # Selection rules
 //!
 //! <a id="the-rule-ladder"></a>
 //!
-//! The first matching rule wins: multi-objective studies use [`Nsga2`]; empty
-//! spaces use [`Random`]; closed finite spaces of at most 256 points use [`Grid`] when
-//! the trial budget can enumerate them; budgets below eight trials use [`Qmc`];
-//! spaces with at least half categorical or boolean parameters use [`Tpe`].
-//! Other all-continuous spaces use GP-EI at up to eight dimensions when `gp` is
-//! enabled and the trial budget is at least four times the dimension. At
-//! dimensions 9 through 40, CMA-ES is selected when `cmaes` is enabled, no
-//! growth policy is open, the budget is at least `max(50, 10 × dimensions)`,
-//! and every axis is a non-degenerate, unstepped float with finite bounds and
-//! span. Other cases use TPE. An open policy skips Grid and CMA-ES; open
-//! multi-objective studies are unsupported. DEHB and CARBS are not selected
-//! because this helper cannot infer multi-fidelity reports or a cost signal.
+//! Rules are checked in order, and the first match wins. Multi-objective studies
+//! use [`Nsga2`], empty spaces use [`Random`], and closed finite spaces with at
+//! most 256 points use [`Grid`] when the budget can enumerate them. Budgets
+//! below eight trials use [`Qmc`]. If at least half the parameters are
+//! categorical or boolean, the choice is [`Tpe`].
+//!
+//! For other all-continuous spaces, GP-EI is chosen at up to eight dimensions
+//! when `gp` is enabled and the budget is at least four times the dimension.
+//! CMA-ES is chosen at dimensions 9 through 40 when `cmaes` is enabled, the
+//! space is closed, the budget is at least `max(50, 10 × dimensions)`, and all
+//! axes are non-degenerate, unstepped floats with finite bounds and span. Other
+//! cases use TPE. Open spaces skip Grid and CMA-ES; open multi-objective studies
+//! are unsupported. DEHB and CARBS are not selected because the helper cannot
+//! infer multi-fidelity reports or a cost signal.
 //!
 //! # Introspection
 //!
-//! [`auto_sampler_choice`] exposes the decision as [`SamplerChoice`] without
-//! constructing the sampler. [`AutoSamplerSettings::with_gp_cost_budget`]
-//! optionally switches from GP-EI to TPE when a deterministic work estimate
-//! exceeds the configured budget; it is disabled by default.
+//! [`auto_sampler_choice`] returns the decision as [`SamplerChoice`] without
+//! constructing a sampler. The optional
+//! [`AutoSamplerSettings::with_gp_cost_budget`] switches from GP-EI to TPE when
+//! its deterministic work estimate exceeds the configured budget. This routing
+//! is disabled by default.
 //!
 //! # Cost-aware GP routing (opt-in)
 //!
-//! The routing thresholds and GP work estimate are policy choices, not learned
-//! values. See the referenced sampler documentation for algorithm behavior.
+//! Routing thresholds and the GP work estimate are fixed policy choices. See
+//! the sampler documentation for algorithm details.
 
 use std::sync::Arc;
 
@@ -87,9 +90,9 @@ const CMAES_MAX_DIM: usize = 40;
 /// The sampler [`auto_sampler`] chose, as a nameable discriminant.
 ///
 /// The decision without the construction, so a caller (or a test) can inspect
-/// the pick. Variants for the feature-gated facade samplers exist only when
-/// their feature is enabled, so a build never names a sampler it cannot
-/// construct. More choices may be added; downstream matches should handle
+/// the pick. Variants for facade samplers exist only when their features are
+/// enabled, so builds cannot name unavailable samplers. More choices may be
+/// added; downstream matches should handle
 /// choices this version does not recognize.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,16 +117,11 @@ pub enum SamplerChoice {
 
 /// Picks a sampler for a study of this shape and budget, as a [`SamplerChoice`].
 ///
-/// A pure function of its inputs — the same `(space, budget, directions,
-/// policy)` always yields the same pick — with no RNG or ambient state. See
-/// the [module docs](self) for the full rule ladder.
+/// Returns the same choice for identical inputs. See the [module
+/// docs](self) for the rule order.
 ///
-/// `policy` is the study's growth policy. With an
-/// empty one the ladder is exactly what it always was. With an open
-/// parameter the two bound-coupled arms are skipped — rule 3's `Grid`
-/// becomes rule 4's `Qmc` (or the model rules'), rule 6's `Cmaes` arm falls
-/// to its own documented `Tpe` fallback — so this function can never hand
-/// back a sampler `create` would refuse.
+/// `policy` is the study's growth policy. Open spaces skip Grid and CMA-ES;
+/// the remaining rules choose a sampler that can handle the space.
 ///
 /// # Errors
 ///
@@ -244,9 +242,8 @@ fn cmaes_fits(space: &SpaceSchema, budget: &Budget, open: bool, dim: usize) -> b
 /// Picks a sampler for a study of this shape and budget, ready to hand to
 /// [`StudyBuilder::sampler`](crate::study::StudyBuilder).
 ///
-/// The construction counterpart of [`auto_sampler_choice`]: it makes the same
-/// decision, then builds the chosen sampler with its default configuration. The
-/// study loop reseeds whatever it is handed, so no seed is needed here.
+/// Builds the sampler selected by [`auto_sampler_choice`] with its defaults.
+/// The study derives each trial's sampler seed from the study seed.
 ///
 /// ```
 /// use atune::study::{Budget, Direction, Study, StudyConfig};

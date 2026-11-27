@@ -197,7 +197,7 @@ pub(super) fn put_param<C: Deref<Target = Connection>>(
     Ok(())
 }
 
-/// The study-wide distribution the compatibility gate compares against.
+/// The study-wide distribution used for compatibility checks.
 pub(super) fn recorded_distribution<C: Deref<Target = Connection>>(
     tx: &C,
     study: StudyId,

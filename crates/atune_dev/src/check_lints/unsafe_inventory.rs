@@ -879,7 +879,7 @@ mod tests {
         );
     }
 
-    /// The live inventory, as the gate sees it.
+    /// Current inventory from the repository sources.
     fn repository_counts() -> Counts {
         super::inventory(&generated_doc::repo_root().join(super::MIRROR_SRC))
             .expect("the mirror crate's sources parse")
@@ -887,8 +887,7 @@ mod tests {
 
     #[test]
     fn every_kind_of_hand_written_unsafe_is_counted() {
-        // One of each, so a kind that stops being detected is a failure here
-        // rather than a silent hole in the gate.
+        // One of each; a kind the scanner misses fails this test.
         let counts = scan(
             "fixture.rs",
             "unsafe impl Send for T {}\n\
@@ -909,8 +908,7 @@ mod tests {
 
     #[test]
     fn an_unrecorded_unsafe_operation_is_reported() {
-        // The gate's reason for existing: `deny` is overridable per item, so a
-        // sixth operation would otherwise land with nothing to catch it.
+        // `deny` can be overridden per item, so this extra operation must be found.
         let mut counts = repository_counts();
         *counts
             .per_file
@@ -1066,8 +1064,7 @@ mod tests {
         );
 
         // And a wrapper is walked rather than assumed: an inner `cfg_attr` that
-        // *tightens* names `unsafe_code` too, and refusing it would be a gate
-        // that fires on the direction it wants.
+        // *tightens* names `unsafe_code` too. The scanner must allow it.
         for tightening in [
             "#![cfg_attr(test, deny(unsafe_code))]\n",
             "#![deny(unsafe_code)]\n",
@@ -1082,8 +1079,7 @@ mod tests {
 
     #[test]
     fn the_recorded_operations_are_the_ones_in_the_tree() {
-        // The live half of the gate, stated as a count so the failure reads as a
-        // number rather than as a diff of two lists.
+        // Compare the current operation count with the recorded list.
         let counts = repository_counts();
         let total: usize = counts.per_file.values().sum();
         assert_eq!(

@@ -13,7 +13,7 @@
 //!   storage, and assert the reconstruction matches — including a pruned trial,
 //!   an intermediate curve, a categorical, a bool, and non-finite (`+inf`, `NaN`,
 //!   `-inf`) objective values.
-//! - **Real-Optuna round-trip** (explicit ignored gate, pinned Optuna 5.1.0):
+//! - **Real-Optuna round-trip** (explicitly ignored, pinned Optuna 5.1.0):
 //!   generate a journal with `optuna.optimize`, import and spot-check its trials.
 //!   Missing/wrong Optuna fails when invoked through `ATUNE_OPTUNA_PYTHON`.
 
@@ -649,7 +649,7 @@ print(json.dumps([
 ]))
 "#;
 
-/// A journal holding the operations Optuna 5.1.0 appends but its
+/// a journal holding the operations Optuna 5.1.0 appends but its
 /// own replay rejects — a `load_if_exists` resume, a trial of a deleted study,
 /// updates after a finish, an incompatible parameter — imports as Optuna itself
 /// reads it back.

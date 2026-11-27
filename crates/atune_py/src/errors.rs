@@ -1,26 +1,21 @@
-//! The Python exception hierarchy and the `atune_facade::Error` → `PyErr` map.
+//! Python exception classes and conversion from `atune_facade::Error` to `PyErr`.
 //!
-//! `atune.Pruned` is the sentinel a pruning scheduler raises through
+//! `atune.Pruned` is the sentinel a pruning scheduler raises from
 //! `trial.report` (see [Prune and
 //! schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)).
-//! `Paused` is its resumable sibling,
-//! and both derive from a single base `AtuneError` so a caller can `except
-//! atune.AtuneError` and catch everything the framework raises.
+//! `Paused` is its resumable counterpart. Both inherit from `AtuneError`, so
+//! `except atune.AtuneError` catches every framework error.
 //!
-//! Two failure modes a caller handles differently also keep their own class
-//! under that base: `RetryableError` for the errors the core marks
-//! retryable (a lost race, a lost lease), and `OutcomeUncertainError` for a
-//! mutation whose commit is unknown, which must not be retried blindly. The
-//! split follows `Error::is_retryable`, so `Backpressure` and every other
-//! error stay plain `AtuneError`.
+//! `RetryableError` covers errors the core marks retryable, such as a lost race
+//! or expired lease. `OutcomeUncertainError` means a mutation's commit
+//! status is unknown; read durable state before deciding whether to retry. The
+//! distinction follows `Error::is_retryable`. `Backpressure` and other errors
+//! remain plain `AtuneError`.
 //!
-//! `atune.TrialPruned` **is** `atune.Pruned` — the same class object, bound
-//! under Optuna's name as well. It is an alias rather than a subclass on
-//! purpose: `except atune.TrialPruned` has to catch what `report` raises, and
-//! `raise atune.TrialPruned()` has to be the sentinel `optimize` records as a
-//! prune rather than a failure, and only an identity gives both. The canonical
-//! name is atune's `Pruned`; `TrialPruned` is Optuna's spelling, accepted so a
-//! migrated objective needs no edit.
+//! `atune.TrialPruned` and `atune.Pruned` are the same class object. The alias
+//! lets `except atune.TrialPruned` catch the exception raised by `report`, and
+//! lets `raise atune.TrialPruned()` mark the trial as pruned in `optimize`.
+//! `Pruned` is atune's name; `TrialPruned` is accepted for Optuna compatibility.
 
 use pyo3::exceptions::PyException;
 use pyo3::{PyErr, create_exception};
@@ -35,36 +30,35 @@ create_exception!(
     atune,
     RetryableError,
     AtuneError,
-    "Raised when a concurrent worker won a race or the trial's lease was lost. Re-read state and retry: the error is transient, though replaying an arbitrary operation is not guaranteed safe."
+    "A concurrent worker won a race or the trial's lease expired. Read current state before retrying; replaying an operation may not be safe."
 );
 create_exception!(
     atune,
     OutcomeUncertainError,
     AtuneError,
-    "Raised when a mutation was submitted but whether it committed is unknown. Do not retry it blindly, which can apply it twice: read the study's durable state first and resubmit only what is missing."
+    "The mutation was submitted, but atune cannot tell whether it committed. Read durable study state before retrying to avoid applying it twice."
 );
 create_exception!(
     atune,
     Pruned,
     AtuneError,
-    "Raised when a scheduler prunes the running trial. See [Prune and schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)."
+    "A scheduler pruned the running trial. See [Prune and schedule](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)."
 );
 create_exception!(
     atune,
     Paused,
     AtuneError,
-    "Raised when a scheduler pauses the running trial; the trial is resumable, not finished."
+    "A scheduler paused the running trial. The trial can resume later."
 );
 
 /// Maps a core [`atune_facade::Error`](atune_facade::Error) onto the matching
 /// Python exception.
 ///
-/// The two `?`-able sentinels keep their identity across the FFI — a pruned
-/// trial raises [`Pruned`], a paused one [`Paused`] — as do a retryable error
-/// ([`RetryableError`]) and an uncertain commit ([`OutcomeUncertainError`]).
+/// Pruned and paused errors keep their identity across the FFI as [`Pruned`] and
+/// [`Paused`]. Retryable errors and uncertain commits likewise map to
+/// [`RetryableError`] and [`OutcomeUncertainError`].
 /// Every other error becomes an [`AtuneError`]. Each carries the core message
-/// verbatim, so no failure mode is silently flattened (the "subtly lossy
-/// translation" failure mode).
+/// verbatim.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "used as a `map_err` fn, which passes the error by value"

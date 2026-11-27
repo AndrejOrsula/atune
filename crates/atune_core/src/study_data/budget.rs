@@ -2,11 +2,11 @@ use serde::{Deserialize, Serialize};
 
 /// What the `step` of an intermediate report counts.
 ///
-/// Declaring the unit is what makes multi-fidelity scheduling explicit instead
-/// of "whatever `step` meant to the caller" ([report intermediate
-/// values](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)):
-/// a budget of 1e6 *steps* and a budget of 1e6 *episodes* are wildly different
-/// runs, and a scheduler that rations fidelity has to know which it is.
+/// Declaring the unit makes multi-fidelity scheduling explicit
+/// ([report intermediate
+/// values](https://andrejorsula.github.io/atune/latest/howto/prune-and-schedule/)).
+/// A budget of 1e6 steps differs greatly from a budget of 1e6 episodes, so a
+/// scheduler that rations fidelity needs to know the unit.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ResourceUnit {
@@ -36,8 +36,8 @@ impl ResourceUnit {
 
 /// What a study is allowed to spend.
 ///
-/// Every field is optional; `None` means unbounded. Budgets are enforced at
-/// ask time and exposed to objectives through
+/// Each field is optional; `None` means unbounded. The study checks budgets
+/// when it asks for work and exposes them to objectives through
 /// [`TrialCtx::budget`](crate::objective::TrialCtx::budget), because an RL run
 /// legitimately needs to know how many environment steps it may use ([the
 /// budget](https://andrejorsula.github.io/atune/latest/concepts/study-and-trial/)).
@@ -49,7 +49,7 @@ pub struct Budget {
     /// Cooperative maximum total fidelity, in the study's [`ResourceUnit`],
     /// summed over durable trial reports.
     ///
-    /// The gate is evaluated from a storage snapshot before new work starts.
+    /// The limit is checked against a storage snapshot before new work starts.
     /// Already-running trials may therefore carry the durable total past this
     /// value when multiple handles execute concurrently. Use it as a stop
     /// signal, not as an atomic cross-process reservation.

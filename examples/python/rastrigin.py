@@ -1,4 +1,4 @@
-"""Tune the 2-D Rastrigin function, a multimodal benchmark with many local minima.
+"""Tune the 2-D Rastrigin function, which has many local minima.
 
 From the checkout, with a virtual environment active, run::
 
@@ -9,19 +9,16 @@ Stateless samplers derive trial ``n`` from ``(seed, n, space)``, independent of
 worker count. Run ``cargo dev check-parity`` to compare ``best.number``,
 ``best.value``, and ``best.param.*`` across Rust and Python, bit for bit.
 
-The parity block
-----------------
+Parity
+------
 
-The arithmetic must match across languages:
+Rust and Python use the same unfused ``x * x + c`` expression and add from left
+to right. Python before 3.13 has no ``math.fma``, and floating-point addition
+is not associative.
 
-* **No fused multiply-add.** ``x.mul_add(x, c)`` rounds once; ``x * x + c``
-  rounds after multiplication and again after addition. Python before 3.13 has no
-  ``math.fma``, so both arms use the unfused expression.
-* **Add in the same order.** Floating-point addition is not associative. Both
-  arms group the sum left to right, so the loop assigns instead of using ``+=``.
-
-``cos`` uses platform ``libm``, which need not be correctly rounded; compare the
-arms on one machine.
+``cos`` can vary by platform, so run both examples on the same machine.
+``cargo dev check-parity`` compares trial numbers, values, and parameters bit
+for bit.
 """
 
 import math
@@ -95,7 +92,7 @@ def main() -> None:
     for name, param in sorted(best.params.items()):
         print(f"  {name} = {param}")
 
-    # The parity checker reads from this header to end of output.
+    # The parity check reads this block through the end of output.
     print_parity_block(best, value)
 
 

@@ -1,8 +1,8 @@
 """CI tools come from checksum-pinned upstream release archives, not `cargo install`.
 
 `.github/release/install_pinned_tool.sh` owns one archive URL and SHA-256 per
-tool, version and runner architecture (X64 and ARM64); the
-workflows name only the tool and their version variable.
+tool, version and hosted Linux architecture (X64 or ARM64); the workflows name
+only the tool and their version variable.
 """
 
 from __future__ import annotations

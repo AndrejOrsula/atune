@@ -20,9 +20,9 @@
 //!
 //! Two constructors:
 //!
-//! - [`TvGp::try_new_with_hyperparameters`] — explicit `(ε, ℓ, σ_f², σ_n²)` and **no**
-//!   standardization (targets used verbatim). This is the seam the exact
-//!   goldens pin.
+//! - [`TvGp::try_new_with_hyperparameters`] — explicit `(ε, ℓ, σ_f², σ_n²)` and
+//!   no standardization (targets used verbatim). Fixed-value tests cover this
+//!   constructor.
 //! - [`TvGp::try_new`] — the deterministic heuristic fit the scheduler uses:
 //!   standardize `y` to zero mean / unit variance, take `ℓ` as the **median
 //!   pairwise distance** of the `θ` (the same median heuristic
@@ -31,8 +31,7 @@
 //!   marginal likelihood** — the deterministic stand-in for PB2's
 //!   `m.optimize()` (which fits `ε` by marginal likelihood too), with no ambient
 //!   entropy and no seed.
-// Design provenance: the determinism contract — `docs/concepts/determinism.md`;
-// the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+// Design provenance: the determinism contract — `docs/concepts/determinism.md`.
 
 use super::kernel::{MAX_EPSILON, TvKernel};
 use crate::gp::linalg::Cholesky;
@@ -88,9 +87,10 @@ fn ensure_rectangular(thetas: &[Vec<f64>]) -> Result<()> {
 
 /// A fitted time-varying Gaussian process over augmented `(t, θ)` inputs.
 ///
-/// Construct with [`TvGp::try_new_with_hyperparameters`] (explicit hyperparameters, no
-/// standardization — the golden seam) or [`TvGp::try_new`] (the scheduler's
-/// deterministic heuristic fit). See the [module documentation](self).
+/// Construct with [`TvGp::try_new_with_hyperparameters`] (explicit
+/// hyperparameters, no standardization, used by fixed-value tests) or
+/// [`TvGp::try_new`] (the scheduler's deterministic heuristic fit). See the
+/// [module documentation](self).
 #[derive(Debug)]
 pub struct TvGp {
     /// The training times (normalized), one per observation.
@@ -116,7 +116,7 @@ pub struct TvGp {
 impl TvGp {
     /// Fits a TV-GP with **explicit** hyperparameters and **no** standardization —
     /// the targets are used verbatim, so the posterior is returned in the same
-    /// units. The seam the exact goldens pin.
+    /// units. Fixed-value tests check this path.
     ///
     /// # Errors
     ///
@@ -553,11 +553,12 @@ mod tests {
         );
     }
 
-    /// THE `fit_noisy` GRID ORACLE: the selected `(ε, σ_n²)` is the argmax of an
-    /// INDEPENDENT log marginal likelihood over the full 6 × 6 grid (own
+    /// Checks that `fit_noisy` selects the maximum `(ε, σ_n²)` by an independent
+    /// log marginal likelihood over the full 6 × 6 grid (own
     /// kernel, own Cholesky, median lengthscale 0.35 computed by hand), and
-    /// the fitted posterior is the explicit GP at that choice. An independent
-    /// Python oracle (review, 2026-10-10) selects (0.5, 0.3), LML ≈ −7.46185.
+    /// the fitted posterior is the explicit GP at that choice. A Python
+    /// calculation (review, 2026-10-10) selects (0.5, 0.3),
+    /// LML ≈ −7.46185.
     #[test]
     fn fit_noisy_matches_an_independent_grid_oracle() {
         let times: [f64; 5] = [0.0, 1.0, 2.0, 3.0, 4.0];
@@ -631,7 +632,7 @@ mod tests {
         }
     }
 
-    /// The three golden training points shared by the posterior/UCB goldens.
+    /// The three fixed training points used by the posterior and UCB tests.
     fn golden_gp() -> TvGp {
         // (t, θ, y): (0,[0.2],1.0), (1,[0.8],-0.5), (2,[0.5],0.3); ε=0.2, ℓ=0.4,
         // σ_f²=1.0, σ_n²=1e-6. Explicit hyperparameters, no standardization.
@@ -647,10 +648,9 @@ mod tests {
         .unwrap()
     }
 
-    /// THE TV-GP posterior GOLDEN: mean and
-    /// variance at two fixed queries, against an INDEPENDENT 60-dps `mpmath`
-    /// reference (Cholesky solve done in `mpmath`). A temporal-factor sign slip or
-    /// a Cholesky misuse reddens this.
+    /// Checks the posterior mean and variance at two fixed queries against an
+    /// independent 60-digit `mpmath` reference. A temporal-factor sign error or
+    /// Cholesky misuse changes the result.
     #[test]
     fn tv_gp_posterior_matches_the_independent_oracle() {
         let gp = golden_gp();
@@ -695,10 +695,9 @@ mod tests {
         );
     }
 
-    /// THE GP-UCB GOLDEN: `μ + β·σ` at the
-    /// interpolation query with `β = 2`, against the `mpmath` reference. With
-    /// `try_new_with_hyperparameters` (no standardization) the standardized UCB equals the
-    /// raw one.
+    /// Checks `μ + β·σ` at the interpolation query with `β = 2` against the
+    /// `mpmath` reference. With `try_new_with_hyperparameters` (no
+    /// standardization), the standardized UCB equals the raw one.
     #[test]
     fn tv_gp_ucb_matches_the_independent_oracle() {
         let gp = golden_gp();
@@ -715,11 +714,9 @@ mod tests {
         );
     }
 
-    /// A sign flip in the temporal exponent (forgetting the *future* instead of
-    /// the past, i.e. `(1-ε)^(-|Δt|/2)`) genuinely moves the interpolation
-    /// posterior — the guard the golden's 1e-9 tolerance enforces. Here we prove
-    /// the query is temporally sensitive at all: the same `θ` at a different `t`
-    /// gives a different mean.
+    /// The query responds to time: the same `θ` at a different `t` gives a
+    /// different mean. A sign flip in the temporal exponent would instead
+    /// forget the future, using `(1-ε)^(-|Δt|/2)`.
     #[test]
     fn the_posterior_is_time_sensitive() {
         let gp = golden_gp();
@@ -902,8 +899,8 @@ mod tests {
             );
         }
 
-        // The same data, rectangular, fits through every constructor (the
-        // oracle goldens above pin that a well-formed fit is unchanged).
+        // The same rectangular data fits through every constructor; compare the
+        // result with the fixed-value tests above.
         let rectangular = [vec![0.1, 0.2], vec![0.3, 0.4], vec![0.5, 0.6]];
         let fitted = TvGp::try_new(&times, &rectangular, &targets).unwrap();
         let Posterior { mean, variance } = fitted.posterior(0.5, &[0.3, 0.4]);

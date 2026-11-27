@@ -1,4 +1,4 @@
-"""Facade studies whose engine is a real ``optuna.Study`` (the fallback).
+"""Facade studies whose engine is a real ``optuna.Study`` fallback.
 
 :mod:`._fallback` decides when a study needs Optuna; this module creates and
 loads such studies and wraps them in :class:`OptunaStudy`, which converts

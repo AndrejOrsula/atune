@@ -1,7 +1,7 @@
 //! Stops a study, reopens it from a file, and proves the resume was exact.
 //!
-//! A journal lets a later handle continue a study after the original process
-//! exits, preserving trial numbering and persisted sampler or scheduler state.
+//! The journal preserves trial numbers and sampler or scheduler state after the
+//! process exits.
 //!
 //! Run it with:
 //!
@@ -9,27 +9,24 @@
 //! cargo run -p atune --example resume
 //! ```
 //!
-//! # What it checks, and why that is the interesting part
+//! # Exact resume check
 //!
-//! The example compares [`SEGMENT`] trials before and after reopening a journal
-//! with [`TRIALS`] uninterrupted in-memory trials. It requires the best trial's
-//! number, value, and every parameter to match **bit for bit**; any difference
-//! returns an error and fails `cargo dev run-examples`. Both runs use seed 42
-//! and the stateless `Random` sampler.
+//! It compares a [`SEGMENT`] run resumed to [`TRIALS`] with [`TRIALS`] trials
+//! run in memory. Best number, value, and parameters must match bit for bit or
+//! `cargo dev run-examples` fails. Both use seed 42 and `Random`.
 //!
 //! # The parity block
 //!
-//! The Python and Rust versions print the same `atune-parity/1` block;
-//! `cargo dev check-parity` compares every field, including floats **bit for
-//! bit**.
+//! The Python and Rust `atune-parity/1` blocks are compared bit for bit by
+//! `cargo dev check-parity`.
 //!
-//! The objective is a plain quadratic, independent of platform libm. The block
-//! uses the resumed study, so its reopen path affects every compared field.
+//! A quadratic objective avoids platform `libm` differences. The block comes
+//! from the resumed study, so reopening affects every field.
 //!
 //! # The journal file
 //!
-//! The file lives in the platform temporary directory and is removed before
-//! and after each run, so stale files cannot affect later runs or dirty the repo.
+//! The journal lives in the platform temp directory and is removed before and
+//! after each run.
 
 use std::path::{Path, PathBuf};
 
@@ -43,23 +40,20 @@ const STUDY: &str = "resume";
 
 const TRIALS: u64 = 40;
 
-/// How many of them the first handle runs before the study is put down.
+/// Trials run before the first handle is dropped.
 const SEGMENT: u64 = 20;
 
 const SEED: u64 = 42;
 
 const SAMPLER: &str = "Random";
 
-/// The study id every single-study journal file uses — the same convention
-/// `atune run` follows for a `.atj` file it owns.
+/// Study id used by single-study journal files, including `atune run` files.
 const ONLY_STUDY: StudyId = StudyId::new(0);
 
 // --8<-- [start:objective]
 /// A 2-D quadratic bowl, minimised at the origin.
 ///
-/// Deliberately dull: this example is about storage, so the objective is the
-/// least interesting thing in it. It is also *pure*, which is what lets the
-/// resumed run be compared against an uninterrupted one.
+/// A pure objective lets the resumed run be compared with an uninterrupted run.
 fn bowl(x: f64, y: f64) -> f64 {
     x * x + y * y
 }
@@ -139,9 +133,8 @@ fn expect_count(study: &Study, expected: u64, whose: &str) -> Result<()> {
 // --8<-- [start:check]
 /// Fails unless two trials are the same answer, to the bit.
 ///
-/// Values and parameters are compared as `f64::to_bits`, not with `==`: two
-/// numbers that print identically can still differ in the last place, and "the
-/// resumed run agrees to six decimals" is not the claim being made.
+/// Compare values and parameters by bits; printed decimal values can hide a
+/// difference in the final bit.
 fn require_identical(resumed: &FrozenTrial, control: &FrozenTrial) -> Result<()> {
     if resumed.number != control.number {
         return Err(Error::Conflict(format!(
@@ -213,7 +206,6 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Prints the `atune-parity/1` block.
 fn print_parity_block(best: &FrozenTrial, value: f64) {
     println!("atune-parity/1");
     println!("study: {STUDY}");
@@ -239,8 +231,7 @@ fn parity_value(value: ParamValue) -> String {
 
 fn main() -> Result<()> {
     let path = journal_path();
-    // Before, not only after: a crashed earlier run must not be resumed by this
-    // one.
+    // Clear a journal left by a crashed earlier run before starting this one.
     remove_journal(&path);
 
     let resumed = run_in_two_halves(&path);
@@ -266,7 +257,7 @@ fn main() -> Result<()> {
     }
     println!("uninterrupted control: identical trial, value and parameters, bit for bit");
 
-    // Keep the parity block last; the comparator starts at its header.
+    // The parity check reads this block through the end of output.
     print_parity_block(&resumed, value_of(&resumed)?);
     Ok(())
 }

@@ -1,19 +1,20 @@
 [package]
 name = "atune_plugin_example"
-description = "An out-of-tree sampler and scheduler, as a plugin author would write them: the standing check that atune_core's seams are implementable from outside"
+description = "Example sampler and scheduler implemented outside atune_core"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-# Never released: this crate exists to be *compiled*, as the workspace gate's
-# proof that a third party can implement the seams. Publishing it would suggest
-# it is a dependency to take.
+# Compile-only example proving an external crate can implement the plugin seams.
 publish = false
 
 [dependencies]
-# The example uses only `atune_core` with defaults off, keeping facade and `system` dependencies out.
+# Uses only `atune_core` with defaults disabled, as a plugin author would.
+# Omitting the facade avoids `faer` and `rusqlite`; omitting `system` keeps the
+# example wasm-compatible. Test this package alone because workspace feature
+# unification can enable `system` through other members.
 atune_core = { path = "../atune_core", default-features = false }
 
 [lints]

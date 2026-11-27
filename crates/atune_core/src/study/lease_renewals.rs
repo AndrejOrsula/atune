@@ -1,14 +1,10 @@
-//! One renewal worker for every live trial lease of a study handle.
+//! One worker renews every live trial lease on a study handle.
 //!
-//! Each live trial used to renew its lease from a [`Renewer`](super::renewer::Renewer)
-//! thread of its own, one durable write per trial and tick: 64 live trials
-//! asked a journal for 64 synced appends a second, more than it sustains.
-//! A handle now keeps one [`LeaseRenewals`] worker that renews every
-//! registered lease with one
+//! It renews registered leases with one
 //! [`renew_batch`](crate::storage::TrialLifecycleStorage::renew_batch) call
-//! per tick and applies each answer to its own lease under the
-//! [loss rule](super::renewer#the-loss-rule), so one trial's refusal never
-//! touches another's lease.
+//! per tick, then applies each result to its lease under the shared
+//! [loss rule](super::renewer#the-loss-rule). A refusal for one lease does not
+//! affect the others.
 //!
 //! With healthy bookkeeping, [`LeaseRenewal::stop`] waits for settlement of
 //! a batch in flight, applies its answer, and prevents subsequent renewal of
@@ -325,8 +321,8 @@ impl LeaseRenewals {
     }
 
     /// Registers `token` for renewal from the next tick on, measuring its
-    /// grace window from `window` when it replaces a stopped registration
-    /// and, with a healthy callback mutex, invokes `on_lost` once on the worker,
+    /// grace window from `window` when it replaces a stopped registration.
+    /// With a healthy callback mutex, `on_lost` runs once, on the worker,
     /// when the loss rule marks the lease lost.
     ///
     /// # Errors
@@ -816,7 +812,7 @@ mod tests {
         assert!(!next.is_lost());
     }
 
-    /// a replacement registration continues its stopped predecessor's
+    /// A replacement registration continues its stopped predecessor's
     /// grace window, so its first failed attempt after the window expired
     /// marks the lease lost.
     #[test]

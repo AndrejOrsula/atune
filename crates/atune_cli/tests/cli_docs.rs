@@ -2,7 +2,7 @@
     clippy::panic,
     reason = "an integration test refuses a hostile environment by panicking"
 )]
-//! The CLI documentation gate: every command in the CLI documentation
+//! The CLI documentation test: every command in the CLI documentation
 //! runs, and prints what the documentation says it prints.
 //!
 //! The cases are the Markdown files in `examples/cli/`, and they are not test
@@ -54,7 +54,7 @@
 //! an empty one buys the sandbox and asserts nothing about it. Committing an
 //! expected `thermostat.atj` or `report.html` there would assert something real,
 //! and is deliberately not done: a journal carries creation timestamps, and a
-//! byte-exact HTML golden belongs to the report's own tests rather than to a
+//! byte-exact HTML report output belongs to the report's own tests rather than to a
 //! documentation page.
 //!
 //! `inspect_a_study.in/thermostat.atj` is a committed fixture, and reproducible
@@ -78,7 +78,7 @@ const CASES_DIR: &str = "../../examples/cli";
 /// Neither is decoration. `trycmd` reacts to a glob that matches nothing by
 /// printing `There are no trycmd tests enabled yet` on stderr and **passing**
 /// (`runner.rs`: `if self.cases.is_empty()`), so a moved or renamed directory
-/// would turn this test into a gate that cannot go red — exactly the
+/// would turn this test into one that cannot go red — exactly the
 /// vacuous-pass failure mode. And a case without its `.out/` sibling runs in
 /// the repository instead of in a sandbox (see above), which is a silent
 /// one-shot pass rather than a visible failure. Both are cheap to check and impossible to notice.
@@ -86,9 +86,8 @@ fn documented_cases() -> Vec<PathBuf> {
     let entries = fs::read_dir(CASES_DIR).unwrap_or_else(|error| {
         panic!(
             "cannot read {CASES_DIR}: {error}. The CLI documentation cases live \
-             there and this test is the gate that runs them; if they moved, this \
-             file and gate 12 in `docs/project/contributing.md` move with \
-             them."
+             there and this test runs them; if they moved, this file would move \
+             with them."
         )
     });
     let mut cases: Vec<PathBuf> = entries
@@ -133,14 +132,14 @@ fn refuse_a_leaking_environment() {
     }
 }
 
-/// The gate. Every `console` block of every `examples/cli/*.md`, run and compared.
+/// Every `console` block of every `examples/cli/*.md`, run and compared.
 ///
 /// `atune` resolves to the binary this package builds, through `trycmd`'s
 /// cargo-bin lookup, so the documentation is tested against the CLI in the tree
 /// rather than against whatever is on `PATH`. Anything else a case names — `awk`,
 /// or the `/bin/sh` shebang of `tune_a_script.in/thermostat.sh` — is a child of
 /// `atune run`, not of `trycmd`, and needs a POSIX environment: on Windows the
-/// tuning case would fail on the script rather than on atune. The gate runs on
+/// tuning case would fail on the script rather than on atune. This test runs on
 /// Linux.
 #[test]
 fn cli_docs() {

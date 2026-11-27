@@ -473,7 +473,7 @@ impl Distribution {
     ///
     /// A *predicate*, deliberately kept off the suggest hot path: the growth
     /// tests are its consumers, the monotonicity property test
-    /// `growth_keeps_every_seed_value_supported` (`space/growth/tests.rs`)
+    /// `growth_keeps_every_seed_value_supported` in `space/growth/tests.rs`
     /// among them.
     #[must_use]
     #[expect(
@@ -851,7 +851,7 @@ impl Distribution {
 
     /// Whether two distributions may describe the same parameter of one study.
     ///
-    /// This is Optuna's compatibility gate, made explicit (see [when a space is
+    /// This is Optuna's compatibility rule, made explicit (see [when a space is
     /// wrong](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)):
     ///
     /// - the **kind** must match — a parameter never changes from float to
@@ -1795,8 +1795,7 @@ mod tests {
         assert_eq!(d.from_unit(0.0).unwrap(), i(i64::MIN));
         assert_eq!(d.from_unit(1.0).unwrap(), i(i64::MAX));
 
-        // enumerating an astronomically large grid must return
-        // `None`, not abort the process on a capacity overflow.
+        // `grid_values()` returns `None` when the grid exceeds its enumeration limit.
         assert!(
             Distribution::try_new_with_int(0, i64::MAX)
                 .unwrap()
@@ -2324,9 +2323,9 @@ mod tests {
         assert!(!cat.contains(&ParamValue::Bool(true)));
     }
 
-    // ----------------------------------------------------------- compat gate
+    // ------------------------------------------------------- compatibility rule
 
-    /// The Optuna gate, asserted in both directions.
+    /// Optuna's compatibility rule, checked in both directions.
     #[test]
     fn compatibility_allows_numeric_drift_and_rejects_choice_changes() {
         let base = Distribution::try_new_with_float(0.0, 1.0).unwrap();

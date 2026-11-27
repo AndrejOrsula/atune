@@ -1,4 +1,4 @@
-//! User-owned JSON metadata attached to studies and trials.
+//! JSON metadata users attach to studies and trials.
 
 use crate::error::{Error, Result};
 use std::collections::BTreeMap;

@@ -110,8 +110,7 @@ const fn sampler_choice(kind: SamplerChoiceKind) -> SamplerChoice {
 fn text_report(diagnosis: &Diagnosis) -> String {
     if diagnosis.insufficient_data {
         return format!(
-            "too few trials to say anything yet ({} completed; atune doctor needs at least \
-             {})\n",
+            "{} completed trials; findings require at least {}.\n",
             diagnosis.completed,
             diagnose::MIN_TRIALS_TO_DIAGNOSE,
         );
@@ -119,23 +118,22 @@ fn text_report(diagnosis: &Diagnosis) -> String {
     if diagnosis.findings.is_empty() {
         if diagnosis.unchecked.is_empty() {
             return format!(
-                "{} completed trial(s) checked: nothing looks like it is costing you budget\n",
+                "{} completed trials; no budget issues found.\n",
                 diagnosis.completed,
             );
         }
         // Not an all-clear: say what did not run.
         let mut out = format!(
-            "{} completed trial(s) checked: nothing the checks that ran found is costing you \
-             budget\n",
+            "{} completed trials; available checks found no budget issues.\n",
             diagnosis.completed,
         );
         out.push_str(&unchecked_block(&diagnosis.unchecked));
         return out;
     }
     let mut out = format!(
-        "{} completed trial(s), {} finding(s) that likely cost you budget:\n\n",
-        diagnosis.completed,
+        "Budget findings ({}) in {} completed trials:\n\n",
         diagnosis.findings.len(),
+        diagnosis.completed,
     );
     for finding in &diagnosis.findings {
         out.push_str(&finding_block(finding));
@@ -206,7 +204,7 @@ fn finding_block(finding: &Finding) -> String {
 
 #[cfg(test)]
 mod tests {
-    //! Snapshot tests for both renderers (the renderer contract gate): the exact
+    //! Snapshot tests for both renderers (the renderer contract check): the exact
     //! bytes a user or a `jq` pipeline sees, pinned — not field asserts,
     //! which `diagnose/tests.rs` already has. Diagnosis values use the public
     //! constructors intended for synthetic reports.
@@ -259,7 +257,7 @@ mod tests {
             vec![],
         );
         let expected = "\
-24 completed trial(s), 2 finding(s) that likely cost you budget:
+Budget findings (2) in 24 completed trials:
 
 ! x
   x's upper bound (uniform(0, 100)) is crowded: 100% of the top 6 trial(s) sit in the outer band, including the best trial
@@ -277,12 +275,12 @@ mod tests {
         let clean = Diagnosis::new(20, false, vec![], vec![]);
         assert_eq!(
             super::text_report(&clean),
-            "20 completed trial(s) checked: nothing looks like it is costing you budget\n"
+            "20 completed trials; no budget issues found.\n"
         );
         let too_few = Diagnosis::new(3, true, vec![], vec![]);
         assert_eq!(
             super::text_report(&too_few),
-            "too few trials to say anything yet (3 completed; atune doctor needs at least 8)\n"
+            "3 completed trials; findings require at least 8.\n"
         );
     }
 
@@ -340,7 +338,7 @@ mod tests {
         assert_eq!(
             super::text_report(&clean),
             "\
-20 completed trial(s) checked: nothing the checks that ran found is costing you budget
+20 completed trials; available checks found no budget issues.
 Not checked:
   - Inert: needs at least 32 completed trials (20 so far)
   - SamplerMismatch: needs the study's configured sampler, which was not given

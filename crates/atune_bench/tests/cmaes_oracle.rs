@@ -41,7 +41,7 @@
 //! Stating a claim as a rate is necessary but not sufficient: the **threshold**
 //! has to be a true statement about the population too. A review found one that
 //! was not — [`ABLATION_RATE`] shipped at `0.70` against a population rate of
-//! ~`0.71`, so the gate sat *on* the value it tested and a 196-seed
+//! ~`0.71`, so the threshold matched the value it tested and a 196-seed
 //! sweep turned it red. Thresholds are therefore taken from the worst rate any
 //! **prefix** `0..n` of a wide sweep shows (widening [`SEEDS`] is exactly taking
 //! a longer prefix), not from the sweep's endpoint. The wide sweeps behind the
@@ -51,7 +51,7 @@
 //!
 //! # Everything measured, including where CMA-ES loses
 //!
-//! | Fixture | Claim | seeds `0..32` (the gate) | seeds `0..64` (the sweep) |
+//! | Fixture | Claim | seeds `0..32` (the test) | seeds `0..64` (the sweep) |
 //! |---|---|---|---|
 //! | sphere 5-D, 200 trials | CMA-ES > random | **32/32** (`1.000`), ≥10× on 32/32 | **64/64**, ≥10× on 64/64; means `0.0331` vs `5.4328` (**164×**) |
 //! | | CMA-ES > TPE | 28/32 (`0.875`) | 60/64 (`0.938`); means `0.0331` vs `0.3170` (9.6×) |
@@ -84,18 +84,18 @@
 //! ([`the_same_seed_reproduces_the_whole_run`]). CMA-ES is stateful and
 //! history-dependent, so that is single-worker determinism plus replayability,
 //! never trial-number-indexed determinism (`docs/concepts/determinism.md`). The
-//! headline claims are rates and margins, not exact goldens, so a last-ULP wobble
-//! cannot flake the gate.
+//! headline claims are rates and margins, not exact reference values, so a last-ULP wobble
+//! cannot flake the test.
 //!
 //! # Re-measuring
 //!
 //! The 64-seed numbers above came from this file's fixtures driven over
-//! `0..64`; the committed gates run `0..32` to stay inside the benchmark
+//! `0..64`; the committed tests run `0..32` to stay inside the benchmark
 //! runtime budget. To reproduce a row, widen [`SEEDS`] and re-run. The
 //! 512-seed ablation numbers and every "worst prefix" figure come from the same
 //! fixtures driven over `0..512` in `--release` (about four minutes); the
 //! worst-prefix statistic is `min over n ≥ 32 of rate(0..n)`, which is what
-//! "widening [`SEEDS`] cannot flip this gate" has to mean.
+//! "widening [`SEEDS`] cannot flip this test" has to mean.
 
 #![expect(
     clippy::unwrap_used,
@@ -117,7 +117,7 @@ mod support;
 ///
 /// A margin that holds for one seed is not a result, and neither is one that
 /// holds for eight (`docs/project/contributing.md#numerical-validation`). Thresholds come from a
-/// 64-seed sweep; the gate runs half of it.
+/// 64-seed sweep; the test runs half of it.
 const SEEDS: Range<u64> = 0..32;
 
 /// The dimension of the ill-conditioned fixtures.
@@ -138,7 +138,7 @@ const SMOOTH_BUDGET: u64 = 200;
 ///
 /// Measured `0.875` over `0..32`, `0.844` over `0..64` and `0.797` over `0..512`,
 /// with `0.783` the worst rate any prefix `0..n ≥ 32` of that sweep shows; the
-/// gate is `0.72`, so the claim keeps real headroom on all three. It is a named
+/// threshold is `0.72`, so the claim keeps real headroom on all three. It is a named
 /// constant because [`the_covariance_free_ablation_fails_the_headline_bar`]
 /// asserts the ablation lands **below** it — that is what "the sentinel catches
 /// the breakage" means concretely, rather than being a claim about a different
@@ -153,21 +153,21 @@ const HEADLINE_MEAN_RATIO: f64 = 1.8;
 /// The floor the win-rate against the covariance-free ablation must clear.
 ///
 /// This one was measured **wrong** and shipped at `0.70`, which is where a
-/// review caught it: the rate is not the `0.844` of the gate's own 32 seeds but
+/// review caught it: the rate is not the `0.844` of the test's own 32 seeds but
 /// roughly `0.71` in the population, so the floor sat *on* the value it was
 /// testing. A wider sweep of the same fixture (`0..512`, the numbers in the
 /// table above) reads `0.844` over `0..32`, `0.812` over `0..64`, `0.713` over
 /// `0..512`, and — the statistic that actually matters, since widening [`SEEDS`]
 /// means taking a longer prefix — **`0.682` as the worst rate any prefix
 /// `0..n ≥ 32` shows** (at `n = 233`). `0.60` sits below all of them with room,
-/// so widening the seed set can no longer flip this gate.
+/// so widening the seed set can no longer flip this test.
 ///
 /// It is deliberately *below* [`HEADLINE_RATE`]: beating the ablation is a
 /// weaker claim than beating TPE, because the ablation is itself a competent
 /// step-size-adapting evolution strategy (it beats random search on `0.977` of
 /// 512 seeds). The covariance buys a consistent but modest edge over it — mean
-/// ratio `2.28` / `1.95` / `1.66` over the three sweeps — and the honest gate
-/// says so rather than borrowing the headline's confidence.
+/// ratio `2.28` / `1.95` / `1.66` over the three sweeps — so the threshold reflects this weaker claim rather than borrowing the
+/// headline's confidence.
 const ABLATION_RATE: f64 = 0.60;
 
 // ================================================================ small statistics
@@ -175,7 +175,7 @@ const ABLATION_RATE: f64 = 0.60;
 /// Asserts that `wins` out of `n` seeds is at least `min_rate`.
 ///
 /// Stated as a *rate* and not a count so that widening the seed set cannot flip a
-/// gate on its own.
+/// rate assertion on its own.
 fn assert_win_rate(wins: usize, n: usize, min_rate: f64, claim: &str) {
     let rate = wins as f64 / n as f64;
     assert!(
@@ -418,9 +418,9 @@ fn cmaes_beats_random_search_on_a_rotated_ill_conditioned_ellipsoid() {
 /// CMA-ES's off-diagonal terms can, and
 /// [`the_covariance_learns_the_landscapes_geometry`] shows they actually do.
 ///
-/// Measured: **28/32** (`0.875`) over the gate's seeds and **54/64** (`0.844`)
+/// Measured: **28/32** (`0.875`) over the test's seeds and **54/64** (`0.844`)
 /// over the wide sweep, ≥1.5× on 27/32 and 50/64, means `312` against `832`
-/// (2.7×). The gates are [`HEADLINE_RATE`] and [`HEADLINE_MEAN_RATIO`], and
+/// (2.7×). The thresholds are [`HEADLINE_RATE`] and [`HEADLINE_MEAN_RATIO`], and
 /// [`the_covariance_free_ablation_fails_the_headline_bar`] verifies that a CMA-ES
 /// with the covariance update deleted falls **below both of them** — so this test
 /// is known to be capable of going red, not merely asserted to be.
@@ -570,11 +570,11 @@ fn the_covariance_update_earns_the_ill_conditioned_margin() {
 /// Swap CMA-ES for the covariance-free ablation and re-run the headline
 /// comparison against TPE on the *same* fixture: the ablation clears neither bar.
 /// Measured `15/32` (`0.469`), `33/64` (`0.516`) and `316/512` (`0.617`) against
-/// the [`HEADLINE_RATE`] gate of `0.72`, with a mean ratio of `1.36` / `1.36` /
-/// `1.46` against the [`HEADLINE_MEAN_RATIO`] gate of `1.8`. Because this test
+/// the [`HEADLINE_RATE`] threshold of `0.72`, with a mean ratio of `1.36` / `1.36` /
+/// `1.46` against the [`HEADLINE_MEAN_RATIO`] threshold of `1.8`. Because this test
 /// asserts an **upper** bound, the honest statistic is the *largest* value any
 /// prefix of the 512-seed sweep shows: `0.652` for the rate and `1.53` for the
-/// mean ratio — both still comfortably under their gates, so the sentinel cannot
+/// mean ratio — both still comfortably below both thresholds, so the sentinel cannot
 /// silently become vacuous as the seed set widens either.
 ///
 /// So [`cmaes_beats_tpe_on_a_rotated_ill_conditioned_ellipsoid`] is not a claim
@@ -610,14 +610,14 @@ fn the_covariance_free_ablation_fails_the_headline_bar() {
     assert!(
         ablation_rate < HEADLINE_RATE,
         "the sentinel must fail the headline win-rate bar, but the C = I ablation \
-         beat TPE on {ablation_rate:.3} of seeds against the {HEADLINE_RATE:.2} gate — \
+         beat TPE on {ablation_rate:.3} of seeds against the {HEADLINE_RATE:.2} threshold — \
          the headline would then pass with a dead covariance update"
     );
     let ablation_ratio = support::mean(&tpe) / support::mean(&isotropic);
     assert!(
         ablation_ratio < HEADLINE_MEAN_RATIO,
         "…and the mean-ratio bar: the ablation reached {ablation_ratio:.2} against the \
-         {HEADLINE_MEAN_RATIO:.2} gate"
+         {HEADLINE_MEAN_RATIO:.2} threshold"
     );
 }
 

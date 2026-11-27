@@ -1,10 +1,7 @@
 //! The cross-process join: one trial lifecycle, correlated on both sides.
 //!
-//! This test needs a **global** subscriber, not the thread-local one the rest
-//! of the telemetry tests use, because the half it is checking is emitted by
-//! the server's own handler thread — which is exactly the point. A global
-//! subscriber can be installed once per process, so this file is its own test
-//! binary and holds one test.
+//! The server handler runs on another thread, so this test installs a global
+//! subscriber instead of the thread-local subscriber used by the other tests.
 #![cfg(feature = "remote")]
 
 use atune::remote::RemoteStorage;

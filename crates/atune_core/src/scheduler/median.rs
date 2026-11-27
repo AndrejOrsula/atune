@@ -69,7 +69,7 @@ pub enum Dispersion {
 /// There is no single "worse than the median" across a Pareto front, so on a
 /// multi-objective study this pruner **never prunes** (returns
 /// [`Decision::Continue`]) rather than guess a total order and risk pruning a
-/// Pareto-optimal trial. Single-objective studies gate on their one objective.
+/// Pareto-optimal trial. Single-objective studies compare their sole objective.
 ///
 /// # Determinism
 ///
@@ -101,12 +101,12 @@ pub struct MedianPruner {
     warmup_steps: u64,
     /// Minimum competitors at a step before the percentile is trusted.
     min_trials: usize,
-    /// The dispersion gate of the variance-aware variant; `None` is the plain
+    /// The dispersion check for the variance-aware variant; `None` is the plain
     /// percentile.
     dispersion: Option<Dispersion>,
     /// How many dispersions the gap must exceed to prune (variance-aware only).
     kappa: f64,
-    /// Which objective dimension to gate on.
+    /// Objective dimension used for comparison.
     obj: usize,
 }
 
@@ -119,7 +119,7 @@ impl Default for MedianPruner {
 
 impl MedianPruner {
     /// The plain median pruner: `p = 50`, `startup_trials = 5`,
-    /// `warmup_steps = 0`, `min_trials = 1`, no dispersion gate.
+    /// `warmup_steps = 0`, `min_trials = 1`, no dispersion check.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -163,7 +163,7 @@ impl MedianPruner {
         }
     }
 
-    /// Sets the dispersion measure and turns the variance-aware gate on.
+    /// Sets the dispersion measure for variance-aware pruning.
     #[must_use]
     pub const fn with_dispersion(mut self, dispersion: Dispersion) -> Self {
         self.dispersion = Some(dispersion);
@@ -200,7 +200,7 @@ impl MedianPruner {
         self
     }
 
-    /// Selects which objective dimension to gate on (default `0`).
+    /// Selects the objective dimension used for comparison (default `0`).
     #[must_use]
     pub const fn with_objective(mut self, obj: usize) -> Self {
         self.obj = obj;
@@ -641,7 +641,7 @@ mod tests {
             pruner.on_report(&v, &meta(), 1, &[f64::NAN]).unwrap(),
             Decision::Continue
         );
-        // Empty values slice: nothing to gate.
+        // Empty values slice: nothing to compare.
         assert_eq!(
             pruner.on_report(&v, &meta(), 1, &[]).unwrap(),
             Decision::Continue

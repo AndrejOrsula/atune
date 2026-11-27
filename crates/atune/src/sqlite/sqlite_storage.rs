@@ -46,11 +46,10 @@ impl SqliteOptions {
         }
     }
 
-    /// Names this handle among the study's workers.
+    /// Sets the worker identity stored on trials owned by this handle.
     ///
-    /// Two workers sharing a database should not share an id: it is what
-    /// [`atune_core::trial::FrozenTrial::worker`] names, and therefore what tells a human which
-    /// process is sitting on a trial that stopped heartbeating.
+    /// Give each worker a distinct id when multiple workers share a database.
+    /// [`atune_core::trial::FrozenTrial::worker`] exposes this value.
     #[must_use]
     pub const fn worker(mut self, worker: WorkerId) -> Self {
         self.worker = worker;
@@ -68,19 +67,14 @@ impl SqliteOptions {
         self
     }
 
-    /// How long a worker waits for the write lock before reporting a fault.
+    /// How long a worker waits for the write lock before reporting an error.
+    /// Increase it for a heavily contended study. `0` makes contention an
+    /// immediate error.
     ///
-    /// This is what turns lock contention into *waiting* rather than into
-    /// spurious failures: with several workers on one host, a `create_trial`
-    /// that arrives while another worker holds the write lock blocks here.
-    /// Raise it for a heavily contended study; `0` disables the wait and makes
-    /// contention an immediate error.
-    ///
-    /// **Ceiling.** `SQLite` takes the timeout as a 32-bit millisecond count,
+    /// `SQLite` takes the timeout as a 32-bit millisecond count,
     /// so anything above [`MAX_BUSY_TIMEOUT_MILLIS`] (`i32::MAX`, about 24.8
     /// days) is clamped to it rather than rejected or — as the underlying
-    /// binding would do — panicking. A study that waits 24 days for a lock has
-    /// a different problem.
+    /// binding would do — panicking.
     #[must_use]
     pub const fn busy_timeout_millis(mut self, millis: u64) -> Self {
         self.busy_timeout_millis = millis;
@@ -104,12 +98,11 @@ impl SqliteOptions {
 ///
 /// # Model
 ///
-/// One connection behind a `Mutex` (a `rusqlite::Connection` is `Send` but not
-/// `Sync`), so a handle is shareable across the threads of one process; several
-/// *processes* each open their own handle on the same file and coordinate
-/// through `SQLite`'s locks. Every mutation is one `BEGIN IMMEDIATE` transaction
-/// that validates before it writes, so a rejected call leaves the database
-/// exactly as it was — atomicity comes from the transaction, not from care.
+/// One connection sits behind a `Mutex` because `rusqlite::Connection` is
+/// `Send` but not `Sync`. A handle can be shared across threads in one process;
+/// separate processes open their own handles and coordinate through `SQLite`'s
+/// locks. Each mutation validates and writes in one `BEGIN IMMEDIATE`
+/// transaction, so a rejected call leaves the database unchanged.
 #[derive(Debug)]
 pub struct SqliteStorage {
     /// Absolute source and fixed sidecar provenance, captured at opening.
@@ -298,10 +291,9 @@ impl SqliteStorage {
 
     /// The schema version stamped on the database at `path`.
     ///
-    /// `Ok(None)` if there is no file there. `Ok(Some(0))` means the file
-    /// exists but carries no atune schema yet. This is the way to ask "was this
-    /// written by a newer atune?" **without** opening the study — which
-    /// [`try_new`](SqliteStorage::try_new) would refuse to do.
+    /// Returns `Ok(None)` when there is no file and `Ok(Some(0))` when the file
+    /// has no atune schema. This reads the version without opening the study;
+    /// [`try_new`](SqliteStorage::try_new) refuses schemas newer than this build.
     ///
     /// # Errors
     ///
@@ -341,8 +333,7 @@ impl SqliteStorage {
     /// The journal mode `SQLite` actually settled on (`wal` for a file, `memory`
     /// for an in-memory database).
     ///
-    /// Worth asserting in an operational check: WAL is what lets a dashboard
-    /// read a study while workers write it.
+    /// File-backed studies use WAL so readers can query while workers write.
     ///
     /// # Errors
     ///
@@ -409,7 +400,7 @@ impl SqliteStorage {
             .map_err(|_| self.poisoned_lock_error("connection"))
     }
 
-    /// Takes the operation gate, reporting poisoning as a storage fault.
+    /// Locks the operation mutex, reporting poisoning as a storage fault.
     pub(super) fn operation_lock(&self) -> Result<MutexGuard<'_, ()>> {
         self.operation_gate
             .lock()
@@ -424,7 +415,7 @@ impl SqliteStorage {
     /// worker. A body that returns `Err` never reaches the commit, so the
     /// transaction rolls back and nothing was written. An error from the
     /// `COMMIT` itself is [`Error::OutcomeUncertain`], as for an atomic import
-    /// `SQLite` may report one after the write became durable.
+    /// `SQLite` may report an error after the write became durable.
     pub(super) fn write<T>(&self, op: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let _operation = self.operation_lock()?;
         if self.read_only {

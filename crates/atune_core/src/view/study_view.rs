@@ -15,24 +15,21 @@ use core::slice;
 
 /// A consistent, incrementally maintained view of a study.
 ///
-/// One storage sync per decision point, incremental afterwards: the study loop
-/// calls [`Storage::sync`](crate::storage::Storage::sync) once, folds the
-/// deltas in with [`apply`](StudyView::apply), and hands the result to the
-/// sampler and the scheduler. That is what removes Optuna's per-suggest
-/// chattiness and its N+1 re-reads by construction.
+/// The study loop calls [`Storage::sync`](crate::storage::Storage::sync) once
+/// per decision point, applies the deltas with [`apply`](StudyView::apply),
+/// then passes the view to the sampler and scheduler. Later updates are
+/// incremental, avoiding a storage read for each parameter suggestion.
 ///
 /// # Visibility rules (architecture invariants, not preferences)
 ///
-/// - [`visible`](StudyView::visible) — what a **sampler** may learn from:
-///   `Complete` and `Pruned` trials. **Failed trials are invisible.** Their
-///   records survive (with parameters and error text) but a crashed run must
-///   not teach the sampler that its parameters were bad.
-/// - [`running`](StudyView::running) — `Running` *and* `Paused` trials.
-///   Pending-trial awareness is a loop-level guarantee, so constant-liar and
-///   qEI-style repulsion work for every sampler, not just the ones that
-///   remembered to ask.
-/// - Iteration is **always by trial number**, so two workers folding the same
-///   deltas in a different order still see the same sequence.
+/// - [`visible`](StudyView::visible) yields `Complete` and `Pruned` trials for
+///   samplers. Failed trials remain in the view with their parameters and
+///   error text, but do not inform sampling.
+/// - [`running`](StudyView::running) yields `Running` and `Paused` trials. The
+///   study loop makes pending trials available to every sampler, including
+///   constant-liar and qEI-style repulsion methods.
+/// - Iteration follows trial number, so workers that apply the same deltas in
+///   different orders see the same sequence.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StudyView {
     study: StudyId,
@@ -45,7 +42,10 @@ pub struct StudyView {
 }
 
 impl StudyView {
-    /// An empty view positioned at [`Cursor::BEGIN`].
+    /// Creates an empty view positioned at [`Cursor::BEGIN`].
+    ///
+    /// The cursor invariant means it contains no storage deltas; use
+    /// [`apply`](StudyView::apply) to fold them in.
     #[must_use]
     pub fn new(study: StudyId, directions: Vec<Direction>, space: Option<SpaceSchema>) -> Self {
         Self {
@@ -63,25 +63,25 @@ impl StudyView {
         self.study
     }
 
-    /// The objective directions.
+    /// The study's objective directions.
     #[must_use]
     pub fn directions(&self) -> &[Direction] {
         &self.directions
     }
 
-    /// The statically declared search space, if the study has one.
+    /// The statically declared search space, if any.
     #[must_use]
     pub const fn space(&self) -> Option<&SpaceSchema> {
         self.space.as_ref()
     }
 
-    /// The position this view has folded up to.
+    /// The storage cursor through which this view has applied deltas.
     #[must_use]
     pub const fn cursor(&self) -> Cursor {
         self.cursor
     }
 
-    /// Every trial the view knows about, ordered by trial number.
+    /// Iterates over known trials in trial-number order.
     pub fn all(&self) -> impl Iterator<Item = &FrozenTrial> {
         self.trials.values()
     }
@@ -92,13 +92,13 @@ impl StudyView {
         self.trials.len()
     }
 
-    /// `true` if no trial is known yet.
+    /// Whether this view contains no trials.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.trials.is_empty()
     }
 
-    /// The trial with this number, if the view has it.
+    /// The trial with `number`, if the view contains it.
     #[must_use]
     pub fn get(&self, number: TrialNumber) -> Option<&FrozenTrial> {
         self.trials.get(number)
@@ -156,11 +156,12 @@ impl StudyView {
 
     /// The best trial of a **single-objective** study, **feasibility first**.
     ///
-    /// Returns `None` for a multi-objective study — there is no total order on
-    /// a Pareto front, and silently picking the first objective would be a
-    /// lie. Pruned trials compete on their last intermediate value
-    /// ([`FrozenTrial::objective_value`]). Ties go to the lower trial number,
-    /// so the answer does not depend on completion order.
+    /// Returns `None` for a multi-objective study or when no visible trial has
+    /// a comparable objective vector. A pruned trial uses its recorded values
+    /// when present, falling back to its last intermediate value otherwise
+    /// ([`FrozenTrial::objective_value`]). Vectors with the wrong arity or a
+    /// `NaN` are skipped; infinities can still rank. Ties go to the lower trial
+    /// number, so the answer does not depend on completion order.
     ///
     /// # Constraints outrank the objective
     ///
@@ -169,13 +170,10 @@ impl StudyView {
     /// trial that recorded constraints
     /// ([`TrialCtx::record_constraints`](crate::objective::TrialCtx::record_constraints))
     /// and satisfies them beats one that violates them whatever their objectives
-    /// say, and two infeasible trials are ranked by total violation. That is what
-    /// "typed constraints, feasibility-first best" means
-    /// ([Constraints](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/)):
-    /// a constrained study whose `best` was an
-    /// illegal configuration would be reporting an answer the user cannot use.
-    /// A study where **no** trial recorded constraints is ranked by the objective
-    /// alone, exactly as before — the relation degenerates to
+    /// say, and two infeasible trials are ranked by total violation
+    /// ([Constraints](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/)).
+    /// A study where no trial recorded constraints is ranked by the objective
+    /// alone. The relation then reduces to
     /// [`Direction::is_better`](crate::study::Direction::is_better) for one
     /// objective.
     ///
@@ -183,9 +181,9 @@ impl StudyView {
     ///
     /// The same caveat [`pareto_front`](StudyView::pareto_front) carries, and for
     /// the same reason: [`FrozenTrial::constraints`] is empty on a snapshot read
-    /// straight from storage (the frozen [`Storage`](crate::storage::Storage)
-    /// seam cannot write it), so **this method is constraint-blind unless the
-    /// caller has attached them**.
+    /// straight from storage because [`Storage`](crate::storage::Storage)
+    /// cannot write them. This method uses constraints only when the caller
+    /// has attached them.
     /// [`Study::best_trial`](crate::study::Study::best_trial) is the
     /// constrained-aware entry point.
     #[must_use]
@@ -222,12 +220,11 @@ impl StudyView {
     /// The one semantics `atune report`, `atune top` and the GUI history view
     /// draw. Like [`best`](StudyView::best), it is empty for a
     /// multi-objective study: no total order means no single curve. It walks
-    /// [`visible`](StudyView::visible) trials, so a pruned trial competes on its
-    /// last intermediate value, and it counts a trial only when its objective
-    /// vector has the study's arity and its value is finite; a value count that
-    /// differs from the study's, or a non-finite value that a chart cannot
-    /// plot, adds no point. [`best`](StudyView::best) refuses only `NaN`, so an
-    /// infinite value can be the best trial and still be absent from the
+    /// [`visible`](StudyView::visible) trials. A pruned trial uses its recorded
+    /// values when present, otherwise its last intermediate value. The curve
+    /// includes a trial only when that value has the study's arity and is
+    /// finite. [`best`](StudyView::best) skips `NaN` but accepts infinities, so
+    /// an infinite value can be the best trial and still be absent from the
     /// curve. The incumbent is feasibility-first
     /// ([`constrained_dominates`](crate::pareto::constrained_dominates), strict,
     /// so a tie keeps the lower trial number). On a view synced from storage
@@ -268,9 +265,8 @@ impl StudyView {
     /// The **Pareto front**: the non-dominated set of trials a sampler may learn
     /// from.
     ///
-    /// The multi-objective answer to [`best`](StudyView::best), which returns
-    /// `None` for a multi-objective study on purpose — there is no total order
-    /// on a front, so the honest answer is a *set* ([read the front, not the
+    /// The multi-objective counterpart to [`best`](StudyView::best). It returns
+    /// a set because a front has no total order ([read the front, not the
     /// best](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/)). Trials come back in **trial-number
     /// order**, so the answer does not depend on completion order.
     ///
@@ -278,7 +274,7 @@ impl StudyView {
     /// vector of the right arity (a pruned trial uses its stored objectives,
     /// or its last intermediate when absent); a trial with a `NaN` objective is
     /// dominated by every well-formed one and can never reach the front
-    /// ([`dominates`](crate::pareto::dominates)). Ranking is
+    /// ([`dominates`](crate::pareto::dominates)). Ranking uses
     /// [`constrained_dominates`](crate::pareto::constrained_dominates) over each
     /// trial's [`constraints`](FrozenTrial::constraints), so a feasible trial
     /// outranks an infeasible one.
@@ -286,9 +282,9 @@ impl StudyView {
     /// # A view synced from storage carries no constraints
     ///
     /// [`FrozenTrial::constraints`] is empty on a snapshot read straight from
-    /// storage (the frozen [`Storage`](crate::storage::Storage) seam cannot
-    /// write it), so **this method is constraint-blind unless the caller has
-    /// attached them**. [`Study::pareto_front`](crate::study::Study::pareto_front)
+    /// storage because [`Storage`](crate::storage::Storage) cannot write it.
+    /// This method uses constraints only when the caller has attached them.
+    /// [`Study::pareto_front`](crate::study::Study::pareto_front)
     /// is the constrained-aware entry point: it attaches each trial's recorded
     /// values first. For an unconstrained study the two agree exactly.
     ///
@@ -337,7 +333,7 @@ impl StudyView {
     ///
     /// # Errors
     ///
-    /// Everything [`hypervolume`](crate::pareto::hypervolume) reports — notably
+    /// Any error reported by [`hypervolume`](crate::pareto::hypervolume), including
     /// [`Error::InvalidSpace`] above
     /// [`MAX_EXACT_HYPERVOLUME_DIM`](crate::pareto::MAX_EXACT_HYPERVOLUME_DIM)
     /// objectives.
@@ -375,10 +371,9 @@ impl StudyView {
     ///
     /// # Errors
     ///
-    /// [`Error::Conflict`] if `cursor` moves **backwards**. A cursor is
-    /// monotone by contract; a backwards move means the caller mixed up two
-    /// storages or two studies, and silently accepting it would corrupt the
-    /// view. Applying the same cursor twice is allowed (a no-op resync).
+    /// [`Error::Conflict`] if `cursor` is less than the current cursor. Cursors
+    /// are monotone, so this can indicate that the caller mixed up two storages
+    /// or studies. Applying the same cursor twice is allowed and does nothing.
     pub fn apply(&mut self, deltas: Vec<TrialDelta>, cursor: Cursor) -> Result<()> {
         if cursor < self.cursor {
             return Err(Error::Conflict(format!(
@@ -412,9 +407,8 @@ impl StudyView {
 
     /// Inserts or replaces a trial without touching the cursor.
     ///
-    /// The escape hatch for building a view by hand — tests, and the study
-    /// loop's own just-created trial, which it already holds and need not wait
-    /// for a sync to see.
+    /// Used to build a view by hand in tests or to add the study loop's newly
+    /// created trial before the next sync.
     pub fn upsert(&mut self, trial: FrozenTrial) {
         self.trials.insert(trial.number, trial);
     }

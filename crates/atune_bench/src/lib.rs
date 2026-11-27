@@ -1,71 +1,66 @@
 #![forbid(unsafe_code)]
-//! Benchmark surface for `atune`: the sampler-quality gate.
+//! Benchmark checks and adapters for `atune` samplers and schedulers.
 //!
-//! This crate is the standing oracle that guards sampler quality from the moment
-//! a non-trivial sampler exists (TPE). It has two faces over one shared
-//! engine ([`harness`]):
+//! The benchmark checks share the [`harness`]:
 //!
-//! - **The self-contained oracle** (this library + its tests). A set of standard
+//! - **Sampler regression check**: standard
 //!   problems ([`problem`]) run against each built-in sampler ([`sampler`]) for
 //!   a fixed budget and seed, producing best-value curves. The regression test
-//!   asserts the quality **ordering** that must always hold — TPE and Sobol beat
-//!   Random at a matched budget on smooth problems, by a margin — and pins a
-//!   TPE baseline curve with a documented tolerance so a quality regression
-//!   fails the build. It is a normal `cargo test`, so it runs in the release
-//!   gate as well as the nightly benchmark job. The `atune-bench` binary prints
-//!   the same curves for a human to read.
+//!   asserts that TPE and Sobol beat Random by a margin at matched budgets on
+//!   smooth problems. It pins a TPE baseline curve with a documented tolerance
+//!   so a quality regression
+//!   fails the build. It is a normal `cargo test`, so it runs with the release
+//!   checks and in the nightly benchmark job. The `atune-bench` binary prints
+//!   the same curves for inspection.
 //!
-//! - **The kurobako solver adapter** ([`kurobako`]). A program (`atune-solver`)
-//!   that speaks kurobako's JSON solver protocol on stdin/stdout, so Optuna's
-//!   `kurobako` benchmark harness can drive atune as a solver on a machine that
-//!   has kurobako installed. It has been verified end to end against **kurobako
-//!   0.2.10** (2026-07-25; see the [`kurobako`] module docs for what that run
-//!   proved). CI has no kurobako binary, so the evidence is kept as data: the
+//! - **kurobako adapter** ([`kurobako`]): `atune-solver` speaks kurobako's JSON
+//!   solver protocol over stdin/stdout. Its end-to-end run used kurobako
+//!   **0.2.10** (2026-07-25; see the [`kurobako`] module docs for the results).
+//!   CI has no kurobako binary, so it replays captured traffic:
 //!   captured wire traffic in `tests/fixtures/kurobako-0.2.10/` is replayed
 //!   through the real binary by `tests/kurobako_wire.rs`, alongside the
 //!   protocol-shape and message-cycle tests.
 //!
-//! Both faces drive the real `atune_core` samplers at the sampler seam
-//! (`docs/extending/sampler.md`); nothing here re-implements a sampler, and
-//! everything is deterministic given `(sampler, problem, seed, budget)`
+//! Each check drives the real `atune_core` samplers through the sampler seam
+//! (`docs/extending/sampler.md`). Runs are deterministic for
+//! `(sampler, problem, seed, budget)`
 //! ([`harness`]).
 //!
-//! # The scheduler oracle
+//! <a id="the-scheduler-oracle"></a>
 //!
-//! A third surface guards the *schedulers* rather than the samplers. Where the
-//! sampler gate asks "does the sampler find good points", the scheduler oracle
-//! asks "does the pruner stop the **right** trials" — a pruner that stops a
-//! would-have-won trial still "runs", so merely observing that pruning happened
-//! proves nothing. [`synthetic`] fabricates reproducible learning curves
-//! (noisy, saturating, deceptive, slow-starting) and [`scheduler_bench`] runs
-//! the real [`Study`](atune_core::study::Study) loop over them under a given
-//! scheduler, recording *which* trials were pruned, at what step, and with what
-//! value. The `scheduler_oracle` integration test turns those records into the
-//! gate's assertions.
+//! # Scheduler behavior checks
 //!
-//! # The PBT oracle
+//! The scheduler check asks whether a pruner stops the **right** trials. Merely
+//! observing that pruning happened is insufficient: a pruner could stop a trial
+//! that would have won. [`synthetic`] creates reproducible learning curves, and
+//! [`scheduler_bench`] runs the real [`Study`](atune_core::study::Study) loop
+//! over them. It records which trials were pruned, at what step, and with what
+//! value. The `scheduler_oracle` integration test checks those records.
 //!
-//! A fourth surface guards [`Pbt`](atune_core::scheduler::Pbt), the first
-//! fork-capable scheduler. Where the scheduler oracle asks "does the pruner
-//! stop the right trials", the PBT oracle asks "does population-based training
-//! **discover a hyperparameter schedule** a fixed hyperparameter cannot reach".
-//! [`pbt_bench`] builds a deliberately nonstationary problem — the best
-//! learning rate changes over training — and drives the real
-//! [`Study`](atune_core::study::Study) loop with the real `Pbt` scheduler, so
-//! the [`Fork`](atune_core::scheduler::Decision::Fork) path, the
-//! checkpoint-reference hand-off and the recorded lineage are exercised
-//! end-to-end. The `pbt_oracle` integration test asserts that PBT beats the
-//! best fixed hyperparameter and random search at a matched budget, and that
-//! the winning lineage carries the discovered schedule.
+//! <a id="the-pbt-oracle"></a>
 //!
-//! # The DEHB oracle
+//! # Population-based training checks
+//!
+//! The PBT check asks whether [`Pbt`](atune_core::scheduler::Pbt), a
+//! fork-capable scheduler, discovers a **hyperparameter schedule** that a fixed
+//! value cannot reach. [`pbt_bench`] builds a nonstationary problem where the
+//! best learning rate changes during training, then runs the real
+//! [`Study`](atune_core::study::Study) loop. This exercises the
+//! [`Fork`](atune_core::scheduler::Decision::Fork) path, checkpoint hand-off,
+//! and recorded lineage. The `pbt_oracle` integration test compares PBT with
+//! the best fixed hyperparameter and random search at a matched budget, and
+//! checks that the winning lineage carries the discovered schedule.
+//!
+//! <a id="the-dehb-oracle"></a>
+//!
+//! # DEHB checks
 //!
 //! A fifth surface guards [`Dehb`](atune_core::sampler::Dehb), the first
 //! **multi-fidelity** sampler. Its claim is different in kind from every
 //! earlier one: not "a better point per trial" but "a better point per
 //! *resource unit*", earned by evaluating most configurations cheaply and
-//! paying the full budget only for survivors. So [`dehb_bench`] builds a
-//! problem with a genuinely correlated-but-imperfect cheap proxy
+//! paying the full budget only for survivors. [`dehb_bench`] builds a problem
+//! with a correlated but imperfect cheap proxy
 //! ([`MultiFidelity`]) and matches every comparison on **total fidelity units**
 //! ([`Budget::with_fidelity_units`](atune_core::study::Budget::with_fidelity_units)),
 //! never on trial count. The `dehb_oracle` integration test asserts that DEHB
@@ -73,33 +68,35 @@
 //! full-fidelity-only searcher's quality for materially fewer units, and that a
 //! DE-crippled DEHB loses the margin.
 //!
-//! Every quality claim there is a **win-rate or an aggregate over a 32-seed set**
-//! with thresholds taken from a measured 64-seed sweep, never a per-seed
-//! universal: a stochastic searcher does not beat another on every seed, and an
-//! oracle that says it does is pinned to the seeds it was written against.
+//! Quality claims are win rates or aggregates over 32 seeds, with thresholds
+//! taken from a measured 64-seed sweep. They describe a distribution of results,
+//! not a promise that a stochastic searcher wins on every seed.
 //!
-//! # The CMA-ES oracle
+//! <a id="the-cma-es-oracle"></a>
+//!
+//! # CMA-ES checks
 //!
 //! A sixth surface guards [`Cmaes`](atune::cmaes::Cmaes), the continuous
-//! specialist. Beating random search on a smooth bowl is table stakes — TPE
-//! already does that — so [`cmaes_bench`] asks the question CMA-ES exists to
-//! answer: does the adapted **covariance** solve a problem that is
+//! specialist. [`cmaes_bench`] tests whether its adapted **covariance** solves a
+//! problem that is
 //! ill-conditioned *and rotated off the coordinate frame*, where an axis-aligned
 //! searcher (uniform random, Sobol, or a TPE whose densities are per-dimension)
 //! has no representation for the valley? [`Landscape`] builds that fixture and
 //! its two controls (a sphere; the same ellipsoid **unrotated**), and
 //! [`IsotropicEs`] — CMA-ES with the covariance update deleted, `C ≡ I`,
-//! everything else identical down to the RNG stream — is the regression sentinel
-//! that proves the margin is the covariance's doing. The `cmaes_oracle`
-//! integration test states the same way: win-rates over 32 seeds, thresholds from
+//! everything else identical down to the RNG stream — is the regression
+//! comparison that isolates the covariance's contribution. The `cmaes_oracle`
+//! integration test reports win rates over 32 seeds, with thresholds from
 //! a measured 64-seed sweep, and the honest comparison against TPE recorded
 //! whichever way it falls.
 //!
-//! # The NSGA-II oracle
+//! <a id="the-nsga-ii-oracle"></a>
+//!
+//! # NSGA-II checks
 //!
 //! A seventh surface guards [`Nsga2`](atune_core::sampler::Nsga2), the
 //! **multi-objective** sampler — and it is the one whose *quality* is a different
-//! shape from every other oracle here. A multi-objective study has no best value
+//! shape from the single-objective checks. A multi-objective study has no best value
 //! ([`StudyView::best`](atune_core::study::StudyView::best) answers `None` on
 //! purpose), so there is no best-so-far [`Curve`] to compare: quality is
 //! **front** quality, and a front is good along three separable axes —
@@ -109,20 +106,21 @@
 //! three-objective DTLZ2 and Deb's constrained CONSTR) and measures all three
 //! axes; [`CrowdlessNsga2`] — NSGA-II with **crowding distance deleted**, the same
 //! operators and the same RNG stream otherwise — is the regression sentinel that
-//! proves the diversity axis bites, since a hypervolume-only gate cannot see the
-//! difference. The `nsga2_oracle` integration test states every claim as a
+//! shows the diversity axis separately, since hypervolume alone cannot see the
+//! difference. The `nsga2_oracle` integration test states each claim as a
 //! win-rate over 32 seeds with thresholds from a measured 64-seed sweep, and
 //! records the honest comparisons (including the ones NSGA-II loses). The same
 //! module also carries the rest of the continuous ZDT/DTLZ family (ZDT3, ZDT4,
 //! ZDT6, DTLZ1 and DTLZ3–DTLZ7; [`MoProblem::suite`] lists all twelve) as
-//! benchmark problems with analytic fronts, not gate fixtures.
+//! benchmark problems with analytic fronts; they are not part of the asserted
+//! comparisons.
 //!
 //! [`Curve`]: crate::problem::Curve
 //!
 //! # The fANOVA ranking-agreement cross-check
 //!
-//! An eighth surface guards the in-house **PED-ANOVA** importance evaluator
-//!: its correctness gate is not a quality curve but an **independent
+//! An eighth surface guards the in-house **PED-ANOVA** importance evaluator.
+//! Its correctness check is not a quality curve but an **independent
 //! estimator**: forest-fANOVA (the `fanova` crate) and PED-ANOVA are different
 //! algorithms — a random-forest variance decomposition versus a closed-form
 //! Parzen-density divergence — so their importance *values* differ by
@@ -136,22 +134,21 @@
 //! agreement that survives, not the noisy tail). The `fanova` crate is
 //! bench-only and appears nowhere on the shipped path.
 //!
-//! # The `FreezeThaw` oracle
+//! <a id="the-freezethaw-oracle"></a>
+//!
+//! # Freeze-thaw checks
 //!
 //! A ninth surface guards [`FreezeThaw`](atune_core::scheduler::FreezeThaw),
 //! the first scheduler that emits
 //! [`Decision::Pause`](atune_core::scheduler::Decision::Pause) and
-//! [`Command::ResumeTrial`](atune_core::scheduler::Command::ResumeTrial). Where
-//! the scheduler oracle asks "does the pruner stop the right trials", this asks
-//! "does the freeze-thaw scheduler **freeze the right trials and thaw the right
-//! ones**" — a mechanism that is only real if the study loop's Pause/Resume
-//! seam actually executes end to end. [`freeze_thaw_bench`] drives the real
+//! [`Command::ResumeTrial`](atune_core::scheduler::Command::ResumeTrial). This
+//! check asks whether the scheduler **freezes and resumes the right trials**.
+//! [`freeze_thaw_bench`] drives the real
 //! [`Study`](atune_core::study::Study) loop over deceptive and slow-blooming
 //! learning curves, wrapping the scheduler so it records the **exact set** of
 //! trials paused and the **exact set** resumed, and honours a resume by
 //! continuing the trial from its checkpoint step. The `freeze_thaw_oracle`
-//! integration test asserts those exact sets (the "exact set, not just 'it
-//! paused'" discipline), that a paused trial ends `Paused` keeping its
+//! integration test checks those exact sets, that a paused trial ends `Paused` keeping its
 //! checkpoint and a resumed trial continues past its pause step, and — over a
 //! **seed sweep** — the honest claim that freeze-thaw spends fewer
 //! resource-units than running every trial to completion, printing the quality
@@ -173,7 +170,7 @@
 //! optimum and so beats the best fixed arm), then over a **64-seed sweep**
 //! asserts the robust win-rate of online over static — with headroom below the
 //! measured value — and prints the full ablation table (online vs static vs
-//! pbt-lite), the in-repo artifact.
+//! pbt-lite).
 
 pub mod cmaes_bench;
 pub mod crowdless_nsga2;

@@ -1,11 +1,10 @@
-//! The read snapshot samplers and schedulers see, [`StudyView`].
+//! The read snapshot available to samplers and schedulers, [`StudyView`].
 //!
-//! A crate-private module rather than part of `study`, so the sampler and
-//! scheduler seams can name the view without importing the module that drives
-//! them: it depends on the domain modules (`error`, `id`, `pareto`,
-//! `space`, `trial`, `direction`) and on `storage` only for [`Cursor`], and not
-//! on `study`. The public paths are unchanged: `study::{StudyView,
-//! IncumbentPoint}` re-export them.
+//! This crate-private module lets the sampler and scheduler seams refer to the
+//! view without depending on `study`. It depends on domain modules
+//! (`error`, `id`, `pareto`, `space`, `trial`, and `direction`), and on
+//! `storage` only for [`Cursor`]. The public paths remain
+//! `study::{StudyView, IncumbentPoint}`.
 //!
 //! [`Cursor`]: crate::storage::Cursor
 

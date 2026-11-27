@@ -1,12 +1,10 @@
 //! Acceptance tests for NSGA-II, the Pareto API and typed constraints, driven
 //! through the **real** study loop and a **real** storage backend.
 //!
-//! The unit tests in `src/pareto` and `src/sampler/nsga2` pin the arithmetic
-//! against hand-computed goldens; this file pins the wiring — that a
-//! multi-objective study runs end to end, that the front it reports is the one
-//! the objectives imply, that a constraint recorded by an objective reaches the
-//! sampler *and* the reported front, and that a study torn down and resumed
-//! with a fresh sampler instance continues bit for bit.
+//! The unit tests in `src/pareto` and `src/sampler/nsga2` check hand-computed
+//! arithmetic. This file checks the full path: a multi-objective study runs,
+//! reports the front implied by its objectives, passes objective constraints to
+//! the sampler and reported front, and resumes bit for bit with a fresh sampler.
 
 #![expect(clippy::unwrap_used, reason = "tests may panic")]
 
@@ -106,9 +104,8 @@ fn a_multi_objective_study_reports_a_pareto_front() {
     sorted.sort_unstable();
     assert_eq!(numbers, sorted);
 
-    // The hypervolume against a fixed reference is positive and grows with a
-    // better front (checked here only for well-formedness; the exact value is
-    // pinned by the unit goldens).
+    // Hypervolume should be positive and grow with a better front. The unit
+    // tests check its exact value.
     let nadir = study.nadir_point().unwrap().unwrap();
     assert_eq!(nadir.len(), 2);
     let hv = study.hypervolume(&[4.0, 4.0]).unwrap();
@@ -123,16 +120,14 @@ fn a_multi_objective_study_reports_a_pareto_front() {
 /// `g = 1 + 9·mean(x₁..x₅)`, every Pareto-optimal solution has `x₁..x₅ = 0`,
 /// i.e. `g = 1`. So the distance of the population from the true front is
 /// simply `g`, computed from the parameters, with no reference point and no
-/// indicator to argue about. The gate compares the mean `g` over the **final
-/// quarter** of each run — where the population is, not where a single lucky
-/// draw landed.
+/// indicator to choose. The test compares mean `g` over the final quarter of
+/// each run.
 ///
 /// # A distribution, not a seed (`docs/project/contributing.md#numerical-validation`)
 ///
 /// Measured over **64 seeds** at this budget NSGA-II wins **64/64**, with mean
 /// `g` **3.76** against random search's **5.50** (its worst seed, 4.79, still
-/// beats random's best, 5.20). The gate runs 32 seeds and asserts **28**, so
-/// widening the seed set cannot turn it red.
+/// beats random's best, 5.20). The test runs 32 seeds and requires 28 wins.
 ///
 /// # The honest hypervolume result
 ///
@@ -146,10 +141,8 @@ fn a_multi_objective_study_reports_a_pareto_front() {
 /// while random search scatters, and a scattered sample's *staircase* covers
 /// more area than a converging population's until the population has actually
 /// arrived. A genetic algorithm needs generations; twenty is not enough, forty
-/// is. This mirrors the DEHB finding that full-budget TPE beats DEHB on cheap
-/// synthetic surfaces — the honest result is recorded rather
-/// than replaced with a friendlier benchmark, and the gate asserts the property
-/// that *is* robust at gate-sized budgets.
+/// is. Full-budget TPE also beats DEHB on cheap synthetic surfaces. This test
+/// keeps the measured hypervolume result and checks the larger-budget behavior.
 #[test]
 fn nsga2_drives_the_population_onto_the_true_pareto_set() {
     /// ZDT1's `g`: `1` exactly on the true Pareto set, up to `10` away from it.
@@ -300,8 +293,8 @@ fn a_recorded_constraint_drives_the_feasible_front() {
 
     // A **freshly loaded** handle reports the same feasible front. This is the
     // resumed-study case: the handle has recorded no constraint itself, so a
-    // reader gated on "has this handle seen one" would silently report an
-    // infeasible front as the study's answer.
+    // reader that waits for this handle to see a constraint would silently
+    // report an infeasible front as the study's answer.
     let reopened = Study::builder()
         .storage(Arc::clone(&storage))
         .clock(Arc::new(ManualClock::new(0)))
@@ -485,7 +478,7 @@ fn a_mixed_space_runs_and_a_degenerate_population_is_refused() {
 /// (this file's Schaffer and ZDT1 problems, and all four `atune_bench` problems)
 /// minimises **every** objective, so replacing the study's real directions with
 /// an all-`Minimize` vector inside the sampler's survival step left the entire
-/// suite green. The unit golden
+/// suite green. The unit test
 /// `survival_ranks_a_maximized_objective_in_its_own_direction` pins the ranking
 /// arithmetic; this pins that the direction survives the whole path from
 /// `StudyConfig` through the loop into the population.
@@ -502,13 +495,13 @@ fn a_mixed_space_runs_and_a_degenerate_population_is_refused() {
 /// all-`Minimize` misreading the population is driven to `x → 0` instead, i.e.
 /// to the exact opposite edge.
 ///
-/// # The measured numbers behind the thresholds
+/// # Measured bounds for this check
 ///
 /// Over **128 seeds** at 480 trials with a population of 20, the mean of
 /// `1 − x` over the last quarter of the run measures min `0.0044`, median
 /// `0.0117`, max `0.0183` for NSGA-II against min `0.4505`, max `0.5585` for
 /// uniform random search — two ranges that do not overlap by a factor of 24, so
-/// the per-seed win rate is `128/128`. The gate therefore asserts a per-seed
+/// the per-seed win rate is `128/128`. The test requires a per-seed
 /// floor of `0.10` (5× above the measured worst case) and the per-seed win,
 /// both with real headroom below the measurement
 /// (`docs/project/contributing.md#numerical-validation`). Under the all-`Minimize` injection the

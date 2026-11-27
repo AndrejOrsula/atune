@@ -27,8 +27,8 @@
 //! | `LOG_UNIFORM [eᵃ, eᵇ]` suggestions are `exp` of the `UNIFORM [a, b]` ones | [`the_log_uniform_domain_is_the_exp_of_the_uniform_one`] |
 //! | a `DISCRETE [low, high)` domain never yields `high` | [`the_captured_discrete_session_stays_inside_the_half_open_range`] |
 //!
-//! The solver's *replies* are deliberately not pinned as goldens: they are the
-//! sampler's output, and the sampler has its own baseline
+//! Solver replies are sampler outputs, not fixed bytes; the sampler has its own
+//! baseline
 //! (`tests/goldens/tpe_baseline.json`).
 //!
 //! # Replay is not enough: the closed-loop driver
@@ -729,8 +729,7 @@ fn a_tiny_discrete_range_covers_every_legal_value_and_never_the_exclusive_high()
 // -------------------------------------------------------------- the new flags
 
 /// Every `--sampler` label the CLI accepts starts, names itself, and answers —
-/// including the frontier arms, which reach the facade's feature-gated
-/// samplers.
+/// including frontier arms enabled by this crate's feature set.
 #[test]
 fn every_sampler_flag_runs_a_session() {
     let session = ask_tell_session(

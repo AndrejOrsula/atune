@@ -1,9 +1,8 @@
-//! One identity boundary for adapters that need to discover a study.
+//! Resolve study identities through a storage catalog.
 //!
-//! [`Storage`] deliberately remains a multi-study CRUD seam. This module is
-//! the small policy layer adapters use when they need a stable catalog: it
-//! negotiates the optional [`StudyCatalog`] capability and forwards only its
-//! typed identity operations. It never guesses a study from a numeric id.
+//! [`Storage`] supports CRUD across studies. [`StudyLocator`] provides the
+//! catalog operations adapters use to create, list, and find them. Backends
+//! opt into these operations through [`StudyCatalog`].
 
 use crate::error::{Error, Result};
 use crate::storage::{Storage, StudyCatalog, StudyCreateOutcome, StudyLoadOutcome, StudySummary};
@@ -13,10 +12,9 @@ use core::fmt::{Debug, Formatter};
 
 /// Resolves study identity through a storage backend's optional catalog.
 ///
-/// Construct one locator at an adapter boundary and use it for create, list
-/// and name lookup decisions. A backend that does not opt into [`StudyCatalog`]
-/// produces [`Error::Unsupported`] from every operation; callers must not fall
-/// back to probing conventional [`crate::id::StudyId`] values.
+/// Use a locator to create, list, or find studies through a storage catalog.
+/// If the backend does not implement [`StudyCatalog`], each operation returns
+/// [`Error::Unsupported`].
 #[derive(Clone, Copy)]
 pub struct StudyLocator<'storage> {
     storage: &'storage dyn Storage,
@@ -35,9 +33,7 @@ impl<'storage> StudyLocator<'storage> {
         Self { storage }
     }
 
-    /// Returns the optional catalog capability, or a typed unsupported error.
-    ///
-    /// This is the single capability check shared by the operation methods.
+    /// Returns the catalog capability.
     ///
     /// # Errors
     ///
@@ -78,13 +74,12 @@ impl<'storage> StudyLocator<'storage> {
         self.list_studies()
     }
 
-    /// Applies the shared one-study policy to the catalog list.
+    /// Finds the study when the catalog contains exactly one.
     ///
     /// An empty catalog is [`StudyLoadOutcome::NotFound`], exactly one summary
     /// is [`StudyLoadOutcome::Loaded`], and any multi-study catalog is
-    /// [`StudyLoadOutcome::Conflict`]. The policy is intentionally implemented
-    /// here so CLI, Python and GUI adapters do not each count summaries (or
-    /// invent a numeric-id fallback).
+    /// [`StudyLoadOutcome::Conflict`]. Adapters can use this method to apply
+    /// the same policy without choosing a numeric ID by convention.
     ///
     /// # Errors
     ///

@@ -30,8 +30,7 @@ fn assert_one_failure_naming(workspace: &str, mirror: &str, needle: &str) {
 
 #[test]
 fn the_repository_itself_passes() {
-    // The check's own subject, so a failure here is the real gate firing
-    // rather than a fixture problem.
+    // Check the workspace table against its mirror.
     super::run().expect("the workspace and the mirror agree");
 }
 
@@ -89,9 +88,8 @@ fn a_comment_on_a_lint_is_not_a_difference() {
 #[test]
 fn a_relaxed_lint_that_is_absent_is_not_told_to_copy_the_workspace_value() {
     // The general "missing" message ends "copy the line across". For
-    // `unsafe_code` that instruction would re-impose `forbid` on the one
-    // crate that cannot build under it — a message that turns a red gate
-    // into a wasted afternoon.
+    // For `unsafe_code`, that instruction would restore `forbid` and make the
+    // bridge fail to build.
     let expected = table(
         "[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
         &["workspace", "lints", "rust"],

@@ -74,8 +74,8 @@ Options:
   --disable-float-freelist define PyFloat_MAXFREELIST=0 in the diagnostic build
   --help                   show this help
 
-The default compiler major is LLVM 23, matching nightly-2026-11-24.  Override
-only for a separately reviewed toolchain with ATUNE_EXPECTED_LLVM_MAJOR.
+The expected compiler major defaults to LLVM 23.  Override only for a
+separately reviewed toolchain with ATUNE_EXPECTED_LLVM_MAJOR.
 Controls require .github/release/python_safety_probe.c beside this helper;
 there is no fallback fixture.
 EOF
@@ -616,7 +616,7 @@ if ! run_bounded env -u LD_PRELOAD -u LD_LIBRARY_PATH -u PYTHONHOME -u PYTHONPAT
     -c 'import sys, sysconfig; print(sys.version); print(sys.executable); assert not sysconfig.get_config_var("WITH_PYMALLOC")' \
     >"$logs_root/python.version" 2>&1; then
     cat "$logs_root/python.version" >&2
-    die "installed Python smoke check failed"
+    die "installed Python test failed"
 fi
 
 if ((skip_controls == 0)); then

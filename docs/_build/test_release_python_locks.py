@@ -17,6 +17,20 @@ sys.modules["atune_release_python_locks"] = locks
 _SPEC.loader.exec_module(locks)
 
 
+def _stub_uv_compile(
+    monkeypatch: pytest.MonkeyPatch,
+    output: str,
+    captured: list[str] | None = None,
+) -> None:
+    def fake_compile(command: list[str], **_: object) -> SimpleNamespace:
+        if captured is not None:
+            captured.extend(command)
+        Path(command[-1]).write_text(output, encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(locks.subprocess, "run", fake_compile)
+
+
 def test_freshness_uses_a_true_upgrade_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -24,12 +38,7 @@ def test_freshness_uses_a_true_upgrade_command(
     committed = lock_path.read_text(encoding="utf-8")
     captured: list[str] = []
 
-    def fake_compile(command: list[str], **_: object) -> SimpleNamespace:
-        captured.extend(command)
-        Path(command[-1]).write_text(committed, encoding="utf-8")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(locks.subprocess, "run", fake_compile)
+    _stub_uv_compile(monkeypatch, committed, captured)
     assert locks.check_freshness(input_path, lock_path) == []
     assert "--upgrade" in captured
     cutoff = locks.exclude_newer()
@@ -40,7 +49,7 @@ def test_freshness_uses_a_true_upgrade_command(
 
 
 def test_every_lock_header_records_the_one_resolution_instant() -> None:
-    # the release locks and the documentation lock resolve at the same
+    # The release locks and the documentation lock resolve at the same
     # recorded instant, so moving it is one edit plus a regeneration.
     cutoff = locks.exclude_newer()
     headers = {
@@ -94,12 +103,7 @@ def test_a_python_floor_reaches_the_command_and_its_header(
     committed = (locks.ROOT / lock_path).read_text(encoding="utf-8")
     captured: list[str] = []
 
-    def fake_compile(command: list[str], **_: object) -> SimpleNamespace:
-        captured.extend(command)
-        Path(command[-1]).write_text(committed, encoding="utf-8")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(locks.subprocess, "run", fake_compile)
+    _stub_uv_compile(monkeypatch, committed, captured)
     monkeypatch.chdir(locks.ROOT)
     assert locks.check_freshness(input_path, lock_path) == []
     floor = captured.index("--python-version")
@@ -113,7 +117,7 @@ def test_a_python_floor_reaches_the_command_and_its_header(
 def test_inputs_without_a_listed_floor_resolve_from_ci_python(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # without an explicit floor, uv takes it from the interpreter it
+    # Without an explicit floor, uv takes it from the interpreter it
     # discovers, which on a host with uv-managed Pythons is the newest of them
     # rather than the CPython 3.10 on PATH, so every universal lock names CI's
     # floor itself.
@@ -122,12 +126,7 @@ def test_inputs_without_a_listed_floor_resolve_from_ci_python(
     committed = (locks.ROOT / lock_path).read_text(encoding="utf-8")
     captured: list[str] = []
 
-    def fake_compile(command: list[str], **_: object) -> SimpleNamespace:
-        captured.extend(command)
-        Path(command[-1]).write_text(committed, encoding="utf-8")
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(locks.subprocess, "run", fake_compile)
+    _stub_uv_compile(monkeypatch, committed, captured)
     monkeypatch.chdir(locks.ROOT)
     assert locks.check_freshness(input_path, lock_path) == []
     floor = captured.index("--python-version")
@@ -141,7 +140,7 @@ def test_inputs_without_a_listed_floor_resolve_from_ci_python(
 def test_every_universal_lock_header_names_its_floor() -> None:
     for input_path, lock_path in locks.LOCK_SPECS:
         header = (locks.ROOT / lock_path).read_text(encoding="utf-8").splitlines()[1]
-        # the CPU callback lock models the CPython 3.12 example gate.
+        # The CPU callback lock models the CPython 3.12 example check.
         floor = (
             "3.12"
             if input_path == locks.CALLBACK_INPUT

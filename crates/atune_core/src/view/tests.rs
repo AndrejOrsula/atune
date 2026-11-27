@@ -393,7 +393,7 @@ fn hypervolume_reads_the_front_and_refuses_high_dimensions() {
     view.upsert(point(0, vec![1.0, 3.0]));
     view.upsert(point(1, vec![2.0, 2.0]));
     view.upsert(point(2, vec![3.0, 1.0]));
-    // The 2-D golden: 3 + 2 + 1.
+    // The expected 2-D value: 3 + 2 + 1.
     assert_eq!(view.hypervolume(&[4.0, 4.0]).unwrap(), 6.0);
 
     // A study where every trial declares constraints: the violating one has

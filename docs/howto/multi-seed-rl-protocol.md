@@ -1,94 +1,96 @@
 # Use a multi-seed evaluation protocol
 
-Noisy objectives can make a lucky seed look like a good configuration. Evaluate
-each configuration on several seeds, aggregate the results, and reserve seeds
-for validation. atune makes this part of the study.
+Run each configuration on multiple tuning seeds. Aggregate the results and
+reserve disjoint seeds for validation.
 
 ## Declare the protocol
 
 {{ code_block("multiseed", section="study") }}
 
-Configure four study-level choices in Rust's `SeedProtocol` builder or Python's
+Set four study-level options with Rust's `SeedProtocol` builder or Python's
 `create_study` keywords:
 
-- **`n_seeds`**: tuning replicates per trial, each with a reproducible seed
-  derived from the study seed.
-- **`n_test_seeds`**: disjoint validation seeds. Selecting or retuning after
-  inspecting them makes them selection data.
+- **`n_seeds`**: tuning replicates per trial, with reproducible seeds derived
+  from the study seed.
+- **`n_test_seeds`**: disjoint validation seeds. Selecting or retuning on them
+  turns them into selection data.
 - **`aggregate=`**: `"iqm"` (`Iqm`) trims the outer quarter when enough samples
-  exist; with three seeds it equals the mean. `"mean_minus_std"` computes
-  `mean - risk_lambda * std` using population standard deviation; positive
+  exist. With three seeds it equals the mean. `"mean_minus_std"` computes
+  `mean - risk_lambda * std` using population standard deviation. Positive
   `risk_lambda` penalizes spread when maximizing, negative when minimizing.
   `"mean"` and `"median"` are also available. The CLI spells this
   `mean-minus-std`.
 - **`pairing=`**: `"paired"`/`Paired` (default) shares tuning seeds across
-  trials; independent pairing draws separate seeds. Pairing can reduce shared
+  trials. Independent pairing draws separate seeds. Pairing can reduce shared
   seed effects, but not configuration-by-seed interactions.
 
-The objective runs once per replicate and returns one value; atune handles the
-fan and aggregation.
+The objective runs once per replicate and returns one value.
 
 ## Prune a fan at its rungs
 
-A pruner sees an aggregate only after every replicate reports that step. By
-default replicates run sequentially, so pruning waits until the last finishes.
-Set Rust `StudyBuilder::fan_sync_steps` or Python `fan_sync_steps=[...]` to run
-replicates in segments, commonly at the ASHA rung steps.
+A pruner sees an aggregate after every replicate reports that step. Replicates
+run sequentially by default, so pruning waits for the last. Set Rust
+`StudyBuilder::fan_sync_steps` or Python `fan_sync_steps=[...]` to run segments,
+often at ASHA rung steps.
 
-At a sync step, `report` may pause the replicate. The objective must be
-resumable: checkpoint before reporting, propagate the pause (`atune.Paused` in
-Python), then resume from `ctx.parent_checkpoint()` at `ctx.parent_step()` (the
-corresponding Python trial properties). Each fan replicate keeps its own latest
-checkpoint. Without checkpoints, earlier work repeats in later segments; the
-budget still charges only each replicate's highest step. An objective that does
-not report runs to completion in its first segment. Sync steps belong to the
-study handle, not storage, so pass them again when resuming.
+At a sync step, `report` may pause the replicate. Make the objective resumable:
+checkpoint before reporting, propagate the pause (`atune.Paused` in Python),
+then resume from `ctx.parent_checkpoint()` at `ctx.parent_step()` (or the
+corresponding Python trial properties). Each fan replicate keeps its latest
+checkpoint. Without checkpoints, later segments repeat earlier work. The
+budget still charges each replicate's highest step. An objective that does not
+report completes in its first segment. Sync steps belong to the study handle,
+not storage. Pass them again when resuming.
 
-The fidelity budget charges each replicate's steps. A forked fan excludes the
-inherited checkpoint prefix per replicate. Before a paused fan resumes, it is
-charged only its highest aggregate step; after resume, its runs before the pause
-are included. If parent replicates checkpoint at different steps, a child is
-charged from the fork step for each replicate.
+The fidelity budget charges each replicate's steps, excluding inherited
+checkpoint prefixes in a fork. Before a paused fan resumes, it is charged only
+its highest aggregate step. After resume, pre-pause work is included. If parent
+replicates checkpoint at different steps, each child replicate is charged from
+its fork step.
 
 ## Re-evaluate on validation seeds
 
-`study.reevaluate(objective, k)` evaluates the top *k* by tuning score on test
-seeds and reports tuning, test, and gap aggregates. Stored test replicates are
-reused when complete; partial or failed sets rerun. Test constraints determine
-the feasibility-first validation ranking. Tuning values remain unchanged.
+`study.reevaluate(objective, k)` tests the top *k* by tuning score and reports
+tuning, test, and gap aggregates. It reuses complete test replicates and reruns
+partial or failed sets. Test constraints determine feasibility-first ranking.
+Tuning values stay unchanged.
 
 Population studies also offer `evaluate_checkpoints` and `replay_recipes`, which
 evaluate checkpoints or retrain schedules on those same seeds (see
 [population-based training](population-based-training.md#evaluate-what-the-population-produced)).
 
-Validation results help diagnose selection optimism; they do not guarantee a
-generalizing ranking. If they choose a winner, report it as validation-selected.
-For an unbiased final claim after selection or retuning, use a separate,
-untouched seed set.
+Validation can reveal selection optimism but cannot guarantee a generalizing
+ranking. Label a winner it selects validation-selected. For an unbiased final
+claim after selection or retuning, use untouched seeds.
 
-Keep per-seed outcomes as well as aggregates. Before a large run, check units,
-direction, metric scale, and compute cost. A penalty combining quality and cost
-changes which configuration is optimal; document it.
+Keep per-seed outcomes with aggregates. Before a large run, check units,
+direction, metric scale, and compute cost. Document quality/cost penalties.
+They change the optimum.
 
-## Keep experiment provenance
+<a id="keep-experiment-provenance"></a>
 
-For each tuning run, selection or retuning decision, and final evaluation,
-record source revision and dirty patch; resolved configuration and objective
-(metric window, transformations, units, direction, penalties); named seeds and
-stage; backend, runtime, dependencies and relevant hardware; checkpoint identity
-and resume semantics; and raw per-seed objective and compute outcomes. Atune
-does not capture this automatically; use user-owned study or trial attributes
-(see [Study and trial](../concepts/study-and-trial.md)).
+## Record experiment details
 
-## What it costs
+For every tuning run, selection or retuning decision, and final evaluation,
+record:
+
+- Source revision and dirty patch, resolved configuration, metric window and
+  transforms, units, direction, and penalties.
+- Named seeds and stage, backend and runtime, dependencies and hardware.
+- Checkpoint and resume behavior, plus raw per-seed objective and compute
+  results.
+
+Atune does not capture these details. Store them in study or trial attributes (see
+[Study and trial](../concepts/study-and-trial.md)).
+
+<a id="what-it-costs"></a>
+## Compute cost
 
 Compute scales with `n_seeds` per trial plus `n_test_seeds × k` for validation.
-Report seed count and per-seed variation with the aggregate.
+Report seed count and per-seed variation alongside aggregates.
 
 ## Next
 
-- [Tuning an RL agent](../tutorial/tuning-an-rl-agent.md) — the tutorial uses
-  this protocol.
-- [Determinism](../concepts/determinism.md) — replicate seed derivation.
-- [Population-based training](population-based-training.md) — a different
-  approach to noisy RL objectives.
+- [Tuning an RL agent](../tutorial/tuning-an-rl-agent.md)
+- [Determinism](../concepts/determinism.md)
+- [Population-based training](population-based-training.md)

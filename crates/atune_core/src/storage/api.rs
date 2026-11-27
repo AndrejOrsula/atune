@@ -21,10 +21,9 @@ use std::path::PathBuf;
 
 /// A position in a study's change log.
 ///
-/// Opaque and monotone: the only meaningful operations are "hand it back to
-/// [`Storage::sync`]" and "compare it with another one". [`Cursor::BEGIN`] is
-/// the zero value and means *nothing has been seen yet*, so a fresh
-/// [`StudyView`](crate::study::StudyView) starts there and a first sync
+/// Opaque position passed to [`Storage::sync`] and compared with other cursors.
+/// [`Cursor::BEGIN`] means nothing has been seen; a fresh
+/// [`StudyView`](crate::study::StudyView) starts there, and syncing from it
 /// returns the whole study.
 ///
 /// ```
@@ -64,9 +63,8 @@ impl Display for Cursor {
 
 /// One page of [`Storage::sync`] or [`Storage::sync_limited`].
 ///
-/// `more` is the only thing a caller cannot reconstruct from the deltas: an
-/// exactly-full page and a truncated one look identical otherwise, and the
-/// difference decides whether the caller must come back.
+/// The `more` flag distinguishes a full page from a truncated page. Deltas and
+/// cursor alone do not tell the caller whether more changes remain.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SyncPage {
     /// The page's deltas, ordered by sequence, one per changed trial.
@@ -80,8 +78,7 @@ pub struct SyncPage {
 
 /// What a [`StateBlob`] belongs to.
 ///
-/// Scoping is what keeps two samplers, a scheduler and user code from
-/// overwriting each other's state without inventing key-prefix conventions.
+/// Identifies the owner of a state blob without relying on key prefixes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Scope {
     /// User-facing state attached to the study.
@@ -99,12 +96,8 @@ pub enum Scope {
 
 /// A typed, versioned piece of state persisted through storage.
 ///
-/// This is the replacement for Optuna's `system_attrs` junk drawer: sampler
-/// and scheduler state is **data**,
-/// not object innards. It is serializable, so it survives a process restart
-/// and works across machines; it carries a `kind` and a `version`, so a
-/// backend can refuse to hand a v1 blob to code expecting v2 instead of
-/// deserializing garbage.
+/// The serializable payload carries a `kind` and `version`, allowing readers
+/// to reject incompatible state instead of deserializing it as another schema.
 ///
 /// ```
 /// use atune_core::storage::StateBlob;
@@ -141,12 +134,11 @@ impl StateBlob {
 
     /// Serializes `value` into a blob.
     ///
-    /// A finite value encodes exactly as [`serde_json::to_value`] does. A
-    /// non-finite `f32` or `f64` anywhere in `value`'s serialization is
-    /// refused: JSON has no spelling for it, `serde_json` would write `null`,
-    /// and [`decode`](StateBlob::decode) would then reject the blob. State that
-    /// must keep a `NaN` or `±inf` encodes that field as a string itself, as
-    /// the crate's `SafeF64` does for replicate results.
+    /// Finite values encode exactly as [`serde_json::to_value`] does. Encoding
+    /// rejects non-finite floats, which JSON cannot represent: `serde_json`
+    /// writes them as `null`, which [`decode`](StateBlob::decode) rejects.
+    /// Encode a `NaN` or `±inf` field as a string, as `SafeF64` does for
+    /// replicate results.
     ///
     /// ```
     /// use atune_core::error::Error;
@@ -163,10 +155,9 @@ impl StateBlob {
     ///
     /// [`Error::Storage`] if the value holds a non-finite float, naming the
     /// first one's location as an RFC 6901 JSON Pointer (`(root)` for the value
-    /// itself), or if the value cannot otherwise be serialized. The check walks
-    /// `value`'s serialization once before the encoding walks it again, so a
-    /// `Serialize` implementation must emit the same floats on every call, as
-    /// every derived one does.
+    /// itself), or if it cannot otherwise be serialized. The check serializes
+    /// `value` before encoding it, so its `Serialize` implementation must emit
+    /// the same floats on both calls.
     pub fn encode<T>(kind: impl Into<String>, version: u32, value: &T) -> Result<Self>
     where
         T: Serialize + ?Sized,
@@ -190,9 +181,8 @@ impl StateBlob {
 
     /// Deserializes the payload.
     ///
-    /// The caller is expected to have checked [`is`](StateBlob::is) first; a
-    /// blob written by a different producer will usually fail here rather than
-    /// silently decode.
+    /// Check [`is`](StateBlob::is) first; a blob from another producer may fail
+    /// to decode.
     ///
     /// # Errors
     ///
@@ -219,9 +209,8 @@ impl StateBlob {
     /// Rejects restoring this blob into a reader that expects `kind` at
     /// `version`.
     ///
-    /// The fallible form of [`is`](StateBlob::is), for restore paths: a blob
-    /// written by another producer or at a schema version the reader does not
-    /// migrate is refused as incompatible persisted state rather than decoded.
+    /// Fallible form of [`is`](StateBlob::is) for restore paths. Rejects blobs
+    /// from another producer or an unsupported schema version.
     /// `what` names the state being restored (`"sampler state"`,
     /// `"scheduler state"`, …) and becomes the error's `param`.
     ///
@@ -257,9 +246,8 @@ impl StateBlob {
 
     /// Rejects replacing this blob with a different kind or schema version.
     ///
-    /// Lifecycle backends call this while holding their owner/transaction
-    /// fence.  A typed writer may replace the payload, but it must not replace
-    /// an incompatible canonical blob and thereby erase data it cannot read.
+    /// Lifecycle backends call this under their owner or transaction fence.
+    /// Typed writers may replace the payload only when its schema is compatible.
     ///
     /// # Errors
     ///
@@ -339,12 +327,10 @@ pub enum StudyLoadOutcome {
 
 /// Optional storage capability for stable study identity queries.
 ///
-/// This capability is deliberately separate from [`Storage`]. The base storage
-/// seam remains a multi-study CRUD interface and keeps its historical behavior;
-/// a backend opts into this trait only when it can provide the catalog
-/// operations as one coherent identity boundary. Callers must obtain it through
-/// [`Storage::study_catalog`] and treat `None` as unsupported rather than
-/// guessing conventional numeric study ids.
+/// Separate from [`Storage`], this capability is available only when a backend
+/// can provide catalog operations as a coherent identity boundary. Obtain it
+/// through [`Storage::study_catalog`]; treat `None` as unsupported rather than
+/// guessing numeric study IDs.
 pub trait StudyCatalog: Send + Sync {
     /// Atomically creates `cfg` only when the catalog has no studies.
     ///
@@ -385,14 +371,10 @@ pub trait StudyCatalog: Send + Sync {
     }
 }
 
-/// The persistence seam.
+/// Persistence interface shared by a study and its workers.
 ///
-/// Object-safe and `Send + Sync`: a study holds `Arc<dyn Storage>` and hands
-/// it to every worker.
-///
-/// Implementations must uphold the invariants documented on each method. They
-/// are not suggestions — samplers, schedulers and the determinism contract all
-/// rest on them, and the conformance suite asserts them.
+/// The trait is object-safe and requires `Send + Sync`. Implementations must
+/// uphold each method's invariants; the conformance suite checks them.
 pub trait Storage: Send + Sync {
     /// Local files that an exporter must never replace, including fixed sidecars.
     ///
@@ -409,34 +391,25 @@ pub trait Storage: Send + Sync {
     ///
     /// # Invariants
     ///
-    /// - Every study gets a **distinct** [`StudyId`], whatever its name. Unique
-    ///   *names* are not required: the conformance suite creates two studies
-    ///   called the same thing, and a backend may accept or reject that.
-    /// - The configuration is stored verbatim — seed, directions, declared
-    ///   space, resource unit and metric names all come back from
-    ///   [`study_config`](Storage::study_config) unchanged. That is what lets a
-    ///   second process reproduce the first one's sampling.
-    /// - A study's [`StudyConfig`] is immutable after this call. There is no
-    ///   configuration-update operation in this trait; readers may therefore
-    ///   pair one [`study_config`](Storage::study_config) result with a later
-    ///   snapshot without a torn-config concern.
+    /// - Every study gets a **distinct** [`StudyId`], regardless of name.
+    ///   Names need not be unique; a backend may accept or reject duplicates.
+    /// - The configuration is stored verbatim. Its seed, directions, declared
+    ///   space, resource unit and metric names come back from
+    ///   [`study_config`](Storage::study_config) unchanged, allowing another
+    ///   process to reproduce the sampling.
+    /// - A study's [`StudyConfig`] is immutable after this call. Readers may
+    ///   pair [`study_config`](Storage::study_config) with a later snapshot.
     ///
     /// # Errors
     ///
-    /// [`Error::Conflict`] if a study with the
-    /// same name already exists and the backend enforces unique names;
-    /// [`Error::InvalidSpace`] if the
-    /// configuration does not validate. Note that [`StudyConfig`] validates on
-    /// construction *and* on deserialization, so an invalid one cannot be
-    /// handed to this method through any public API; a backend that
-    /// re-validates is being defensive, not redundant.
+    /// [`Error::Conflict`] if the backend enforces unique names and one already
+    /// exists; [`Error::InvalidSpace`] if [`StudyConfig`] is invalid.
     fn create_study(&self, cfg: StudyConfig) -> Result<StudyId>;
 
     /// Reads a study's configuration back.
     ///
-    /// The returned configuration equals the stored one, including the seed —
-    /// which is what lets a second process reproduce the first one's sampling.
-    /// It is immutable after [`create_study`](Storage::create_study), so a
+    /// Returns the stored configuration, including its seed. It is immutable
+    /// after [`create_study`](Storage::create_study), so a
     /// [`StudyReader`](crate::study::StudyReader) may retain it while refreshing
     /// its observation.
     ///
@@ -500,23 +473,22 @@ pub trait Storage: Send + Sync {
     /// - Numbering is **per study**: two studies both start at 0 and never
     ///   interleave. [`TrialId`]s, by contrast, are distinct storage-wide.
     /// - The trial starts in [`TrialState::Waiting`].
-    /// - The **template is honoured, not advisory**. Every parameter of
-    ///   [`TrialTemplate::new_with_fixed_params`] appears in the created trial's
+    /// - Every parameter of [`TrialTemplate::new_with_fixed_params`] appears in
+    ///   the created trial's
     ///   [`params`](FrozenTrial::params) with exactly the value written, and
     ///   [`TrialTemplate::parent`] is persisted to
-    ///   [`FrozenTrial::parent`]. A template carries no *distributions* — those
-    ///   are unknown until sampling — so `distributions` stays empty and the
-    ///   fixed parameters do not enter the compatibility gate until a
+    ///   [`FrozenTrial::parent`]. A template carries no distributions because
+    ///   they are unknown until sampling. The `distributions` map stays empty,
+    ///   and the
+    ///   fixed parameters are checked for compatibility when a
     ///   [`write_params`](Storage::write_params) supplies them.
     /// - `None` and an empty template are equivalent, and neither is an error.
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`] if the study does
-    /// not exist; a backend-specific
-    /// [`Error::Storage`] otherwise. A `parent`
-    /// naming a trial that does not exist is **not** validated — the
-    /// reference is recorded verbatim, since storage never resolves the link.
+    /// [`Error::NotFound`] if the study does not exist; a backend-specific
+    /// [`Error::Storage`] otherwise. The `parent` reference is recorded as
+    /// supplied. Storage does not resolve or validate it.
     fn create_trial(&self, study: StudyId, template: Option<TrialTemplate>) -> Result<TrialRecord>;
 
     /// Atomically moves a trial from `from` to `to`.
@@ -524,14 +496,12 @@ pub trait Storage: Send + Sync {
     /// # Invariants
     ///
     /// - Returns `Ok(true)` if the trial was in `from` and is now in `to`.
-    /// - Returns **`Ok(false)`, never an error**, when the trial was in some
-    ///   other state — that is a lost race, and losing a race is normal.
-    ///   Reserve errors for genuine faults.
-    /// - **The current-state check comes first.** A stale `from` is `Ok(false)`
-    ///   *even when `from -> to` could never be legal*: the caller has already
-    ///   lost the race, and what it would have asked for is then irrelevant.
-    ///   `Error::Conflict` is reserved for a caller whose `from` is current and
-    ///   whose `to` is illegal — a genuine bug, not a race.
+    /// - Returns `Ok(false)` when the trial is no longer in `from`. This is a
+    ///   lost race; use errors for faults.
+    /// - Check the current state before validating the transition. A stale
+    ///   `from` returns `Ok(false)`, including when `from -> to` is illegal.
+    ///   Return `Error::Conflict` only when `from` is current and `to` is
+    ///   illegal.
     /// - Rejects transitions out of a finished state: finished trials are
     ///   immutable. A caller racing a worker that has already finished the
     ///   trial therefore sees `Ok(false)`, not an error.
@@ -552,55 +522,50 @@ pub trait Storage: Send + Sync {
     /// Records sampled parameters together with the distributions they came
     /// from.
     ///
-    /// Batched on purpose: one relative-sampling step writes all of a trial's
-    /// parameters in a single round trip, which is what removes Optuna's
-    /// per-suggest chattiness.
+    /// Writes a trial's parameters in one batch, including parameters from a
+    /// relative-sampling step.
     ///
     /// # Invariants
     ///
     /// - A batch is **all-or-nothing**. One rejected entry rejects the whole
-    ///   batch, including the entries that precede it: after a failure the
+    ///   batch, including earlier entries. After a failure the
     ///   trial's `params` and `distributions` are exactly what they were.
     /// - An accepted batch writes **every** entry together with the
     ///   distribution it came from, onto that trial.
-    /// - The compatibility gate is **study-wide**: a parameter *name* keeps the
+    /// - Compatibility is **study-wide**: a parameter *name* keeps the
     ///   distribution kind, log flag and categorical choice set it was first
     ///   recorded with, across trials. Writing an incompatible one fails with
     ///   [`Error::Incompatible`] naming the
     ///   offending parameter (see [`Distribution::is_compatible_with`]).
-    ///   Numeric **bound drift is accepted** — a define-by-run space may widen
-    ///   or narrow between trials — and the drifted distribution is recorded on
-    ///   the trial that used it. The gate does not extend across studies.
+    ///   Numeric bound changes are allowed: a define-by-run space may widen or
+    ///   narrow between trials. The distribution used is recorded on
+    ///   the trial that used it. The rule applies within each study.
     /// - Writing to a finished trial fails with
     ///   [`Error::Conflict`].
     /// - An **empty batch is accepted**.
     ///
     /// # Errors
     ///
-    /// As above, plus [`Error::NotFound`] and —
-    /// in the reference backend, which validates what it stores —
-    /// [`Error::InvalidSpace`] for a
-    /// malformed distribution and
+    /// As above, plus [`Error::NotFound`]. The reference backend also returns
+    /// [`Error::InvalidSpace`] for a malformed distribution and
     /// [`Error::OutOfRange`] for a value its
     /// own distribution does not [`contain`](Distribution::contains).
     fn write_params(&self, trial: TrialId, batch: &[ParamWrite]) -> Result<()>;
 
     /// Appends an intermediate report.
     ///
-    /// `step` is measured in the study's declared
-    /// [`ResourceUnit`](crate::study::ResourceUnit), and `values` is a slice
-    /// because pruning is multi-objective-aware from day one.
+    /// `step` uses the study's declared
+    /// [`ResourceUnit`](crate::study::ResourceUnit); `values` supports multiple
+    /// objectives.
     ///
     /// # Invariants
     ///
-    /// - Reports are retained in the order they were **accepted**, not sorted
-    ///   by step: a never-seen step is appended even when it is numerically
-    ///   earlier than one already recorded.
-    /// - Reports are **keyed by step**. Re-reporting a step already present
-    ///   overwrites that entry *in place*; it must not append a second one and
-    ///   must not move earlier steps behind later ones. This is what keeps
-    ///   [`FrozenTrial::last_intermediate`] meaning "the most advanced report
-    ///   accepted so far", which the pruned-trial objective rule rests on.
+    /// - Reports are retained in acceptance order. A new step is appended even
+    ///   when its number is lower than a step already recorded.
+    /// - Reports are **keyed by step**. Re-reporting a step replaces its values
+    ///   in place and leaves its position unchanged. Thus
+    ///   [`FrozenTrial::last_intermediate`] returns the last distinct step
+    ///   appended, which may not be the highest step number.
     /// - `values` is stored **verbatim**, however many there are and whether or
     ///   not they are finite: a `NaN` report is a real observation about a
     ///   diverging run, not something to reject or round. An empty `values` is
@@ -636,26 +601,19 @@ pub trait Storage: Send + Sync {
 
     /// Records why a trial failed.
     ///
-    /// The failure path is *write the message, then transition to*
-    /// [`TrialState::Failed`] — in that order, because a finished trial is
-    /// immutable and the error would otherwise be unrecordable. That the text
-    /// survives is an invariant of the model, not a nicety ([the states a trial
-    /// moves through](https://andrejorsula.github.io/atune/latest/concepts/study-and-trial/)):
-    /// failed trials are invisible to
-    /// samplers, but their record, parameters **and error text** survive,
-    /// because losing them throws away the most interesting data a tuning run
-    /// produces.
+    /// Write the message before transitioning to [`TrialState::Failed`], since
+    /// finished trials are immutable. Failed trials retain their records,
+    /// parameters and error text even though samplers ignore them ([the states a trial
+    /// moves through](https://andrejorsula.github.io/atune/latest/concepts/study-and-trial/)).
     ///
     /// # Invariants
     ///
     /// - The message survives **verbatim** into [`FrozenTrial::error`], and is
     ///   visible through both [`get_trial`](Storage::get_trial) and
     ///   [`sync`](Storage::sync).
-    /// - A later call **replaces** the message; it does not append.
+    /// - A later call **replaces** the message.
     /// - It marks the trial changed for the next [`sync`](Storage::sync).
-    /// - Recording an error on a finished trial fails with
-    ///   [`Error::Conflict`] — finished trials
-    ///   are immutable, and this method is no exception.
+    /// - Recording an error on a finished trial fails with [`Error::Conflict`].
     ///
     /// # Errors
     ///
@@ -664,17 +622,15 @@ pub trait Storage: Send + Sync {
 
     /// Records that the trial's owner is still alive at `now_millis`.
     ///
-    /// The timestamp is passed in rather than read, because
-    /// `atune_core` never touches the system clock directly. Another worker may
-    /// fail a trial over
-    /// once its heartbeat is stale by the study's grace period.
+    /// Stores the caller-supplied timestamp. This method does not set a timeout
+    /// or trigger failover. The shared [`fail_over_stale`](crate::storage::fail_over_stale)
+    /// helper uses repeated lease observations measured by the sweeper's local
+    /// monotonic clock; it does not compare this timestamp with that clock.
     ///
     /// # Invariants
     ///
-    /// - The **caller's** timestamp is stored verbatim — a backend must never
-    ///   substitute a clock reading of its own, or the staleness comparison
-    ///   would be made against two different clocks. Any `u64` is a legal
-    ///   stamp, `0` and `u64::MAX` included.
+    /// - The caller's timestamp is stored verbatim. Any `u64` is a legal stamp,
+    ///   including `0` and `u64::MAX`.
     /// - A trial has no heartbeat until one is recorded.
     /// - Legal in every non-terminal state (`Waiting`, `Running`, `Paused`).
     /// - Beating a finished trial fails with
@@ -741,8 +697,8 @@ pub trait Storage: Send + Sync {
     /// Reads trial deltas, requested side state, and optional finalization
     /// records for one observation.
     ///
-    /// The default implementation is deliberately
-    /// [`SnapshotConsistency::BestEffort`]: for each pass it makes one
+    /// The default implementation returns [`SnapshotConsistency::BestEffort`]:
+    /// for each pass it makes one
     /// [`sync`](Self::sync) trial-list read, one [`get_state`](Self::get_state)
     /// call per concrete scope, and, when the request includes an outbox and
     /// the lifecycle capability is present, finite
@@ -801,20 +757,16 @@ pub trait Storage: Send + Sync {
     /// Returns the backend's whole-import atomic-publication capability, if
     /// available.
     ///
-    /// This additive default keeps existing storage implementations source
-    /// compatible. Import callers must treat `None` as
-    /// [`Error::Unsupported`], not emulate
-    /// atomic publication with a sequence of ordinary CRUD calls.
+    /// Import callers must treat `None` as [`Error::Unsupported`], not emulate
+    /// atomic publication with ordinary CRUD calls.
     fn atomic_import(&self) -> Option<&dyn AtomicImportStorage> {
         None
     }
 
     /// Returns the backend's study-catalog capability, if available.
     ///
-    /// This default keeps existing storage implementations source-compatible.
-    /// A caller requiring catalog identity operations must treat `None` as
-    /// [`Error::Unsupported`], not emulate
-    /// lookup by probing guessed [`StudyId`] values.
+    /// Callers must treat `None` as [`Error::Unsupported`], not emulate lookup
+    /// by probing guessed [`StudyId`] values.
     fn study_catalog(&self) -> Option<&dyn StudyCatalog> {
         None
     }
@@ -852,10 +804,9 @@ pub trait Storage: Send + Sync {
     /// [`sync`](Storage::sync) from [`Cursor::BEGIN`] would return, without
     /// reading any trial.
     ///
-    /// A remote server pins it as the read epoch of a paged walk, so
-    /// each page stays one bounded [`sync_limited`](Storage::sync_limited)
-    /// read. The default is correct but reads the whole feed; a backend that
-    /// keeps its study head overrides it.
+    /// The default reads the whole feed. Backends that keep a study head should
+    /// override it to avoid reading trials; paged readers can pin this cursor as
+    /// their read epoch and call [`sync_limited`](Storage::sync_limited).
     ///
     /// # Errors
     ///
@@ -867,11 +818,8 @@ pub trait Storage: Send + Sync {
 
     /// [`sync`](Storage::sync), bounded to at most `max_trials` deltas.
     ///
-    /// The point is *work*, not convenience: a transport that must put a sync
-    /// result in one bounded buffer cannot ask for a whole dense study first
-    /// and trim afterwards. A backend that can stop reading early overrides
-    /// this; the default below is correct but reads everything, so it bounds
-    /// only what the caller then has to hold.
+    /// Backends that can stop reading early should override this. The default
+    /// reads the full feed, then bounds only the returned page.
     ///
     /// # Invariants
     ///
@@ -888,12 +836,9 @@ pub trait Storage: Send + Sync {
     ///   unbounded [`sync`](Storage::sync) returns: the cursor of a truncated
     ///   page covers its last delta and no more, so the next page resumes at
     ///   the first delta left out.
-    /// - A page never splits deltas that share one sequence number, which only
-    ///   a journal restored from an older snapshot holds: a cursor cannot point
-    ///   inside such a tie, so splitting it would lose the rest. A tie that
-    ///   would straddle the bound ends the page before it, and a tie that
-    ///   alone exceeds the bound is returned whole, the one case in which a
-    ///   page holds more than `max_trials` deltas.
+    /// - A page never splits deltas with the same sequence number. If a tie
+    ///   straddles the bound, the page ends before it; if the tie alone exceeds
+    ///   the bound, it is returned whole and the page may exceed `max_trials`.
     ///
     /// # Errors
     ///

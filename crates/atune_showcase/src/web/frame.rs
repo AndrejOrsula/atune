@@ -1,59 +1,51 @@
 //! Frame rendering, kit theme changes, and canvas keyboard handling.
 
-use std::time::Duration;
-
-use js_sys::Reflect;
+use eframe::App;
+use egui::{CentralPanel, Theme, Ui};
+use js_sys::{Date, Function, Reflect};
 use web_sys::wasm_bindgen::closure::Closure;
 use web_sys::wasm_bindgen::{JsCast, JsValue};
-use web_sys::{Document, HtmlCanvasElement};
+use web_sys::{Document, Event, HtmlCanvasElement, KeyboardEvent, Window};
 
 use super::{Dom, Shared};
 use crate::app::Session;
-use eframe::App;
-use egui::{CentralPanel, Theme, Ui};
-use js_sys::{Date, Function};
-use web_sys::{HtmlElement, KeyboardEvent, Window};
+use crate::page::lifecycle;
 
 /// The demo kit's scheme: `window.demoTheme()` from `theme.js`, or `None`
 /// when the script is missing, which leaves egui on the system's.
-fn kit_theme() -> Option<Theme> {
-    let window = web_sys::window()?;
-    let scheme = Reflect::get(&window, &"demoTheme".into())
-        .ok()?
-        .dyn_into::<Function>()
-        .ok()?
-        .call0(&window)
-        .ok()?
-        .as_string()?;
-    match scheme.as_str() {
-        "dark" => Some(Theme::Dark),
-        "light" => Some(Theme::Light),
-        _ => None,
-    }
+fn kit_theme(window: &Window) -> Option<Theme> {
+    Reflect::get(window, &"demoTheme".into())
+        .ok()
+        .and_then(|value| value.dyn_into::<Function>().ok())
+        .and_then(|function| function.call0(window).ok())
+        .and_then(|scheme| scheme.as_string())
+        .and_then(|scheme| lifecycle::theme(&scheme))
 }
 
 /// Sets egui's theme to the kit's scheme now and on every `demo-theme`
 /// event, which `theme.js` fires when the scheme changes.
 pub(super) fn follow_kit_theme(ctx: &egui::Context) {
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    let apply = {
-        let ctx = ctx.clone();
-        move || {
-            if let Some(theme) = kit_theme() {
-                ctx.set_theme(theme);
-                ctx.request_repaint();
-            }
-        }
-    };
-    apply();
-    let on_theme = Closure::<dyn Fn()>::new(apply);
+    if let Some(window) = web_sys::window() {
+        listen_for_theme(&window, ctx);
+    }
+}
+
+fn listen_for_theme(window: &Window, ctx: &egui::Context) {
+    apply_theme(ctx);
+    let ctx = ctx.clone();
+    let on_theme = Closure::<dyn Fn()>::new(move || apply_theme(&ctx));
     if window
         .add_event_listener_with_callback("demo-theme", on_theme.as_ref().unchecked_ref())
         .is_ok()
     {
         on_theme.forget();
+    }
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    if let Some(theme) = web_sys::window().as_ref().and_then(kit_theme) {
+        ctx.set_theme(theme);
+        ctx.request_repaint();
     }
 }
 
@@ -65,19 +57,7 @@ pub(super) fn follow_kit_theme(ctx: &egui::Context) {
 pub(super) fn release_keyboard(window: &Window, canvas: &HtmlCanvasElement) -> Result<(), String> {
     canvas.set_tab_index(-1);
     let canvas = canvas.clone();
-    let on_key = Closure::<dyn Fn(web_sys::Event)>::new(move |event: web_sys::Event| {
-        let tab = event
-            .dyn_ref::<KeyboardEvent>()
-            .is_some_and(|key| key.key() == "Tab");
-        let on_canvas = event
-            .target()
-            .is_some_and(|target| JsValue::from(target) == JsValue::from(canvas.clone()));
-        if tab && on_canvas {
-            // Keep the event from eframe's canvas listener, which would
-            // prevent the browser's focus move.
-            event.stop_propagation();
-        }
-    });
+    let on_key = Closure::<dyn Fn(Event)>::new(move |event: Event| release_tab(&event, &canvas));
     window
         .add_event_listener_with_callback_and_bool("keydown", on_key.as_ref().unchecked_ref(), true)
         .map_err(|_| "could not install the keyboard listener")?;
@@ -85,28 +65,34 @@ pub(super) fn release_keyboard(window: &Window, canvas: &HtmlCanvasElement) -> R
     Ok(())
 }
 
-/// eframe's hidden text agent autofocuses on insertion and hands focus to the
-/// canvas, where Space and the arrow keys stop scrolling the page. Nothing on
-/// the canvas takes keyboard input, so give that startup focus back.
+fn release_tab(event: &Event, canvas: &HtmlCanvasElement) {
+    let key = event.dyn_ref::<KeyboardEvent>().map(KeyboardEvent::key);
+    let on_canvas = event
+        .target()
+        .is_some_and(|target| JsValue::from(target) == JsValue::from(canvas.clone()));
+    if lifecycle::release_tab(key.as_deref(), on_canvas) {
+        // Keep the event from the canvas listener that prevents focus moves.
+        event.stop_propagation();
+    }
+}
+
+/// eframe hands focus to its canvas whenever its app holds focus, and there
+/// Space and the arrow keys stop scrolling the page. Nothing on the canvas
+/// takes keyboard input, so give startup focus back. (eframe 0.37 inserts its
+/// hidden text agent beside the canvas, and `index.html` disables it as it
+/// is inserted, so only the canvas can hold that focus.)
 pub(super) fn release_focus(document: &Document, canvas: &HtmlCanvasElement) {
-    let Some(active) = document.active_element() else {
-        return;
-    };
-    let is_canvas = JsValue::from(active.clone()) == JsValue::from(canvas.clone());
-    let is_agent = active.tag_name() == "INPUT"
-        && active
-            .parent_element()
-            .is_some_and(|parent| parent.tag_name() == "BODY");
-    if (is_canvas || is_agent)
-        && let Ok(element) = active.dyn_into::<HtmlElement>()
-    {
-        let _ = element.blur();
+    let canvas_focused = document
+        .active_element()
+        .is_some_and(|active| JsValue::from(active) == JsValue::from(canvas.clone()));
+    if canvas_focused {
+        let _ = canvas.blur();
     }
 }
 
 /// The browser's wall clock in seconds, for the frame's time slices.
 fn clock() -> f64 {
-    Date::now() / 1000.0
+    lifecycle::wall_seconds(Date::now())
 }
 
 pub(super) struct ShowcaseApp {
@@ -122,13 +108,12 @@ impl App for ShowcaseApp {
         let busy = CentralPanel::default()
             .show(ui, |ui| session.show_timed(ui, &clock))
             .inner;
-        if let Some(wait) = wait {
-            ui.ctx()
-                .request_repaint_after(Duration::from_secs_f64(wait));
-        }
-        if busy {
-            ui.ctx().request_repaint();
-        }
+        lifecycle::repaint(
+            wait,
+            busy,
+            |delay| ui.ctx().request_repaint_after(delay),
+            || ui.ctx().request_repaint(),
+        );
         self.dom.borrow_mut().sync(&session);
     }
 }

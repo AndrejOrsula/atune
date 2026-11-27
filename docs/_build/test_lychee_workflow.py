@@ -1,4 +1,4 @@
-"""Focused tests for the self-hosted Lychee link check's installation and invocation."""
+"""Focused tests for the hosted Lychee link check's installation and invocation."""
 
 from __future__ import annotations
 
@@ -28,11 +28,8 @@ def test_installer_pins_the_static_asset_and_version() -> None:
     assert install["timeout-minutes"] == 5
     script = install["run"]
     for required in (
-        'case "$(uname -m)" in',
         "platform=x86_64-unknown-linux-musl",
-        "platform=aarch64-unknown-linux-musl",
         "expected_sha256=73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5",
-        "expected_sha256=5d0b0e3aeab240f41920c633a6eaf97599be6eedda034b36e858ede7dba5e535",
         "https://github.com/lycheeverse/lychee/releases/download/"
         "lychee-v0.24.2/lychee-$platform.tar.gz",
         'mktemp -d "$RUNNER_TEMP/lychee.XXXXXXXX"',
@@ -50,6 +47,8 @@ def test_installer_pins_the_static_asset_and_version() -> None:
         'printf \'ATUNE_LYCHEE=%s\\n\' "$lychee" >> "$GITHUB_ENV"',
     ):
         assert required in script
+    assert workflow["jobs"]["build"]["runs-on"] == "ubuntu-24.04"
+    assert 'case "$(uname -m)" in' not in script
     assert script.index("sha256sum") < script.index("tar --extract")
 
     check = next(
@@ -63,19 +62,11 @@ def test_installer_pins_the_static_asset_and_version() -> None:
 
 
 @pytest.mark.parametrize(
-    "machine,failure",
-    [
-        ("x86_64", ""),
-        ("aarch64", ""),
-        ("riscv64", ""),
-        ("aarch64", "checksum"),
-        ("aarch64", "version"),
-    ],
+    "failure",
+    ["", "checksum", "version"],
 )
-def test_installer_selects_the_matching_archive_and_fails_closed(
-    tmp_path: Path,
-    machine: str,
-    failure: str,
+def test_installer_checks_the_pinned_archive_and_fails_closed(
+    tmp_path: Path, failure: str
 ) -> None:
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     script = next(
@@ -87,7 +78,7 @@ def test_installer_selects_the_matching_archive_and_fails_closed(
     version = "0.24.1" if failure == "version" else "0.24.2"
     body = f"#!/bin/sh\necho 'lychee {version}'\n".encode()
     with tarfile.open(fixture, "w:gz") as archive:
-        member = tarfile.TarInfo(f"lychee-{machine}-unknown-linux-musl/lychee")
+        member = tarfile.TarInfo("lychee-x86_64-unknown-linux-musl/lychee")
         member.size, member.mode = len(body), 0o755
         archive.addfile(member, io.BytesIO(body))
     digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
@@ -102,9 +93,6 @@ def test_installer_selects_the_matching_archive_and_fails_closed(
         )
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    uname = fake_bin / "uname"
-    uname.write_text(f"#!/bin/sh\necho {machine}\n", encoding="utf-8")
-    uname.chmod(0o755)
     curl = fake_bin / "curl"
     curl.write_text(
         "#!/bin/sh\n"
@@ -128,23 +116,17 @@ def test_installer_selects_the_matching_archive_and_fails_closed(
         timeout=10,
         check=False,
     )
-    if machine == "riscv64":
+    assert (tmp_path / "download-url").read_text().strip() == (
+        "https://github.com/lycheeverse/lychee/releases/download/"
+        "lychee-v0.24.2/lychee-x86_64-unknown-linux-musl.tar.gz"
+    )
+    if failure:
         assert result.returncode != 0
-        assert "unsupported Lychee architecture" in result.stderr
-        assert not (tmp_path / "download-url").exists()
-    else:
-        assert (tmp_path / "download-url").read_text().strip() == (
-            "https://github.com/lycheeverse/lychee/releases/download/"
-            f"lychee-v0.24.2/lychee-{machine}-unknown-linux-musl.tar.gz"
-        )
-        if failure:
-            assert result.returncode != 0
-        else:
-            assert result.returncode == 0, result.stdout + result.stderr
-            binary = Path(environment.read_text().strip().removeprefix("ATUNE_LYCHEE="))
-            assert binary.is_file() and os.access(binary, os.X_OK)
-    if failure or machine == "riscv64":
         assert not environment.exists()
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        binary = Path(environment.read_text().strip().removeprefix("ATUNE_LYCHEE="))
+        assert binary.is_file() and os.access(binary, os.X_OK)
 
 
 def fake_lychee(path: Path, exit_code: int = 0) -> Path:
@@ -202,12 +184,23 @@ def run_helper(
     )
 
 
+def make_site(tmp_path: Path, html: str | None = None) -> Path:
+    site = tmp_path / "site"
+    site.mkdir()
+    if html is not None:
+        (site / "index.html").write_text(html, encoding="utf-8")
+    return site
+
+
+def assert_failed(result: subprocess.CompletedProcess[str], message: str) -> None:
+    assert result.returncode != 0
+    assert message in result.stderr
+
+
 def test_helper_accepts_a_nonempty_site_and_preserves_the_measured_scope(
     tmp_path: Path,
 ) -> None:
-    site = tmp_path / "site"
-    site.mkdir()
-    (site / "index.html").write_text('<a href="ok.html">ok</a>\n', encoding="utf-8")
+    site = make_site(tmp_path, '<a href="ok.html">ok</a>\n')
     args_file = tmp_path / "args"
     result = run_helper(site, fake_lychee(tmp_path / "lychee"), args_file)
     assert result.returncode == 0, result.stderr
@@ -227,9 +220,7 @@ def test_helper_accepts_a_nonempty_site_and_preserves_the_measured_scope(
 
 
 def test_helper_propagates_a_checker_failure(tmp_path: Path) -> None:
-    site = tmp_path / "site"
-    site.mkdir()
-    (site / "index.html").write_text("no links\n", encoding="utf-8")
+    site = make_site(tmp_path, "no links\n")
     result = run_helper(
         site,
         fake_lychee(tmp_path / "lychee", exit_code=7),
@@ -240,9 +231,7 @@ def test_helper_propagates_a_checker_failure(tmp_path: Path) -> None:
 
 
 def test_helper_rejects_a_zero_link_report(tmp_path: Path) -> None:
-    site = tmp_path / "site"
-    site.mkdir()
-    (site / "index.html").write_text("no links\n", encoding="utf-8")
+    site = make_site(tmp_path, "no links\n")
     args_file = tmp_path / "args"
     result = run_helper(
         site,
@@ -250,8 +239,7 @@ def test_helper_rejects_a_zero_link_report(tmp_path: Path) -> None:
         args_file,
         total=0,
     )
-    assert result.returncode != 0
-    assert "zero links" in result.stderr
+    assert_failed(result, "zero links")
 
 
 @pytest.mark.parametrize("report", ["not json", '{"total":"1"}'])
@@ -259,40 +247,32 @@ def test_helper_rejects_malformed_or_noninteger_reports(
     tmp_path: Path,
     report: str,
 ) -> None:
-    site = tmp_path / "site"
-    site.mkdir()
-    (site / "index.html").write_text('<a href="ok.html">ok</a>\n', encoding="utf-8")
+    site = make_site(tmp_path, '<a href="ok.html">ok</a>\n')
     result = run_helper(
         site,
         fake_lychee(tmp_path / "lychee"),
         tmp_path / "args",
         report=report,
     )
-    assert result.returncode != 0
-    assert "report failed the nonempty-link check" in result.stderr
+    assert_failed(result, "report failed the nonempty-link check")
 
 
 def test_helper_rejects_a_missing_report(tmp_path: Path) -> None:
-    site = tmp_path / "site"
-    site.mkdir()
-    (site / "index.html").write_text('<a href="ok.html">ok</a>\n', encoding="utf-8")
+    site = make_site(tmp_path, '<a href="ok.html">ok</a>\n')
     result = run_helper(
         site,
         fake_lychee(tmp_path / "lychee"),
         tmp_path / "args",
         omit_report=True,
     )
-    assert result.returncode != 0
-    assert "report failed the nonempty-link check" in result.stderr
+    assert_failed(result, "report failed the nonempty-link check")
 
 
 def test_helper_rejects_an_empty_site_before_running_the_checker(
     tmp_path: Path,
 ) -> None:
-    site = tmp_path / "site"
-    site.mkdir()
+    site = make_site(tmp_path)
     args_file = tmp_path / "args"
     result = run_helper(site, fake_lychee(tmp_path / "lychee"), args_file)
-    assert result.returncode != 0
-    assert "matched no HTML files" in result.stderr
+    assert_failed(result, "matched no HTML files")
     assert not args_file.exists()

@@ -1,15 +1,13 @@
 # Studies and trials
 
-A **study** is an optimization run and its durable history. A **trial** is one
-evaluation of one configuration. Samplers propose trial parameters; schedulers
-act on intermediate results; storage keeps the study and its trials.
-
-This page is language-neutral, with Rust and Python spellings where useful.
+A **study** optimizes an objective and stores its trial history. A **trial**
+evaluates one configuration. Samplers choose parameters; schedulers act on
+intermediate results.
 
 ## A study
 
-A study specifies what to optimize, where to store results, how to propose
-configurations and when to stop. Its defaults are:
+A study sets the objective, storage, sampler, scheduler, and stopping rules.
+Defaults:
 
 | Setting | Default |
 |---|---|
@@ -21,21 +19,18 @@ configurations and when to stop. Its defaults are:
 | Sampler and scheduler | `Random`; `NopScheduler` |
 | Clock, budget and parallelism | System clock (`system` feature) or manual clock at 0; no budget; one worker |
 
-Here is a study in each language:
-
 {{ code_block("rastrigin", section="study") }}
 
-A study lives in storage; a handle is one worker's connection to it. Multiple
-handles can drive the same study through storage. Durable storage lets a later
-process resume it; see [Resume and scale](../howto/resume-and-scale.md).
-Directions are a list, so multiple objectives are supported. Ask for a Pareto
-front instead of a single best trial; see
+A handle connects one worker to a study. Multiple handles can share it through
+storage, and durable storage lets a later process resume it. Studies can
+optimize several objectives and return a Pareto front. See
+[Resume and scale](../howto/resume-and-scale.md) and
 [Multi-objective and constraints](../howto/multi-objective-and-constraints.md).
 
 ## A trial
 
-A trial records one evaluation, its parameters, results and lifecycle. Its
-number and id serve different purposes:
+A trial records one evaluation, its parameters, results, and lifecycle. Number
+and id serve different purposes:
 
 | Identifier | Scope and guarantee | Use |
 |---|---|---|
@@ -60,9 +55,8 @@ metadata.
 | `Failed` | Stopped by an error, recorded on the trial. |
 
 `Complete`, `Pruned` and `Failed` are terminal. A losing worker race is
-reported as a lost race, not as a storage error. Failover keeps the failed
-trial's history and may enqueue a replacement with a new number. Durable
-backends record state transitions; for the journal representation see
+reported as a lost race, not a storage error. Failover keeps the failed trial's
+history and may enqueue a replacement with a new number. See journal
 [transition records](../reference/journal-format.md#kind-transition).
 
 - A pruned trial's value is its last intermediate value, unless imported or
@@ -72,8 +66,8 @@ backends record state transitions; for the journal representation see
 
 ## The budget
 
-A study can have three independent limits: maximum trial count, total resource
-fidelity and wall-clock deadline. It stops asking for work when any limit binds.
+A study can have three independent limits: trial count, total resource fidelity,
+and wall-clock deadline. It stops asking for work when any limit binds.
 The trial count is reserved atomically across handles and includes durable
 records whose startup later fails. Fidelity is an ask-time signal based on
 reported work, not an atomic reservation; in-flight trials can exceed it.
@@ -94,17 +88,13 @@ so running objectives finish unless they check the budget or stop flag.
 | Pareto front | `study.pareto_front()?` | `study.pareto_front()` or `study.best_trials` |
 | Analysis table | View iterators | `study.trials_dataframe()` |
 
-There is no single best trial for multiple objectives. Samplers use completed
-and pruned trials, not failed ones.
+Multi-objective studies have no single best trial. Samplers use completed and
+pruned trials, not failed ones.
 
 ## Where to go next
 
-| If you want to | Go to |
-|---|---|
-| Run one, in order, from nothing | [Your first study](../tutorial/first-study.md) |
-| Know what a parameter can be | [Search spaces](search-spaces.md) |
-| Know who proposes and who prunes | [Samplers and schedulers](samplers-and-schedulers.md) |
-| Keep a study past the process that made it | [Storage](storage.md) |
-| Read a finished study from the shell | [Inspect a study](../howto/inspect-a-study.md) |
-| See a trial's whole life as records on disk | [Journal format](../reference/journal-format.md#the-operations) |
-| Look up an error a trial failed with | [Error reference](../reference/errors.md) |
+[First study](../tutorial/first-study.md) · [Search spaces](search-spaces.md) ·
+[Samplers and schedulers](samplers-and-schedulers.md) · [Storage](storage.md).
+For run details: [inspect a study](../howto/inspect-a-study.md) ·
+[journal operations](../reference/journal-format.md#the-operations) ·
+[errors](../reference/errors.md).

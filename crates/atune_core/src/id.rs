@@ -1,22 +1,20 @@
-//! Identifier newtypes.
+//! Newtypes for study, trial, worker, and trial-number identifiers.
 //!
-//! Every identifier is a distinct type so that a trial identifier can never be
-//! passed where a study identifier is expected, and — the case that actually
-//! matters for determinism — so that [`TrialId`] and [`TrialNumber`] cannot be
-//! confused:
+//! Each identifier has its own type, so a trial id cannot be passed where a
+//! study id is expected. [`TrialId`] and [`TrialNumber`] also have different
+//! roles:
 //!
 //! | Type | Scope | Allocation | Used for |
 //! |---|---|---|---|
 //! | [`TrialId`] | storage-global | opaque, may have gaps, order unspecified | addressing a trial |
 //! | [`TrialNumber`] | per study | contiguous from 0, race-safe | *seeding and ordering* |
 //!
-//! Sampling is keyed on the **number**, never on the id (the [determinism
-//! contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)):
-//! the parameters of trial number
-//! *n* are a pure function of `(study_seed, n, space)` for stateless samplers,
-//! which is what makes a multithreaded study reproduce a single-threaded one.
-//! An id, by contrast, is whatever the backend handed out and may depend on
-//! how many *other* studies exist in the same storage.
+//! Sampling uses the **number**, not the id. For stateless samplers, trial
+//! *n*'s parameters are a pure function of `(study_seed, n, space)`, which lets
+//! a multithreaded study reproduce a single-threaded run. See the
+//! [determinism contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
+//! A storage backend assigns ids, which can depend on other studies in that
+//! storage.
 
 use serde::{Deserialize, Serialize};
 

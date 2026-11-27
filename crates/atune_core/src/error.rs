@@ -1,28 +1,17 @@
-//! The crate-wide error type.
+//! Library failures use [`Result`], and [`Error`] gives distinct variants to
+//! conditions callers may need to handle separately. User objectives and
+//! callbacks may unwind through library calls.
 //!
-//! `atune` reports library failures through [`Result`]. User-provided Rust
-//! objectives and callbacks may unwind through library calls. Every failure
-//! mode that a caller might reasonably want to
-//! *distinguish* gets its own variant rather than being flattened into a
-//! string.
-//!
-//! Two variants carry special meaning:
-//!
-//! - [`Error::TrialPruned`] is a **sentinel**, not a failure. It is what
-//!   [`TrialCtx::should_stop`](crate::objective::TrialCtx::should_stop)
-//!   returns so that objective code can bail out with `?` when a scheduler
-//!   decides the trial is not worth continuing. A trial that ends this way is
-//!   recorded as [`TrialState::Pruned`](crate::trial::TrialState::Pruned), not
-//!   as a failure.
-//! - [`Error::LostRace`] is the *typed* form of "somebody else got there
-//!   first". Storage backends report a lost state transition as `Ok(false)`
-//!   from [`Storage::try_transition`](crate::storage::Storage::try_transition);
-//!   this variant exists for the paths where the loss is not expressible as a
-//!   boolean.
+//! [`Error::TrialPruned`] and [`Error::TrialPaused`] carry scheduler decisions
+//! through objective code.
+//! [`Error::LostRace`] represents a lost state transition when a boolean result
+//! from [`Storage::try_transition`](crate::storage::Storage::try_transition)
+//! cannot express the loss.
 use core::{error, result};
 
-// Library failures use the `Result` alias; the immutable-finished-trial rule
-// is documented in `docs/concepts/storage.md`.
+// Design provenance: the error model, including the no-panic rule that library
+// paths return `Result`, is `docs/project/contributing.md#the-house-rules-in-six-lines`, and the
+// immutable-finished-trial rule is `docs/concepts/storage.md`.
 
 /// The crate-wide result alias.
 pub type Result<T> = result::Result<T, Error>;
@@ -36,20 +25,18 @@ pub type Result<T> = result::Result<T, Error>;
 #[must_use]
 #[non_exhaustive]
 pub enum Error {
-    /// The trial was pruned by the scheduler; the objective should stop.
+    /// The scheduler pruned the trial; propagate this with `?` to stop the
+    /// objective and record the trial as pruned.
     ///
-    /// This is the `?`-able sentinel described in the module documentation. It
-    /// signals a *decision*, not an error: the trial's last intermediate value
-    /// becomes its objective value
-    /// (see [`FrozenTrial::objective_value`](crate::trial::FrozenTrial::objective_value)).
+    /// The trial's last intermediate report becomes its objective value. If it
+    /// has no report, it has no objective value.
     #[error("trial pruned")]
     TrialPruned,
 
-    /// The trial was paused by the scheduler; the objective should stop, but
-    /// the trial is **not finished** and may be resumed later.
+    /// The scheduler paused the trial; propagate this with `?` to stop the
+    /// objective and record a resumable paused trial.
     ///
-    /// The `?`-able sibling of [`TrialPruned`](Error::TrialPruned), returned by
-    /// [`TrialCtx::report`](crate::objective::TrialCtx::report) /
+    /// Returned by [`TrialCtx::report`](crate::objective::TrialCtx::report) /
     /// [`TrialCtx::should_stop`](crate::objective::TrialCtx::should_stop) when a
     /// scheduler answers [`Decision::Pause`](crate::scheduler::Decision::Pause).
     /// A trial that ends its evaluation this way is recorded as

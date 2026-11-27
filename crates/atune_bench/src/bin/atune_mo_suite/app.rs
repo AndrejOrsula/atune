@@ -64,7 +64,7 @@ fn write_report(path: &str, report: &Value) -> Result<(), String> {
 /// Formats the run header from parsed configuration.
 fn run_description(config: &Config, names: &[&str], labels: &[&str]) -> String {
     format!(
-        "atune multi-objective suite: {} problems x {} arms x {} seeds ({}..{}), {} evaluations, population {}, {} jobs",
+        "atune multi-objective suite: problems={}, samplers={}, seeds={} ({}..{}), evaluations={}, population={}, jobs={}",
         names.len(),
         labels.len(),
         config.seed_count,
@@ -106,7 +106,7 @@ fn report_json(
             "jobs": config.jobs,
         },
         "references": {
-            "tight": "MoProblem::reference: true-front nadir + 10% (the oracle's headline reference)",
+            "tight": "MoProblem::reference: true-front nadir + 10% (primary hypervolume reference)",
             "wide": "MoProblem::wide_reference: analytic per-objective upper bound over the box",
         },
         "wilcoxon": "two-sided signed-rank, zeros dropped; exact for n<=25 untied, else normal with continuity and tie correction",
@@ -159,7 +159,7 @@ mod tests {
         let labels = ["random", "nsga2"];
         assert_eq!(
             super::run_description(&config(), &names, &labels),
-            "atune multi-objective suite: 1 problems x 2 arms x 2 seeds (7..8), 50 evaluations, population 8, 3 jobs"
+            "atune multi-objective suite: problems=1, samplers=2, seeds=2 (7..8), evaluations=50, population=8, jobs=3"
         );
     }
 

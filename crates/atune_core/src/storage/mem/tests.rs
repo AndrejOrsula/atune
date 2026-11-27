@@ -88,15 +88,14 @@ fn indexed_sync_matches_trial_scan_after_every_mutation() {
 
 // ---- the shared conformance battery ------------------------------------
 //
-// `MemStorage` is the oracle, so it runs every named check as its own
+// `MemStorage` is the reference backend, so it runs every named check as its own
 // `#[test]` through the very macro that out-of-tree backends use.
 crate::storage_conformance_tests!(|| Box::new(MemStorage::new()) as Box<dyn Storage>);
 crate::lifecycle_conformance_tests!(|| Box::new(MemStorage::new()) as Box<dyn Storage>);
 crate::lifecycle_state_conformance_tests!(|| Box::new(MemStorage::new()) as Box<dyn Storage>);
 crate::outbox_conformance_tests!(|| Box::new(MemStorage::new()) as Box<dyn Storage>);
 
-/// Guards against the concurrency checks silently degrading to no-ops in
-/// the build that is actually gated.
+/// Ensures this feature-enabled build runs the concurrency checks.
 #[cfg(feature = "system")]
 #[test]
 fn the_gated_build_really_runs_the_concurrent_checks() {
@@ -282,7 +281,7 @@ fn set_error_records_the_message_before_the_trial_is_failed() {
 /// today it is unreachable: an invalid [`StudyConfig`] can be neither
 /// built nor deserialized, so no caller can present one. This test asserts
 /// exactly that — both routes are closed — rather than pretending to
-/// exercise the gate.
+/// exercise the validation path.
 #[test]
 fn an_invalid_study_config_can_be_neither_built_nor_deserialized() {
     // Route 1: the builder. A directionless study cannot rank anything.
@@ -309,7 +308,7 @@ fn an_invalid_study_config_can_be_neither_built_nor_deserialized() {
         }
     }
 
-    // And a *valid* deserialized configuration is accepted, so the gate is
+    // A *valid* deserialized configuration is accepted, so validation is
     // not rejecting everything either.
     let good: StudyConfig = serde_json::from_str(
             r#"{"name":"s","directions":["Minimize"],"seed":0,"space":null,"resource_unit":"Steps","metric_names":null}"#,
@@ -625,7 +624,7 @@ fn the_trait_object_is_usable_and_shareable() {
     assert_eq!(clone.study_config(study).unwrap().name(), "s");
 }
 
-/// The lifecycle write paths: clock stamps, the per-study `seen` gate, and
+/// The lifecycle write paths: clock stamps, per-study duplicate detection, and
 /// the study-keyed outbox index.
 mod lifecycle_paths {
     use super::super::MemStorage;
@@ -753,7 +752,7 @@ mod lifecycle_paths {
             ))
             .unwrap();
 
-        // Inside one study the gate still refuses, and the refusal writes
+        // Inside one study the compatibility check still refuses, and the refusal writes
         // nothing: not the trial, not the study's feed.
         let before = storage.sync(a, Cursor::BEGIN).unwrap();
         assert!(matches!(

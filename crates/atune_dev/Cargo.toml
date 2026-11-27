@@ -1,90 +1,48 @@
 [package]
 name = "atune_dev"
-description = "Internal developer tooling: writes and drift-checks atune's generated reference documentation"
+description = "Developer tooling for generating and drift-checking atune reference documentation"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-# Internal tooling: this crate generates the repository's documentation and is
-# never released to crates.io. It is invoked through the `cargo dev` alias in
-# `.cargo/config.toml`, never as a dependency.
+# Documentation tooling, invoked as `cargo dev` and not published.
 publish = false
 
 [[bin]]
 name = "atune_dev"
 path = "src/main.rs"
-# Documented, unlike `atune_bench`'s bins: that crate carries a library that the
-# doc gate already covers, while this crate is nothing but its binary.
-# `doc = false` would put its whole documentation — the `GeneratedDoc` contract
-# every future generator is written against — outside
-# `cargo doc --workspace -D warnings`, and a broken link in it would never be
+# Include the binary in workspace docs so `cargo doc --workspace -D warnings`
+# checks its `GeneratedDoc` contract and links.
 doc = true
 
 [dependencies]
-# The generated CLI reference walks the *real* command-line surface through
-# `clap::CommandFactory`, which is why `atune_cli` has a library target at all
-# A path dependency, not a `workspace = true` one: `atune_cli` is not a
-# `[workspace.dependencies]` entry because nothing published depends on it, and
-# this crate is `publish = false` so it needs no version requirement.
+# Reads the CLI's `clap::CommandFactory` surface for generated reference docs.
+# Local tooling needs a path dependency, not a published version.
 atune_cli = { path = "../atune_cli" }
-# The Python stub is composed from the LIVE module: `atune_python::init_python`
-# registers the extension with `append_to_inittab!` and starts the embedded
-# interpreter, so `pystub` reads real `__all__`/`__text_signature__`/`__doc__`
-# without requiring a Python wheel.
-#
-# **The rename is mandatory, not stylistic.** `atune_py` declares `[lib] name =
-# "atune"`, the same lib name as the facade crate, and this crate already
-# depends on the facade transitively through `atune_cli`. Under the plain key
-# cargo passes `--extern atune=` (measured) and NO `--extern atune_py=`, so
-# `use atune_py::…` fails with `unresolved module or unlinked crate`. Renaming
-# the dependency makes cargo pass `--extern atune_python=`, which is
-# unambiguous whatever the two lib names are.
+# Embeds the Python module for stub generation without building a wheel.
+# Alias required because `atune_py` and the facade both expose a library named
+# `atune`.
 atune_python = { package = "atune_py", path = "../atune_py" }
-# Same instance as `atune_py`'s, for the same reason the clap requirement below
-# is `atune_cli`'s verbatim: `Python::attach` hands back pyo3 types built by the
-# other crate, so a mismatched major would be a type error. Maturin uses the
-# build environment variable for extension linking; this embedded interpreter
-# intentionally keeps linking libpython.
+# Match `atune_py`'s version so `Python::attach` uses the same PyO3 types.
+# Embedded tests link libpython; Maturin sets the extension-module variable.
 pyo3 = "0.30"
-# This crate's own command line (`generate-all --mode …`). The version
-# requirement is `atune_cli`'s verbatim, deliberately: `CommandFactory` hands
-# back a `clap::Command`, so the two crates must resolve to the SAME `clap`, and
-# a mismatched major would be a type error rather than a silent bug.
+# This crate's CLI. Match `atune_cli`'s version because both exchange
+# `clap::Command` values through `CommandFactory`.
 clap = { version = "4.6", features = ["derive"] }
-# The error catalog is a source parse: a `#[error("…")]` message is a compile-time
-# attribute that no amount of runtime reflection can recover (`Display` renders a
-# *formatted* message, not its template), so the generator reads the enum the same
-# way `atune_derive` reads a struct. Same workspace entry as the derive crate:
-# `full` parses the whole file, `extra-traits` gives the AST the `Debug` a
-# fail-closed error message needs.
-#
-# `visit` on top of the workspace entry, for the `environment` generator: an
-# `env::var` call sits inside a function *body*, so collecting call sites means
-# walking expressions rather than items, and `syn::visit::Visit` is the walk syn
-# already generates. Features are additive, so this also compiles `visit` into
-# `atune_derive`'s copy of syn; it costs compile time in the dev graph and nothing
-# in a published crate, since this crate is `publish = false` and no released
-# manifest asks for the feature.
+# Parses source error attributes that runtime `Display` cannot recover. `full`
+# parses the file; `extra-traits` supports diagnostic output.
+# `visit` lets the environment generator find `env::var` calls inside function
+# bodies. Features are additive, including in `atune_derive`'s syn dependency.
 syn = { workspace = true, features = ["extra-traits", "visit"] }
-# The token stream a `macro_rules!` item carries: `syn::Macro::tokens` is a
-# `proc_macro2::TokenStream`, and the `api-links` generator has to look inside one.
-# `crates/atune_core/src/id.rs` declares four `pub struct`s — all four re-exported
-# as `atune::id::*` — through a `define_id!` expansion, so a parse that stops at
-# `Item::Macro` cannot see the items the facade exports. Same workspace entry as
-# `atune_derive`'s, and already in the lockfile as syn's own dependency.
+# Lets the API-link generator inspect macro tokens, including the ID types
+# declared through `define_id!` in `atune_core`.
 proc-macro2 = { workspace = true }
 thiserror = { workspace = true }
-# Cargo's metadata output is JSON. Decode it with the workspace's exact parser
-# rather than splitting escaped strings by hand.
 serde_json = { workspace = true }
-# The feature matrix documents each feature with the comment block above it in
-# `Cargo.toml`, and a serde-shaped `toml` parse DISCARDS comments — they are not
-# data. `toml_edit` keeps them as key decoration, which is the only way to read
-# the descriptions that already exist in the manifests. It is already a direct
-# dependency here (0.25.13), MIT OR Apache-2.0, so it adds neither a new licence
-# nor a new build to `cargo deny`.
+# Reads feature descriptions from manifest comments; unlike `toml`, `toml_edit`
+# preserves comments as key decoration.
 toml_edit = "0.25"
 
 [lints]

@@ -190,7 +190,7 @@ fn write_a_varied_study(check: &str, storage: &dyn Storage) -> (StudyId, Vec<Tri
 /// and space come back, persisted state is restored — together with
 /// [`Storage::get_trial`]'s "reflects every write that has been accepted",
 /// [`Storage::create_study`]'s verbatim configuration, [`StateBlob`]'s
-/// "survives a process restart", and the study-wide compatibility gate of
+/// the process restart, and the study-wide compatibility check of
 /// [`Storage::write_params`].
 pub fn check_committed_state_survives_reopen(
     new_location: &dyn Fn() -> Box<dyn Fn() -> Box<dyn Storage>>,
@@ -244,7 +244,7 @@ pub fn check_committed_state_survives_reopen(
     );
     support::expect_incompatible(
         CHECK,
-        "the study-wide compatibility gate survives a reopen",
+        "study-wide compatibility checks still apply after reopening",
         storage.write_params(next.id, &[support::cat_param("x", &["a", "b"], 0)]),
     );
 }
@@ -388,7 +388,7 @@ pub fn check_refused_writes_leave_nothing_after_reopen(
 /// reproduce the first one's sampling), [`Storage::sync`] (everything that
 /// happened after a cursor), [`Storage::get_trial`] and
 /// [`Storage::get_state`]; plus the study-wide trial numbering of
-/// [`Storage::create_trial`], the study-wide compatibility gate of
+/// [`Storage::create_trial`], the study-wide compatibility check of
 /// [`Storage::write_params`], the lost-race `Ok(false)` of
 /// [`Storage::try_transition`] and the immutability of finished trials, each
 /// across the two handles.
@@ -445,7 +445,7 @@ pub fn check_two_handles_see_each_others_commits(
     );
     support::expect_incompatible(
         CHECK,
-        "the compatibility gate is study-wide across handles",
+        "compatibility checks apply across handles in one study",
         two.write_params(second.id, &[support::cat_param("x", &["a", "b"], 0)]),
     );
 

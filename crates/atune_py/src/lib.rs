@@ -1,52 +1,40 @@
-//! `atune` — Python bindings for the atune hyperparameter-optimization
-//! framework.
-//!
-//! Hand-written bindings (a small, stable surface) over the `atune` facade,
-//! re-exported here as `atune_facade` to avoid a name clash with this crate's
-//! own `[lib] name = "atune"`. The bindings deliver the **live objective
-//! path** end to end: `create_study`, `Study.optimize`/`ask`/`tell`, the `Trial` suggest API
-//! with `report`/`should_stop`/checkpoints, `best_trial`, `FrozenTrial`, the
-//! `Random`/`Tpe` samplers, and the `AtuneError` exception family (`Pruned`,
-//! `Paused`, `RetryableError`, `OutcomeUncertainError`).
+//! Python bindings for atune, a hyperparameter optimizer. Start with
+//! [`create_study`], then use `Study.optimize` or the `ask`/`tell` interface.
+//! Samplers are available in `atune.samplers`. Pruning and scheduling policies
+//! are in `atune.schedulers`.
 //!
 //! # GIL and parallelism
 //!
-//! `Study.optimize(objective, n_trials, ..., n_jobs, ...)` releases the GIL around the
-//! Rust ask/tell bookkeeping and re-takes it only for each objective call, so
-//! Python callers get real parallel bookkeeping even though the objectives
-//! themselves serialize on the GIL. Outside a run, the study reads and the
-//! user-attribute accessors release the GIL around their storage round trips
-//! too. Selected `Trial` operations detach during core context work; other
-//! trial accessors, `ask`, `tell`, history import, `create_study` and `load_study`
-//! still hold it. Free-threaded `CPython` builds are not shipped (`Cargo.toml`);
-//! supporting them needs its own native install proof.
+//! `Study.optimize` releases the GIL around Rust ask/tell bookkeeping and
+//! reacquires it for each Python objective call. Python bytecode in objectives
+//! therefore runs one at a time. Native work that releases the GIL can run in
+//! parallel. Study reads, user-attribute storage calls, and selected `Trial`
+//! context operations also detach. Other trial accessors hold the GIL. The same
+//! applies to `ask`, `tell`, history import, `create_study`, and `load_study`.
+//! Wheels require a GIL-enabled `CPython` build.
 //!
 //! # Extension builds and embedded tests
 //!
-//! `maturin` sets `PyO3`'s `PYO3_BUILD_EXTENSION_MODULE` environment variable for
-//! wheel builds. It leaves the deprecated Cargo `extension-module` feature out
-//! of workspace feature unification, so the embedded-Python test binary links
-//! libpython even when Cargo builds all features.
+//! For wheel builds, `maturin` sets `PyO3`'s `PYO3_BUILD_EXTENSION_MODULE`.
+//! It leaves Cargo's deprecated `extension-module` feature out of workspace
+//! feature unification, so embedded-Python test binaries still link libpython,
+//! including when Cargo builds all features.
 //!
 //! # A note on `unsafe`
 //!
-//! The workspace's no-`unsafe` rule is relaxed for this crate from `forbid`
-//! to `deny`: the live-objective bridge needs four tiny, isolated hand-written
-//! `unsafe` operations in `ownership`: `Send`/`Sync` implementations for the
-//! live borrowed objective context, one guarded pointer dereference, and one
-//! lifetime erasure.
-//! Each carries a `// SAFETY:` proof. Pyo3's own proc-macros also expand to
-//! `unsafe` a crate-level `forbid` would reject.
+//! This crate uses `deny` because `PyO3` proc-macros expand to `unsafe`, which
+//! `forbid` would reject. The live-objective bridge has four isolated
+//! hand-written unsafe operations in `ownership`: `Send` and `Sync` impls for
+//! the borrowed objective context, one guarded pointer dereference, and one
+//! lifetime erasure. Each has a `// SAFETY:` proof.
 //!
-//! Why not safe code: the core lends an objective its context as
-//! `&mut TrialCtx<'_>`, a borrow of the running study
-//! (`Objective::evaluate`), while a Python `Trial` is a `#[pyclass]`, which
-//! `PyO3` requires to be `'static` and which Python may keep, share or drop
-//! on any thread. No safe type lets a `'static`, shareable object reach a
-//! borrow that ends when `evaluate` returns, and ask/tell parks a context that
-//! borrows the study it is stored beside. The safe alternative is a core
-//! that hands out owned, shareable contexts, a different API for every Rust
-//! caller. The choice is not about speed, so no benchmark backs it.
+//! The core lends `&mut TrialCtx<'_>` from the running study to
+//! `Objective::evaluate`. A Python `Trial` is a `#[pyclass]` that `PyO3` requires
+//! to be `'static`, while Python may retain, share, or drop it on any thread.
+//! Ask/tell also parks a context that borrows the study beside which it is
+//! stored. Safe Rust has no `'static`, shareable type that can reach those
+//! temporary borrows. Avoiding the bridge would require core to return owned,
+//! shareable contexts and change this API for every Rust caller.
 
 use pyo3::prelude::{
     Bound, PyAnyMethods, PyModuleMethods, PyResult, Python, pymodule, wrap_pyfunction,
@@ -129,12 +117,10 @@ fn add_registered_submodule<'py>(
     Ok(submodule)
 }
 
-/// The `atune` Python module.
+/// Tune hyperparameters from Python. Start with [`create_study`].
 ///
-/// Rust-native, RL-first hyperparameter optimization: typed search spaces,
-/// deterministic seeded runs, pruning schedulers and a multi-seed protocol for
-/// reinforcement learning. Start with [`create_study`]; the samplers live in
-/// `atune.samplers` and the pruning/scheduling policies in `atune.schedulers`.
+/// Use `atune.samplers` to choose parameters and `atune.schedulers` to stop or
+/// pause trials. For reinforcement learning, evaluate a trial across several seeds.
 #[pymodule]
 fn atune(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = module.py();
@@ -285,8 +271,8 @@ fn register_pb2(module: &Bound<'_, PyModule>) -> PyResult<()> {
 /// Two callers, and the second is why this is `pub` rather than `#[cfg(test)]`:
 /// this crate's own embedded-Python tests, and `atune_dev`'s `pystub`
 /// generator, which reads the live module to write the four package stubs.
-/// Building the wheel first would push that generator out of the fast `rust.yml`
-/// gate, which is the one thing it must not need.
+/// Building the wheel first would make that generator slower by requiring a
+/// compiled extension.
 ///
 /// # Linking
 ///

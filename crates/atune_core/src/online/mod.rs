@@ -1,14 +1,10 @@
-//! In-loop online tuning — a real-time hyperparameter tuner that lives
-//! *inside* one training run.
+//! Online tuning adapts hyperparameters during a training run.
 //!
-//! This is the headline RL feature only a native tuner can offer: the ask/tell
-//! [`Study`](crate::study::Study) loop tunes *across* runs, but an
-//! [`OnlineTuner`] adapts hyperparameters *during* a single run, from the reward
-//! signal it is fed each round. Its decision cost is bounded and tiny — the
-//! [`suggest`](OnlineTuner::suggest)/[`observe`](OnlineTuner::observe) hot path is
-//! `O(clusters)`, **allocation-free** and CPU-pure (no linalg, no GPU) — so
-//! it is safe to call on oniro's real-time side (async SAC at 500 Hz with hard
-//! deadlines).
+//! The ask/tell [`Study`](crate::study::Study) loop tunes across runs. An
+//! [`OnlineTuner`] updates choices within one run from the reward observed each
+//! round. Its [`suggest`](OnlineTuner::suggest) and
+//! [`observe`](OnlineTuner::observe) methods run in `O(clusters)` time and do
+//! not allocate, so callers can use them in time-sensitive loops.
 //!
 //! ```
 //! use atune_core::online::{Mabc, OnlineTuner};
@@ -31,42 +27,41 @@
 //! # Ok::<(), atune_core::Error>(())
 //! ```
 //!
-//! # The two policies
+//! <a id="the-two-policies"></a>
 //!
-//! - [`Mabc`] — the ULTHO-style clustered sliding-window UCB bandit over discrete
-//!   candidate values per cluster. The primary policy; the exact UCB rule is
-//!   pinned and golden-tested.
-//! - [`PbtLite`] — a deterministic scalar-perturbation policy for *continuous*
-//!   knobs: periodic `×up`/`×down` explore steps, no forking, no RNG.
+//! # Policies
+//!
+//! - [`Mabc`] is a clustered sliding-window UCB bandit over discrete candidate
+//!   values. Its UCB rule is checked against calculated expected values.
+//! - [`PbtLite`] perturbs continuous knobs periodically by multiplying them by
+//!   `×up` or `×down`. It uses neither forking nor an RNG.
 //!
 //! # Determinism and portability
 //!
-//! The built-in policies are deterministic by construction. The callback seam
-//! also receives a pinned per-round [`rand_chacha::ChaCha8Rng`] derived from the configured
+//! The built-in policies are deterministic. The callback seam receives a
+//! pinned per-round [`rand_chacha::ChaCha8Rng`] derived from the configured
 //! seed, so callback randomness replays from the seed and round ordinal (the
 //! [determinism contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
-//! The module is `atune_core`, so it inherits the wasm floor and the ground
-//! rules: no `faer`, no `std::time`, no threads, and no allocation on the hot
-//! path.
+//! This module is in `atune_core`, which supports the crate's WebAssembly
+//! target. The hot path does not use `faer`, `std::time`, threads, or dynamic
+//! allocation.
 //!
 //! # Still a replayable study
 //!
-//! The hot path touches no storage, but the tuner can be snapshotted into a
-//! [`crate::storage::StateBlob`] at interval boundaries — never on the
-//! hot path — so an online run remains a replayable, resumable study
-//! ([`snapshot`](OnlineTuner::snapshot)/[`restore`](OnlineTuner::restore),
-//! [`is_flush_boundary`](OnlineTuner::is_flush_boundary)).
+//! Call [`snapshot`](OnlineTuner::snapshot) at interval boundaries, as reported
+//! by [`is_flush_boundary`](OnlineTuner::is_flush_boundary), and persist the
+//! resulting [`crate::storage::StateBlob`]. A later call to
+//! [`restore`](OnlineTuner::restore) resumes the online run.
 //!
 //! # The callback seam
 //!
-//! [`drive_round`](OnlineTuner::drive_round) provides a consumer-agnostic
-//! per-round callback shape: it supplies the suggested [`Choice`], passes a
-//! deterministic round-specific [`rand_chacha::ChaCha8Rng`], and observes the return value
-//! produced by the callback. Callers can use it to run any round-level work;
-//! it does not define a consumer integration. The honest ablation lives in
-//! `atune_bench` (`online_oracle`).
-// Design provenance:
-// the golden discipline — `docs/project/contributing.md#numerical-validation`.
+//! [`drive_round`](OnlineTuner::drive_round) supplies the suggested [`Choice`]
+//! and a deterministic round-specific [`rand_chacha::ChaCha8Rng`] to a
+//! callback, then observes the callback's return value. Callers provide the
+//! round-level work. The ablation is in `atune_bench` (`online_oracle`).
+// The in-loop policy is evaluated independently of the study objective;
+// numerical validation is described in
+// `docs/project/contributing.md#numerical-validation`.
 
 mod bandit;
 mod pbt;

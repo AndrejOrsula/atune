@@ -2,10 +2,8 @@
 //! terminal-sequence order.
 //!
 //! Every page and item is checked against the traversal before its record
-//! is drained, so a backend whose pages drift, repeat or skip ends recovery
-//! with a conflict instead of draining out of order. The checks are free
-//! functions so each refusal is tested on its own (they were split out of the
-//! drain loop).
+//! is drained. A backend whose pages drift, repeat, or skip ends recovery
+//! with a conflict instead of draining records out of order.
 
 use super::outbox_group::DrainGroup;
 use super::{Error, OutboxKey, Result, Study};

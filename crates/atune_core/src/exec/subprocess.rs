@@ -15,25 +15,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-/// How many bytes of each of a child's streams are retained by default (the
-/// most recent).
+/// The default number of bytes retained from the end of each child stream.
 ///
-/// A bound on memory for a runaway child; the objective sits on the last line
-/// of stdout, so keeping the tail preserves it.
+/// Keeping the tail bounds memory use and preserves the last non-empty stdout
+/// line, where the result protocol looks for the objective value.
 pub(super) const OUTPUT_CAPTURE_LIMIT: usize = 64 * 1024;
 
-/// The largest [`capture_limit`](Subprocess::capture_limit) or
-/// [`stderr_limit`](Subprocess::stderr_limit) an executor accepts.
+/// The largest accepted [`capture_limit`](Subprocess::capture_limit) or
+/// [`stderr_limit`](Subprocess::stderr_limit).
 ///
-/// The capture buffers are resident for a child's whole life and there is one
-/// per stream, so a study evaluating `p` trials at once holds up to
-/// `p * (capture_limit + stderr_limit)` bytes of child output. 64 MiB is 1024x the 64-KiB
-/// default — which is itself already far past the single
-/// last line the [result protocol](crate::exec#the-result-protocol) reads — and matches
-/// the ceiling the facade's remote protocol puts on one frame, so the two
-/// per-connection and per-child bounds cannot be configured out of proportion
-/// with each other. A request for more is a configuration mistake, not a
-/// workload.
+/// Each child keeps one buffer per stream for its lifetime. With `p` concurrent
+/// trials, the buffers hold at most `p * (capture_limit + stderr_limit)` bytes.
+/// The 64 MiB ceiling is 1024 times the 64 KiB default and matches the facade's
+/// remote frame limit. Requests above it are rejected.
 pub const MAX_OUTPUT_CAPTURE_LIMIT: usize = 64 * 1024 * 1024;
 
 /// How many characters of stderr are embedded in a failed trial's record.
@@ -173,7 +167,7 @@ impl Subprocess {
     /// Kills a child that has not finished within `timeout` and fails the trial.
     ///
     /// Without a timeout, or with a zero one, a child runs as long as it takes
-    /// a zero timeout is no bound, as it is for the spacedeck
+    /// A zero timeout is no bound, as it is for the spacedeck
     /// executor. A child that hangs then holds its worker slot while its lease
     /// keeps renewing, so set a timeout whenever a trial can hang.
     #[must_use]
@@ -857,8 +851,8 @@ mod tests {
 
     /// The `Incompatible` branch `sample` takes for a categorical value with
     /// no declared distribution must actually fire on a held-out replay, not
-    /// merely exist: an untested branch is exactly how the fabricated-index
-    /// defect went undetected.
+    /// merely exist: the replay must resolve the value through its recorded
+    /// distribution rather than rendering a fabricated category index.
     #[test]
     fn sample_renders_a_held_out_categorical_replay_from_the_recorded_distribution() {
         use crate::clock::ManualClock;
@@ -1242,7 +1236,7 @@ mod tests {
         fn exit(&self, _span: &span::Id) {}
     }
 
-    /// A fixed variable inside the reserved parameter namespace is
+    /// a fixed variable inside the reserved parameter namespace is
     /// dropped with a warning naming it, not silently; every other fixed
     /// variable is applied, without a warning.
     #[test]

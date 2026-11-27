@@ -9,28 +9,19 @@ produced by other tools:
                  live demo), then in atune_gui/ into its gallery/ child
     /bench/      `crates/atune_bench/bench/benchmark.html`
 
-They are copied by an `on_post_build` hook rather than by a `cp` in the deploy
-job, for one reason that only turned up on contact: **`mike deploy`
-runs its own `mkdocs build` and publishes that output.** The first sketch of the
-deploy built the site, copied the three artefacts into `site/`, and then handed
-the deploy to `mike` in a second job — which would have published a site whose `/api/rust/`,
-`/demo/` and `/bench/` were the three paths the guide links to and the only three
-it does not carry. A hook runs *inside* the build `mike` drives, so
-`mkdocs build`, `mkdocs serve` and `mike deploy` all assemble the same site.
+They are copied by an `on_post_build` hook because `mike deploy` runs its own
+`mkdocs build` and publishes that output. A separate copy step would miss
+`/api/rust/`, `/demo/`, and `/bench/`. The hook runs inside MkDocs, so `mkdocs
+build`, `mkdocs serve`, and `mike deploy` assemble the same site.
 
-**What is required, and when.** A contributor previewing a page has no 41 MB
-rustdoc tree and no wasm bundle, and demanding them would make `mkdocs serve`
-cost a full workspace documentation build. So each artefact is optional by
-default and its absence is stated, not hidden. `ATUNE_DOCS_REQUIRE_ARTEFACTS=1`
-inverts that: every artefact must be present and non-empty or the build fails.
-CI sets it, which is what stops a broken `cargo doc` step from deploying a site
-with a hole in it — the same fail-closed-in-CI, usable-locally split the
-generators use for `--mode check` against `--mode write`.
+Each artefact is optional for local previews, which usually lack the 41 MB
+rustdoc tree and wasm bundle. Missing artefacts are reported. Set
+`ATUNE_DOCS_REQUIRE_ARTEFACTS=1` to require every artefact to be present and
+non-empty; CI sets this so an incomplete build cannot be deployed.
 
-**Why the paths come from the environment.** `target/doc` is wrong whenever
-`CARGO_TARGET_DIR` is set, and a hook that shells out to
-`cargo metadata` on every `mkdocs serve` reload pays for a fact the caller
-already knows. So the workflow resolves the tree and names it here.
+The paths come from the environment because `target/doc` is wrong when
+`CARGO_TARGET_DIR` is set. The workflow resolves the tree once instead of
+running `cargo metadata` on every `mkdocs serve` reload.
 """
 
 from __future__ import annotations
@@ -38,12 +29,56 @@ from __future__ import annotations
 import os
 import re
 import shutil
+from html.parser import HTMLParser
 from pathlib import Path
 
 from mkdocs.exceptions import PluginError
 from mkdocs.plugins import get_plugin_logger
 
 log = get_plugin_logger(__name__)
+
+
+class _VisibleText(HTMLParser):
+    """Collect page text while ignoring code and document machinery."""
+
+    _ignored_tags = {"code", "pre", "script", "style", "textarea"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.ignored_depth = 0
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._ignored_tags:
+            self.ignored_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._ignored_tags:
+            self.ignored_depth = max(0, self.ignored_depth - 1)
+
+    def handle_data(self, data: str) -> None:
+        if not self.ignored_depth:
+            self.parts.append(data)
+
+
+_UNEXPANDED_SNIPPET = re.compile(r"--8\s*<\s*--|<!--\s*8\s*<\s*--")
+
+
+def check_manual_pages(site: Path) -> None:
+    """Fail when rendered pages show an unexpanded include directive."""
+    if not site.is_dir():
+        raise PluginError(f"Rendered site directory does not exist: {site}")
+
+    for page in sorted(site.rglob("*.html")):
+        parser = _VisibleText()
+        parser.feed(page.read_text(encoding="utf-8"))
+        visible = "".join(parser.parts)
+        match = _UNEXPANDED_SNIPPET.search(visible)
+        if match:
+            raise PluginError(
+                f"Rendered page {page.relative_to(site)} contains an unexpanded "
+                f"snippet directive in visible text: {match.group(0)!r}"
+            )
 
 #: The repository root: `docs/_build/assemble.py` -> `docs/_build` -> `docs` -> `.`
 #: The bench default below is anchored to it rather than left relative, for the
@@ -54,9 +89,8 @@ log = get_plugin_logger(__name__)
 #: an environment variable the caller never set.
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-#: `mkdocs build` treats a hook's `logging.warning` as a failure under
-#: `--strict`, so every notice below is `info`. The *fail-closed* path is an
-#: explicit `PluginError`, not a warning that happens to be promoted.
+#: Under `--strict`, warnings fail the build. Missing optional artefacts use
+#: `info`; required artefacts raise `PluginError`.
 REQUIRE_ENV = "ATUNE_DOCS_REQUIRE_ARTEFACTS"
 
 #: One entry per published artefact: the environment variable naming its source,
@@ -87,6 +121,7 @@ RUSTDOC_EXCLUDED_ROOT = "index.html"
 def on_post_build(config, **_kwargs) -> None:
     """Copies each present artefact into the built site."""
     site = Path(config["site_dir"])
+    check_manual_pages(site)
     required = os.environ.get(REQUIRE_ENV) == "1"
     missing: list[str] = []
 
@@ -118,48 +153,26 @@ def on_post_build(config, **_kwargs) -> None:
     listed = "; ".join(missing)
     if required:
         msg = (
-            f"{REQUIRE_ENV}=1, so every published artefact must be present, and "
-            f"{len(missing)} is not: {listed}. These are the paths the guide links to "
-            "and cannot build itself — /api/rust/ from `cargo doc --workspace "
+            f"{REQUIRE_ENV}=1 requires every published artefact; "
+            f"{len(missing)} missing or unusable: {listed}. The guide links to "
+            "these outputs, which MkDocs does not build: /api/rust/ from `cargo doc --workspace "
             "--all-features --no-deps`, /demo/ from `trunk build index.html --release` "
             "run in `crates/atune_showcase/` and, into its `gallery/` child, in "
             "`crates/atune_gui/`, /bench/ from the committed benchmark page. "
-            "A deploy that skips one publishes a site with a hole where a reader "
-            "expects a reference."
+            "A deploy missing one of these paths leaves a broken reference."
         )
         raise PluginError(msg)
     log.info(
-        "not assembled, so this build is the guide only: %s. Set %s=1 to make that "
-        "a failure instead (CI does).",
+        "Guide not assembled with these artefacts: %s. Set %s=1 to fail instead (CI does).",
         listed,
         REQUIRE_ENV,
     )
 
 
 def _unusable(source: Path, is_directory: bool) -> str | None:
-    """Why this source cannot be published, or `None` if it can.
-
-    `exists()` is not enough, and the gap between the two is the failure this
-    hook exists to prevent. A `cargo doc` step that half-ran, a `trunk build`
-    that emitted no bundle, a `benchmark.html` truncated to zero bytes: each
-    leaves a path that exists, so a presence check accepts it and the deploy
-    publishes an empty `/api/rust/`, an empty `/demo/` or a blank `/bench/`. A
-    hole with a directory listing over it is worse than the absence this hook
-    already reports, because the absence is reported and the hole is not.
-
-    The module docstring has promised "present and non-empty"; once
-    only the first half was implemented, and `ATUNE_DOCS_REQUIRE_ARTEFACTS=1`
-    accepted all three empty artefacts with a green build.
-
-    The type checks are here for the same reason: a variable pointing at a file
-    where a tree belongs used to reach `iterdir()` and abort the build with a
-    raw `NotADirectoryError`, which says nothing about which artefact or which
-    variable.
-    """
+    """Return why a source is missing, empty, or the wrong file type."""
     if not source.exists():
-        # Kept as its own message rather than folded into the type checks below: a
-        # typo in a CI variable is the common case, and "does not exist" says so
-        # where "is not a directory" reads as a type mistake.
+        # Keep missing paths distinct from paths with the wrong type.
         return "does not exist"
     if is_directory:
         if not source.is_dir():

@@ -1,6 +1,6 @@
 [package]
 name = "atune_derive"
-description = "Procedural macros for the atune hyperparameter optimization framework"
+description = "Derive macros for atune search spaces"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

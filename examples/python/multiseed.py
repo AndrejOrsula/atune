@@ -1,27 +1,21 @@
-"""Tune on several seeds, then rank candidates on held-out seeds.
+"""Tune on several seeds, then rank candidates on test seeds.
 
 From the checkout, with a virtual environment active, run::
 
     maturin develop --release -m crates/atune_py/Cargo.toml
     python examples/python/multiseed.py
 
-The parity block
-----------------
+Parity
+------
 
-Run ``cargo dev check-parity`` to compare Rust and Python parity blocks bit for
-bit. This study uses three tune replicates and two disjoint test seeds, aggregated
-with IQM. ``Study.reevaluate`` ranks the top ten tune trials on test aggregates;
-``best.*`` is test-ranked. Tune rankings and overfit gaps print separately.
+``cargo dev check-parity`` compares the Rust and Python blocks bit for bit.
+Three tune replicates and two disjoint test seeds use IQM; ``reevaluate`` ranks
+the top ten trials on test aggregates. ``best.*`` is test-ranked.
 
-Two details make the cross-language comparison meaningful:
-
-* **Derive noise from each replicate seed.** A shared arithmetic SplitMix64
-  finalizer avoids language-specific RNGs. Masking reproduces wrapping ``u64``
-  arithmetic; the top 53 bits map exactly to a ``float`` fraction.
-* **Make noise depend on configuration.** By default, paired tune seeds are
-  shared across trials. Noise based only on the seed would add the same offset to every trial,
-  leaving test ranking unchanged. This example shifts each seed's bowl optimum,
-  so configurations can fit tune seeds and miss held-out seeds.
+SplitMix64 derives noise from each replicate seed; masking reproduces Rust's
+wrapping ``u64`` and its top 53 bits give an exact float fraction. Each seed
+shifts the bowl optimum, so configurations can fit tune seeds and miss held-out
+seeds even though paired tuning seeds are shared across trials.
 """
 
 import atune
@@ -124,7 +118,7 @@ def main() -> None:
         entry.test_value for entry in report.entries if entry.number == report.best
     )
 
-    # The parity checker reads from this header to end of output.
+    # The parity check reads this block through the end of output.
     print_parity_block(best, value)
 
 

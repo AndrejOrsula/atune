@@ -184,7 +184,7 @@ impl SeedProtocol {
     /// A persisted [`StudyConfig`](crate::study::StudyConfig) tests this to keep
     /// the default protocol *out* of its serialized form: a fan-free study is
     /// written byte-for-byte as it was before the protocol became a config field,
-    /// so on-disk goldens are unchanged. A non-default protocol is serialized in
+    /// so saved journal bytes are unchanged. A non-default protocol is serialized in
     /// full and restored on resume.
     #[must_use]
     pub fn is_single_seed_default(&self) -> bool {

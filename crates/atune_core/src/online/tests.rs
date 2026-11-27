@@ -1,8 +1,8 @@
-//! Unit tests for the online tuner: the exact UCB golden (with error injection),
+//! Unit tests for the online tuner: exact UCB outputs (with error injection),
 //! determinism, the allocation-free hot path, snapshot/restore round-trips and
 //! the `drive_round` callback shape.
 // Design provenance:
-// the golden discipline — `docs/project/contributing.md#numerical-validation`;
+// independent-value checks — `docs/project/contributing.md#numerical-validation`;
 // the determinism contract — `docs/concepts/determinism.md`.
 
 #![expect(
@@ -18,12 +18,12 @@ use rand::RngExt;
 use std::collections::BTreeSet;
 
 // ---------------------------------------------------------------------------
-// The exact UCB golden, checked against an independent reimplementation
+// Exact UCB outputs, checked against an independent reimplementation
 // ---------------------------------------------------------------------------
 
 /// The documented UCB rule, reimplemented **in the test body** from the
 /// equations in `bandit.rs` — never calling the production selector. This is the
-/// independent oracle the exact-golden discipline requires.
+/// independent calculation required for these expected values.
 fn ref_ucb_select(counts: &[u32], sums: &[f64], c: f64) -> usize {
     let total: u32 = counts.iter().sum();
     let ln_t = f64::from(total.max(1)).ln();
@@ -45,12 +45,12 @@ fn ref_ucb_select(counts: &[u32], sums: &[f64], c: f64) -> usize {
 }
 
 /// The reward each arm yields whenever it is pulled (constant per arm), for the
-/// golden. Arm 0 is best, then 1, then 2.
+/// expected outputs. Arm 0 is best, then 1, then 2.
 const GOLDEN_REWARDS: [f64; 3] = [1.0, 0.6, 0.2];
 /// The candidate values, distinct from the arm rewards so the test also proves
 /// `suggest()` maps the chosen *arm index* back to the chosen *value*.
 const GOLDEN_VALUES: [f64; 3] = [10.0, 20.0, 30.0];
-/// The exploration constant used for the golden (a clean, non-default value).
+/// The exploration constant used for the expected outputs (a non-default value).
 const GOLDEN_C: f64 = 2.0;
 
 /// Simulates the reference selector over `rounds` and returns the arm sequence.
@@ -127,7 +127,7 @@ fn ucb_selection_matches_the_hand_derived_golden() {
     );
 }
 
-/// The golden **bites**: three classic errors each change the sequence, so
+/// The expected sequence catches three classic errors, each of which changes it, so
 /// a subtly-wrong bandit could not pass `ucb_selection_matches_the_hand_derived_golden`.
 #[test]
 fn the_golden_bites_the_classic_ucb_errors() {
@@ -961,7 +961,7 @@ fn online_callback_rng_is_golden_and_stable_by_seed_and_round() {
         .collect();
     let fixture: Vec<Vec<String>> =
         serde_json::from_str(include_str!("../../tests/fixtures/online-rng-v1.json")).unwrap();
-    assert_eq!(actual, fixture, "Oniro online-RNG contract golden");
+    assert_eq!(actual, fixture, "Oniro online-RNG contract expected output");
 
     let trace = |seed| {
         let mut tuner = OnlineTuner::builder()

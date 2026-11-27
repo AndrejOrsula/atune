@@ -1,14 +1,12 @@
-//! The `FreezeThaw` oracle's driver: run a real [`Study`] with
+//! The `FreezeThaw` check runs a real [`Study`] with
 //! [`FreezeThaw`](atune_core::scheduler::FreezeThaw) over synthetic curves and
-//! record the **exact** set of trials it pauses and the exact set it resumes.
+//! records the **exact** set of trials it pauses and resumes.
 //!
-//! This is the `FreezeThaw` gate. Where
-//! [`scheduler_bench`] records what a *pruner* pruned,
-//! this records what the freeze-thaw scheduler **froze and thawed** — because
+//! Unlike [`scheduler_bench`], which records what a *pruner* pruned, this
+//! records what the freeze-thaw scheduler **froze and resumed**.
 //! [`FreezeThaw`](atune_core::scheduler::FreezeThaw) is the first scheduler
-//! that emits [`Decision::Pause`] and [`Command::ResumeTrial`], and the whole
-//! point of the gate is that those two, long wired into the study loop but
-//! unused by any built-in scheduler, actually execute end to end.
+//! that emits [`Decision::Pause`] and [`Command::ResumeTrial`]. This check
+//! exercises both commands through the study loop.
 //!
 //! # How pause and resume are driven and observed
 //!
@@ -55,7 +53,7 @@ pub struct DecisionLog {
 /// it wraps, delegating every decision (and its persisted state) unchanged.
 ///
 /// The transparency is the point: it must not alter a single decision, only
-/// observe it, so the oracle asserts what the *real* scheduler did.
+/// observe it, so the test can check what the *real* scheduler did.
 pub struct RecordingScheduler {
     inner: Arc<dyn Scheduler>,
     log: Mutex<DecisionLog>,
@@ -136,7 +134,7 @@ impl Scheduler for RecordingScheduler {
         // The slot-driven resume path (FIX B) is a decision like any other, so the
         // recorder must delegate and log it too — otherwise a trial thawed on a
         // freed slot (rather than on a terminal completion) would go unseen and
-        // the oracle would under-count the thawed set.
+        // the check would undercount the resumed set.
         let commands = self.inner.resume_candidates(study)?;
         self.record_resume_commands(&commands)?;
         Ok(commands)

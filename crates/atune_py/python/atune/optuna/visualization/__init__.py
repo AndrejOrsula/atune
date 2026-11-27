@@ -1,10 +1,10 @@
-"""Optuna's plots, drawn by real Optuna from a snapshot of the atune study.
+"""Optuna plots for atune studies, rendered by real Optuna from a snapshot.
 
-``atune.optuna.visualization.plot_optimization_history(study)`` and every other
-``optuna.visualization`` function accept an ``atune.optuna`` study (or a
-list of them): each call copies the study with
-:func:`atune.optuna.to_optuna_study` and passes the copy to Optuna. Install
-``atune[optuna]`` and plotly; ``visualization.matplotlib`` needs matplotlib.
+``atune.optuna.visualization.plot_optimization_history(study)`` and other
+``optuna.visualization`` functions accept an ``atune.optuna`` study or a list
+of studies. Each call copies the study with :func:`atune.optuna.to_optuna_study`
+and passes the copy to Optuna. Install ``atune[optuna]`` and plotly. The
+``visualization.matplotlib`` module also requires matplotlib.
 """
 
 from __future__ import annotations

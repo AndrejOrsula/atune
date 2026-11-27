@@ -1,56 +1,37 @@
 # Environment variables
 
-The variables atune sets on a trial's child process, and the one it reads itself.
+`atune run` starts your program once per trial. It passes the trial identity
+and requested parameters in the environment, then reads the objective from the
+last line of standard output.
 
-These are the whole interface for tuning a program that is not a Rust library.
-`atune run` spawns your program once per trial, hands it the sampled parameters and
-the trial's identity through the environment, and reads the objective back from its
-last line of standard output — so a shell script, a Python entry point or a compiled
-binary is tunable with no bindings and no dependency on atune at all.
-
-A child sees each of these only when it applies: `ATUNE_CHECKPOINT` is absent unless
-the trial is a fork, a shrink-and-perturb restart, a resume, or a checkpoint
-evaluation; the `ATUNE_RESTART_*` variables are set only for a restart child;
-`ATUNE_EVALUATE` and `ATUNE_RECIPE` are set only while a final-stage estimand
-evaluates a top-ranked trial; and the parameter variables are exported only if the
-run asks for them.
-
-This page is generated from the code that declares, sets and reads each variable,
-filtered through an explicit allow-list. Most of what the repository touches is
-test harness — switches that regenerate a golden file, or hand a role to one of the
-worker processes a concurrency test forks — and publishing those as though they
-configured a study would be worse than publishing nothing. So the list is
-fail-closed in both directions: a variable the code touches and the list does not
-classify fails the build, and so does a classified variable the code no longer
-touches.
-
-**Generated file.** Do not edit between the pragmas below — run
-`cargo dev generate-all --mode write` instead. Everything outside them is
-hand-written and is never touched.
+A child can receive `ATUNE_CHECKPOINT` for a fork, shrink-and-perturb restart,
+resume or checkpoint evaluation. Only restart children get `ATUNE_RESTART_*`.
+`ATUNE_EVALUATE` and `ATUNE_RECIPE` apply when the final-stage estimand evaluates
+a top-ranked trial.
 
 <!-- Begin auto-generated environment -->
 
-atune publishes **18** environment variables. The other 73 the code touches are test-harness switches — golden-blessing flags and multi-process test fixtures — and are deliberately absent: `crates/atune_dev/env_public.toml` classifies every one of them, and a variable in neither list fails the build rather than guessing.
+atune documents **18** environment variables. It also uses 73 internal variables for tests and tools. `crates/atune_dev/env_public.toml` lists both groups; an unlisted variable stops the build.
 
-Most of these are the **handshake**: the values atune sets on a trial's child process, for the program being tuned to read. A script that reads them needs no atune library at all.
+The first 14 are set on each trial's child process. Scripts can read them without an atune library.
 
 ### `ATUNE_STUDY`
 
 Declared as `ENV_STUDY` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
-The environment variable naming the child's study.
+The child's study name.
 
 ### `ATUNE_TRIAL`
 
 Declared as `ENV_TRIAL` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
-The environment variable naming the child's trial (its storage-global id).
+The child's storage-global trial id.
 
 ### `ATUNE_TRIAL_WORKER`
 
 Declared as `ENV_TRIAL_WORKER` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
-The environment variable carrying the child's lifecycle owner id.
+The child's lifecycle owner id.
 
 Together with `ENV_TRIAL_EPOCH`, this lets a child continue only the exact operation handed to it. Storage revalidates both values on every mutation; a trial id alone is not an ownership capability.
 
@@ -58,7 +39,7 @@ Together with `ENV_TRIAL_EPOCH`, this lets a child continue only the exact opera
 
 Declared as `ENV_TRIAL_EPOCH` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
-The environment variable carrying the child's lifecycle ownership epoch.
+The child's lifecycle ownership epoch.
 
 A reclaim advances this value, so a delayed child cannot report or finish work after a successor has taken ownership.
 
@@ -66,27 +47,27 @@ A reclaim advances this value, so a delayed child cannot report or finish work a
 
 Declared as `ENV_TRIAL_NUMBER` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
-The environment variable naming the child's per-study trial number.
+The child's per-study trial number.
 
 ### `ATUNE_SEED`
 
 Declared as `ENV_SEED` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
-The environment variable carrying the child's per-trial objective seed.
+The child's per-trial objective seed.
 
 ### `ATUNE_CHECKPOINT`
 
 Declared as `ENV_CHECKPOINT` in `crates/atune_core/src/exec/environment.rs`; set by atune on a trial's child process.
 
-The environment variable carrying a **checkpoint reference** for the child to resume from.
+Checkpoint reference for the child to restore.
 
-Set only for a forked or resumed trial ([population-based training](../howto/population-based-training.md)): it is the parent's — or, on a resume, the trial's own — latest checkpoint reference, a run-directory path or artifact id the child restores from (e.g. oniro's `run_training_resume`). atune never reads what it points at; it is a reference hand-off. Absent for an ordinary trial, so a program that never forks or resumes never sees it.
+Set for a fork or `ShrinkPerturb` restart when its donor has a checkpoint, or for a resumed trial when it has a checkpoint ([population-based training](../howto/population-based-training.md)). A fork or restart gets its donor's latest reference; a resumed trial gets its own latest reference. The value is a run-directory path, artifact id, or another reference the child can restore from, such as oniro's `run_training_resume`. atune passes the reference without reading its contents. `Fresh` restarts and ordinary trials do not receive this variable.
 
 ### `ATUNE_RESTART_MODE`
 
 Declared as `ENV_RESTART_MODE` in `crates/atune_core/src/exec/environment.rs`.
 
-The environment variable naming a restart child's restart mode: `fresh` or `shrink_perturb`.
+Restart child's mode: `fresh` or `shrink_perturb`.
 
 Set only for the first run of a [restart](../howto/population-based-training.md) child, beside `ENV_RESTART_SEED`. A `fresh` child has no `ENV_CHECKPOINT` and re-initializes from scratch; a `shrink_perturb` child loads `ENV_CHECKPOINT`, then shrinks the weights by `ENV_RESTART_SHRINK` and adds noise of scale `ENV_RESTART_NOISE`. Absent for every other trial, plain forks and resumes included.
 
@@ -94,7 +75,7 @@ Set only for the first run of a [restart](../howto/population-based-training.md)
 
 Declared as `ENV_RESTART_SEED` in `crates/atune_core/src/exec/environment.rs`.
 
-The environment variable carrying a restart child's restart seed, for its re-initialization or perturbation noise.
+Seed for a restart child's re-initialization or perturbation noise.
 
 Set with `ENV_RESTART_MODE`; derived from the study seed and the child's trial number, so it is reproducible.
 
@@ -102,7 +83,7 @@ Set with `ENV_RESTART_MODE`; derived from the study seed and the child's trial n
 
 Declared as `ENV_RESTART_SHRINK` in `crates/atune_core/src/exec/environment.rs`.
 
-The environment variable carrying a shrink-and-perturb child's shrink factor, in `(0, 1]`.
+Shrink factor for a shrink-and-perturb child, in `(0, 1]`.
 
 Set only when `ENV_RESTART_MODE` is `shrink_perturb`.
 
@@ -110,7 +91,7 @@ Set only when `ENV_RESTART_MODE` is `shrink_perturb`.
 
 Declared as `ENV_RESTART_NOISE` in `crates/atune_core/src/exec/environment.rs`.
 
-The environment variable carrying a shrink-and-perturb child's noise scale, finite and non-negative.
+Noise scale for a shrink-and-perturb child; finite and non-negative.
 
 Set only when `ENV_RESTART_MODE` is `shrink_perturb`.
 
@@ -118,7 +99,7 @@ Set only when `ENV_RESTART_MODE` is `shrink_perturb`.
 
 Declared as `ENV_EVALUATE` in `crates/atune_core/src/exec/environment.rs`.
 
-The environment variable naming the final-stage estimand a held-out evaluation computes: `checkpoint` or `recipe`.
+Final-stage estimand computed by a held-out evaluation: `checkpoint` or `recipe`.
 
 Set only during `Study::evaluate_checkpoints`, where the child loads `ENV_CHECKPOINT` (the trial's latest checkpoint) and evaluates it without training, and `Study::replay_recipes`, where it trains afresh following `ENV_RECIPE`. Absent for live trials and for a `reevaluate` replay.
 
@@ -126,7 +107,7 @@ Set only during `Study::evaluate_checkpoints`, where the child loads `ENV_CHECKP
 
 Declared as `ENV_RECIPE` in `crates/atune_core/src/exec/environment.rs`.
 
-The environment variable carrying the recipe a recipe-replay evaluation follows, as single-line `atune.recipe` version-1 JSON.
+Recipe for a recipe-replay evaluation, as single-line `atune.recipe` version-1 JSON.
 
 Set only when `ENV_EVALUATE` is `recipe`; the bytes are those the estimate record stores as its source.
 
@@ -148,7 +129,7 @@ Names the `spacedeck` executable `crate::exec::SpacedeckExecutor` invokes, when 
 
 Set by atune in `crates/atune_cli/src/run.rs`; read by atune in `crates/atune_cli/src/common.rs`.
 
-Implicit study path for `atune ask` and `atune tell` when `--study` is omitted. `atune run` passes it to each trial child; read commands still require `--study`. The CLI defines this default in `crates/atune_cli/src/common.rs`.
+Default study path for `atune ask` and `atune tell` when `--study` is omitted. `atune run` passes it to each trial child. Read commands require `--study`. Defined in `crates/atune_cli/src/common.rs`.
 
 ### `ATUNE_SAMPLER`
 

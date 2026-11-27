@@ -1,33 +1,31 @@
 # Benchmarks
 
-Committed benchmark artifacts, their limits, and how to read them. They do not
-establish a general ranking.
+These results cover the workloads listed below.
 
-The suite also writes a self-contained interactive page with inline charts and
-no external assets. The deployed [interactive benchmark page](https://andrejorsula.github.io/atune/latest/bench/)
-is the committed `crates/atune_bench/bench/benchmark.html`; a clone can open it
-offline.
+The suite builds one HTML page with charts and no external assets. The deployed
+[interactive benchmark page](https://andrejorsula.github.io/atune/latest/bench/)
+is the committed `crates/atune_bench/bench/benchmark.html`; it also opens
+offline from a clone.
 
 ## What is measured, and what is not
 
-The kurobako suite compares samplers on synthetic single-objective problems,
-not multi-fidelity methods, RL workloads, or Python/CLI surfaces. See the
-[benchmark README](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/bench/README.md)
-for harness and reproduction details, and the [parity gate](../project/contributing.md#the-parity-gate)
-for Python/Rust agreement.
+The kurobako suite compares samplers on synthetic single-objective problems.
+It does not cover multi-fidelity methods, RL workloads, or Python and CLI
+interfaces. See the
+[benchmark instructions](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/bench/README.md#running-it)
+to repeat the benchmarks and review a candidate. The
+[determinism guide](../concepts/determinism.md) describes how Rust and Python results compare.
 
-Open-space growth and calibration are separate test-gated measurements, not
-published results; their tests print the current numbers.
+Open-space growth and calibration tests print measurements; these are not
+published benchmark results.
 
 ## The kurobako suite
 
-These tables show committed artifacts, not a fresh run. Generated headers give
-source and run provenance, but the historical run lacks a complete environment
-record. It predates current defaults: `atune-tpe`, `atune-sobol`, `atune-gp`,
-and `atune-cmaes` used univariate TPE, sorted-name Sobol, GP-EI random-candidate
-search, and CMA-ES without Optuna initialization; the suite now runs these as
-`-legacy` arms. The [crate benchmark README](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/bench/README.md#running-it)
-documents reproduction and candidate review.
+These tables show committed results. The historical run has an incomplete
+environment record and predates current defaults: `atune-tpe`, `atune-sobol`,
+`atune-gp`, and `atune-cmaes` used univariate TPE, sorted-name Sobol, GP-EI
+random-candidate search, and CMA-ES without Optuna initialization. These
+configurations now have the suffix `-legacy`.
 
 ### Cross-problem aggregate
 
@@ -39,9 +37,9 @@ least half win.
 
 <!-- BEGIN GENERATED BENCHMARK TABLE: cross-problem-aggregate -->
 <!-- Source artifact: `crates/atune_bench/bench/summary.json` -->
-<!-- Source SHA-256: a4e65cbd2ff7b4374d2cbc31c373be8ee6a86b80c42651c4e87735f70044ae56 -->
-<!-- Artifact run: 2026-08-26 at an earlier source revision -->
-<!-- Artifact provenance: {"duplicate_seed_studies":[],"problem_versions":["kurobako_problems=0.1.14"],"run":{"commit":null,"date":"2026-08-26"},"seeds":[20260725,20260726,20260727,20260728,20260729,20260730,20260731,20260732,20260733,20260734,20260735,20260736,20260737,20260738,20260739,20260740,20260741,20260742,20260743,20260744],"short_studies":0,"solver_versions":{"atune-auto":"atune_bench=0.1.0","atune-cmaes":"atune_bench=0.1.0","atune-gp":"atune_bench=0.1.0","atune-random":"atune_bench=0.1.0","atune-sobol":"atune_bench=0.1.0","atune-tpe":"atune_bench=0.1.0","kurobako-random":"kurobako_solvers=0.2.2","optuna-cmaes":"optuna=4.9.0, kurobako-py=0.2.1","optuna-qmc":"optuna=4.9.0, kurobako-py=0.2.1","optuna-random":"optuna=4.9.0, kurobako-py=0.2.1","optuna-tpe":"optuna=4.9.0, kurobako-py=0.2.1"},"studies_without_a_finite_value":0} -->
+<!-- Source SHA-256: 50d2ef2138e28600e6c5b950b77fdf6fbf219750f0b6445b298a6eb1fc063339 -->
+<!-- Artifact run: 2026-08-26 -->
+<!-- Artifact provenance: {"duplicate_seed_studies":[],"problem_versions":["kurobako_problems=0.1.14"],"run":{"date":"2026-08-26"},"seeds":[20260725,20260726,20260727,20260728,20260729,20260730,20260731,20260732,20260733,20260734,20260735,20260736,20260737,20260738,20260739,20260740,20260741,20260742,20260743,20260744],"short_studies":0,"solver_versions":{"atune-auto":"atune_bench=0.1.0","atune-cmaes":"atune_bench=0.1.0","atune-gp":"atune_bench=0.1.0","atune-random":"atune_bench=0.1.0","atune-sobol":"atune_bench=0.1.0","atune-tpe":"atune_bench=0.1.0","kurobako-random":"kurobako_solvers=0.2.2","optuna-cmaes":"optuna=4.9.0, kurobako-py=0.2.1","optuna-qmc":"optuna=4.9.0, kurobako-py=0.2.1","optuna-random":"optuna=4.9.0, kurobako-py=0.2.1","optuna-tpe":"optuna=4.9.0, kurobako-py=0.2.1"},"studies_without_a_finite_value":0} -->
 <!-- Environment provenance: {"arch":"unavailable","cpu_count":"unavailable","cpu_model":"unavailable","git_dirty":"unavailable","git_sha":"unavailable","kernel":"unavailable","kurobako_binary":"unavailable","os":"unavailable","packages":{"cmaes":"unavailable","kurobako":"unavailable","numpy":"unavailable","optuna":"unavailable","scipy":"unavailable"},"python":{"executable":"unavailable","version":"unavailable"},"rust_toolchain":"unavailable","schema":"unavailable","timestamp_utc":"unavailable"} -->
 
 | Arm | normalized (0 = best) | mean rank | win rate vs `kurobako-random` | win rate vs `optuna-tpe` | note |
@@ -77,9 +75,9 @@ atune's TPE, CMA-ES and random arms lose to their Optuna counterparts.
 
 <!-- BEGIN GENERATED BENCHMARK TABLE: ackley-dim-6 -->
 <!-- Source artifact: `crates/atune_bench/bench/summary.json` -->
-<!-- Source SHA-256: a4e65cbd2ff7b4374d2cbc31c373be8ee6a86b80c42651c4e87735f70044ae56 -->
-<!-- Artifact run: 2026-08-26 at an earlier source revision -->
-<!-- Artifact provenance: {"duplicate_seed_studies":[],"problem_versions":["kurobako_problems=0.1.14"],"run":{"commit":null,"date":"2026-08-26"},"seeds":[20260725,20260726,20260727,20260728,20260729,20260730,20260731,20260732,20260733,20260734,20260735,20260736,20260737,20260738,20260739,20260740,20260741,20260742,20260743,20260744],"short_studies":0,"solver_versions":{"atune-auto":"atune_bench=0.1.0","atune-cmaes":"atune_bench=0.1.0","atune-gp":"atune_bench=0.1.0","atune-random":"atune_bench=0.1.0","atune-sobol":"atune_bench=0.1.0","atune-tpe":"atune_bench=0.1.0","kurobako-random":"kurobako_solvers=0.2.2","optuna-cmaes":"optuna=4.9.0, kurobako-py=0.2.1","optuna-qmc":"optuna=4.9.0, kurobako-py=0.2.1","optuna-random":"optuna=4.9.0, kurobako-py=0.2.1","optuna-tpe":"optuna=4.9.0, kurobako-py=0.2.1"},"studies_without_a_finite_value":0} -->
+<!-- Source SHA-256: 50d2ef2138e28600e6c5b950b77fdf6fbf219750f0b6445b298a6eb1fc063339 -->
+<!-- Artifact run: 2026-08-26 -->
+<!-- Artifact provenance: {"duplicate_seed_studies":[],"problem_versions":["kurobako_problems=0.1.14"],"run":{"date":"2026-08-26"},"seeds":[20260725,20260726,20260727,20260728,20260729,20260730,20260731,20260732,20260733,20260734,20260735,20260736,20260737,20260738,20260739,20260740,20260741,20260742,20260743,20260744],"short_studies":0,"solver_versions":{"atune-auto":"atune_bench=0.1.0","atune-cmaes":"atune_bench=0.1.0","atune-gp":"atune_bench=0.1.0","atune-random":"atune_bench=0.1.0","atune-sobol":"atune_bench=0.1.0","atune-tpe":"atune_bench=0.1.0","kurobako-random":"kurobako_solvers=0.2.2","optuna-cmaes":"optuna=4.9.0, kurobako-py=0.2.1","optuna-qmc":"optuna=4.9.0, kurobako-py=0.2.1","optuna-random":"optuna=4.9.0, kurobako-py=0.2.1","optuna-tpe":"optuna=4.9.0, kurobako-py=0.2.1"},"studies_without_a_finite_value":0} -->
 <!-- Environment provenance: {"arch":"unavailable","cpu_count":"unavailable","cpu_model":"unavailable","git_dirty":"unavailable","git_sha":"unavailable","kernel":"unavailable","kurobako_binary":"unavailable","os":"unavailable","packages":{"cmaes":"unavailable","kurobako":"unavailable","numpy":"unavailable","optuna":"unavailable","scipy":"unavailable"},"python":{"executable":"unavailable","version":"unavailable"},"rust_toolchain":"unavailable","schema":"unavailable","timestamp_utc":"unavailable"} -->
 
 | Arm | best (mean ± sd) | repeats | solver time / study |
@@ -97,27 +95,24 @@ atune's TPE, CMA-ES and random arms lose to their Optuna counterparts.
 | `optuna-qmc` | 15.6586 ± 0 | 20 | 89.6 ms |
 <!-- END GENERATED BENCHMARK TABLE: ackley-dim-6 -->
 
-The other twelve per-problem tables are in the same artifact. Read these limits:
+Twelve more tables show individual problems. Keep these limits in mind:
 
-- **A `± 0` means unseeded, not reliable.** An unscrambled Sobol sequence
-  ignores the seed, so those 20 repeats are one sample shown 20 times.
-- **Solver time is reported, never ranked on.** The Optuna arms pay a Python
-  round-trip per protocol message that the native arms do not, and the two
-  Gaussian-process arms pay a model fit per suggestion.
-- **The win-rate baseline is `kurobako-random`**, which shares no code with
-  atune, rather than atune's own random arm.
-- **Optuna's `GPSampler` is not an arm.** It needs `torch`, which the benchmark
-  environment does not carry, so atune's GP arm has no direct counterpart here.
+- Unscrambled Sobol ignores the seed. Its `± 0` comes from repeating the same sample 20 times.
+- Solver time does not affect rank. It includes a Python round-trip for each
+  Optuna message and a model fit per suggestion for both Gaussian-process samplers.
+- Win rates use `kurobako-random` as the baseline. It shares no code with atune.
+- The comparison omits Optuna’s `GPSampler` because the benchmark environment lacks
+  `torch`. There is no direct comparison with atune’s GP sampler.
 
-## The in-repo sampler oracle
+<a id="the-in-repo-sampler-oracle"></a>
 
-A separate self-contained oracle runs in the ordinary test gate on standard
-problems and three samplers. Its recorded values are also available in
+## Sampler test results
+
+Tests run three samplers on standard problems. Expected values are also in
 [`oracle.json`](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/bench/oracle.json).
 
 The [crate README](https://github.com/AndrejOrsula/atune/blob/main/crates/atune_bench/README.md#the-self-contained-oracle-runs-in-the-normal-test-gate)
-documents the command. Cells are means over eight seeds; dispersion is not
-reported.
+documents the command. Cells are means over eight seeds; dispersion is omitted.
 Final gap to the known optimum, lower is better:
 
 | Problem | `random` | `sobol` | `tpe` |
@@ -130,13 +125,12 @@ Final gap to the known optimum, lower is better:
 | Ackley, 2-D | 9.0886e0 | 0.0000e0 | 9.9977e-1 |
 | Branin | 3.4350e-1 | 3.0654e-1 | 5.6728e-2 |
 
-Sobol's `0.0000e0` cells reflect the fixture: four problems are centred at the
-origin, and unscrambled Sobol evaluates the domain centre early, reaching the
-optimum before search. Shifted variants move the optimum off that grid; Sobol
+Sobol scores `0.0000e0` on four problems because it evaluates the domain centre
+early and their optimum is at the origin. Shifted variants move the optimum off that grid; Sobol
 **loses to random search in 5-D** (bold above) and leads by 3.6962e-2 on Branin.
-The crate's quality gate asserts Sobol ordering only where it holds.
+The crate tests assert Sobol ordering only where it holds.
 
-The same command ends with a multi-fidelity block: budget 1440 fidelity units,
+The same command prints a multi-fidelity section: budget 1440 fidelity units,
 mean of 8 seeds, quality measured as the true value of the best configuration
 re-evaluated at the full budget.
 
@@ -146,9 +140,8 @@ re-evaluated at the full budget.
 | Rastrigin 3-D, ladder \[1, 3, 9\] | 3.7679e0 (400) | 1.4250e1 (160) | 2.2134e0 (160) |
 | sphere 4-D, ladder \[1, 3, 9, 27\] | 1.1144e0 (252) | 6.5478e0 (54) | 7.5370e-1 (54) |
 
-DEHB loses to full-budget TPE on all three surfaces, but evaluates two to five
-times as many configurations at matched fidelity budget. These quality and
-count results are descriptive, not a verdict.
+DEHB loses to full-budget TPE on all three problems, but evaluates two to five
+times as many configurations at the same fidelity budget.
 
 ## Where to go next
 
@@ -158,4 +151,4 @@ count results are descriptive, not a verdict.
 | Which tool has which capability, with citations | [Prior art](prior-art.md) |
 | What atune does that is unusual | [Why atune](why-atune.md) |
 | The samplers and schedulers themselves | [Catalog](../reference/catalog.md) |
-| To run these gates yourself | [Contributing](../project/contributing.md) |
+| To run the benchmark checks | [Contributing](../project/contributing.md) |

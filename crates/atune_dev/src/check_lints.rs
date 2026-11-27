@@ -12,13 +12,9 @@
 //! therefore *copies* it, with the single change `unsafe_code = "forbid" →
 //! "deny"`.
 //!
-//! A copy holds only until somebody edits the original. Add a lint to
-//! `[workspace.lints]` and nine crates gain it while the tenth silently does
-//! not — and the tenth is the one crate in the workspace that writes `unsafe`.
-//! That is exactly the failure this repository gates everywhere else: a
-//! generated page that drifts from its source is a red build (`generate-all
-//! --mode check`), and a hand-copied lint table is the same shape of claim with
-//! none of the same protection.
+//! A copied table can drift when `[workspace.lints]` changes. `generate-all
+//! --mode check` catches drift in generated pages; this command checks the lint
+//! table against its source.
 //!
 //! # What is checked
 //!
@@ -56,8 +52,7 @@
 //! `unsafe trait`s and `unsafe extern` blocks — and its stable AST identity must
 //! match the record. The four admitted operations also need their local
 //! `// SAFETY:` rationale; neither check depends on line numbers. A new
-//! `unsafe` block is then a red gate that names the changed operation, not a
-//! line in a diff nobody was looking at.
+//! `unsafe` block produces an error naming the changed operation.
 //!
 //! An inner `#![allow(unsafe_code)]` is rejected outright wherever it appears.
 //! Its whole effect is to turn the `deny` off for a *whole module or crate*

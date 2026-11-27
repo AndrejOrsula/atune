@@ -1,27 +1,27 @@
 //! # CMA-ES sampler
 //!
-//! An in-house covariance-adapting sampler enabled by the `cmaes` feature. It
-//! evolves a Gaussian search distribution in unit space; [`faer`] supplies the
-//! covariance eigendecomposition. The standard formulation follows Hansen's
-//! *The CMA Evolution Strategy: A Tutorial* (2016).
+//! The `cmaes` feature adds a sampler that adapts a Gaussian search distribution
+//! in unit space. It follows Hansen's *The CMA Evolution Strategy: A Tutorial*
+//! (2016) and uses [`faer`] for covariance eigendecomposition.
 //!
 //! <a id="where-it-lives-and-why"></a>
 //!
 //! ## Search space
 //!
-//! By default, CMA-ES drives only unstepped
+//! By default, CMA-ES adapts only unstepped
 //! [`Distribution::Float`](crate::Distribution::Float) axes with finite bounds,
 //! `high > low`, and a finite span `high - low`.
-//! A float with finite bounds but overflowing span, such as `[-1e308, 1e308]`,
-//! is sampled independently. [`Cmaes::driven`] reports which axes it drives.
-//! [`Cmaes::with_margin`] can also drive integer and stepped-float axes.
-//! Categorical, boolean and degenerate axes use independent draws.
+//! A float with finite bounds but an overflowing span, such as `[-1e308,
+//! 1e308]`, is sampled independently. Use [`Cmaes::driven`] to inspect the
+//! adapted axes. [`Cmaes::with_margin`] also enables adaptation of integer and
+//! stepped-float axes. Categorical, boolean, and degenerate axes use independent
+//! draws.
 //!
-//! A declared, non-empty space with no supported driven axis is rejected with
-//! [`Error::Sampler`]. A define-by-run study with no declared space is valid:
-//! each suggested parameter uses an independent draw until a relative space is
-//! known. See [`Tpe`](crate::Tpe) and [`Dehb`](crate::Dehb) for other
-//! history-dependent samplers.
+//! A declared non-empty space must contain at least one supported adapted axis;
+//! otherwise construction returns [`Error::Sampler`]. A define-by-run study
+//! without a declared space is allowed. Suggested parameters use independent
+//! draws until a relative space is available. Other history-dependent choices
+//! include [`Tpe`](crate::Tpe) and [`Dehb`](crate::Dehb).
 //!
 //! <a id="mixed-spaces-cma-es-drives-the-continuous-dimensions-and-says-so"></a>
 //! <a id="the-algorithm-precisely"></a>
@@ -33,27 +33,28 @@
 //!
 //! # Opt-in settings
 //!
-//! Optuna initialization is enabled by default; [`Cmaes::with_active`],
-//! [`Cmaes::with_separable`], [`Cmaes::with_margin`], and
-//! [`Cmaes::with_warm_start`] are disabled. Margin and warm start cannot be
-//! combined with separable mode. Search-affecting options are validated when
-//! restoring state. See each method for algorithm details and errors.
+//! Optuna initialization is enabled by default. Active mode through
+//! [`Cmaes::with_active`], separable mode through
+//! [`Cmaes::with_separable`], margin through [`Cmaes::with_margin`], and warm
+//! start through [`Cmaes::with_warm_start`] are opt-in. Margin and warm start
+//! cannot be used with separable mode. Search-affecting options are checked when
+//! state is restored; each method documents its behavior and errors.
 //!
 //! ## State and determinism
 //!
-//! Covariance, evolution paths, generation, and in-flight offspring are
-//! persisted through the sampler state seam. Fixed-seed single-worker runs are
-//! reproducible; parallel runs are replayable, not predetermined, and may
-//! discard offspring that cross a generation boundary.
+//! The sampler state stores the covariance, evolution paths, generation, and
+//! pending offspring. Fixed-seed single-worker runs are reproducible. Parallel
+//! runs are replayable, but their trajectories are not predetermined; offspring
+//! that cross a generation boundary may be discarded.
 //!
 //! <a id="state-the-acceptance-test-for-the-state-seam"></a>
 //! <a id="determinism"></a>
 //!
 //! ## Resume behavior
 //!
-//! A restore at a trial boundary continues the same search. Tearing down after
-//! ask but before tell loses that in-flight offspring; its result is ignored
-//! after resume, and a replacement offspring fills the generation.
+//! Restoring at a trial boundary continues the same search. If a process stops
+//! after ask and before tell, that offspring is lost. Its result is ignored if it
+//! arrives after resume, and a replacement fills the generation.
 //!
 //! <a id="where-a-resume-is-exact-and-where-it-is-not"></a>
 

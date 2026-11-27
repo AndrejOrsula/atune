@@ -1,4 +1,3 @@
-//! The reference in-memory [`crate::storage::Storage`] backend — see [`MemStorage`].
 mod lifecycle;
 mod mem_storage;
 mod model;

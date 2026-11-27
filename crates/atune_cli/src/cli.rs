@@ -1,14 +1,13 @@
-//! The command-line surface, as `clap` derive types.
+//! CLI commands and options, defined with `clap` derive. See [the CLI
+//! reference](https://andrejorsula.github.io/atune/latest/reference/cli/).
 //!
-//! The subcommands ([CLI reference](https://andrejorsula.github.io/atune/latest/reference/cli/)):
-//! `run` (the headline one-shot tuner), the scripted `ask`/`tell` handshake, the
-//! `best`/`trials` porcelain, `export` (the Optuna-journal writer — the
-//! optuna-dashboard on-ramp), `import` (its reverse — an Optuna-journal reader),
-//! `recipe` (a trial's root-to-leaf population-training schedule as JSON),
-//! the viewers `top` (a live terminal view) and `report` (a self-contained
-//! static HTML report), `importance` (PED-ANOVA parameter ranking), `doctor`
-//! (budget diagnostics), and `serve` (expose a study over TCP so remote workers
-//! can share it through `RemoteStorage`).
+//! `run` tunes a program with subprocess trials. `ask` and `tell` support
+//! scripted workers.
+//! `best` and `trials` inspect a study. `top` watches a study, and `report`
+//! writes an HTML report. `importance` ranks parameters, and `doctor` checks
+//! study settings. `export` and `import` exchange Optuna journals. `recipe`
+//! exports a trial schedule. `serve` shares a study with remote workers over
+//! TCP.
 
 use atune::storage::JournalOptions;
 use clap::builder::RangedU64ValueParser;
@@ -18,8 +17,7 @@ use core::fmt::{Display, Formatter};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-/// `atune` — tune any program through its flags, its environment, or a scripted
-/// ask/tell loop. The study lives in one journal file; there is no daemon.
+/// Tune programs with flags, environment variables, or an ask/tell loop.
 #[derive(Debug, Parser)]
 #[command(name = "atune", version, about, long_about = None)]
 pub struct Cli {
@@ -31,31 +29,31 @@ pub struct Cli {
 /// The subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Tune a program: run N subprocess trials, substituting sampled parameters.
+    /// Tune a program by running subprocess trials with sampled parameters.
     Run(RunArgs),
-    /// Sample one parameter and print its value (the scripted-handshake half).
+    /// Sample one parameter for the current trial and print its value.
     Ask(AskArgs),
-    /// Record the objective for the current trial (`ATUNE_TRIAL` or a prior ask).
+    /// Record objective values for the current trial (`ATUNE_TRIAL` or a prior ask).
     Tell(TellArgs),
-    /// Print the best trial of a study.
+    /// Print a study's best trial and its parameters.
     Best(StudyQuery),
-    /// List a study's trials.
+    /// List the trials in a study.
     Trials(StudyQuery),
-    /// Export a study to an Optuna journal file (for optuna-dashboard).
+    /// Export a study to an Optuna journal or database.
     Export(ExportArgs),
-    /// Import an Optuna journal file into an atune storage.
+    /// Import an Optuna journal file into atune storage.
     Import(ImportArgs),
-    /// Export one trial's population-training recipe as JSON.
+    /// Write one trial's population-training schedule as JSON.
     Recipe(RecipeArgs),
-    /// Watch a study live in the terminal (a read-only viewer, no server).
+    /// Watch a study update in the terminal.
     Top(TopArgs),
-    /// Write a study as a self-contained static HTML report.
+    /// Write a self-contained HTML report for a study.
     Report(ReportArgs),
     /// Rank a study's parameters by PED-ANOVA importance.
     Importance(ImportanceArgs),
     /// Serve a study over TCP so remote workers can share it (`RemoteStorage`).
     Serve(ServeArgs),
-    /// Read a study and report findings that likely cost you budget.
+    /// Find settings that may waste budget in a study.
     Doctor(DoctorArgs),
 }
 
@@ -186,7 +184,7 @@ pub struct RunArgs {
     #[arg(last = true, required = true, value_name = "PROGRAM [ARG]...")]
     pub command: Vec<String>,
 
-    /// The journal caps to open a `*.atj` study with.
+    /// Journal size limits for opening a `*.atj` study.
     #[command(flatten)]
     pub journal: JournalArgs,
 }
@@ -223,7 +221,7 @@ pub struct AskArgs {
     #[arg(long = "study-name", value_name = "NAME")]
     pub study_name: Option<String>,
 
-    /// The journal caps to open a `*.atj` study with.
+    /// Journal size limits for opening a `*.atj` study.
     #[command(flatten)]
     pub journal: JournalArgs,
 }
@@ -243,31 +241,28 @@ pub struct TellArgs {
     #[arg(required = true, num_args = 1.., value_name = "VALUE")]
     pub values: Vec<f64>,
 
-    /// The journal caps to open a `*.atj` study with.
+    /// Journal size limits for opening a `*.atj` study.
     #[command(flatten)]
     pub journal: JournalArgs,
 }
 
-/// `atune export --optuna` — write a study as an Optuna journal file.
+/// `atune export --optuna` writes a study as an Optuna journal file.
 ///
-/// A GUI with zero GUI code: the exported file is an Optuna
-/// journal-file op log, so `optuna-dashboard <out.log>` — or
-/// `optuna.load_study(storage=JournalStorage(JournalFileBackend("<out.log>")))`
-/// — opens the atune study directly. See
+/// Open the exported journal in `optuna-dashboard <out.log>` or load it with
+/// `optuna.load_study(storage=JournalStorage(JournalFileBackend("<out.log>")))`.
+/// See
 /// [interoperating with Optuna](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/).
 #[derive(Debug, clap::Args)]
 pub struct ExportArgs {
-    /// The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or
-    /// `atune://host:port` remote observer endpoint to read.
+    /// Study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or remote
+    /// `atune://host:port` endpoint to read.
     ///
-    /// Remote observer traffic is plaintext TCP: atune provides no
-    /// authentication and no TLS. Use loopback, or a private VPN with host
-    /// firewall and cloud/network ACLs; use an mTLS proxy where client identity
-    /// is required. A private LAN alone is not an identity boundary.
+    /// Remote TCP has no authentication and no TLS. Use loopback or a private
+    /// VPN with host firewall and cloud/network ACLs. Use an mTLS proxy when
+    /// client identity is required. A private LAN is not an identity boundary.
     ///
-    /// Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`)
-    /// data are plaintext. Require restrictive file permissions, an encrypted
-    /// volume, and protected backups.
+    /// Local Journal and `SQLite` files are plaintext. Use restrictive file
+    /// permissions, an encrypted volume, and protected backups.
     #[arg(long, value_name = "PATH")]
     pub study: PathBuf,
 
@@ -293,25 +288,22 @@ pub struct ExportArgs {
     #[arg(long, value_name = "PATH")]
     pub optuna_rdb: Option<PathBuf>,
 
-    /// The journal caps to open a `*.atj` study with.
+    /// Journal size limits for opening a `*.atj` study.
     #[command(flatten)]
     pub journal: JournalArgs,
 }
 
-/// `atune recipe` — export one trial's population-training recipe.
-///
 /// The recipe is the trial's root-to-leaf schedule: one segment per ancestor,
 /// each with its parameters, its step range, and the fork or restart event that
 /// started it (`atune.recipe` schema, version 1). It is written as pretty JSON.
 #[derive(Debug, clap::Args)]
 pub struct RecipeArgs {
-    /// The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or
-    /// `atune://host:port` remote observer endpoint to read.
+    /// Study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or remote
+    /// `atune://host:port` endpoint to read.
     ///
-    /// Remote observer traffic is plaintext TCP: atune provides no
-    /// authentication and no TLS. Use loopback, or a private VPN with host
-    /// firewall and cloud/network ACLs; use an mTLS proxy where client identity
-    /// is required. A private LAN alone is not an identity boundary.
+    /// Remote TCP has no authentication and no TLS. Use loopback or a private
+    /// VPN with host firewall and cloud/network ACLs. Use an mTLS proxy when
+    /// client identity is required. A private LAN is not an identity boundary.
     #[arg(long, value_name = "PATH")]
     pub study: PathBuf,
 
@@ -327,20 +319,17 @@ pub struct RecipeArgs {
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
 
-    /// The journal caps to open a `*.atj` study with.
+    /// Journal size limits for opening a `*.atj` study.
     #[command(flatten)]
     pub journal: JournalArgs,
 }
 
-/// `atune import` — read an Optuna journal file into an atune storage.
-///
-/// The reverse of `export`: replay an Optuna journal-file op log (whatever
-/// `optuna.optimize` or `study.add_trial` wrote) into an atune storage named by
-/// a spec string, so an Optuna study can be read, resumed and tuned by atune
-/// (see [interoperating with Optuna](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/)).
-/// Lossy or foreign entries
-/// (sampler system attrs, arbitrary user attrs) are skipped and reported, never
-/// fatal.
+/// Replay an Optuna journal written by `optuna.optimize` or `study.add_trial`
+/// into the atune storage named by `--storage`. You can then inspect, resume,
+/// and tune the imported study with atune (see
+/// [interoperating with Optuna](https://andrejorsula.github.io/atune/latest/howto/optuna-interop/)).
+/// Unsupported entries such as sampler system attrs and arbitrary user attrs
+/// are skipped and reported; they do not stop the import.
 #[derive(Debug, clap::Args)]
 pub struct ImportArgs {
     /// The Optuna journal file to read.
@@ -350,35 +339,31 @@ pub struct ImportArgs {
     /// The destination storage, as a spec: `:memory:`, a `*.atj` journal, or a
     /// `*.db`/`*.sqlite`/`*.sqlite3` database.
     ///
-    /// Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`)
-    /// files are plaintext. Require restrictive file permissions, an encrypted
-    /// volume, and protected backups (encrypted when transferred).
+    /// Local Journal and `SQLite` files are plaintext. Use restrictive file
+    /// permissions, an encrypted volume, and protected backups (encrypted when
+    /// transferred).
     #[arg(long, value_name = "SPEC")]
     pub storage: String,
 
-    /// The journal caps to open a `*.atj` study with.
+    /// Journal size limits for opening a `*.atj` study.
     #[command(flatten)]
     pub journal: JournalArgs,
 }
 
-/// `atune top` — a live terminal view of a study, read from its journal.
-///
-/// A read-only viewer: it opens the journal without creating or locking it, and
-/// refreshes on a timer, so it can watch a study another process is writing. It
-/// is not an editor — `q` (or `Esc`, or `Ctrl-C`) quits.
+/// Opens the journal without creating or locking it, then refreshes on a timer
+/// so you can watch another process update the study. Press `q`, `Esc`, or
+/// `Ctrl-C` to quit.
 #[derive(Debug, clap::Args)]
 pub struct TopArgs {
-    /// The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or
-    /// `atune://host:port` remote observer endpoint to read.
+    /// Study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or remote
+    /// `atune://host:port` endpoint to read.
     ///
-    /// Remote observer traffic is plaintext TCP: atune provides no
-    /// authentication and no TLS. Use loopback, or a private VPN with host
-    /// firewall and cloud/network ACLs; use an mTLS proxy where client identity
-    /// is required. A private LAN alone is not an identity boundary.
+    /// Remote TCP has no authentication and no TLS. Use loopback or a private
+    /// VPN with host firewall and cloud/network ACLs. Use an mTLS proxy when
+    /// client identity is required. A private LAN is not an identity boundary.
     ///
-    /// Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`)
-    /// data are plaintext. Require restrictive file permissions, an encrypted
-    /// volume, and protected backups.
+    /// Local Journal and `SQLite` files are plaintext. Use restrictive file
+    /// permissions, an encrypted volume, and protected backups.
     #[arg(long, value_name = "PATH")]
     pub study: PathBuf,
 
@@ -386,31 +371,27 @@ pub struct TopArgs {
     #[arg(long, default_value_t = 1000, value_name = "MS")]
     pub interval: u64,
 
-    /// The journal caps to open a `*.atj` study with.
+    /// Journal size limits for opening a `*.atj` study.
     #[command(flatten)]
     pub journal: JournalArgs,
 }
 
-/// `atune report` — write a study as a self-contained static HTML report.
-///
-/// The pre-GUI visualization (see
-/// [inspecting a study](https://andrejorsula.github.io/atune/latest/howto/inspect-a-study/)): one HTML file
-/// with the study summary, the best trial, a trials table, an optimization-history
-/// chart and a per-parameter view — all inline (no external assets), so it opens
-/// straight in a browser. The output is deterministic for a given study.
+/// Creates one HTML file with the study summary, best trial, trial table,
+/// optimization-history chart, and parameter views. All assets are inline, so
+/// the report opens in a browser without network access. The output is
+/// deterministic for a given study. See
+/// [inspecting a study](https://andrejorsula.github.io/atune/latest/howto/inspect-a-study/).
 #[derive(Debug, clap::Args)]
 pub struct ReportArgs {
-    /// The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or
-    /// `atune://host:port` remote observer endpoint to read.
+    /// Study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or remote
+    /// `atune://host:port` endpoint to read.
     ///
-    /// Remote observer traffic is plaintext TCP: atune provides no
-    /// authentication and no TLS. Use loopback, or a private VPN with host
-    /// firewall and cloud/network ACLs; use an mTLS proxy where client identity
-    /// is required. A private LAN alone is not an identity boundary.
+    /// Remote TCP has no authentication and no TLS. Use loopback or a private
+    /// VPN with host firewall and cloud/network ACLs. Use an mTLS proxy when
+    /// client identity is required. A private LAN is not an identity boundary.
     ///
-    /// Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`)
-    /// data are plaintext. Require restrictive file permissions, an encrypted
-    /// volume, and protected backups.
+    /// Local Journal and `SQLite` files are plaintext. Use restrictive file
+    /// permissions, an encrypted volume, and protected backups.
     #[arg(long, value_name = "PATH")]
     pub study: PathBuf,
 
@@ -421,29 +402,25 @@ pub struct ReportArgs {
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
 
-    /// The journal caps to open a `*.atj` study with.
+    /// Journal size limits for opening a `*.atj` study.
     #[command(flatten)]
     pub journal: JournalArgs,
 }
 
-/// `atune importance` — rank a study's parameters by hyperparameter importance.
-///
-/// The deterministic, closed-form **PED-ANOVA** score ranks parameters by
-/// their effect on completed trials. Reads the journal read-only. By default,
-/// importances sum to one; `--raw` prints un-normalized values.
+/// **PED-ANOVA** ranks parameters by their effect on completed trials. The
+/// calculation is deterministic and closed-form, and reads the journal without
+/// modifying it. By default, importances sum to one; `--raw` prints raw values.
 #[derive(Debug, clap::Args)]
 pub struct ImportanceArgs {
-    /// The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or
-    /// `atune://host:port` remote observer endpoint to read.
+    /// Study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or remote
+    /// `atune://host:port` endpoint to read.
     ///
-    /// Remote observer traffic is plaintext TCP: atune provides no
-    /// authentication and no TLS. Use loopback, or a private VPN with host
-    /// firewall and cloud/network ACLs; use an mTLS proxy where client identity
-    /// is required. A private LAN alone is not an identity boundary.
+    /// Remote TCP has no authentication and no TLS. Use loopback or a private
+    /// VPN with host firewall and cloud/network ACLs. Use an mTLS proxy when
+    /// client identity is required. A private LAN is not an identity boundary.
     ///
-    /// Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`)
-    /// data are plaintext. Require restrictive file permissions, an encrypted
-    /// volume, and protected backups.
+    /// Local Journal and `SQLite` files are plaintext. Use restrictive file
+    /// permissions, an encrypted volume, and protected backups.
     #[arg(long, value_name = "PATH")]
     pub study: PathBuf,
 
@@ -456,16 +433,14 @@ pub struct ImportanceArgs {
     #[arg(long)]
     pub raw: bool,
 
-    /// The journal caps to open a `*.atj` study with.
+    /// Journal size limits for opening a `*.atj` study.
     #[command(flatten)]
     pub journal: JournalArgs,
 }
 
-/// `atune serve` — expose a study over TCP for remote workers.
-///
-/// Wraps any storage (`:memory:`, a `*.atj` journal, a `*.db` database) and
-/// answers the `RemoteStorage` wire protocol, so workers on other machines share
-/// one study without a shared filesystem. See
+/// Serves `:memory:`, a `*.atj` journal, or a `*.db` database over the
+/// `RemoteStorage` wire protocol. Workers on other machines can then share the
+/// study without a shared filesystem. See
 /// [resuming and scaling a study](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/).
 /// There is no authentication and no TLS. Bind to loopback, or put the server
 /// behind a private VPN with host firewall and cloud/network ACL controls. Use
@@ -476,9 +451,9 @@ pub struct ServeArgs {
     /// The backing storage to serve, as a spec: `:memory:`, a `*.atj` journal,
     /// or a `*.db`/`*.sqlite`/`*.sqlite3` database. Created if it does not exist.
     ///
-    /// Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`)
-    /// files are plaintext. Require restrictive file permissions, an encrypted
-    /// volume, and protected backups (encrypted when transferred).
+    /// Local Journal and `SQLite` files are plaintext. Use restrictive file
+    /// permissions, an encrypted volume, and protected backups (encrypted when
+    /// transferred).
     #[arg(long, value_name = "SPEC")]
     pub storage: String,
 
@@ -507,40 +482,36 @@ pub struct ServeArgs {
     )]
     pub max_connections: usize,
 
-    /// The journal caps to open a `*.atj` study with.
+    /// Journal size limits for opening a `*.atj` study.
     #[command(flatten)]
     pub journal: JournalArgs,
 }
 
-/// `atune doctor` — read a study and report findings that likely cost you
-/// budget.
+/// Find study settings that may waste budget.
 ///
-/// Read completed trials and report budget findings: crowded bounds, inert
-/// parameters, poor scales, or sampler mismatch. For open growth policies, it
-/// reports stopped sides and reasons, suppressing duplicate boundary advice.
-/// Reads studies read-only and works with define-by-run studies or studies
-/// without a declared space, including those imported from Optuna. Studies
-/// with fewer than 8 completed trials have too little evidence for findings.
-/// Exits 0 with no findings and 3 when findings are reported, so scripts can
-/// gate on the exit code. See [reading a boundary
+/// It checks completed trials for crowded bounds, unused parameters, poor
+/// scales, sampler mismatch, and stopped open-growth ranges. It avoids
+/// repeating boundary advice. The command reads studies without modifying them
+/// and supports define-by-run studies, studies without a declared space, and
+/// studies imported from Optuna. At least 8 completed trials are needed for
+/// findings. It exits 0 when there are no findings and 3 when it reports any,
+/// so scripts can check the result. See [reading a boundary
 /// finding](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/#reading-a-boundary-finding).
 #[derive(Debug, clap::Args)]
 pub struct DoctorArgs {
-    /// The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or
-    /// `atune://host:port` remote observer endpoint to read.
+    /// Study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or remote
+    /// `atune://host:port` endpoint to read.
     ///
-    /// Remote observer traffic is plaintext TCP: atune provides no
-    /// authentication and no TLS. Use loopback, or a private VPN with host
-    /// firewall and cloud/network ACLs; use an mTLS proxy where client identity
-    /// is required. A private LAN alone is not an identity boundary.
+    /// Remote TCP has no authentication and no TLS. Use loopback or a private
+    /// VPN with host firewall and cloud/network ACLs. Use an mTLS proxy when
+    /// client identity is required. A private LAN is not an identity boundary.
     ///
-    /// Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`)
-    /// data are plaintext. Require restrictive file permissions, an encrypted
-    /// volume, and protected backups.
+    /// Local Journal and `SQLite` files are plaintext. Use restrictive file
+    /// permissions, an encrypted volume, and protected backups.
     #[arg(long, value_name = "PATH")]
     pub study: PathBuf,
 
-    /// How to render the output.
+    /// Output as a table or JSON.
     #[arg(long, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
 
@@ -553,7 +524,7 @@ pub struct DoctorArgs {
     #[arg(long)]
     pub sampler: Option<SamplerChoiceKind>,
 
-    /// The journal caps to open a `*.atj` study with.
+    /// Journal size limits for opening a `*.atj` study.
     #[command(flatten)]
     pub journal: JournalArgs,
 }
@@ -566,12 +537,12 @@ pub struct DoctorArgs {
 /// grown past the defaults needs the same values.
 #[derive(Debug, Clone, Copy, Default, clap::Args)]
 pub struct JournalArgs {
-    /// The most records a `*.atj` journal holds between compactions [default:
+    /// Maximum records a `*.atj` journal holds between compactions [default:
     /// 1048576].
     #[arg(long, value_name = "N")]
     pub journal_max_records: Option<NonZeroUsize>,
 
-    /// The most bytes a `*.atj` journal holds between compactions [default:
+    /// Maximum bytes a `*.atj` journal holds between compactions [default:
     /// 134217728, 128 MiB].
     #[arg(long, value_name = "BYTES")]
     pub journal_max_bytes: Option<NonZeroUsize>,
@@ -598,35 +569,33 @@ impl JournalArgs {
 /// `atune best` / `atune trials` — read a study back.
 #[derive(Debug, clap::Args)]
 pub struct StudyQuery {
-    /// The local study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or
-    /// `atune://host:port` remote observer endpoint to read.
+    /// Study file (`*.atj`, `*.db`, `*.sqlite`, `*.sqlite3`) or remote
+    /// `atune://host:port` endpoint to read.
     ///
-    /// Remote observer traffic is plaintext TCP: atune provides no
-    /// authentication and no TLS. Use loopback, or a private VPN with host
-    /// firewall and cloud/network ACLs; use an mTLS proxy where client identity
-    /// is required. A private LAN alone is not an identity boundary.
+    /// Remote TCP has no authentication and no TLS. Use loopback or a private
+    /// VPN with host firewall and cloud/network ACLs. Use an mTLS proxy when
+    /// client identity is required. A private LAN is not an identity boundary.
     ///
-    /// Local Journal (`*.atj`) and `SQLite` (`*.db`, `*.sqlite`, `*.sqlite3`)
-    /// data are plaintext. Require restrictive file permissions, an encrypted
-    /// volume, and protected backups.
+    /// Local Journal and `SQLite` files are plaintext. Use restrictive file
+    /// permissions, an encrypted volume, and protected backups.
     #[arg(long, value_name = "PATH")]
     pub study: PathBuf,
 
-    /// How to render the output.
+    /// Output as a table or JSON.
     #[arg(long, default_value_t = OutputFormat::Text)]
     pub format: OutputFormat,
 
-    /// The journal caps to open a `*.atj` study with.
+    /// Journal size limits for opening a `*.atj` study.
     #[command(flatten)]
     pub journal: JournalArgs,
 }
 
-/// Which sampler a subcommand uses.
+/// Samplers available to subcommands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SamplerKind {
     /// Uniform independent draws, deterministic per trial number.
     Random,
-    /// Tree-structured Parzen estimator — the headline sampler.
+    /// Tree-structured Parzen estimator (TPE).
     Tpe,
     /// Low-discrepancy Sobol coverage.
     Qmc,
@@ -697,7 +666,7 @@ impl Display for SamplerChoiceKind {
     }
 }
 
-/// How the per-seed values of a multi-seed fan collapse into one objective.
+/// How to combine a trial's per-seed values into one objective.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum AggregateKind {
     /// The arithmetic mean.
@@ -758,8 +727,8 @@ impl Display for OutputFormat {
 }
 
 /// Parses a count that must be at least one, so `0` is a usage error naming the
-/// flag rather than a run with no workers or a limit silently raised to one
-/// instead. clap's `value_parser!(usize)` has no `range`, hence the explicit
+/// flag rather than a run with no workers or a limit silently raised to one;
+/// clap's `value_parser!(usize)` has no `range`, hence the explicit
 /// ranged parser.
 fn positive_usize() -> RangedU64ValueParser<usize> {
     RangedU64ValueParser::new().range(1..)

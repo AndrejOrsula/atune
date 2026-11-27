@@ -1,44 +1,38 @@
-//! Checkpoint *references* — atune moves references, never bytes.
-//!
-//! The checkpoint contract is deliberately narrow: **atune never interprets
-//! checkpoint bytes.** The guide shows it in use under [population-based
-//! training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/).
-//! A trial records a
-//! *reference* — a run-directory path, an artifact id, whatever string its
-//! objective wrote — at a resource [`step`](crate::study::ResourceUnit), and the
-//! framework only ever stores that reference and later hands it back to a
-//! [`Fork`](crate::scheduler::Decision::Fork) or a
-//! [`resume`](crate::scheduler::Command::ResumeTrial) of the trial. oniro's
-//! run-dir checkpoints plug in as references without conversion.
+//! Checkpoint references let objectives resume training from saved state. atune
+//! stores and passes these references without reading checkpoint bytes. A
+//! reference can be a run-directory path, artifact id, or another string the
+//! objective can use. The objective records it at a resource
+//! [`step`](crate::study::ResourceUnit); the study later passes it to a
+//! checkpoint-inheriting [`Fork`](crate::scheduler::Decision::Fork) or
+//! [`Restart`](crate::scheduler::Decision::Restart), or to
+//! [`resume`](crate::scheduler::Command::ResumeTrial). See the guide to
+//! [population-based training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/).
 //!
 //! # Where the reference lives
 //!
-//! A trial's checkpoint references ride a typed
-//! [`StateBlob`](crate::storage::StateBlob) on a
-//! [`Scope::Named`] slot keyed by the trial id
-//! ([`checkpoint_scope`]). Retry, fan, constraint, and checkpoint resources all
-//! use independent named keys; [`Scope::Trial`] remains only as a read-compatible
-//! home for historical retry/fan v1 data.
+//! Checkpoint references live in a typed [`StateBlob`](crate::storage::StateBlob)
+//! under a [`Scope::Named`] slot keyed by trial id
+//! ([`checkpoint_scope`]). Retry, fan, constraint, and checkpoint resources
+//! use separate named keys. [`Scope::Trial`] remains readable for historical
+//! retry and fan v1 data.
 //!
-//! Recording is done through
+//! Objectives record references through
 //! [`TrialCtx::record_checkpoint`](crate::objective::TrialCtx::record_checkpoint)
-//! and read back through
-//! [`Study::trial_checkpoints`](crate::study::Study::trial_checkpoints) /
-//! [`Study::latest_checkpoint`](crate::study::Study::latest_checkpoint). A study
-//! that never records a checkpoint writes no checkpoint state.
+//! and read them through
+//! [`Study::trial_checkpoints`](crate::study::Study::trial_checkpoints) or
+//! [`Study::latest_checkpoint`](crate::study::Study::latest_checkpoint). A
+//! study with no recorded checkpoints stores no checkpoint state.
 //!
 //! # Replicates of a multi-seed fan keep their own references
 //!
-//! Each replicate of a [`SeedProtocol`](crate::seed_protocol::SeedProtocol)
-//! fan is a separate run, so a reference one replicate records must not
-//! replace another's. Inside a fan, a recorded reference is kept under its
-//! replicate index in [`TrialCheckpoints::replicates`] as well as in the
-//! trial-level [`refs`](TrialCheckpoints::refs), whose meaning is unchanged:
-//! the most recent reference recorded at each step. A replicate resumes from
-//! its own latest reference when the source trial has one, and from the
-//! trial-level latest otherwise. The field is optional in the version-1
-//! payload: a blob without it reads as having no replicate references, and a
-//! reader that predates it ignores it and still sees `refs`.
+//! Each [`SeedProtocol`](crate::seed_protocol::SeedProtocol) replicate is a
+//! separate run. Its references are stored by replicate index in
+//! [`TrialCheckpoints::replicates`] and also in the trial-level
+//! [`refs`](TrialCheckpoints::refs), which keeps the latest reference at each
+//! step. A replicate resumes from its own latest reference when available;
+//! otherwise it uses the trial-level latest reference. The replicate field is
+//! optional in the version-1 payload. Older payloads decode with no replicate
+//! references, and older readers ignore the field while still reading `refs`.
 
 // Design provenance: the checkpoint contract is
 // `docs/extending/objective-and-executor.md`.

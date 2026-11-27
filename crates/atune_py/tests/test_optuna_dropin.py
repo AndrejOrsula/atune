@@ -1,4 +1,4 @@
-"""Installed-wheel gate for the facade: ``import atune.optuna as optuna``.
+"""Installed-wheel tests for the facade: ``import atune.optuna as optuna``.
 
 Runs beside ``test_optuna_adapter.py`` against Optuna 5.1.0. The facade must
 expose Optuna's names and keywords (checked against the real package), run a
@@ -26,7 +26,7 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def pinned_wheel() -> None:
-    assert real.__version__ == "5.1.0", "the facade gate requires Optuna 5.1.0"
+    assert real.__version__ == "5.1.0", "the facade tests require Optuna 5.1.0"
     assert "site-packages" in str(Path(atune.__file__).resolve())
     assert importlib.metadata.version("atune") == atune.__version__
     real.logging.set_verbosity(real.logging.WARNING)
@@ -937,7 +937,7 @@ def test_translated_errors_maps_each_kind_of_optuna_error() -> None:
     ],
 )
 def test_a_result_optuna_fails_also_fails_on_the_facade(result: Any) -> None:
-    """only a sequence carries one value per objective, as in Optuna."""
+    """Only a sequence carries one value per objective, as in Optuna."""
     numpy = pytest.importorskip("numpy")
     states = {}
     for optuna in (real, facade):
@@ -1026,7 +1026,7 @@ def test_categorical_internal_repr_is_the_choice_index(optuna: Any) -> None:
 
 @pytest.mark.parametrize("optuna", [real, facade], ids=["optuna", "facade"])
 def test_a_nan_categorical_choice_maps_to_its_index(optuna: Any) -> None:
-    """a NaN choice is found by index, as Optuna 5.1.0 finds it."""
+    """A NaN choice is found by index, as Optuna 5.1.0 finds it."""
     distribution = optuna.distributions.CategoricalDistribution(("a", math.nan, 2))
     assert distribution.to_internal_repr(math.nan) == 1
     assert distribution.to_internal_repr(2) == 2
@@ -1056,7 +1056,7 @@ def test_a_created_pruned_trial_keeps_its_explicit_values(optuna: Any) -> None:
 
 
 def test_native_create_trial_keeps_pruned_values_and_refuses_failed_ones() -> None:
-    """ in the native binding: explicit pruned values are kept with the
+    """In the native binding, explicit pruned values are kept with the
     complete-trial checks; a failed trial still carries none."""
     pruned = atune.create_trial(state="pruned", values=[1.0, 2.0])
     assert (pruned.state, pruned.values) == (atune.TrialState.PRUNED, [1.0, 2.0])

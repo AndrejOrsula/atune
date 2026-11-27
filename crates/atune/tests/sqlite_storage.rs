@@ -230,8 +230,7 @@ fn the_suite_leaves_at_most_one_directory_behind() {
     );
 }
 
-/// Guards against the concurrent checks silently degrading to no-ops in the
-/// build that is actually gated.
+/// Confirms the feature-enabled conformance suite includes its concurrent checks.
 #[test]
 fn the_gated_build_really_runs_the_concurrent_checks() {
     assert!(
@@ -1096,7 +1095,7 @@ fn foreign_file_fingerprint(path: &Path) -> (Vec<String>, i64, String, Vec<u8>) 
     (tables, version, mode, fs::read(path).unwrap())
 }
 
-/// a `user_version` 0 file that already holds tables is some other
+/// A `user_version` 0 file that already holds tables is some other
 /// program's database — an Optuna RDB is the case users actually hit, through
 /// `atune import j.log --storage example.db`. It used to be taken for an empty
 /// file and get atune's whole schema migrated in beside the foreign tables.
@@ -1151,7 +1150,7 @@ fn a_foreign_database_at_user_version_zero_is_refused_untouched() {
     }
 }
 
-/// Another case: an existing file with no tables at all (zero bytes,
+/// The other half of an existing file with no tables at all (zero bytes,
 /// or a database nobody has created anything in) is still a fresh study file.
 #[test]
 fn an_existing_empty_database_file_still_initializes() {

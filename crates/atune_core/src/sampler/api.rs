@@ -195,8 +195,8 @@ mod tests {
     use crate::view::StudyView;
     use std::sync::Arc;
 
-    /// A do-nothing sampler, present only to prove the seam is implementable
-    /// and object-safe with the documented defaults.
+    /// A do-nothing sampler used to check that downstream code can implement
+    /// the trait and use it as a trait object with the documented defaults.
     #[derive(Debug)]
     struct NullSampler;
 

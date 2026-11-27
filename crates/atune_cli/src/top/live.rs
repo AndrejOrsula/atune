@@ -376,7 +376,7 @@ mod tests {
 
         let mut grown = demo_summary();
         grown.growth = (0..5)
-            .map(|n| format!("after {n} trial(s): `lr` upper bound grew"))
+            .map(|n| format!("after {n} trials: `lr` upper bound grew"))
             .collect();
         assert_eq!(
             super::super::render::growth_height(&grown),
@@ -387,11 +387,11 @@ mod tests {
         super::super::render::render_into(&mut buf, area, &grown, 1000);
         let text = buffer_text(&buf);
         assert!(
-            text.contains("growth — 5 decision(s)"),
+            text.contains("growth decisions: 5"),
             "the title carries the full count:\n{text}"
         );
         assert!(
-            text.contains("after 4 trial(s)") && !text.contains("after 0 trial(s)"),
+            text.contains("after 4 trials") && !text.contains("after 0 trials"),
             "newest shown, oldest elided:\n{text}"
         );
     }
@@ -466,7 +466,7 @@ mod tests {
         assert!(text.contains("atune top — demo"));
         assert!(text.contains("best trial #2"));
         assert!(text.contains("3 complete"));
-        assert!(text.contains("refresh 500ms"));
+        assert!(text.contains("500ms refresh"));
     }
 
     #[test]
@@ -606,7 +606,7 @@ mod tests {
             "feasible trial wins:\n{text}"
         );
         assert!(
-            text.contains("pending finalizations — 1") && text.contains("phase Effects"),
+            text.contains("Pending finalizations: 1") && text.contains("phase Effects"),
             "pending outbox is data, not work:\n{text}"
         );
     }

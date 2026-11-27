@@ -1,14 +1,13 @@
 //! NSGA-II — the elitist non-dominated sorting genetic algorithm, and atune's
 //! multi-objective sampler.
 //!
-//! Multi-objective is the one part of this design that was prepared from the
-//! start and never filled: a trial's
-//! [`values`](crate::trial::FrozenTrial::values) is a `Vec<f64>`,
-//! [`Scheduler::on_report`](crate::scheduler::Scheduler::on_report) takes a
-//! values **slice** so pruning is multi-objective-aware from day one, and
-//! [`StudyView::best`](crate::study::StudyView::best) deliberately answers
-//! `None` for a multi-objective study because a Pareto front has no total
-//! order. [`Nsga2`] and the [`pareto`](crate::pareto) module are what fill it.
+//! The study model supports multiple objectives: a trial's
+//! [`values`](crate::trial::FrozenTrial::values) is a `Vec<f64>`, and
+//! [`Scheduler::on_report`](crate::scheduler::Scheduler::on_report) accepts a
+//! values slice. [`StudyView::best`](crate::study::StudyView::best) returns
+//! `None` for multi-objective studies because a Pareto front has no total
+//! order. [`Nsga2`] and the [`pareto`](crate::pareto) module provide the
+//! sampler and ranking tools for these studies.
 //!
 //! # The algorithm, precisely
 //!

@@ -1,15 +1,17 @@
 # atune_bench
 
-Unpublished benchmark tooling, not a public API. It runs the real atune
-samplers and schedulers.
+Benchmark tools for atune; not a public API. They run atune's samplers and
+schedulers.
 
 <a id="the-self-contained-oracle-runs-in-the-normal-test-gate"></a>
+<a id="in-repository-oracles"></a>
+<a id="in-repository-checks"></a>
 
-## In-repository oracles
+## In-repository tests
 
-`cargo test --locked -p atune_bench` runs deterministic regression,
-per-algorithm, open-range, and calibration oracles. Problem definitions and
-harnesses live under `src/`.
+`cargo test --locked -p atune_bench` runs regression and algorithm tests.
+See the [contributor guide](../../docs/project/contributing.md#checks) for
+all repository checks.
 
 Print the standard sampler curves and gap-to-optimum table with:
 
@@ -28,9 +30,7 @@ ATUNE_BENCH_BLESS=1 cargo test --locked -p atune_bench --test regression
 
 `atune-solver` implements kurobako's newline-delimited JSON protocol. Build it
 with `cargo build --locked --release -p atune_bench --bin atune-solver`.
-Protocol limits are in [`kurobako` module docs](src/kurobako.rs); captured
-traffic and CLI framing are tested by `tests/kurobako_wire.rs` and
-`tests/solver_cli.rs`.
+Protocol limits are in the [`kurobako` module docs](src/kurobako.rs).
 
 The relevant flags are:
 
@@ -39,8 +39,8 @@ The relevant flags are:
 - `--budget <trials>` (default 100). kurobako does not send a budget to a
   solver. Repeat the study budget here when using `auto`, whose picker depends
   on it; this flag is inert for other samplers.
-- Repeatable `--opt-in <setting>` enables an off-by-default sampler setting
-  — `scramble` and `halton` for QMC, `ard` and `mixed-space`
+- Repeatable `--opt-in <setting>` enables an off-by-default sampler setting:
+  `scramble` and `halton` for QMC, `ard` and `mixed-space`
   for GP, `active`, `separable`, and `margin` for CMA-ES, and `gp-cost-budget`
   for `auto`. Naming a setting that is already on by default is accepted as a
   no-op.
@@ -81,13 +81,14 @@ its reproduction.
 
 ## Storage ask/tell overhead (`atune-overhead`)
 
-The `Random` arm measures ask/suggest/tell with a constant objective on memory,
-journal, and SQLite, using fresh storage for each case. The large journal arm
-sets benchmark-only byte and entry limits; production defaults do not change.
+The `Random` sampler measures ask/suggest/tell with a constant objective on
+memory, journal, and SQLite, using fresh storage for each case. The large
+journal case sets benchmark-only byte and entry limits. Production defaults do
+not change.
 Run from the workspace root:
 
 ```sh
-cargo run --locked --release -p atune_bench --bin atune-overhead -- --trials 1000,10000,100000 --backends mem,journal,sqlite --seed 20261010 --repeats 3 --out target/benchmark-work/atune-overhead.json
+cargo run --locked --release -p atune_bench --bin atune-overhead -- --trials 1000,10000,100000 --backends mem,journal,sqlite --seed 20261010 --repeats 3 --out atune-overhead.json
 ```
 
 The default `overhead` feature enables `system` and SQLite. Python references
@@ -95,28 +96,30 @@ and the shared protocol are in the
 [bench README](bench/README.md#storage-overhead-references); Python timings
 include binding/runtime cost, Rust timings do not.
 
-### TPE per-ask scale arm
+<a id="tpe-per-ask-scale-arm"></a>
+
+### TPE ask cost
 
 `--sampler tpe` measures univariate TPE ask/suggest/tell on objective `x²` as
 history grows. It does not measure the current multivariate default. Protocol:
-`tpe-ask-suggest-tell-square-v1`; there is no Python reference. Small memory
-smoke coverage is part of the normal test suite.
+`tpe-ask-suggest-tell-square-v1`; there is no Python reference.
 
 ```sh
-cargo run --locked --release -p atune_bench --bin atune-overhead -- --sampler tpe --trials 1000,10000,100000 --backends mem --seed 20261010 --repeats 3 --out target/atune-tpe-overhead.json
+cargo run --locked --release -p atune_bench --bin atune-overhead -- --sampler tpe --trials 1000,10000,100000 --backends mem --seed 20261010 --repeats 3 --out atune-tpe-overhead.json
 ```
 
-## Multi-objective measurement harness (`atune-mo-suite`)
+<a id="multi-objective-measurement-harness-atune-mo-suite"></a>
 
-This measurement harness runs paired problem/arm/seed cells and reports
-hypervolume, convergence, IGD, and paired comparisons; it does not set
-verdicts. Defaults cover ZDT and DTLZ problems with
-`random,tpe,tpe-hssp,nsga2,nsga3` arms.
+## Multi-objective comparisons (`atune-mo-suite`)
+
+The command compares sampler configurations on the same problems and seeds. It
+reports hypervolume, convergence, IGD, and paired comparisons without ranking
+the methods.
+By default it uses ZDT and DTLZ problems with `random,tpe,tpe-hssp,nsga2,nsga3`.
 
 ```sh
 cargo run --release -p atune_bench --bin atune-mo-suite -- --problems zdt1,zdt2,dtlz2:12 --arms random,tpe-hssp,nsga2 \
-  --evaluations 200 --seeds 20260725,20 --population 16 --jobs 8 --out target/benchmark-work/atune-mo-suite.json
+  --evaluations 200 --seeds 20260725,20 --population 16 --jobs 8 --out atune-mo-suite.json
 ```
 
-Use `NAME:DIM` to override a dimension. Output schema and metric definitions
-are in `src/nsga2_bench/mo_report.rs` and `src/nsga2_bench/mo_problem.rs`.
+Use `NAME:DIM` to override a dimension.

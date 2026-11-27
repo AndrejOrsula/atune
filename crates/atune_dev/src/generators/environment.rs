@@ -1,44 +1,15 @@
-//! The `environment` generator: `docs/reference/environment.md` from the
-//! `env::var` call sites, filtered through an explicit allow-list.
+//! Builds the environment reference from constants, reads, and child-process
+//! writes. `env_public.toml` classifies each discovered name as public or
+//! internal; missing names and stale entries fail the check.
 //!
-//! **Why an allow-list at all.** The workspace contains both public process
-//! contracts and internal test-harness switches: `ATUNE_BLESS_JOURNAL_GOLDEN`
-//! regenerates a byte golden, `ATUNE_NFS_*` and `ATUNE_CONC_*` drive multi-process
-//! journal tests. Publishing every call site would expose golden-blessing switches,
-//! and one that published a curated list would drift the first time a variable was
-//! added. The answer is both halves at once, and it is **fail-closed in both
-//! directions**:
+//! Names written to trial children are declared as documented `ENV_*` constants
+//! in `atune_core::exec`. The generator also scans `env::var` and `env::var_os`
+//! reads, plus `Command::env` writes. Dynamic reads need an `[[opaque]]` entry
+//! with a reason.
 //!
-//! - a variable the code touches and `env_public.toml` does not classify is an
-//!   error naming the file and line — it can be neither silently published nor
-//!   silently omitted;
-//! - a variable `env_public.toml` classifies and the code no longer touches is
-//!   *also* an error, so the list cannot outlive what it describes.
-//!
-//! **Three registries, not one.** "`env::var` call sites" turns out to be the
-//! smaller half of the surface. The most user-facing variables of all —
-//! `ATUNE_STUDY`, `ATUNE_SEED`, `ATUNE_CHECKPOINT`, `ATUNE_PARAM_<name>` — are the
-//! handshake atune *writes* for a trial's child process, and atune never reads
-//! them: the user's own script does. They are declared as `pub const ENV_*` in
-//! `atune_core::exec`, which is a registry with a doc comment on every entry, so
-//! this generator collects
-//!
-//! 1. `const … : &str = "SHOUTY_NAME"` declarations (the names atune publishes as
-//!    API, and the description prose that already sits next to them),
-//! 2. `env::var`/`env::var_os` reads,
-//! 3. `Command::env` writes,
-//!
-//! and requires every name from all three to be classified. A read whose variable
-//! cannot be determined statically — a helper that takes the key as an argument —
-//! is not silently skipped either: its file must be listed as `[[opaque]]` with a
-//! reason.
-//!
-//! **Macro bodies are walked too**, which `syn::visit` does not do on its own: a
-//! macro carries a token stream rather than parsed syntax, so a read inside
-//! `assert!(…)` or `println!(…)` was invisible to all three registries and to the
-//! fail-closed rule that is the point of them. A body that parses as an
-//! expression list is visited; one that does not is scanned as text and makes the
-//! file opaque if it names `env::var` at all.
+//! Macro bodies are scanned too because `syn::visit` does not walk their token
+//! streams. If a macro body containing `env::var` cannot be parsed as expressions,
+//! its file must be listed as opaque.
 
 use crate::error::{Error, Result};
 use crate::generated_doc::GeneratedDoc;
@@ -496,17 +467,15 @@ fn render_page(surface: &Surface, allow_list: &AllowList) -> Result<String> {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "atune publishes **{}** environment variables. The other {} the code touches are \
-         test-harness switches — golden-blessing flags and multi-process test fixtures — and are \
-         deliberately absent: `{ALLOW_LIST}` classifies every one of them, and a variable in \
-         neither list fails the build rather than guessing.\n",
+        "atune documents **{}** environment variables. It also uses {} internal variables for \
+         tests and tools. `{ALLOW_LIST}` lists both groups; an unlisted variable stops the build.\n",
         allow_list.public.len(),
         allow_list.internal.len()
     );
     let _ = writeln!(
         out,
-        "Most of these are the **handshake**: the values atune sets on a trial's child process, for \
-         the program being tuned to read. A script that reads them needs no atune library at all.\n"
+        "The first 14 are set on each trial's child process. Scripts can read them without an \
+         atune library.\n"
     );
 
     for entry in &allow_list.public {

@@ -14,13 +14,12 @@ use crate::{convert, dto, enums};
 use atune_facade::trial;
 use atune_facade::trial::TrialState;
 
-/// An immutable snapshot of a finished (or in-flight) trial, as Python sees it.
+/// An immutable snapshot of a finished or in-flight trial.
 ///
-/// Mirrors `atune_facade::trial::FrozenTrial`. Categoricals cross the storage
-/// boundary by **label**, never by index (see [Search
-/// spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)); reading one back
-/// resolves that label to a Python scalar of the type it was suggested as, under
-/// the rule [`params`](FrozenTrial::params) documents.
+/// Wraps `atune_facade::trial::FrozenTrial`. A categorical parameter stores an
+/// index into its labelled choices. Reading it returns the selected choice's
+/// typed Python value; see [`params`](FrozenTrial::params) and [Search
+/// spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/).
 #[prelude::pyclass(name = "FrozenTrial", frozen, module = "atune")]
 pub(crate) struct FrozenTrial {
     pub(crate) inner: trial::FrozenTrial,
@@ -81,7 +80,10 @@ impl FrozenTrial {
 
 #[pymethods]
 impl FrozenTrial {
-    /// The per-study trial number — the determinism key.
+    /// The per-study trial number, used as a determinism key.
+    ///
+    /// Detached records returned by `atune.create_trial` keep number `-1`,
+    /// including after they are added to a study.
     #[getter]
     fn number(&self) -> i128 {
         if self.detached {
@@ -91,28 +93,30 @@ impl FrozenTrial {
         }
     }
 
-    /// The trial's life-cycle state, as an [`atune.TrialState`](crate::enums)
-    /// member.
+    /// The trial state as an [`atune.TrialState`](crate::enums) member.
     ///
-    /// Each member **is** the lowercase string this accessor has always returned
-    /// (`waiting`/`running`/`paused`/`complete`/`pruned`/`failed`), because
-    /// `TrialState` subclasses `str` — so `trial.state == "complete"` and
-    /// `trial.state == atune.TrialState.COMPLETE` are both true, and code written
-    /// either way keeps working. Returning the member rather than a bare string
-    /// is what makes the Optuna reading work at all.
+    /// Members subclass `str` and contain the lowercase state names
+    /// (`waiting`, `running`, `paused`, `complete`, `pruned`, and `failed`).
+    /// Both `trial.state == "complete"` and
+    /// `trial.state == atune.TrialState.COMPLETE` are true.
     #[getter]
     fn state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         enums::state_member(py, self.inner.state)
     }
 
-    /// The single objective value, or `None` if the trial has none yet or is
-    /// multi-objective (use [`values`](FrozenTrial::values)).
+    /// The single objective value for a complete or pruned trial. A pruned
+    /// trial uses its recorded values, or its last intermediate when none were
+    /// recorded. Returns `None` for other states, when no value is available, or
+    /// when the objective vector does not have exactly one value. Use
+    /// [`values`](FrozenTrial::values) for multiple objectives.
     #[getter]
     pub(crate) fn value(&self) -> Option<f64> {
         self.inner.single_objective_value()
     }
 
-    /// Every objective value, or `None` if the trial has none yet.
+    /// Recorded objective values for a complete or pruned trial, or `None` for
+    /// other states or when no value is available. A pruned trial uses its last
+    /// intermediate when it has no recorded values.
     #[getter]
     fn values(&self) -> Option<Vec<f64>> {
         self.inner.objective_value().map(<[f64]>::to_vec)
@@ -171,18 +175,17 @@ impl FrozenTrial {
         Ok(dict)
     }
 
-    /// The sampled parameters as a dict.
+    /// Sampled parameters as a dict.
     ///
-    /// A parameter reads back as the type it was suggested as: `suggest_float`
-    /// gives a `float`, `suggest_int` an `int`, `suggest_bool` a `bool`, and
-    /// `suggest_categorical("n", [16, 32, 64])` the `int` `32` — the same object
-    /// type the objective received — so `Model(**best_trial.params)` is safe.
+    /// Each value keeps the type used to suggest it: `suggest_float` returns a
+    /// `float`, `suggest_int` an `int`, `suggest_bool` a `bool`, and
+    /// `suggest_categorical("n", [16, 32, 64])` the integer `32`. This lets you
+    /// pass parameters directly to `Model(**best_trial.params)`.
     ///
-    /// A categorical stores a stable label plus a tagged scalar payload. Reads
-    /// use that payload without parsing the label, so mixed scalar lists retain
-    /// each entry's type and numeric-looking strings remain strings. Old
-    /// untagged string arrays remain readable as strings; their original source
-    /// types cannot be recovered.
+    /// Categoricals store a stable label and a tagged scalar payload. Reads use
+    /// the payload, so mixed scalar lists keep each value's type and
+    /// numeric-looking strings remain strings. Older untagged string arrays are
+    /// read as strings because their original types cannot be recovered.
     #[getter]
     pub(crate) fn params<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);
@@ -198,10 +201,9 @@ impl FrozenTrial {
     /// multi-objective one (any report carrying more than one value) each entry
     /// is `(int, list[float])`, so the list has a single, consistent shape.
     ///
-    /// This is the **report-order** view, and the shape the rest of this
-    /// binding's reports use;
-    /// [`intermediate_values`](FrozenTrial::intermediate_values) is the same data
-    /// as the `dict[step, value]` Optuna calls by that name.
+    /// Entries follow report order. Other binding reports use this list shape.
+    /// [`intermediate_values`](FrozenTrial::intermediate_values) exposes the
+    /// same data as Optuna's `dict[step, value]`.
     #[getter]
     fn intermediates<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         let multi = self.multi_objective_reports();
@@ -219,23 +221,17 @@ impl FrozenTrial {
 
     /// The intermediate reports as a `dict[step, value]`.
     ///
-    /// Optuna's spelling, and the one to reach for when you want to look a step
-    /// up (`trial.intermediate_values[10]`) or ask which steps were reported
-    /// (`.keys()`). [`intermediates`](FrozenTrial::intermediates) is the same
-    /// data as an ordered `list[tuple[step, value]]`, kept because it preserves
-    /// **report order** — which a dict built from it does not promise beyond
-    /// insertion order — and because it is the shape the rest of this binding's
-    /// reports use.
+    /// This uses Optuna's name and supports lookups such as
+    /// `trial.intermediate_values[10]` and `.keys()`.
+    /// [`intermediates`](FrozenTrial::intermediates) returns the same reports as
+    /// an ordered `list[tuple[step, value]]`, preserving report order.
     ///
-    /// A step reported twice keeps its **last** value here, as any dict build
-    /// would; the list keeps both.
+    /// Reporting a step again replaces its value in place. Both views contain
+    /// one entry per step.
     ///
-    /// For a multi-objective trial (any report carrying more than one value) each
-    /// value is a `list[float]`, exactly as in `intermediates`: the shape is
-    /// chosen once per trial, so the dict is `dict[int, float]` or
-    /// `dict[int, list[float]]` and never a mixture. Taking a single component
-    /// instead would keep the annotation shorter by silently dropping the other
-    /// objectives, which is the trade this binding does not make.
+    /// For multi-objective trials, each value is a `list[float]`. The shape is
+    /// consistent within a trial: either `dict[int, float]` or
+    /// `dict[int, list[float]]`.
     #[getter]
     fn intermediate_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let multi = self.multi_objective_reports();
@@ -267,11 +263,11 @@ impl FrozenTrial {
             .max()
     }
 
-    /// When the trial was created, as a timezone-aware UTC `datetime.datetime`.
+    /// The creation time of a trial that started, as a timezone-aware UTC
+    /// `datetime.datetime`, or `None` if it did not start.
     ///
-    /// Optuna's `datetime_start`. `None` for a trial that has not started —
-    /// a `waiting` trial created by
-    /// [`enqueue`](crate::study::Study) and never claimed has no start time.
+    /// Optuna's `datetime_start`. Returns `None` for an unclaimed `waiting`
+    /// trial and for a `failed` trial that has no worker and no heartbeat.
     ///
     /// The value is **aware**, with `tzinfo=datetime.timezone.utc`: core records
     /// an unambiguous epoch instant, and a naive value would invite reading it as
@@ -323,8 +319,8 @@ impl FrozenTrial {
     /// trial, and holding exactly the parameters [`params`](FrozenTrial::params)
     /// holds.
     ///
-    /// Each value is **atune's own** description dict rather than a distribution
-    /// object: a `"kind"` naming the shape, plus what that shape carries.
+    /// Each value is an atune description dict with a `"kind"` field and the
+    /// fields for that distribution.
     ///
     /// ```python
     /// {"lr":  {"kind": "float", "low": 1e-05, "high": 0.1, "log": True, "step": None},
@@ -336,13 +332,13 @@ impl FrozenTrial {
     /// `choices` entries carry the exact tagged scalar types `params` gives
     /// them; labels are never parsed to guess a type.
     ///
-    /// **This is not Optuna's shape.** Optuna returns
-    /// `dict[str, BaseDistribution]` — `FloatDistribution`/`IntDistribution`/
-    /// `CategoricalDistribution` objects with attribute access (`dist.low`),
-    /// `single()`, `to_external_repr()` and pickling. atune has no Python
-    /// distribution classes and does not invent them here, so code that reaches
-    /// for an attribute needs `dist["low"]` instead. The keys, the parameter names
-    /// and the meaning of each bound are the same.
+    /// Optuna returns `dict[str, BaseDistribution]` with
+    /// `FloatDistribution`, `IntDistribution`, and `CategoricalDistribution`
+    /// objects. These objects support attribute access such as `dist.low`,
+    /// `single()`, `to_external_repr()`, and pickling. atune has no Python
+    /// distribution classes, so access bounds by key, for example
+    /// `dist["low"]`. The keys, parameter names, and bounds have the same
+    /// meanings as in Optuna.
     #[getter]
     fn distributions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(py);

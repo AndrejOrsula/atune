@@ -1,6 +1,6 @@
 //! Unit tests for the CARBS sampler: the cost convention validation, the
 //! deterministic acquisition, the driven/categorical split, the warmup fallback,
-//! and a compact set of exact goldens (the full oracle lives in
+//! and a compact set of reference-value checks (the full comparison lives in
 //! `atune_bench/tests/carbs_oracle.rs`).
 
 #![expect(
@@ -72,11 +72,10 @@ fn meta(number: u64) -> TrialMeta {
     TrialMeta::new_with_study_seed(TrialId::new(number + 1), TrialNumber::new(number), SEED)
 }
 
-// =========================================================== exact goldens
+// ========================================================= reference values
 
-/// THE ANALYTIC EI GOLDEN: `σ·(φ(z) + z·Φ(z))` against a 60-dps `mpmath`
-/// reference, with and without an exploration bias. A wrong `z` or a dropped
-/// `σφ(z)` term reddens it.
+/// Checks analytic EI against a 60-digit `mpmath` reference, with and without
+/// exploration bias. A wrong `z` or missing `σφ(z)` term fails the check.
 #[test]
 fn expected_improvement_matches_the_reference() {
     // (μ, σ, best, bias, EI) from mpmath at 60 dps.
@@ -102,9 +101,8 @@ fn expected_improvement_matches_the_reference() {
     );
 }
 
-/// The analytic EI agrees with `exp(logEI)` in the safe regime, so the argmax
-/// (which uses the numerically-stable [`log_ei`]) optimizes the same quantity the
-/// golden pins.
+/// Analytic EI agrees with `exp(logEI)` in the safe regime, so the argmax using
+/// [`log_ei`] optimizes the same quantity.
 #[test]
 fn analytic_ei_agrees_with_stable_logei() {
     for &(mu, sigma, best) in &[(1.5, 0.5, 1.0), (0.7, 1.2, 0.3), (2.0, 0.4, 1.9)] {
@@ -114,8 +112,7 @@ fn analytic_ei_agrees_with_stable_logei() {
     }
 }
 
-/// THE LOG-COST TRANSFORM GOLDEN: the exact transform CARBS models cost in,
-/// guarding the non-positive costs that have no place on a log axis.
+/// Checks CARBS's log-cost transform and its handling of non-positive costs.
 #[test]
 fn log_cost_transform_is_exact_and_guarded() {
     close(super::log_cost(1.0).unwrap(), 0.0, 1e-15, "ln 1");
@@ -135,9 +132,9 @@ fn log_cost_transform_is_exact_and_guarded() {
     );
 }
 
-/// THE BASELINE-GP POSTERIOR GOLDEN: the per-cost baseline surrogate — a
-/// 1-D GP mapping `log-cost → oriented performance` — at a query between training
-/// points, against a 60-dps `mpmath` evaluation of `μ = k*ᵀK⁻¹y`,
+/// Checks the per-cost baseline surrogate, a 1-D GP mapping
+/// `log-cost → oriented performance`, against a 60-digit `mpmath` calculation
+/// between training points: `μ = k*ᵀK⁻¹y`,
 /// `σ² = k(x*,x*) − k*ᵀK⁻¹k*`. This is the surrogate whose value becomes
 /// `best_mu` in the acquisition.
 #[test]
@@ -160,11 +157,11 @@ fn baseline_gp_posterior_matches_the_reference() {
     close(var, 0.251_029_608_320_456_187_07, 1e-9, "baseline σ²@1.5");
 }
 
-/// THE BASELINE→EI GOLDEN: the second half of the acquisition chain —
+/// Checks the second half of the acquisition calculation:
 /// `best_mu = baseline(a given log-cost)`, then `EI(perf μ, perf σ, best_mu)` —
 /// against the independent reference. The FIRST half (the cost GP predicting a
 /// candidate's log-cost that then indexes the baseline) is pinned separately by
-/// [`super::acquisition`]'s own `best_mu` golden, so this test hard-codes the
+/// [`super::acquisition`]'s `best_mu` check, so this test fixes the
 /// log-cost rather than running the cost GP.
 #[test]
 fn baseline_lookup_feeding_ei_matches_the_reference() {

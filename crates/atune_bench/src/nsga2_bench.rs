@@ -1,4 +1,4 @@
-//! The NSGA-II oracle's driver: prove [`Nsga2`] finds a **Pareto front**, not a
+//! The NSGA-II benchmark checks whether [`Nsga2`] finds a **Pareto front**, not a
 //! point.
 //!
 //! This is to NSGA-II what [`cmaes_bench`](crate::cmaes_bench) is to CMA-ES and
@@ -6,7 +6,7 @@
 //! everything about how quality is measured: a multi-objective study has **no
 //! best value**. [`StudyView::best`](atune_core::study::StudyView::best)
 //! deliberately answers `None` (`docs/extending/sampler.md`), so the
-//! best-so-far [`Curve`](crate::problem::Curve) every other oracle here compares
+//! best-so-far [`Curve`](crate::problem::Curve) used by single-objective checks
 //! does not exist. What is compared instead is the *front*, along the three axes
 //! the multi-objective literature separates on purpose:
 //!
@@ -33,18 +33,17 @@
 //! | [`MoProblem::try_new_with_dtlz2`] | 3 | the unit sphere octant | three objectives: crowding distance and the hypervolume sweep both change shape at `m = 3` |
 //! | [`MoProblem::try_new_with_constr_ex`] | 2 + 2 constraints | piecewise analytic | feasibility-first: the *unconstrained* optimum is infeasible, so a constraint-blind front is full of points that look better and are not allowed |
 //!
-//! All four are in-house: the canonical formulae come from Deb's papers,
+//! All four are implemented from the canonical formulae in Deb's papers,
 //! no reference implementation's code is used.
 //!
 //! # The extended suite
 //!
-//! The four fixtures above are what the NSGA-II oracle gates on. The rest of
+//! The four fixtures above are used by the NSGA-II regression tests. The rest of
 //! the standard continuous ZDT and DTLZ families — ZDT3, ZDT4, ZDT6 and DTLZ1,
 //! DTLZ3–DTLZ7 — are built the same way (an analytic front, a fixed reference
-//! point, the same three axes) by the `suite` submodule, so any of them can be
-//! handed to [`run`]; [`MoProblem::suite`] lists the whole family at the
-//! literature's canonical dimensions. They are benchmark problems, not gate
-//! fixtures: no oracle threshold is asserted on them.
+//! point, the same three axes) by the `suite` submodule, so any can be handed to
+//! [`run`]; [`MoProblem::suite`] lists the family at the literature's canonical
+//! dimensions. These benchmark problems have no asserted thresholds.
 //!
 //! # How the claims are stated
 //!
@@ -76,17 +75,17 @@ pub use mo_report::MoReport;
 pub use mo_searcher::MoSearcher;
 pub use run::{run, run_with_population};
 
-/// The population size every NSGA-II comparison in this oracle runs.
+/// The population size used by every NSGA-II comparison here.
 ///
 /// A genetic algorithm's front resolution can never exceed its population, and
 /// its convergence speed is measured in **generations** — one generation costs
 /// `population` trials, so the two pull against each other under a fixed budget.
 /// `16` is where the measured sweep landed: large enough to resolve a front (the
-/// oracle asserts at least 8 distinct trade-offs), small enough that a
-/// gate-sized budget buys the ~30 generations a population needs to *arrive*
+/// regression test checks for at least 8 distinct trade-offs), small enough that
+/// the test budget buys the ~30 generations a population needs to *arrive*
 /// (measured on ZDT1: mean `g` falls 5.8 → 3.7 over 20 generations and only
 /// reaches 1.1 by 30; at 100 it is 1.05 and the population spans the whole
-/// front). Every quality claim in the oracle is a claim about a population that
+/// front). Every quality claim is about a population that
 /// has arrived; below 20 generations the measurement is of the budget, not of
 /// the algorithm.
 pub const POPULATION: usize = 16;

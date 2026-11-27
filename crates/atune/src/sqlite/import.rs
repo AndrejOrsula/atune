@@ -129,7 +129,7 @@ impl Drop for OpenImportTransaction<'_> {
 }
 
 /// A view used only while [`SqliteStorage::import_batch_transaction`] owns
-/// the outer transaction gate.
+/// the outer transaction lock.
 ///
 /// Each call commits a savepoint, not a database transaction. The view is
 /// intentionally narrow: the core import interpreter needs only study

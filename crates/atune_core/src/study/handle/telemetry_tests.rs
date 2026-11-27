@@ -246,7 +246,7 @@ fn run(name: &str) -> (usize, Vec<f64>) {
     (study.trial_count().unwrap(), drawn)
 }
 
-/// # Why this test opens the global gates first
+/// # Why this test initializes tracing's global filter state first
 ///
 /// The `seen > 0` guard below used to fail intermittently, and the hunt for
 /// why is worth keeping, because the two obvious answers were both wrong.
@@ -284,7 +284,7 @@ fn run(name: &str) -> (usize, Vec<f64>) {
 ///    own events still do not, which is what recomputing the global max
 ///    level from `NoSubscriber` would look like.
 ///
-/// [`open_global_gates`](crate::telemetry::tests::open_global_gates) is what the evidence pointed at instead, and it
+/// [`open_global_gates`](crate::telemetry::tests::open_global_gates) initializes that state, and it
 /// holds: **0 failures in 80** consecutive `--no-default-features` runs
 /// where about twelve were expected, plus 15 clean default-feature runs.
 /// `asked` stays, because it is the field that turned "sometimes red" into a
@@ -292,7 +292,7 @@ fn run(name: &str) -> (usize, Vec<f64>) {
 ///
 /// The same mechanism, and the same fix, reached `crates/atune/tests/
 /// remote_telemetry.rs` afterwards: a *scoped* capture in a fresh process
-/// is inaudible until something raises those gates, which there made the
+/// is inaudible until the global maximum level and callsite interests allow it, which there made the
 /// first test of that binary fail 10 runs out of 10 under
 /// `--test-threads=1`. The helper cannot be shared — they are different
 /// binaries — so it is written out twice, deliberately.

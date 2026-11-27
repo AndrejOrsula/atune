@@ -95,7 +95,7 @@ pub enum Error {
         detail: String,
     },
 
-    /// One arm of a parity pair could not be run, or printed no parity block.
+    /// One example in a parity pair could not run or printed no parity block.
     ///
     /// Kept separate from [`Error::Parity`] because the two mean different
     /// things: this is "the example did not produce a comparable answer", which
@@ -103,7 +103,7 @@ pub enum Error {
     /// examples that disagree.
     #[error("{origin}: {detail}")]
     Arm {
-        /// Which arm, spelled as the command that runs it.
+        /// Which example, spelled as the command that runs it.
         origin: String,
         /// What went wrong, and what to do about it.
         detail: String,
@@ -135,11 +135,11 @@ pub struct ParityMismatch {
     pub pair: String,
     /// The first key the two blocks disagree on, in printed order.
     pub key: String,
-    /// What the left-hand side is, e.g. `the Rust arm`.
+    /// What the left-hand side is, e.g. `the Rust example`.
     pub left_label: String,
     /// The left-hand value, rendered with its bits when it is a float.
     pub left: String,
-    /// What the right-hand side is, e.g. `the Python arm`.
+    /// What the right-hand side is, e.g. `the Python example`.
     pub right_label: String,
     /// The right-hand value, rendered with its bits when it is a float.
     pub right: String,
@@ -169,7 +169,7 @@ impl Error {
         }
     }
 
-    /// Reports an arm that did not produce a comparable answer.
+    /// Reports an example that did not produce a comparable answer.
     pub fn arm(origin: String, detail: String) -> Self {
         Self::Arm { origin, detail }
     }

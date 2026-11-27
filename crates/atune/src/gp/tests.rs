@@ -1,15 +1,12 @@
-//! In-crate goldens and behavioural tests for GP-EI.
+//! GP-EI tests.
 //!
-//! The exact numerical goldens for the pieces — [`logei`](super::logei),
+//! Numerical reference checks for [`logei`](super::logei),
 //! [`kernel`](super::kernel) and the [`linalg`](super::linalg) Cholesky — live
 //! in those submodules, where they can reach the private items; the
-//! [`erfcx`](super::erfcx) golden lives with the shared implementation in
-//! `atune_core::special`. This file pins the two things only the assembled
-//! module can show: the **GP posterior** against a hand/`mpmath`-computed
-//! kernel-algebra reference, and the
-//! **sampler behaviour** (determinism, the warmup fallback, define-by-run, and
-//! `contains` for every kind).
-// Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+//! [`erfcx`](super::erfcx) is tested with its shared implementation in
+//! `atune_core::special`. This file checks the assembled posterior against
+//! kernel algebra and tests sampler determinism, warmup, define-by-run, and
+//! support for every parameter kind.
 
 #![expect(
     clippy::excessive_precision,
@@ -40,10 +37,9 @@ fn close(got: f64, want: f64, tol: f64, what: &str) {
     );
 }
 
-/// THE GP POSTERIOR GOLDEN.
-///
-/// A small hand-computable case with **fixed** hyperparameters (bypassing the
-/// median heuristic via [`Gp::try_new_with_hyperparameters`]), asserting the posterior
+/// Checks the GP posterior against hand-computed kernel algebra. It uses fixed
+/// hyperparameters via [`Gp::try_new_with_hyperparameters`] to bypass the
+/// median heuristic, then compares the posterior
 /// `μ(x*)` and `σ²(x*)` against a 50-digit `mpmath` evaluation of the exact
 /// kernel algebra `μ = k*ᵀK⁻¹y`, `σ² = k(x*,x*) − k*ᵀK⁻¹k*`. This pins the
 /// Cholesky solve: a sign error in `α`, a transposed solve, or a wrong `k*`
@@ -95,13 +91,13 @@ fn gp_posterior_matches_the_kernel_algebra() {
     }
 }
 
-/// THE STANDARDIZED-FRAME GOLDEN.
+/// Checks standardization and inverse scaling.
 ///
-/// Every *other* posterior/logEI golden builds the GP through
+/// Other posterior/logEI tests build the GP through
 /// [`Gp::try_new_with_hyperparameters`], which pins `target_mean = 0` and
 /// `target_std = 1` — so the standardize / un-standardize round-trip is an
-/// identity no-op and is never actually exercised. This golden closes that gap:
-/// it fits a real [`Gp::try_new`] on **non-zero-mean, non-unit-scale** targets
+/// identity no-op and does not exercise scaling. This test fits [`Gp::try_new`]
+/// on non-zero-mean, non-unit-scale targets
 /// (`y = [10, 12, 8, 11]`, so `target_mean = 10.25` and
 /// `target_std = √(35/16) ≈ 1.479`), then pins three things a 60-dps `mpmath`
 /// reference computes *independently* from the documented equations:

@@ -24,8 +24,8 @@
 //! assertions, because those really are universal.
 //!
 //! Every threshold below is a **measured** rate with headroom, taken from a
-//! 64-seed sweep (`seeds 0..64`, the committed gates run `0..32`), so widening
-//! the seed set cannot turn the gate red on its own.
+//! 64-seed sweep (`seeds 0..64`, the committed tests run `0..32`), so widening
+//! widening the seed set alone cannot fail the test.
 //!
 //! | Claim | Measured over seeds `0..64` |
 //! |---|---|
@@ -33,7 +33,7 @@
 //! | …on the **multimodal** problem | **60/64** (`0.938`) outright, 58/64 (`0.906`) by ≥1.5×. Means `4.0593` against `13.4797` (3.3×); medians `3.1930` / `13.6459` (4.3×). Outright losses: seeds 18, 26, 52, 61 (4, matching 60/64). Two more miss only the ≥1.5× bar while still *winning* outright — seed 20 by 1.45× and seed 29 by 1.14× — which is what makes 58/64 clear wins rather than 60. |
 //! | DEHB reaches random's final quality for **materially fewer units** | ≥1.8× fewer on **60/64** (`0.938`), ≥1.5× on 62/64; median saving `5.0×`. On seed 35 it never reaches it at all — which is the same seed it loses outright on, not a separate failure. |
 //! | Replacing DE-bred configurations with **random ones on the identical ladder** loses the margin | **64/64**, every one by ≥1.5×; mean `3.9439` against DEHB's `0.2389` (16.5×) |
-//! | **Crippling the DE** loses the margin | DEHB beats the crippled sampler on **57/64** (`0.891`); means `0.2389` against `0.7601`. And the honest half: the crippled sampler still beats random on 61/64 — the multi-fidelity *schedule* earns most of the margin and the DE adds ~3× on top. Which gate catches which breakage was **verified by running this file against a broken sampler**, not assumed: with the differential step dead (`F = 0`, reference `CR` — the harsher, more realistic breakage) **6 of the 9 tests go red**, the headline among them (its ≥1.5× bar is cleared on only `27/32 = 0.844`, against the `0.90` gate; `53/64 = 0.828` on the wide sweep, and the 64-seed mean `1.1436 × 4 > 3.3079` fails the mean gate too). The fully collapsed `F = 0, CR = 0` variant still *passes* the headline (verified; mean `0.7601` — the schedule alone carries it) and is caught by [`a_crippled_de_loses_the_margin_the_schedule_does_not`] instead. |
+//! | **Crippling the DE** loses the margin | DEHB beats the crippled sampler on **57/64** (`0.891`); means `0.2389` against `0.7601`. And the honest half: the crippled sampler still beats random on 61/64 — the multi-fidelity *schedule* earns most of the margin and the DE adds ~3× on top. Which test catches which breakage was **verified by running this file against a broken sampler**, not assumed: with the differential step dead (`F = 0`, reference `CR` — the harsher, more realistic breakage) **6 of the 9 tests go red**, the headline among them (its ≥1.5× bar is cleared on only `27/32 = 0.844`, against the `0.90` test; `53/64 = 0.828` on the wide sweep, and the 64-seed mean `1.1436 × 4 > 3.3079` fails the mean threshold too). The fully collapsed `F = 0, CR = 0` variant still *passes* the headline (verified; mean `0.7601` — the schedule alone carries it) and is caught by [`a_crippled_de_loses_the_margin_the_schedule_does_not`] instead. |
 //! | DEHB beats a **full-fidelity TPE** | **does not hold, on either surface.** TPE wins 60/64 (`0.938`) on the smooth bowl (means `0.0281` against `0.2389`) *and* 46/64 on the multimodal one (means `2.2140` against `4.0593`) — DEHB takes 18/64 (`0.281`) there. An earlier eight-seed reading called the multimodal case "a coin flip" (4/8); the wider sweep says it is not. Asserted in that direction so nobody can read this oracle as "DEHB dominates". A cheap, smooth, noiseless surface where 160 exact full-budget evaluations fit in the budget is exactly the regime a model-based sampler owns; DEHB's slot is earned where a full-budget evaluation is an RL training run. |
 //!
 //! # Determinism honesty
@@ -45,8 +45,8 @@
 //! replayability, never trial-number-indexed determinism
 //! (`docs/concepts/determinism.md`). The objective uses `f64` transcendentals
 //! only through the problems' own arithmetic, and the headline claims are
-//! asserted as **margins and rates**, not as exact goldens, so a last-ULP wobble
-//! cannot flake the gate.
+//! asserted as **margins and rates**, not as exact reference values, so a last-ULP wobble
+//! cannot flake the test.
 
 #![expect(
     clippy::cast_precision_loss,
@@ -85,7 +85,7 @@ const WIDE_BUDGET: u64 = 2025;
 /// Asserts that `wins` out of `n` seeds is at least `min_rate`.
 ///
 /// The seed-robust replacement for a per-seed assertion. Stated as a *rate* and
-/// not a count so that widening the seed set cannot flip a gate on its own —
+/// not a count so that widening the seed set alone cannot fail the test —
 /// which is exactly what a per-seed universal did.
 fn assert_win_rate(wins: usize, n: usize, min_rate: f64, claim: &str) {
     let rate = wins as f64 / n as f64;
@@ -119,7 +119,7 @@ fn assert_matched(dehb: &MultiFidelityReport, baseline: &MultiFidelityReport) {
 /// a point it did not pay full price for.
 ///
 /// Measured over 64 seeds: DEHB wins 63/64 outright and 63/64 by ≥1.5×; means
-/// `0.2389` vs `3.3079`. The gates below are `0.90` and `4×`.
+/// `0.2389` vs `3.3079`. Thresholds below: `0.90` and `4×`.
 #[test]
 fn dehb_beats_random_search_at_a_matched_unit_budget() {
     let problem = MultiFidelity::try_new_with_bowl().unwrap();
@@ -376,7 +376,7 @@ fn random_configurations_on_the_same_ladder_lose_the_margin() {
 /// harsher breakage and is caught much more widely: running the whole file
 /// against it turns **6 of the 9 tests** red, including
 /// [`dehb_beats_random_search_at_a_matched_unit_budget`], whose ≥1.5× bar it
-/// clears on only 27/32 seeds against a `0.90` gate. Verified by doing it, not
+/// clears on only 27/32 seeds against a `0.90` threshold. Verified by doing it, not
 /// assumed.)
 #[test]
 fn a_crippled_de_loses_the_margin_the_schedule_does_not() {

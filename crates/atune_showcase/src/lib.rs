@@ -1,7 +1,7 @@
 //! The live atune browser demo.
 //!
 //! A seeded study tunes a real reinforcement learner in the page (the default
-//! `cartpole` problem,: Augmented Random Search training a CartPole-v1
+//! `cartpole` problem: Augmented Random Search training a CartPole-v1
 //! policy, one full training run per trial) or minimizes a 2-D test function
 //! (Rastrigin, Ackley, Rosenbrock, Himmelblau, or a custom formula) at a chosen
 //! pace while the page draws the sampled points over the problem's heatmap, a
@@ -22,10 +22,9 @@
 //! - `web` (wasm only) wires the semantic DOM controls, the eframe canvas,
 //!   visibility pausing, and the portfolio embed messages. It is started only
 //!   by the `atune_showcase` binary.
-//! - `page` (wasm, and host tests) holds the page's readable text and its
-//!   query: the run and view a link asks for and the share link. `web` shows
-//!   and reads them through the DOM, so host tests check them without a
-//!   browser.
+//! - `page` (wasm and host tests) holds page text, controls, view updates,
+//!   startup policy, and the model worker protocol. The browser adapters
+//!   supply the DOM and JavaScript operations.
 
 #[cfg(test)]
 use egui::{FullOutput, RawInput, Ui};

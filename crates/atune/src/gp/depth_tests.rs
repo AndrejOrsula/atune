@@ -3,7 +3,7 @@
 //!
 //! Each setting is off by default; the first test pins that turning on a
 //! setting that has nothing to act on reproduces the default output bit for
-//! bit, so the defaults (and every existing golden) are untouched.
+//! bit, so the defaults and existing reference values are unchanged.
 
 #![expect(
     clippy::cast_precision_loss,

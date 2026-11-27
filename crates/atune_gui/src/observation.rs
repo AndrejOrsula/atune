@@ -1,7 +1,7 @@
 //! Public read-only observation API for the study viewer.
 //!
-//! Renderer-neutral: nothing here names an egui type. The viewer's charts
-//! paint an observation through [`EguiChartsExt`](crate::EguiChartsExt).
+//! This API does not expose egui types. Paint an observation with the viewer's
+//! charts through [`EguiChartsExt`](crate::EguiChartsExt).
 
 use crate::data::StudyData;
 use crate::derived::Derived;
@@ -11,18 +11,15 @@ use core::mem;
 
 /// A read-only observation of one study in the viewer's display model.
 ///
-/// The seam other crates use to show a study they own without handing the
-/// viewer any mutable optimizer state: build it from a hydrated
-/// [`StudySnapshot`](atune_core::study::StudySnapshot),
-/// [`update`](Self::update) it with each new snapshot the owner takes, and
-/// paint it with the viewer's own charts through
-/// [`EguiChartsExt`](crate::EguiChartsExt). Each chart's geometry is derived on
-/// its first paint and kept until an update moves what it plots, so
-/// repainting an unchanged observation derives nothing.
+/// Other crates can use this to display a study without giving the viewer
+/// mutable optimizer state. Build an observation from a hydrated
+/// [`StudySnapshot`](atune_core::study::StudySnapshot), update it with each
+/// later snapshot, then paint it with [`EguiChartsExt`](crate::EguiChartsExt).
+/// Each chart's geometry is derived on first paint and kept until an update
+/// changes what it plots. Repainting unchanged data derives no geometry.
 ///
-/// Two observations are equal when they observe equal studies; the kept
-/// geometry is not part of an observation's value, and a clone starts without
-/// it.
+/// Observations are equal when their studies are equal. Kept chart geometry is
+/// not part of that value, and clones start without cached geometry.
 #[derive(Debug)]
 pub struct StudyObservation {
     data: StudyData,
@@ -40,18 +37,19 @@ impl StudyObservation {
         }
     }
 
-    /// Brings the observation up to `snapshot`, a later snapshot of the same
-    /// study in which only the trials numbered in `changed` differ from the
-    /// one it last observed — the trials the owner touched since.
+    /// Updates the observation to a later snapshot of the same study. `changed`
+    /// lists the trials that differ from the last snapshot.
     ///
-    /// A revision costs its delta, not the study: it copies the changed
-    /// trials and keeps the rest. The history and Pareto geometry stays while
-    /// no changed trial moves a plotted value (a new running trial, a report,
-    /// a pause, a failure) and is derived again on the next paint otherwise,
-    /// since both charts normalize every point over the whole study. A
-    /// snapshot that cannot be the successor — another study or objective
-    /// count, a changed trial it lacks, a new trial `changed` misses — is
-    /// observed from scratch, as [`new`](Self::new) would.
+    /// The update copies changed trials and keeps the rest. History and Pareto
+    /// geometry stays cached if those trials do not change plotted values, such
+    /// as when a trial starts running, reports progress, pauses, or fails. If a
+    /// plotted value changes, geometry is recalculated on the next paint
+    /// because both charts normalize points across the whole study.
+    ///
+    /// If `snapshot` cannot follow the previous one, the observation is rebuilt
+    /// as in [`new`](Self::new). This happens when it belongs to another study,
+    /// has a different objective count, omits a changed trial, or includes a
+    /// new trial missing from `changed`.
     pub fn update(
         &mut self,
         snapshot: &StudySnapshot,

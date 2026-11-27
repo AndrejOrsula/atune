@@ -462,7 +462,7 @@ fn failed_suggest_preserves_a_recoverable_session() {
         .assert()
         .success();
 
-    // The study-wide distribution gate fails only after the second trial has
+    // The study-wide distribution check fails only after the second trial has
     // been claimed; this is the real post-claim suggestion fault seam.
     atune()
         .args(["ask", "--study", &study, "x", "int(0,1)"])
@@ -839,7 +839,7 @@ fn a_timeout_kills_a_slow_child_and_fails_the_trial() {
 }
 
 /// A `--timeout` that is not positive, or so small that it rounds to a zero
-/// duration, is a usage error: the executor reads a zero timeout as no bound
+/// duration, is a usage error: the executor reads a zero timeout as no bound,
 /// so accepting one would run the child unbounded.
 #[test]
 fn a_timeout_that_rounds_to_zero_is_a_usage_error() {
@@ -1835,9 +1835,7 @@ fn run_with_sampler(
     (stdout, trials_json(&study))
 }
 
-/// `--sampler gp` and `--sampler cmaes` drive `atune run` to completion, and
-/// each sampler choice, at one seed, proposes its own sequence: none of the
-/// five is another one under a different name.
+/// With the same seed, each sampler proposes a different search.
 #[test]
 fn run_drives_each_sampler_choice_to_its_own_search() {
     let dir = TempDir::new().unwrap();

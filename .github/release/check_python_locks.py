@@ -77,11 +77,9 @@ LOCK_SPECS = (
     ),
 )
 
-# Where every universal resolution starts: CI's CPython 3.10. It is explicit
-# because uv otherwise takes the floor from the interpreter it discovers, and on
-# a host with uv-managed Pythons that is the newest of them rather than the
-# CPython on PATH. The floor is part of each lock's recorded
-# compile command.
+# Where every universal resolution starts: CI's CPython 3.10. The floor is
+# explicit because uv otherwise uses the newest discovered interpreter rather
+# than the CPython on PATH. It is part of each lock's recorded compile command.
 DEFAULT_PYTHON_FLOOR = "3.10"
 
 # Inputs whose packages need a newer Python than CI's: universal resolution
@@ -95,7 +93,7 @@ PYTHON_FLOORS = {
 }
 
 # CPU torch has platform-specific wheels, so this lock describes the actual
-# self-hosted Linux/X64 CPython 3.12 example gate rather than all wheel targets.
+# Linux x64 CPython 3.12 training examples rather than all wheel targets.
 CALLBACK_INPUT = Path(".github/release/python-callback-requirements.in")
 CALLBACK_ARGS = [
     "--python-version",

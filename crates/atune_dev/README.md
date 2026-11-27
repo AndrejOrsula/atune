@@ -1,34 +1,36 @@
 # `atune_dev`
 
-The repository's unpublished developer tool, invoked as `cargo dev` through
-`.cargo/config.toml`. It generates reference outputs from code and declared
-data; `--mode check` detects drift. It is not a shipped dependency.
+Repository tool invoked as `cargo dev` through `.cargo/config.toml`. It
+generates reference outputs; `--mode check` reports drift. It is not a runtime
+dependency.
 
 ## Commands
 
-| Command | What it asserts | Needs |
+| Command | What it checks | Prerequisites |
 |---|---|---|
-| `cargo dev generate-all --mode {write,check,dry-run}` | Checks or writes the twelve generated outputs: seven reference pages, four Python stubs, and `docs/api_links.yml` | the workspace |
-| `cargo dev check-parity` | Both arms of every `examples/parity.toml` pair print bit-identical `atune-parity/1` blocks | the Python wheel installed |
-| `cargo dev check-parity --rust-golden` | Each Rust arm matches its committed golden under `goldens/parity/`; no Python needed | the workspace |
-| `cargo dev run-examples` | Every example under `examples/rust/` runs | the workspace |
-| `cargo dev check-api-links` | API-map Rust paths resolve in rustdoc; facade pages are claimed; Python and CLI anchors exist | a fresh `cargo doc` and built `site/` |
-| `cargo dev check-guide-links` | Each prose citation of the guide names an existing `docs/**/*.md` page | nothing |
-| `cargo dev check-lints` | `atune_py`'s lint table mirrors the workspace table, its `unsafe` matches the recorded inventory, and source suppression counts stay at or below ceilings that only go down | nothing |
+| `cargo dev generate-all --mode {write,check,dry-run}` | Generated reference pages, Python stubs, and API map | Workspace |
+| `cargo dev check-parity` | Rust and Python `atune-parity/1` outputs | Python wheel installed |
+| `cargo dev check-parity --rust-golden` | Rust examples against saved reference output | Workspace |
+| `cargo dev run-examples` | Rust examples | Workspace |
+| `cargo dev check-api-links` | Rust, Python, and CLI API links | Fresh `cargo doc` and built `site/` |
+| `cargo dev check-guide-links` | Prose links to guide pages | None |
+| `cargo dev check-lints` | Python lint settings, unsafe inventory, suppression limits | None |
 
-See [`src/main.rs`](src/main.rs) or `cargo dev <command> --help` for flags and
-failure behavior.
+See [`src/main.rs`](src/main.rs) or `cargo dev <command> --help` for options;
+the [contributor guide](../../docs/project/contributing.md#checks) lists
+repository checks.
 
-## Where the sources of truth live
+<a id="where-the-sources-of-truth-live"></a>
 
-Generators in `src/generate_all.rs` read code registries,
-`pystub_types.toml`, and `env_public.toml`. Edit their source, then run
-`cargo dev generate-all --mode write`; do not hand-edit outputs. Gates are
-documented in [Contributing](../../docs/project/contributing.md).
+## Generator inputs
 
-The optional Python Optuna adapter keeps annotations in shipped `.py` source.
-`pystub` checks its exports and parameters against `pystub_types.toml`; API
-link generation uses the same surface. Generation needs no installed Optuna.
+Generators read code registries, `pystub_types.toml`, and `env_public.toml`.
+Edit those inputs, then run `cargo dev generate-all --mode write`; do not edit
+generated files by hand.
+
+The Python Optuna adapter's annotations live in shipped `.py` source.
+`pystub` checks its exports and parameters against `pystub_types.toml`. API link
+generation needs no installed Optuna.
 
 ## License
 

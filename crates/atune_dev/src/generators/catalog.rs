@@ -2,10 +2,9 @@
 //! module re-export lists.
 //!
 //! **Which list.** The facade exports its catalogue flat at the crate root
-//! (`atune::Random`) and again inside `atune::{sampler,scheduler,storage}`. This generator
-//! names the **module** lists as the
-//! source of truth, because those are the paths the guide links to and the only
-//! ones that carry the feature-gated entries — `atune::storage::SqliteStorage`
+//! (`atune::Random`) and again inside `atune::{sampler,scheduler,storage}`. The module
+//! lists are the source of truth, because those are the paths the guide links to and the only
+//! ones that include feature-dependent entries — `atune::storage::SqliteStorage`
 //! exists, `atune::SqliteStorage` does not.
 //!
 //! **Why this generator fails rather than reconciles.** The two lists were once
@@ -73,7 +72,7 @@ const SECTIONS: &[Section] = &[
         module: "storage",
         trait_name: "Storage",
         heading: "Storage backends",
-        lead: "Choose a backend for its deployment needs. All pass the same conformance suite.",
+        lead: "Use memory for one process, SQLite for durable local studies, JournalStorage to share across processes, or RemoteStorage with `atune serve`.",
     },
 ];
 
@@ -124,10 +123,10 @@ struct Export {
     name: String,
     /// The path it comes from, e.g. `atune_core::sampler` or `crate::gp`.
     from: String,
-    /// The feature that gates it, when one does.
+    /// The feature that enables it, when applicable.
     feature: Option<String>,
-    /// Whether it carries any `#[cfg]` at all — so a gate this generator cannot
-    /// read is an error rather than an entry published as unconditional.
+    /// Whether any `#[cfg]` condition applies, including ones the generator
+    /// cannot display.
     gated: bool,
 }
 
@@ -170,7 +169,7 @@ fn facade_modules(lib: &SourceFile) -> BTreeMap<String, Vec<Export>> {
     modules
 }
 
-/// Flattens one `pub use` into its leaf names, keeping the path and the gate.
+/// Flattens one `pub use` into its leaf names, keeping the path and condition.
 fn collect_exports(use_item: &ItemUse, into: &mut Vec<Export>) {
     if !matches!(use_item.vis, Visibility::Public(_)) {
         return;
@@ -331,7 +330,7 @@ fn render_section(
         Error::unclassifiable(
             GENERATOR,
             format!(
-                "the facade declares no `pub mod {}`, so the module list for the {} \
+                "the facade declares no `pub mod {}`, so the source of truth for the {} \
                  catalogue does not exist",
                 section.module, section.heading
             ),
@@ -394,7 +393,7 @@ fn render_section(
     Ok(())
 }
 
-/// How a table cell says which feature gates an entry.
+/// How a table cell shows the feature that enables an entry.
 ///
 /// # Errors
 ///
@@ -409,8 +408,8 @@ fn feature_cell(entry: &Export) -> Result<String> {
         (None, true) => Err(Error::unclassifiable(
             GENERATOR,
             format!(
-                "the re-export of `{}` carries a `#[cfg]` that is not a single `feature = \"…\"`; \
-                 teach the `catalog` generator how to show that condition before shipping it",
+                "the re-export of `{}` has a `#[cfg]` other than one `feature = \"…\"`; \
+                 teach the `catalog` generator to show that condition before shipping it",
                 entry.name
             ),
         )),
@@ -603,8 +602,7 @@ mod tests {
 
     #[test]
     fn every_catalogued_trait_has_its_implementors_listed() {
-        // The invariant turns into a gate: what implements the trait and what
-        // the facade module exports must be the same set of names.
+        // Every trait implementation must appear in the facade module's exports.
         let facade = rust_source::walk(GENERATOR, "crates/atune/src").unwrap();
         let core = rust_source::walk(GENERATOR, "crates/atune_core/src").unwrap();
         let found = super::implementors(&facade, &core);
@@ -642,7 +640,10 @@ mod tests {
         ] {
             assert!(rendered.contains(expected), "{expected} missing");
         }
-        assert!(rendered.contains("`sqlite`"), "the feature gate is shown");
+        assert!(
+            rendered.contains("`sqlite`"),
+            "the enabling feature is shown"
+        );
         assert!(
             !rendered.contains("| `Decision` |"),
             "a non-implementor is not a catalog entry"

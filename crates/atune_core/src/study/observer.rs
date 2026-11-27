@@ -145,8 +145,8 @@ pub enum StudyEvent {
 /// remains committed; observer delivery does not provide rollback. With
 /// `panic = "abort"`, a panic aborts the process.
 ///
-/// Events can be delivered from inside the study's finalization, so an
-/// observer must not wait on the study's workers: not on a
+/// Events can be delivered from inside finalization, so an observer must not
+/// wait on the study's workers: not on a
 /// [`Study::optimize`](crate::study::Study::optimize) of the same study (for
 /// example by joining the thread running it), whose `ask` is refused with
 /// backpressure until delivery returns and retries rather than fails, and not

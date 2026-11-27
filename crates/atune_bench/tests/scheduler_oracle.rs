@@ -3,12 +3,12 @@
 //! happened.
 //!
 //! A pruner that stops a would-have-won trial still "runs"; the whole point of
-//! this gate is to catch that. Every scenario here is a hand-constructed set of
+//! this test is to catch that. Every scenario here is a hand-constructed set of
 //! [`LearningCurve`]s whose outcome is *knowable*: the curves and the sequential
 //! (single-worker) completion order fix the competitor set the scheduler sees at
 //! each decision point, so the pruned set is exact and reproducible
 //! (`docs/concepts/determinism.md`). This is **not** oniro: the schedulers
-//! are validated on synthetic curves here, so the gate needs no live training
+//! are validated on synthetic curves here, so the test needs no live training
 //! run.
 //!
 //! The curves are **maximization** return curves (values climb), so every study

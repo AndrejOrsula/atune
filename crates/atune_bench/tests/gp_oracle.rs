@@ -6,7 +6,7 @@
 //!
 //! # The two kinds of claim
 //!
-//! - **Exact goldens.** `erfcx`, `log_h` and the GP posterior are pinned
+//! - **Reference values.** `erfcx`, `log_h` and the GP posterior are checked
 //!   to 50-/60-digit `mpmath` references (equivalently `scipy.special`), computed
 //!   *independently* of the production code. These are hard equalities to a
 //!   tolerance; injecting the classic errors reddens them. (The full error-injection
@@ -28,9 +28,9 @@
 //!
 //! GP-EI pulls `faer`, and it lives in the `atune` **facade**, never in
 //! `atune_core`. That `atune_core` gains no `faer` edge in any feature
-//! combination is a gate command, not a unit test:
+//! run this feature combination with:
 //! `cargo tree -p atune_core --all-features | grep -c faer` is `0`, and the wasm
-//! and `--no-default-features` gates stay green.
+//! and `--no-default-features` configurations pass.
 
 #![expect(
     clippy::excessive_precision,
@@ -63,7 +63,7 @@ fn close(got: f64, want: f64, tol: f64, what: &str) {
     );
 }
 
-/// THE erfcx GOLDEN: the scaled complementary error function against a
+/// erfcx REFERENCE VALUE: the scaled complementary error function against a
 /// 50-dps `mpmath` reference, spanning the direct branch (x ≤ 20) and the
 /// asymptotic-series branch (x ≥ 30).
 #[test]
@@ -83,7 +83,7 @@ fn erfcx_golden() {
     assert!((30.0_f64 * 30.0).exp().is_infinite() && gp::erfcx(30.0).is_finite());
 }
 
-/// THE logEI GOLDEN: `atune::gp::log_h(u)` across all three branches against a
+/// logEI REFERENCE VALUE: `atune::gp::log_h(u)` across all three branches against a
 /// 60-dps `mpmath` reference, and the mandate demonstrated — naive `EI`
 /// underflows to exactly 0 at `u ≈ -1000` while logEI stays finite.
 #[test]
@@ -123,7 +123,7 @@ fn libm_erfc(x: f64) -> f64 {
     gp::erfcx(x) * (-x * x).exp()
 }
 
-/// THE GP POSTERIOR GOLDEN: a hand-computable 2-point case with fixed
+/// GP POSTERIOR REFERENCE VALUE: a hand-computable 2-point case with fixed
 /// hyperparameters (bypassing the median heuristic), posterior `μ`/`σ²` against
 /// a 50-dps `mpmath` evaluation of `μ = k*ᵀK⁻¹y`, `σ² = k(x*,x*) − k*ᵀK⁻¹k*`.
 /// The asymmetric test points are what pin the Cholesky sign.
@@ -517,7 +517,7 @@ fn gp_mle_default_run_is_reproducible() {
 
 /// The definitive seed-sweep distribution for the MLE ablation: the full `0..64`
 /// sweep at `budget = 40`, printing both arms' means and the win-rate. `#[ignore]`d
-/// because the MLE fit over 64×40 trials is too slow for the standard gate — the
+/// because the MLE fit over 64×40 trials is too slow for the standard test run — the
 /// fast [`gp_mle_beats_median_heuristic_on_the_anisotropic_bowl`] carries the
 /// asserted claim, and this one is the human-run confirmation.
 ///

@@ -1,29 +1,27 @@
 # Why atune
 
-When a `model.fit()` trial takes hours, tuner overhead is noise. atune targets
-the cases where that changes: native or millisecond-scale training loops,
-in-loop tuning, or deployment as one binary.
+When `model.fit()` takes hours, tuner overhead is noise. atune targets native
+or millisecond-scale loops, in-loop tuning, and single-binary deployment.
 
-This page describes capabilities, not superiority. Comparisons and citations
-live on [Benchmarks](benchmarks.md) and [Prior art](prior-art.md).
+[Benchmarks](benchmarks.md) reports measurements. [Prior art](prior-art.md)
+compares tools and sources.
 
-Every capability below is implemented and test-gated; atune is not yet released
-([Install](../tutorial/install.md)).
+The capabilities below are available through the interfaces described in the
+[install guide](../tutorial/install.md).
 
 ## The unusual things
 
 ### The core is compiled, and it runs where Python cannot
 
-Studies, trials, spaces, four plugin seams and stateless samplers live in a
-small-dependency Rust crate that compiles to `wasm32-unknown-unknown`. CI's
-`wasm` job runs
+Studies, trials, spaces, four plugin interfaces, and stateless samplers live in
+a Rust crate that compiles to `wasm32-unknown-unknown`. CI's `wasm` job runs
 `cargo check -p atune_core --target wasm32-unknown-unknown --no-default-features`
 on every change, so anything that reaches for a clock, a file or a thread inside
 the core fails the build. Everything that needs an operating system lives behind
 a cargo feature.
 
-The objective runs as a function in the user's process, without a subprocess or
-hot-path interpreter; trials use real threads, not a global lock.
+The objective runs in the user's process without a subprocess or hot-path
+interpreter. Trials use threads, not a global lock.
 
 ### Determinism is a contract, not a best effort
 
@@ -32,27 +30,23 @@ trial *n*'s parameters depend only on the study seed and *n*. Thread count then
 changes only elapsed time. [Determinism](../concepts/determinism.md) states the
 contract and its limits.
 
-Tests assert equal parameter sequences on 1 and 4 threads. A **cross-language
-parity gate** also runs seven Rust/Python examples and compares trial numbers,
-parameters and objective values as raw `f64` bits.
+Tests assert equal parameter sequences on 1 and 4 threads. The **cross-language
+parity check** runs seven Rust/Python examples and compares trial numbers,
+parameters, and objective values as raw `f64` bits.
 
 ### Search spaces come from a type, or from a file
 
-Three ways to declare a space, one engine underneath:
-
 - **`#[derive(Space)]`** on a plain configuration struct — ranges, log scales,
   steps and choices as attributes, checked at compile time.
-- **A space DSL** — `name = "uniform(0, 1)"`-style strings parsed by
-  `parse_schema`, so a program can keep its space beside its own configuration
-  (for example a `[space]` table it reads from TOML) and hand the pairs to
-  atune; atune itself loads no file. The grammar is on the
+- **A space DSL** — `name = "uniform(0, 1)"` strings parsed by `parse_schema`.
+  A program can keep the space beside its configuration (for example in a TOML
+  `[space]` table) and pass the pairs to atune. atune loads no file. See the
   [space DSL reference](../reference/space-dsl.md).
 - **Define-by-run** — `trial.suggest_f64("lr", …)` inside the objective, for
   spaces whose shape depends on earlier draws.
 
-Parameters are keyed by **name** and carry a typed value model rather than being
-collapsed into one numeric union, which is what lets a study be resumed and
-correlated across processes.
+Parameters are keyed by **name** and retain typed values, allowing studies to
+resume and correlate across processes.
 
 ### A wrong range can fix itself while the study runs
 
@@ -62,9 +56,8 @@ documents its limits, replay behavior and sampler compatibility.
 
 ### The reinforcement-learning protocol is part of the study
 
-The study can own a multi-seed evaluation protocol. The
-[protocol](../howto/multi-seed-rl-protocol.md) is the recipe;
-[RL evidence](rl-evidence.md) explains why.
+The study can own a multi-seed evaluation protocol. See the
+[protocol](../howto/multi-seed-rl-protocol.md) and its [RL evidence](rl-evidence.md).
 
 ### Schedulers pause, fork and mutate — they do not only prune
 
@@ -73,23 +66,22 @@ The [catalog](../reference/catalog.md) lists the schedulers;
 
 ### A tuner small enough to live inside the training loop
 
-{{ api("atune::OnlineTuner") }} adapts hyperparameters *between updates of a single run* instead of
-across trials. It is a different shape of tuning from a study, and it is in the
-same library; whether a particular loop meets its latency budget depends on the
-objective and deployment, not on an unmeasured promise here.
+{{ api("atune::OnlineTuner") }} adapts hyperparameters *between updates of a
+single run*. Meeting a loop's latency budget depends on the objective and deployment.
 
-### One core, three surfaces, and a way out
+<a id="one-core-three-surfaces-and-a-way-out"></a>
 
-The Rust library, the Python package and the `atune` binary are three front ends
-over the same core, and none of them is the "real" one. The CLI tunes a program
-that reads environment variables and prints a number, in any language, with no
-bindings at all. The [Optuna interop guide](../howto/optuna-interop.md) covers
-moving studies between atune and Optuna.
+### One core, three ways to use it
+
+The Rust library, Python package, and `atune` binary use the same core. The CLI
+can tune programs in any language that reads environment variables and prints a
+number. It needs no language bindings. The
+[Optuna interop guide](../howto/optuna-interop.md) covers moving studies between
+atune and Optuna.
 
 ## What atune is not
 
-Stated as plainly as the capabilities, because a tool that claims no boundary
-usually has one anyway:
+The library does not provide:
 
 - **Not a numerical-optimisation library.** Gradient-based and local
   optimisation belong elsewhere; atune implements the algorithms

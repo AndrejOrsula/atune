@@ -1,76 +1,16 @@
 #!/usr/bin/env python3
-"""Distil a kurobako run into the committed benchmark artifacts.
+"""Summarize a kurobako run and render its benchmark report.
 
-`kurobako run` emits one JSON record per study with every trial in it, which at
-suite scale is tens of megabytes — regenerable, so not something to keep in git.
-This script reduces it to two things that are worth keeping:
-
-* `summary.json` — per (solver, problem): the mean best-so-far curve and the
-  per-repeat final values **keyed by seed**, plus the provenance (versions,
-  seed, repeats, and measured environment) the page cites. A few hundred
-  kilobytes, and enough to redraw the page without the raw run.
-* `benchmark.html` — a self-contained page (inline SVG, no scripts, no fonts,
-  no network) for publishing. The explanation page's marked aggregate and
-  Ackley tables are rendered from the same summary by `--write`.
+`summary.json` stores curves, per-seed results, and run provenance.
+`benchmark.html` and the marked tables on the explanation page render from that
+summary. Use `--summary` to regenerate reports without running a benchmark.
 
 Usage:
-    ./summarize.py --result out/result.json --out bench/ # distil + render
-    ./summarize.py --summary bench/summary.json --out bench/ # re-render only
-    ./summarize.py --summary bench/summary.json --check # check generated outputs
-    ./summarize.py --summary bench/summary.json --write # update generated outputs
+    ./summarize.py --result out/result.json --out bench/            # distil + render
+    ./summarize.py --summary bench/summary.json --out bench/        # re-render only
+    ./summarize.py --summary bench/summary.json --check             # check generated outputs
+    ./summarize.py --summary bench/summary.json --write             # update generated outputs
 
-Deliberately dependency-free: it runs on a bare Python 3 with no venv, so the
-page can be rebuilt on any machine that has the summary.
-
-# The statistics, and why these
-
-Raw objective values are incomparable across problems (Sphere lives near 0,
-Rastrigin in the tens), so a cross-problem aggregate has to be scale-free. Three
-are reported, each answering a different question and each with a different
-failure mode, so a claim that survives all three is not a normalization artifact:
-
-* **mean best ± sd, per problem** — the raw, uninterpreted measurement.
-* **normalized score** — per (problem, repeat) cell, min-max the arms' finals to
-  [0, 1] (0 = best arm in that cell), then average. Scale-free, but a single
-  outlier arm compresses the rest. A cell where every arm ties is *dropped*
-  rather than scored: scoring it 0 for everyone would hand every arm a free best
-  place, and scoring it 1 a free worst one.
-* **paired win rate vs a reference arm** — the fraction of (problem, repeat)
-  cells where the arm's final beats the reference's. kurobako gives every arm
-  the same seed for a given (problem, repeat), so the comparison is genuinely
-  paired; ties count as half a win. Insensitive to scale and to outliers, but
-  blind to the *size* of a win.
-
-Beside the win rates, each arm's aggregate entry carries `paired_tests` — per
-opponent (the baseline and the reference arm) and per problem, the seed-paired
-counts, median difference and a two-sided Wilcoxon signed-rank test ported
-from the multi-objective suite (`src/bin/atune_mo_suite/stats.rs`) — and
-`promotion`, the benchmark's verdict per opponent: promoted only if the arm loses no
-problem (significantly worse at α = 0.05) and wins at least half (a paired win
-rate above one half). The page shows the verdicts; `problem_outcome` documents
-how the promotion rule is interpreted.
-
-Three things this file gets deliberately right, each of which was wrong in an
-earlier draft and silently moved the published table:
-
-1. **Repeats are aligned by seed, never by arrival order.** `kurobako run
-   --parallelism N` writes studies as they *finish*, so a cell's records arrive
-   in an order that depends on machine timing. Pairing a sorted seed list
-   against an arrival-ordered value list attributes finals to the wrong seed and
-   makes the whole table non-reproducible across machines. Seeds and finals are
-   therefore carried together from the first read to the last.
-2. **A problem that is a reparameterization of another is not a second
-   problem.** kurobako's `ln` wrapper turns a `UNIFORM [a, b]` axis into
-   `LOG_UNIFORM [eᵃ, eᵇ]` and evaluates `f(ln x)`, so any sampler that works
-   uniformly in log space produces the *same* trials as on the unwrapped
-   problem. It is valuable protocol coverage and worthless as an independent
-   data point — counting it doubles the weight of one landscape. Such problems
-   are detected from the data (identical finals for every arm), reported, and
-   excluded from the aggregates.
-3. **Arms are only compared where they all ran.** An arm that declines a problem
-   (atune's CMA-ES refuses a space with no continuous axis) would otherwise be
-   averaged over an easier subset than its rivals. The aggregate runs over the
-   problems every arm ran; the rest are listed with who abstained.
 """
 
 import argparse
@@ -608,7 +548,7 @@ def _matching_finals(here, there):
     return matched, compared
 
 
-# --- seed-paired significance and the verdict --------------------
+# --- seed-paired significance and comparison criterion ----------------------
 #
 # A port of `src/bin/atune_mo_suite/stats.rs` (`wilcoxon`, `exact_p`,
 # `normal_p`, `median`, `paired`), which matches
@@ -616,7 +556,7 @@ def _matching_finals(here, there):
 # alternative="two-sided")`. The unit tests pin it to numbers printed by that
 # Rust code, so change the two together.
 
-# The significance level for the promotion criterion's "loses no problem".
+# The significance level for identifying a statistically supported loss.
 ALPHA = 0.05
 # The largest non-zero-difference count the exact null distribution is used
 # for (`stats.rs` `EXACT_MAX_N`).
@@ -708,14 +648,12 @@ def wilcoxon(diffs):
 def problem_outcome(paired):
     """Whether one problem's seed-paired comparison is `won`, `lost` or neither.
 
-    The promotion rule ("loses no problem to the current default (paired Wilcoxon, α = 0.05)
-    and wins at least half") names the test for a loss but not for a win, and
-    the Rust MO suite reports the same two numbers per comparison (win rate,
-    Wilcoxon) without a verdict. Read here as: a problem is **lost** when the
+    The Rust multi-objective suite reports paired win rates and Wilcoxon
+    statistics without assigning outcomes. A problem is **lost** when the
     two-sided test rejects at `p < ALPHA` and the arm's rank sum is the smaller
-    one (`W⁺ < W⁻`, the arm is worse); it is **won** otherwise when the
-    suite's paired win rate, ties counting half, is above one half. A win
-    cannot require significance: the two-seed suite has exact `p ≥ 0.5`.
+    one (`W⁺ < W⁻`, the arm is worse). It is **won** when the suite's paired
+    win rate, with ties counting half, exceeds one half. A win does not require
+    statistical significance because a two-seed exact test has p ≥ 0.5.
     """
     test = paired["wilcoxon"]
     if test["p_value"] < ALPHA and test["w_plus"] < test["w_minus"]:
@@ -754,7 +692,7 @@ def paired_comparison(arm, opponent):
 
 
 def promotion_verdict(per_problem):
-    """The benchmark promotion verdict over `{problem: paired_comparison(...)}`.
+    """Apply the comparison criterion to `{problem: paired_comparison(...)}`.
 
     Promoted only when the arm loses no problem and wins at least half of the
     problems compared; with no problem compared there is nothing to promote.
@@ -927,7 +865,7 @@ def _solver_stats(summary, solver, normalized, ranks, wins, counts, paired_tests
         # it is unseeded (an unscrambled QMC sequence ignores the seed), so
         # its repeats are one sample shown n times.
         "deterministic": _is_deterministic(summary, solver),
-        # Per-opponent, per-problem seed-paired test and benchmark promotion verdict.
+        # Per-opponent, per-problem seed-paired tests and comparison verdict.
         "paired_tests": {
             opponent: dict(by_problem) for opponent, by_problem in paired_tests.items()
         },
@@ -994,34 +932,24 @@ PALETTE = [
 ]
 
 CAVEATS = [
-    "These are synthetic single-objective problems from sigopt's evalset, not RL workloads. "
-    "They measure the <em>samplers</em>; atune's schedulers (ASHA, median, DEHB, PBT, PB2, "
-    "FreezeThaw) and the whole multi-fidelity path are not exercised here — no pruning, no "
-    "intermediate values.",
-    "The problem set and the seed were fixed before any result was read, and the script that "
-    "produced them is committed next to this page. Two changes were made to that set after it "
-    "was written, both forced by harness errors before any measurement: Rastrigin and "
-    "RosenbrockLog moved to the only dimensions kurobako defines them at (8 and 11), and the "
-    "all-integer problem moved into its own sub-matrix because atune's CMA-ES refuses a space "
-    "with no continuous axis and a refusing arm aborts the entire run.",
-    "Optuna runs at its library defaults (<code>TPESampler(multivariate=False, "
-    "n_startup_trials=10)</code>). atune's TPE is a different TPE — same startup count and "
-    "candidate count, different quantile rule — so <code>atune-tpe</code> vs "
-    "<code>optuna-tpe</code> compares two implementations of an algorithm family, not one "
-    "algorithm in two languages.",
-    "Optuna's <code>GPSampler</code> — the natural counterpart to <code>atune-gp</code> — is "
-    "absent because it requires <code>torch</code>, which this benchmark environment does not "
-    "carry. Read <code>atune-gp</code> against <code>optuna-tpe</code> and "
-    "<code>optuna-cmaes</code>.",
+    "The suite measures samplers on synthetic single-objective problems from sigopt's evalset. "
+    "It does not cover RL workloads, schedulers, pruning, intermediate values, or multi-fidelity.",
+    "The problem set and seed were fixed before results were read. Rastrigin and RosenbrockLog "
+    "use kurobako's supported dimensions (8 and 11). The all-integer problem runs separately "
+    "because CMA-ES rejects spaces without a continuous axis, and a rejected arm aborts the run.",
+    "Optuna uses <code>TPESampler(multivariate=False, n_startup_trials=10)</code>. Atune TPE "
+    "uses the same startup and candidate counts with a different quantile rule. The run "
+    "omitted Optuna's <code>GPSampler</code> because <code>torch</code> was unavailable. "
+    "Compare <code>atune-gp</code> with <code>optuna-tpe</code> and <code>optuna-cmaes</code>.",
     "<code>atune-auto</code> is told the trial budget (<code>--budget</code>) because kurobako "
     "never transmits it and that arm's rule ladder is budget-dependent. No other arm receives "
     "it, and Optuna 4.9 has no equivalent auto-selector.",
-    "Solver time is ask+tell only, and the arms pay different harness costs: kurobako's own "
-    "random solver runs in-process, atune's arms are a subprocess exchanging JSON lines, and "
-    "the Optuna arms add a Python round-trip per message. It is reported, never ranked on.",
-    "No confidence intervals: the aggregates are point estimates over the repeats shown. The "
-    "only significance test is the per-problem Wilcoxon signed-rank test behind the "
-    "promotion verdict, run against the baseline and the reference arm only.",
+    "Solver time covers ask and tell. kurobako random runs in-process, atune uses a subprocess "
+    "with JSON lines, and Optuna adds a Python round-trip per message. Harness costs differ, "
+    "so the page does not rank solver time.",
+    "Aggregates are point estimates over the shown repeats, with no confidence intervals. "
+    "The paired comparison criterion uses per-problem Wilcoxon signed-rank tests only "
+    "against the baseline and reference arms.",
 ]
 
 
@@ -1618,7 +1546,7 @@ code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.9em; 
 
 
 def _verdict_cell(verdict):
-    """One verdict as a table cell: `promote` or `no`, with its counts."""
+    """One comparison verdict as a table cell: `promote` or `no`, with counts."""
     if verdict is None:
         return "—"
     return "{word} (won {won}/{problems}, lost {lost})".format(
@@ -1647,7 +1575,7 @@ def _aggregate_row(solver, stats, base):
 
 
 def _verdict_rows(summary, agg, base):
-    """The verdict table body, one row per arm."""
+    """The comparison verdict table body, one row per arm."""
     return "".join(
         "<tr><td><code>{s}</code></td><td>{b}</td><td>{f}</td></tr>".format(
             s=solver,
@@ -1774,11 +1702,10 @@ ordering them by name; win rates are paired by seed, a tie counting as half.</p>
 <tbody>{rows}</tbody></table></div>
 <div class="note">Left out of the aggregate:<ul>{left_out or '<li>nothing</li>'}</ul></div>
 
-<h2>Promotion verdict</h2>
-<p class="lede">Per problem, a two-sided Wilcoxon signed-rank test on the seed-paired
-differences: a problem is lost when the arm is worse at <code>p &lt; {ALPHA}</code> and won
-when its paired win rate is above one half. An arm is promoted over an opponent only if it
-loses no problem and wins at least half of them.</p>
+<h2>Paired comparison summary</h2>
+<p class="lede">A two-sided Wilcoxon signed-rank test compares seed-paired differences per problem.
+A loss is worse performance at <code>p &lt; {ALPHA}</code>; a win has paired win rate above
+one half. An arm meets the comparison criterion only if it loses no problems and wins at least half.</p>
 <div class="scroll"><table>
 <thead><tr><th>Arm</th><th>vs <code>{base}</code></th><th>vs <code>{REFERENCE}</code></th>
 </tr></thead>
@@ -1788,7 +1715,7 @@ loses no problem and wins at least half of them.</p>
 <div class="legend">{legend}</div>
 <div class="grid-plots">{plots}</div>
 
-<h2>How to read this</h2>
+<h2>Caveats</h2>
 <div class="note"><ul>{caveats}</ul></div>
 
 <p class="note">Generated by <code>crates/atune_bench/bench/summarize.py</code>; run seed
@@ -1822,7 +1749,7 @@ def build_meta(summary, args) -> dict:
         "problem_versions": ", ".join(provenance.get("problem_versions") or ["?"]),
         "optuna_version": optuna or "(absent)",
         "run_date": run.get("date") or args.run_date,
-        "run_commit": run.get("commit") or args.commit,
+        "run_commit": run.get("commit") or getattr(args, "commit", ""),
     }
 
 

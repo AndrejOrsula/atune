@@ -11,25 +11,22 @@
 //!
 //! # The one rule that decides a Rust link, encoded rather than answered
 //!
-//! a symbol from a **published** crate, on a **released** site version,
+//! A symbol from a **published** crate, on a **released** site version,
 //! links to `docs.rs/<crate>/<version>/…`, which is where a Rust reader goes by
 //! reflex; everything else — the `dev` version, and any symbol from a
 //! `publish = false` crate — links to that version's `/api/rust/`, which is built
 //! for *every* site version precisely so the unpublished crates have a reference
 //! at all.
 //!
-//! Nothing is released yet, so today every Rust symbol resolves to the
-//! self-hosted form. That is an *answer*, and the answer is not what this
-//! generator writes. It writes the two URL templates and the two crate lists —
-//! read from each manifest's own `publish` key — and the resolver applies them
-//! against the version being built. Publishing `atune 0.1` therefore changes no
-//! byte of this file and no line of any page: it changes which branch the
-//! resolver takes.
+//! Before a release, Rust symbols resolve to the repository's `dev` rustdoc
+//! tree. The generator writes URL templates and crate lists, read from each
+//! manifest's `publish` key; the resolver applies them for the version being
+//! built. A release changes which template is selected, not this map's format.
 //!
 //! # Three registries, no wheel
 //!
 //! - **Rust**: the facade's own re-export lists in `crates/atune/src/lib.rs`, the
-//!  same registry the `catalog` generator reads. A name is followed to its
+//!   same registry the `catalog` generator reads. A name is followed to its
 //!   declaration to learn its *kind*, because rustdoc's file name is
 //!   `struct.Foo.html` / `trait.Foo.html` / `fn.foo.html` / `foo/index.html`, and
 //!   a kind this generator cannot determine is an error rather than a guess.
@@ -38,13 +35,6 @@
 //!   wheel** — see the note below.
 //! - **CLI**: `atune_cli::Cli::command()`, the same clap tree the `cli` generator
 //!   walks, so a command appears in the map because clap knows about it.
-//!
-//! This generator was once recorded as needing a **built wheel**, which is why it
-//! alone was to wait for `docs.yml`. Measured: it does not. The Python half of the
-//! map is the module's `__all__` and its classes' members, which
-//! `append_to_inittab!` + `Python::initialize()` deliver in-process exactly as they
-//! do for `pystub`. That leaves the full **twelve-generator** registry checkable in
-//! the fast per-push gate.
 //!
 //! # Where a Rust re-export's page actually lives
 //!

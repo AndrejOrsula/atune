@@ -1,29 +1,21 @@
-//! Worker lifetime, readiness queue, and repaint notifications.
+//! Browser worker lifetime and repaint notifications.
 
 use std::cell::RefCell;
-use std::fmt::{Debug, Formatter};
+use std::fmt::{self, Debug, Formatter};
 use std::rc::Rc;
-use std::{fmt, mem};
 
+use web_sys::wasm_bindgen::JsCast;
 use web_sys::wasm_bindgen::closure::Closure;
-use web_sys::wasm_bindgen::{JsCast, JsValue};
 use web_sys::{Event, MessageEvent, Worker, WorkerOptions, WorkerType};
 
 use super::Shared;
 use crate::model_job::{ModelReply, ModelRequest, ModelService};
-use crate::model_worker;
-
-#[derive(Default)]
-struct Inbox {
-    ready: bool,
-    failed: bool,
-    queued: Vec<JsValue>,
-    replies: Vec<ModelReply>,
-}
+use crate::model_worker::Message;
+use crate::page::worker::{self, Inbox};
 
 pub(super) struct WorkerService {
     worker: Worker,
-    inbox: Shared<Inbox>,
+    inbox: Shared<Inbox<Message>>,
     _message: Closure<dyn FnMut(MessageEvent)>,
     _error: Closure<dyn FnMut(Event)>,
 }
@@ -34,7 +26,7 @@ impl Debug for WorkerService {
     }
 }
 
-fn wake(context: &Shared<Option<egui::Context>>) {
+pub(super) fn wake(context: &Shared<Option<egui::Context>>) {
     if let Some(context) = context.borrow().as_ref() {
         context.request_repaint();
     }
@@ -47,36 +39,22 @@ impl WorkerService {
         let options = WorkerOptions::new();
         options.set_type(WorkerType::Module);
         let worker = Worker::new_with_options("./atune_showcase_model_loader.js", &options).ok()?;
-        let inbox = Rc::new(RefCell::new(Inbox::default()));
+        let inbox = Rc::new(RefCell::new(Inbox::<Message>::default()));
         let messages = Rc::clone(&inbox);
         let sender = worker.clone();
         let message_context = Rc::clone(&context);
         let message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
             let mut inbox = messages.borrow_mut();
-            let data = event.data();
-            match model_worker::kind(&data).as_deref() {
-                Ok("ready") => {
-                    inbox.ready = true;
-                    for queued in mem::take(&mut inbox.queued) {
-                        if sender.post_message(&queued).is_err() {
-                            inbox.failed = true;
-                            break;
-                        }
-                    }
-                }
-                Ok("error") | Err(_) => inbox.failed = true,
-                _ => match model_worker::decode_reply(&data) {
-                    Ok(reply) => inbox.replies.push(reply),
-                    Err(_) => inbox.failed = true,
-                },
-            }
+            inbox.receive(&Message(event.data()), |queued| {
+                sender.post_message(&queued.0)
+            });
             wake(&message_context);
         });
         let errors = Rc::clone(&inbox);
         let error = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
             // Suppress the browser's default console error; the canvas recovers.
             event.prevent_default();
-            errors.borrow_mut().failed = true;
+            errors.borrow_mut().fail();
             wake(&context);
         });
         worker.set_onmessage(Some(message.as_ref().unchecked_ref()));
@@ -93,29 +71,16 @@ impl WorkerService {
 
 impl ModelService for WorkerService {
     fn request(&mut self, request: ModelRequest) -> Result<(), String> {
-        let message =
-            model_worker::encode_request(request).map_err(|_| "model request encoding failed")?;
-        let mut inbox = self.inbox.borrow_mut();
-        if inbox.failed {
-            return Err("model worker unavailable".into());
-        }
-        if inbox.ready {
-            self.worker
-                .post_message(&message)
-                .map_err(|_| "model worker send failed".into())
-        } else {
-            inbox.queued.push(message);
-            Ok(())
-        }
+        // Encode before borrowing: a property setter that dispatches a worker
+        // error synchronously must find the inbox free.
+        let message = worker::encode_request(request);
+        self.inbox
+            .borrow_mut()
+            .request(message, |message| self.worker.post_message(&message.0))
     }
 
     fn poll(&mut self) -> Result<Vec<ModelReply>, String> {
-        let mut inbox = self.inbox.borrow_mut();
-        if inbox.failed {
-            Err("model worker failed".into())
-        } else {
-            Ok(mem::take(&mut inbox.replies))
-        }
+        self.inbox.borrow_mut().poll()
     }
 }
 

@@ -1,55 +1,32 @@
 # Prior art
 
-Most of atune's capabilities predate it. This page records **where each lives**
-in comparable tools.
-
-This is a citation table, not a scoreboard or recommendation: relevance depends
-on what you are tuning. Each cell names the symbol, module or facility that
-provides that capability and serves as its evidence.
+Most atune capabilities exist elsewhere. This table compares selected features
+and links to source locations; it does not rank tools.
 
 ## How the table was built
 
-Every cell outside the rustuna column was checked on **2026-07-30** against a
-local checkout of the tool's own source, by reading the file that defines the
-symbol named in the cell. The version is whatever that checkout reports about
-itself:
+The comparison uses the versions shown below. Features and names can change
+between releases, so follow the links to check current behavior.
 
-| Tool | Version checked | Where the version came from |
-|---|---|---|
-| [Optuna](https://github.com/optuna/optuna) | `5.0.0.dev` | `optuna/version.py` in a checkout of the development branch |
-| [Syne Tune](https://github.com/syne-tune/syne-tune) | `0.15.0` | the `syne_tune/version` file |
-| [SMAC3](https://github.com/automl/SMAC3) | `2.4.0` | `smac/__init__.py` |
-| [`optimizer`](https://crates.io/crates/optimizer) (Rust) | `1.0.1` | its `Cargo.toml` |
-| [rustuna](https://github.com/optuna/rustuna) (Rust) | commit `aa68144`, untagged | `git rev-parse` in the checkout; see below |
-| atune | `0.1.0`, unreleased | this repository |
+| Tool | Version or source snapshot |
+|---|---|
+| [Optuna](https://github.com/optuna/optuna) | `5.0.0.dev` |
+| [Syne Tune](https://github.com/syne-tune/syne-tune) | `0.15.0` |
+| [SMAC3](https://github.com/automl/SMAC3) | `2.4.0` |
+| [`optimizer`](https://crates.io/crates/optimizer) (Rust) | `1.0.1` |
+| [rustuna](https://github.com/optuna/rustuna) (Rust) | [`aa68144`](https://github.com/optuna/rustuna/tree/aa681448f722407915b1fb979bb79fbee818296d) |
+| atune | This repository's source |
 
-**"none found" describes the search, not the tool.** The capability was not
-located in that version's source under the names searched; it may exist through
-a plugin, example, or another name. Use the edit link to suggest one.
-
-The *declared bounds that grow during the study* row was checked on
-**2026-08-25** against the same four checkouts. SMAC3's commented-out
-`smac/main/old/` trust-region experiment moves a local *subspace* inside the
-declared box; it does not expand the bounds.
-
-The rustuna column was checked on **2026-10-11** against commit
-`aa681448f722407915b1fb979bb79fbee818296d` on rustuna's `main` branch, committed
-2026-10-05, and every cell in it links the file at that commit. The commit is
-not a release: `git tag --contains aa68144` prints nothing. At that commit the
-workspace [`Cargo.toml`](https://github.com/optuna/rustuna/blob/aa681448f722407915b1fb979bb79fbee818296d/Cargo.toml) declares `0.1.0-dev` and the Python
-package's [`pyproject.toml`](https://github.com/optuna/rustuna/blob/aa681448f722407915b1fb979bb79fbee818296d/rustuna_pyo3/pyproject.toml) declares
-`0.2.0.dev`. The `python-v0.1.1` tag, whose `pyproject.toml` declares `0.1.1`,
-sits on the separate `release-python-v0.1.1` branch, which left `main` at
-`d7ac17c`; `aa68144` is ten commits past that point on `main` and does not
-descend from the tag. So the column describes `main` shortly after the 0.1.1
-Python release, not the release itself.
+**"none found" describes this comparison.** A capability may use another name
+or appear in a plugin or example. The rustuna column links to a source commit;
+it describes that snapshot, not every rustuna release.
 
 Optuna's matrix version is a `.dev` snapshot; [Benchmarks](benchmarks.md) uses
 released 4.9.0 for a separate measurement.
 
 ## The matrix
 
-| Capability | Optuna 5.0.0.dev | Syne Tune 0.15.0 | SMAC3 2.4.0 | `optimizer` 1.0.1 | rustuna `aa68144` | atune 0.1.0 |
+| Capability | Optuna 5.0.0.dev | Syne Tune 0.15.0 | SMAC3 2.4.0 | `optimizer` 1.0.1 | rustuna `aa68144` | atune |
 |---|---|---|---|---|---|---|
 | Core in a compiled language | Python package | Python package | Python package | Rust crate | [Rust crates](https://github.com/optuna/rustuna/blob/aa681448f722407915b1fb979bb79fbee818296d/Cargo.toml) | Rust crate |
 | Space as a declarative object, separate from the objective | `optuna.distributions` (per parameter) | `syne_tune.config_space` | `ConfigSpace` | `Parameter` trait | [`Distribution`](https://github.com/optuna/rustuna/blob/aa681448f722407915b1fb979bb79fbee818296d/rustuna_core/src/distribution.rs#L8) (per parameter) | `SpaceSchema`, space DSL strings |
@@ -66,34 +43,33 @@ released 4.9.0 for a separate measurement.
 | Multi-objective optimisation | `NSGAIISampler` | `optimizer/schedulers/multiobjective` | `smac.multi_objective` | `multi_objective.rs` | [`NsgaiiSampler`](https://github.com/optuna/rustuna/blob/aa681448f722407915b1fb979bb79fbee818296d/rustuna_sampler/src/nsgaii.rs#L60) | `Nsga2` |
 | Tuning inside a single training run | none found | none found | none found | none found | none found (no such API on [`Study`](https://github.com/optuna/rustuna/blob/aa681448f722407915b1fb979bb79fbee818296d/rustuna_core/src/study.rs#L67)) | `OnlineTuner` |
 | Declared bounds that grow during the study | none found | none found | none found | none found | none found ([`Distribution`](https://github.com/optuna/rustuna/blob/aa681448f722407915b1fb979bb79fbee818296d/rustuna_core/src/distribution.rs#L8) bounds are fixed `low`/`high`) | `Open`, `suggest_open_f64` |
-| Core builds for a browser target | none found | none found | none found | none found | [`rustuna_js`](https://github.com/optuna/rustuna/blob/aa681448f722407915b1fb979bb79fbee818296d/rustuna_js/build.sh): `wasm32-unknown-unknown`, `wasm-bindgen --target web`; [CI job](https://github.com/optuna/rustuna/blob/aa681448f722407915b1fb979bb79fbee818296d/.github/workflows/checks_js.yml) on pull requests touching `rustuna_js/` or `rustuna_core/src/` | `wasm32-unknown-unknown`, gated on every change |
+| Core builds for a browser target | none found | none found | none found | none found | [`rustuna_js`](https://github.com/optuna/rustuna/blob/aa681448f722407915b1fb979bb79fbee818296d/rustuna_js/build.sh): `wasm32-unknown-unknown`, `wasm-bindgen --target web`; [CI job](https://github.com/optuna/rustuna/blob/aa681448f722407915b1fb979bb79fbee818296d/.github/workflows/checks_js.yml) on pull requests touching `rustuna_js/` or `rustuna_core/src/` | `wasm32-unknown-unknown`, checked on every change |
 
 ## What is not in the table, and why
 
-Selection rule: comparable-scope, general-purpose optimisers with source
-checkouts available for citation. Relevant tools without a checkout are absent:
+The table covers general-purpose optimisers with comparable scope and available
+source. It omits:
 
-- **Ray Tune** is the most significant absence: atune's scheduler/searcher seam
-  follows its separation. No local checkout was available, so its cells remain
-  unchecked and omitted.
-- **Ax/BoTorch, nevergrad, hyperopt, Vizier, NePS, HEBO** each cover part of the
-  surface — acquisition functions, gradient-free algorithm zoos, service
-  architecture, prior-guided multi-fidelity — rather than the whole framework
-  shape this table is about.
+- **Ray Tune** is the most significant absence: atune's scheduler/searcher
+  interface follows its separation. No local checkout was available, so its
+  cells remain unchecked and omitted.
+- **Ax/BoTorch, nevergrad, hyperopt, Vizier, NePS, HEBO** cover parts of the
+  field—acquisition functions, gradient-free algorithms, service architecture,
+  or prior-guided multi-fidelity—rather than the framework scope here.
 - **goptuna** is an Optuna port in Go, but mostly restates its capability set.
   **rustuna**, also an Optuna reimplementation, is included because its Rust
   core and chosen Optuna subset (including no pruners) make a distinct column.
 - **Managed services** (Weights & Biases sweeps, Katib, Determined) are not
-  libraries; comparing them would cover operating models, not capabilities.
+  libraries and differ in operating model.
 
 ## What atune took from which
 
-Attribution, since the table above does not carry it:
+Sources of atune's design:
 
-- **Optuna** supplies the storage contract atune's backends implement: race-safe
-  trial numbering, immutable finished trials, storage-coordinated workers and
-  an append-only journal with periodic snapshots. Its relative/independent
-  sampling split supports model-based sampling over define-by-run spaces. atune
+- **Optuna** supplies the storage contract: race-safe trial numbering, immutable
+  finished trials, storage-coordinated workers, and an append-only journal with
+  periodic snapshots. Its relative/independent sampling split supports
+  model-based sampling over define-by-run spaces. atune
   reads and writes its journal format ([Optuna interop](../howto/optuna-interop.md)).
 - **Ray Tune** supplies the separate scheduler and searcher objects, and
   schedulers that pause, resume and mutate trials rather than only stop them.
@@ -101,11 +77,11 @@ Attribution, since the table above does not carry it:
   separate from the objective, shaping atune's `SpaceSchema` and DSL. atune
   deliberately keeps conditionals as define-by-run control flow instead of
   adopting schema-level *conditionals* ([search spaces](../concepts/search-spaces.md)).
-- **Syne Tune**'s scheduler zoo guided which schedulers to implement.
-- **`optimizer`** is the Rust framework atune's seams were designed against. Its
-  lessons include construction-order rather than name-keyed parameters and a
-  per-parameter sampler API that cannot express joint sampling or return errors.
-- **kurobako**, Optuna's benchmark harness, drives [Benchmarks](benchmarks.md).
+- **Syne Tune** informed the choice of schedulers.
+- **`optimizer`** is the Rust framework atune's interfaces were designed
+  against. Its parameters are construction-ordered, not name-keyed, and its
+  per-parameter sampler API cannot express joint sampling or return errors.
+- **kurobako**, Optuna's benchmarking tool, runs the [benchmarks](benchmarks.md).
 
 ## Where to go next
 

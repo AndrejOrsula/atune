@@ -2,10 +2,11 @@
 //! [`crate::page::query`] reads, and `encodeURIComponent` escapes the share
 //! link's formula.
 
+use web_sys::UrlSearchParams;
+
 use crate::app::Session;
 use crate::page;
 use crate::page::query::Requested;
-use web_sys::UrlSearchParams;
 
 /// Reads the run and view the page's `search` string asks for.
 pub(super) fn requested(search: &str) -> Requested {

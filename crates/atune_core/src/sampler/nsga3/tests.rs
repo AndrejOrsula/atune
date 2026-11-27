@@ -1,4 +1,4 @@
-//! Hand-worked goldens and behaviour tests for the NSGA-III sampler.
+//! Hand-calculated expected values and behavior tests for the NSGA-III sampler.
 
 #![expect(
     clippy::cast_precision_loss,

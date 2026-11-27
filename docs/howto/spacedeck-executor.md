@@ -1,26 +1,46 @@
 # Run trials through spacedeck
 
-{{ api("atune::exec::SpacedeckExecutor") }} runs each objective on a host selected by spacedeck. The study, storage, and sampler remain in the driving process; only the objective runs remotely. The reverse topology, with remote `atune run` workers joining `atune serve`, is not supported.
+{{ api("atune::exec::SpacedeckExecutor") }} runs each objective on a host
+spacedeck selects. The study, storage, and sampler stay local. Remote
+`atune run` workers joining `atune serve` are unsupported.
 
 ## What one trial costs
 
-Each trial starts one synchronous `spacedeck --json run --on <target>` process and waits for one host result. Parallel trials start separate processes; nothing stays warm between trials. Startup, host-capacity checks, and the round trip can dominate short objectives, so batch brief work into longer trials or use the [subprocess executor](../extending/objective-and-executor.md#the-subprocess-executor-and-what-it-asks-of-a-program).
+Each trial launches one `spacedeck --json run --on <target>` process and waits
+for its result. Parallel trials launch separate processes; none stays warm.
+Startup, capacity checks, and network latency can outweigh short objectives.
+Batch brief work into longer trials or use the
+[subprocess executor](../extending/objective-and-executor.md#the-subprocess-executor-and-what-it-asks-of-a-program).
 
 ## Set it up
 
-The executor is in `atune::exec` behind the `system` feature. It needs a declared space, a non-empty spacedeck target without NUL bytes, and a {{ api("atune::exec::CommandTemplate") }}. Every command `{name}` must name a declared parameter.
+The executor is in `atune::exec` behind the `system` feature. It needs a
+declared space, a non-empty spacedeck target without NUL bytes, and a
+{{ api("atune::exec::CommandTemplate") }}. Every command `{name}` must name a
+declared parameter.
 
-Arguments are passed without a shell; sampled values arrive as literal arguments. The executor drives the ordinary optimize loop, so budgets, retries, parallelism, and resume work as usual.
+Arguments are passed without a shell. Sampled values arrive as literal
+arguments. Budgets, retries, parallelism, and resume work as usual.
 
-spacedeck forwards only variables named by its `--env` flags. The executor sets trial identity and state variables, seed, optional checkpoint and restart variables, final-evaluation variables, and sampled parameters under `ATUNE_PARAM_`. Parameter names must therefore form valid environment variable names. See the [environment reference](../reference/environment.md).
+spacedeck forwards only variables named by its `--env` flags. The executor
+sets trial identity, state, and seed variables. It also sets optional
+checkpoint, restart, and final-evaluation variables, plus sampled parameters
+under `ATUNE_PARAM_`. Parameter names must form valid environment variable
+names. See the [environment reference](../reference/environment.md).
 
 ### Which spacedeck binary
 
-The executor uses `spacedeck` from `PATH`, unless `SPACEDECK_CLI` selects another executable. That variable is read when the executor is built; `SpacedeckExecutor::cli_path` overrides it.
+The executor uses `spacedeck` from `PATH`, unless `SPACEDECK_CLI` selects a
+different executable. It reads this variable when built;
+`SpacedeckExecutor::cli_path` overrides it.
 
 ### Timeouts
 
-`SpacedeckExecutor::timeout` sets spacedeck's per-host `--timeout` in rounded-up milliseconds (a positive value below 1 ms becomes `1ms`). The local deadline is one minute longer; if spacedeck has not answered, the process is killed and the trial fails. No timeout, or zero, waits indefinitely. On Unix its process group is also killed; elsewhere only the spacedeck process is.
+`SpacedeckExecutor::timeout` sets spacedeck's per-host `--timeout`, rounded up
+to milliseconds. A positive value below 1 ms becomes `1ms`. The local deadline
+is one minute longer. If spacedeck has not answered, its process is killed and
+the trial fails. No timeout, or zero, waits indefinitely. On Unix its process
+group is killed; elsewhere only the spacedeck process is.
 
 ### Let spacedeck pick the host
 
@@ -33,7 +53,9 @@ The executor uses `spacedeck` from `PATH`, unless `SPACEDECK_CLI` selects anothe
 | `unattended_idle_hours(...)` | `--unattended-idle-hours` | Exclude recently active interactive sessions |
 | `prefer(...)` | `--prefer` | Tie-break preference; see {{ api("atune::exec::SpacedeckPrefer") }} |
 
-spacedeck ranks eligible hosts and reports placements. If none qualifies, the trial fails with `no_eligible_host`. `run` holds no slot, so concurrent trials may select the same host; reduce study parallelism when they must not share one.
+spacedeck ranks eligible hosts and reports placements. No match fails the trial
+with `no_eligible_host`. `run` reserves no host, so concurrent trials can
+choose the same one. Lower parallelism if they must use different hosts.
 
 ## How a result becomes a trial state
 
@@ -48,7 +70,7 @@ The executor uses the payload exit code inside the envelope, not spacedeck's own
 
 ## What this page rests on
 
-The executor accepts only `spacedeck/v1` JSON envelopes with exactly one host result; refusals fail the trial.
+Only `spacedeck/v1` JSON envelopes with exactly one host result are accepted; refusals fail the trial.
 
 ## Where to go next
 

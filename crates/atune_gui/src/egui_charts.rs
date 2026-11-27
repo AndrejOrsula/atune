@@ -1,18 +1,16 @@
-//! The egui renderer of a [`StudyObservation`]: the viewer's own history and
-//! Pareto charts, painted from the observation's data.
+//! Paint a [`StudyObservation`] with the viewer's history and Pareto charts.
 //!
-//! [`StudyObservation`] is the renderer-neutral seam: its owner builds and
-//! updates it from `atune_core` snapshots and reads it through `atune_core`
-//! types, and its own API names no egui type. Painting it is this extension
-//! trait, an opt-in capability the owner imports where it draws.
+//! The owner builds and updates [`StudyObservation`] from `atune_core`
+//! snapshots. Its API uses `atune_core` types and exposes no egui types. Import
+//! this extension trait where the charts are drawn.
 
 use crate::app;
 use crate::observation::StudyObservation;
 use egui::Ui;
 
 /// Paints a [`StudyObservation`] with the viewer's egui charts. Each chart's
-/// geometry is derived on its first paint and kept until an
-/// [`update`](StudyObservation::update) moves what it plots.
+/// geometry is derived on first paint and kept until
+/// [`update`](StudyObservation::update) changes what it plots.
 pub trait EguiChartsExt {
     /// Paints the optimization-history chart (objective values and the
     /// best-so-far curve against trial number) into `rect`.

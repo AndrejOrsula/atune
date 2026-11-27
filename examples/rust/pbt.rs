@@ -1,9 +1,8 @@
-//! Population-based training: a scheduler that forks promising trials.
+//! Population-based training forks promising trials.
 //!
-//! Every [`INTERVAL`] resource units, [`Pbt`] ranks reporting trials. An
-//! underperformer exploits a top performer by copying its parameters and
-//! checkpoint, then explores by perturbing scalar hyperparameters. The result
-//! is a trial genealogy; the best trial can be a fork of a fork.
+//! Every [`INTERVAL`] units, [`Pbt`] copies a strong trial's parameters and
+//! checkpoint to a weak one, then perturbs scalar settings. Forks can have
+//! children of their own.
 //!
 //! Run it with:
 //!
@@ -13,28 +12,18 @@
 //!
 //! # The parity block
 //!
-//! The Python twin prints the same `atune-parity/1` block. `cargo dev
-//! check-parity` compares every field, including float bits.
+//! `cargo dev check-parity` compares the Python example's fields, including
+//! float bits. The block omits the variable genealogy and reports a
+//! second-generation fork as best.
 //!
-//! The fixed block omits genealogy, but reports the best trial, which is a
-//! second-generation fork. Its fields depend on ranking, perturbation,
-//! checkpoint transfer, and warm restart. The tree prints above the block and
-//! is ignored by the comparator.
+//! # Reproducible PBT decisions
 //!
-//! # What this example had to get right
-//!
-//! - **One worker.** PBT ranks the population visible at each decision. With
-//!   multiple workers, thread scheduling changes which trials have reported;
-//!   one worker makes this history-dependent example deterministic and replayable.
-//! - **Checkpoint references.** atune stores the string passed to
-//!   [`record_checkpoint`], not the referenced bytes. Here the loss itself is
-//!   serialized with `{:?}` and parsed back to preserve its exact bits. Roots
-//!   start cold at [`INITIAL_LOSS`]; forks resume warm from the parent's loss.
-//! - **A falling learning curve.** Loss decays geometrically toward a floor set
-//!   by the learning rate, so later reports rank better and expose each
-//!   configuration's attainable floor and convergence rate.
-//! - **Warm starts matter.** Eight steps at `DECAY = 0.6` leave 1.7% of the
-//!   initial gap, letting a fork finish below a cold trial with the same rate.
+//! One worker keeps the history-dependent decisions deterministic. Checkpoints
+//! store the string passed to [`record_checkpoint`]; `{:?}` round-trips the loss
+//! bits. Roots start at [`INITIAL_LOSS`], while forks resume from the parent's
+//! loss. The curve decays toward a learning-rate floor. Eight steps at
+//! `DECAY = 0.6` leave 1.7% of the initial gap, letting a fork beat a cold trial
+//! with the same rate.
 //!
 //! [`record_checkpoint`]: atune::objective::TrialCtx::record_checkpoint
 
@@ -46,7 +35,7 @@ use atune::{
 };
 use std::collections::BTreeMap;
 
-/// The study's name, which is also the parity block's `study` field.
+/// Study name printed in the parity block.
 const STUDY: &str = "pbt";
 
 /// Total configurations, including fork children.
@@ -91,8 +80,8 @@ const FLOOR_SLOPE: f64 = 0.5;
 /// The loss this learning rate converges to — what it is *capable* of.
 ///
 /// A quadratic bowl around [`LR_STAR`]: exactly [`FLOOR_MIN`] at the optimum and
-/// worse either side of it. Pure arithmetic, in the same order as the Python arm,
-/// so both arms compute the same bits.
+/// worse either side of it. Pure arithmetic uses the same operation order in
+/// Rust and Python, so both examples produce the same bits.
 fn floor_for(lr: f64) -> f64 {
     let off = lr - LR_STAR;
     FLOOR_MIN + FLOOR_SLOPE * (off * off)
@@ -126,7 +115,6 @@ fn train(ctx: &mut TrialCtx<'_>) -> Result<Outcome> {
 // --8<-- [end:objective]
 
 // --8<-- [start:parity]
-/// Prints the `atune-parity/1` block.
 fn print_parity_block(best: &FrozenTrial, value: f64) {
     println!("atune-parity/1");
     println!("study: {STUDY}");
@@ -202,7 +190,7 @@ fn main() -> Result<()> {
         println!("  {name} = {param}");
     }
 
-    // The comparator reads from the header and ignores the preceding output.
+    // The parity check reads this block through the end of output.
     print_parity_block(&best, value);
     Ok(())
 }

@@ -1,13 +1,13 @@
-//! Network storage: [`RemoteStorage`] (the client) ↔ `atune serve` (the loop).
+//! Network storage with [`RemoteStorage`] and the `atune serve` loop.
 //!
-//! A thin wire protocol over blocking `std::net` TCP — newline-delimited compact
-//! JSON, one request per [`Storage`](atune_core::storage::Storage) method,
-//! opened by a version handshake — that lets workers on separate machines share
-//! one study without a shared filesystem ([several workers, one
+//! A blocking `std::net` TCP connection carries compact, newline-delimited
+//! JSON. Each [`Storage`](atune_core::storage::Storage) method sends one
+//! request after a version handshake. Workers on separate machines can share a
+//! shared filesystem ([several workers, one
 //! study](https://andrejorsula.github.io/atune/latest/concepts/storage/)).
-//! The server wraps *any* [`Storage`](atune_core::storage::Storage) (a journal, a
-//! database, or `:memory:`); the client is a fourth backend that passes the same
-//! conformance suite as the other three.
+//! The server can wrap any [`Storage`](atune_core::storage::Storage), including
+//! a journal, database, or `:memory:`. `RemoteStorage` is a fourth backend and
+//! passes the same conformance suite as the others.
 //!
 //! Atomic imports negotiate capability V1 or V2 within wire v5. V2 retains
 //! optional pruned objective vectors; V1 requests keep their original bytes.
@@ -36,10 +36,12 @@
 //! - `client` — [`RemoteStorage`] and its
 //!   [`Storage`](atune_core::storage::Storage) impl.
 //!
-//! # Failure modes (kept aligned, never silently wrong)
+//! <a id="failure-modes-kept-aligned-never-silently-wrong"></a>
 //!
-//! - **Paged reads, not a cap to trip over.** Reads whose size the study — not
-//!   the protocol — decides are paged: `sync`, `get_trial`, and canonical
+//! # Failure handling
+//!
+//! - **Paged reads.** Reads whose size depends on the study are paged: `sync`,
+//!   `get_trial`, and canonical
 //!   `read_snapshot` carry a per-request `PageLimit` (trials, intermediate
 //!   reports and bytes), retain one server-pinned revision, and answer with a
 //!   `more` flag. A trial denser than one frame is still retrievable, one window
@@ -57,7 +59,7 @@
 //!   [`DEFAULT_MAX_PAGE_SESSION_BYTES`] fails with a `ResourceLimit` error,
 //!   even from a server whose `with_max_page_session_bytes` was raised above
 //!   it: the client cannot learn the server's setting.
-//! - **Frame cap, both directions.** Every frame *read* is capped at 64 MiB so a
+//! - **Frame limits.** Every frame *read* is capped at 64 MiB so a
 //!   peer cannot size an allocation (the server reads a client's handshake
 //!   frame under a 4 KiB cap), and every frame *write* is capped too: an
 //!   over-cap frame is never transmitted, because the peer's reader rejects it at
@@ -68,7 +70,7 @@
 //!   error and the client can retry with a smaller page. A request that would
 //!   overflow (a huge `put_state` blob, a large `report`/`write_params` batch)
 //!   is a clean per-call error raised *before* anything is sent.
-//! - **Poison on a broken stream.** If a read or write ever fails mid-protocol
+//! - **Broken streams.** If a read or write fails mid-protocol
 //!   (a torn frame, an EOF mid-frame, a timeout), the client marks that
 //!   connection broken and ordinary calls fail fast without touching its
 //!   desynced socket. Lifecycle V1 calls carry an operation id; they instead
@@ -78,7 +80,7 @@
 //!   nothing: a lifecycle mutation then fails with
 //!   [`Error::OutcomeUncertain`](atune_core::error::Error::OutcomeUncertain),
 //!   since it may have committed before the restart.
-//! - **A number per call, so an *offset* stream is not a silent one.** The rules
+//! - **Sequence numbers.** The rules
 //!   above all catch a stream that is broken. None of them can catch one that is
 //!   merely shifted — a peer emitting one surplus frame leaves every later
 //!   answer well-formed and one call late, and the client has no way to notice
@@ -87,7 +89,7 @@
 //!   echoes it, so an offset stream is a mismatch on the very next call and
 //!   poisons the connection instead of returning another call's `Ok`.
 //! - **I/O timeout.** Both sides set a generous read/write timeout, so a *silent*
-//!   partition (no FIN/RST — the private-VPN case) fails the in-flight call and
+//!   partition (no FIN/RST) fails the in-flight call and
 //!   releases the shared connection `Mutex` rather than wedging every thread on
 //!   the handle forever; a stalled server handler thread likewise returns and
 //!   frees itself.
@@ -101,7 +103,7 @@
 //!   a config the wrapped backend would reject (e.g. a non-finite risk-aversion λ
 //!   that JSON encodes as `null`) fails with the *same* typed error the
 //!   in-process backends return, and no undeserializable value reaches the wire.
-//! - **Bounded concurrency, loud at the bound.** [`serve`] spawns one thread per
+//! - **Connection limit.** [`serve`] spawns one thread per
 //!   connection, and [`ServeConfig::max_connections`] bounds how many exist at
 //!   once (`atune serve --max-connections`). A peer arriving at the bound is not
 //!   queued and not left to time out: it gets one small typed error frame in the
@@ -113,15 +115,15 @@
 //!   makes a replayed operation idempotent is bounded by entries and bytes
 //!   ([`ServeConfig::max_replay_entries`]). It evicts oldest-first; a replay
 //!   whose entry is gone fails closed with a typed unavailable result and never
-//!   re-executes a mutation. Durable receipts are intentionally not promised.
+//!   re-executes a mutation. The in-memory ledger does not survive a restart.
 //!
 //! # Security posture (see [add workers](https://andrejorsula.github.io/atune/latest/howto/resume-and-scale/))
 //!
-//! No authentication, no TLS, and no encryption are provided. [`serve`] binds
+//! The protocol provides no authentication, TLS, or encryption. [`serve`] binds
 //! [`DEFAULT_BIND`] (loopback) unless told otherwise; a non-loopback bind is an
-//! explicit opt-in and must be protected by a private VPN plus firewall,
-//! cloud/network ACL, or an mTLS proxy. Network reachability is not an
-//! identity check. Every frame read is capped (64 MiB; 4 KiB for the
+//! explicit opt-in. Protect it with a private VPN and a firewall, cloud/network
+//! ACL, or an mTLS proxy. Network reachability does not verify identity. Every
+//! frame read is capped (64 MiB; 4 KiB for the
 //! handshake frame the server reads first) so a peer cannot size an
 //! unbounded framing allocation (the bounded-allocation rule, applied to the
 //! network). Without authentication a peer that completes the handshake can

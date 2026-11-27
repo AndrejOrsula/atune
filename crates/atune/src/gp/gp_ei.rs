@@ -217,14 +217,13 @@ impl GpEi {
         self.config.hyper_fit
     }
 
-    /// Turns **automatic relevance determination** on or off.
+    /// Turns automatic relevance determination on or off.
     ///
-    /// Off by default (one shared lengthscale, the [`HyperFit`] source). On, the
-    /// GP uses [`ArdMatern52`](super::ArdMatern52) with one lengthscale per dimension, fitted with
-    /// [`Gp::try_new_with_map`] — the marginal likelihood plus Optuna's prior, as
-    /// Optuna's `GPSampler` (`optuna/_gp/gp.py`, `optuna/_gp/prior.py`) — so an
-    /// irrelevant parameter stops diluting the distance. The ARD fit replaces
-    /// [`HyperFit`] for every model of the decision.
+    /// Off by default, the GP uses one shared lengthscale from [`HyperFit`]. On,
+    /// it uses [`ArdMatern52`](super::ArdMatern52) with one lengthscale per
+    /// dimension, fitted by [`Gp::try_new_with_map`] using marginal likelihood
+    /// and Optuna's prior (`optuna/_gp/gp.py`, `optuna/_gp/prior.py`). This fit
+    /// replaces [`HyperFit`] for each model in the decision.
     ///
     /// ```
     /// use atune::sampler::GpEi;
@@ -238,33 +237,32 @@ impl GpEi {
         self
     }
 
-    /// Turns the Optuna-style startup and acquisition search on or off.
+    /// Turns Optuna-style startup and acquisition search on or off.
     ///
-    /// On by default. On, the first [`crate::gp::OPTUNA_STARTUP_TRIALS`] completed trials
-    /// are sampled independently. Thereafter acquisition search evaluates
+    /// On by default. The first [`crate::gp::OPTUNA_STARTUP_TRIALS`] trials are
+    /// sampled independently. Each later ask evaluates
     /// [`crate::gp::OPTUNA_CANDIDATES`] seeded Sobol points and refines up to
-    /// [`crate::gp::OPTUNA_LOCAL_STARTS`] starts with bounded L-BFGS. Off restores the
-    /// earlier default: a [`Qmc`](atune_core::sampler::Qmc) warmup, a seeded random candidate set and
-    /// coordinate refinement, bit for bit. It pairs with
-    /// [`with_ard`](Self::with_ard) for Optuna's ARD model.
-    ///
-    /// This overrides [`with_warmup`](Self::with_warmup),
+    /// [`crate::gp::OPTUNA_LOCAL_STARTS`] starts with bounded L-BFGS. Off restores
+    /// the earlier seeded QMC warmup, random candidates, and coordinate
+    /// refinement. The Sobol implementation and seeds are atune's, so seeded
+    /// points differ from `SciPy`'s. This option overrides
+    /// [`with_warmup`](Self::with_warmup),
     /// [`with_candidates`](Self::with_candidates), and
-    /// [`with_refinement_rounds`](Self::with_refinement_rounds). It composes
-    /// with all model-depth settings. The Sobol implementation and derived
-    /// seeds are atune's, so this does not reproduce `SciPy`'s seeded points.
-    /// The best Sobol point, acquisition-weighted roulette samples without
-    /// replacement, and incumbent warm starts are all locally refined.
-    /// Continuous coordinates are preconditioned by their model lengthscales;
-    /// finite axes use discrete search and half-step padded numeric bounds.
+    /// [`with_refinement_rounds`](Self::with_refinement_rounds), and composes
+    /// with model-depth settings. Use it with [`with_ard`](Self::with_ard) for
+    /// Optuna's ARD model.
+    ///
+    /// Refinement starts from the best Sobol point, acquisition-weighted samples
+    /// without replacement, and the incumbent. Continuous coordinates use model
+    /// lengthscales; finite axes use discrete search and half-step padded bounds.
     /// Scalar unconstrained logEI uses analytic Matérn-5/2 gradients; other
-    /// acquisitions use bounded differences in the preconditioned space.
-    /// Bounded L-BFGS uses a projected Cauchy path, an approximate free-coordinate
-    /// correction and a strong-Wolfe line search; Optuna uses L-BFGS-B. Beyond
-    /// [`SOBOL_DIMENSIONS`](atune_core::sampler::SOBOL_DIMENSIONS),
-    /// candidate axes use QMC's deterministic uniform fallback.
-    /// Large discrete grids use deterministic moves at decreasing grid
-    /// strides; Optuna uses scalar Brent search on an interpolated acquisition.
+    /// acquisitions use bounded differences. L-BFGS uses a projected Cauchy
+    /// path, a free-coordinate correction, and a strong-Wolfe line search;
+    /// Optuna uses L-BFGS-B. Above
+    /// [`SOBOL_DIMENSIONS`](atune_core::sampler::SOBOL_DIMENSIONS), candidate
+    /// axes use QMC's deterministic uniform fallback. Large discrete grids use
+    /// decreasing-stride moves; Optuna uses scalar Brent search on an
+    /// interpolated acquisition.
     #[must_use]
     pub const fn with_optuna_search(mut self, on: bool) -> Self {
         self.config = self.config.with(DEPTH_OPTUNA_SEARCH, on);
@@ -283,16 +281,15 @@ impl GpEi {
         self.config.has(DEPTH_ARD)
     }
 
-    /// Turns the **mixed-space** (categorical-aware) treatment on or off.
+    /// Turns mixed-space treatment on or off.
     ///
-    /// Off by default (every axis is its unit encoding under the Euclidean
-    /// kernel, and the winner is snapped once at the end). On, following Optuna
-    /// (`optuna/_gp/gp.py`, `optuna/_gp/optim_mixed.py`): categorical and boolean
-    /// axes use the **Hamming distance** in the kernel (fitted with
-    /// [`Gp::try_new_with_map`]; a shared lengthscale unless [`with_ard`](Self::with_ard)
-    /// is also on); acquisition candidates are snapped to legal values; and the
-    /// coordinate refinement tries **every choice** of a categorical axis, or of
-    /// a discrete axis with at most 16 values, instead of a continuous step.
+    /// Off by default, axes use unit encodings with a Euclidean kernel and the
+    /// winning point is snapped to legal values once. On, categorical and
+    /// boolean axes use Hamming distance and candidates use legal values, as in
+    /// Optuna (`optuna/_gp/gp.py`, `optuna/_gp/optim_mixed.py`). The fit uses
+    /// [`Gp::try_new_with_map`], with one shared lengthscale unless
+    /// [`with_ard`](Self::with_ard) is also on. Coordinate refinement tries each
+    /// categorical value and every discrete value when there are at most 16.
     #[must_use]
     pub const fn with_mixed_space(mut self, on: bool) -> Self {
         self.config = self.config.with(DEPTH_MIXED, on);
@@ -328,18 +325,15 @@ impl GpEi {
         self.config.has(DEPTH_CONSTRAINTS)
     }
 
-    /// Turns **pending-point** conditioning for parallel asks on or off.
+    /// Turns pending-point conditioning for parallel asks on or off.
     ///
-    /// Off by default. On, every running trial with all parameters recorded (the
-    /// most recent [`MAX_PENDING`](crate::gp::MAX_PENDING)) is added to each GP at its posterior mean —
-    /// the kriging believer ([`Gp::condition_on_pending`]) — so parallel workers
-    /// stop proposing the same point. As in the classic kriging believer, a
-    /// believed value counts as observed: it can become the logEI incumbent or
-    /// join the EHVI front (never a warm start), when every constraint model
-    /// believes it feasible. Without that, a running trial whose believed value
-    /// already beats the incumbent leaves EI unchanged and the next ask repeats
-    /// it. Parallel output stays replayable, not pre-determined, as for every
-    /// history-dependent sampler.
+    /// Off by default. On, up to [`MAX_PENDING`](crate::gp::MAX_PENDING) running
+    /// trials with complete parameters are added to each GP at their posterior
+    /// means using the kriging-believer method
+    /// ([`Gp::condition_on_pending`]). This discourages duplicate suggestions.
+    /// Believed values count as observations: they can become the logEI incumbent
+    /// or join the EHVI front, but never serve as warm starts. Under constraints,
+    /// a point joins the front only if each constraint model predicts it feasible.
     #[must_use]
     pub const fn with_pending_points(mut self, on: bool) -> Self {
         self.config = self.config.with(DEPTH_PENDING, on);

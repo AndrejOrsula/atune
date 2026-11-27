@@ -622,13 +622,13 @@ pub fn check_write_params_is_atomic(new_storage: &dyn Fn() -> Box<dyn Storage>) 
     );
 }
 
-/// The compatibility gate is study-wide and directional: numeric bound drift
+/// The compatibility check is study-wide and directional: numeric bound drift
 /// is accepted, a changed categorical choice set (or kind, or log flag) is
 /// [`Error::Incompatible`].
 pub fn check_distribution_compatibility_gate(new_storage: &dyn Fn() -> Box<dyn Storage>) {
     const CHECK: &str = "check_distribution_compatibility_gate";
     let storage = new_storage();
-    let study = support::single_objective(CHECK, storage.as_ref(), "gate");
+    let study = support::single_objective(CHECK, storage.as_ref(), "compatibility");
     let other = support::single_objective(CHECK, storage.as_ref(), "unrelated");
 
     let first = support::trial_in(CHECK, storage.as_ref(), study, TrialState::Running);
@@ -698,11 +698,11 @@ pub fn check_distribution_compatibility_gate(new_storage: &dyn Fn() -> Box<dyn S
         &format!("{:?}", untouched.params),
     );
 
-    // ---- the gate is per study, not global ---------------------------------
+    // ---- compatibility checks are per study -------------------------------
     let elsewhere = support::trial_in(CHECK, storage.as_ref(), other, TrialState::Running);
     support::expect_ok(
         CHECK,
-        "the compatibility gate must be scoped to one study",
+        "compatibility checks must apply only within one study",
         storage.write_params(elsewhere, &[support::cat_param("opt", &["p", "q", "r"], 2)]),
     );
 }
@@ -753,7 +753,7 @@ pub fn check_intermediate_values_are_ordered_and_keyed_by_step(
     );
     support::expect_true(
         CHECK,
-        "the most advanced accepted report is the last one",
+        "last intermediate matches the last entry in acceptance order",
         frozen.last_intermediate() == Some(&entry(30, &[0.7])),
         &format!("{:?}", frozen.last_intermediate()),
     );

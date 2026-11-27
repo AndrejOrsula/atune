@@ -35,9 +35,8 @@ use core::{fmt, mem};
 /// limits; an in-process objective cannot be isolated from inside this
 /// process.
 ///
-/// `Send + Sync` because `optimize` may run trials on several threads; the
-/// blanket implementation below covers closures, which is how most objectives
-/// are written.
+/// `Send + Sync` because `optimize` may run trials on several threads.
+/// Closures implement this trait, which covers most objectives.
 ///
 /// ```
 /// use atune_core::error::Result;
@@ -70,15 +69,12 @@ where
 
 /// The handle an objective uses to talk to the study.
 ///
-/// It carries the trial's identity and seeds, the suggest API (the
-/// define-by-run path), intermediate reporting, the prune signal, and a view
-/// of the budget.
+/// It exposes trial metadata, deterministic seeds, parameter suggestions,
+/// intermediate reporting, stop signals, and the study budget.
 ///
 /// # The sampling priority chain
 ///
-/// Every `suggest_*` resolves a name through exactly one chain — the guide
-/// summarises it under [what a trial's parameters actually
-/// are](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/) — in this order:
+/// Every `suggest_*` resolves a name in this order:
 ///
 /// 1. **replay** — a name already suggested in this trial returns the recorded
 ///    value after a compatibility check, and is never resampled;
@@ -91,22 +87,18 @@ where
 /// 5. **independent** — otherwise
 ///    [`Sampler::sample_independent`](crate::sampler::Sampler::sample_independent).
 ///
-/// Step 4 deliberately demands an exact distribution match rather than mere
-/// [compatibility](crate::space::Distribution::is_compatible_with): a draw made
-/// under a *drifted* support is a different value, and for a define-by-run
-/// study which support the inferred space carries depends on what had completed
-/// when the trial was asked. Falling through to step 5 keeps the resolved value
-/// a pure function of `(sampler seed, name, distribution)` — the [determinism
-/// contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/)
-/// — instead of a function of thread interleaving.
+/// Relative reuse requires exact distribution equality, not merely
+/// [compatibility](crate::space::Distribution::is_compatible_with). Otherwise
+/// independent sampling uses the requested distribution, keeping the value a
+/// pure function of `(sampler seed, name, distribution)` regardless of worker
+/// interleaving. See [search spaces](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/)
+/// and [determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
 ///
 /// # Determinism
 ///
-/// [`seed`](TrialCtx::seed) is the objective's supply of randomness. Use it —
-/// `ctx.seed(Stream::Objective)` for the environment, `Stream::Replicate(k)`
-/// for the *k*-th repetition of a multi-seed evaluation — rather than any
-/// ambient entropy, and a trial becomes reproducible from `(study seed, trial
-/// number)` alone.
+/// Use [`seed`](TrialCtx::seed), not ambient entropy: a stream is determined by
+/// `(study seed, trial number, stream)`. Use `Stream::Objective` for ordinary
+/// evaluation and `Stream::Replicate(k)` for replicate `k`.
 pub struct TrialCtx<'runtime> {
     pub(super) meta: TrialMeta,
     study_seed: u64,
@@ -320,13 +312,8 @@ impl<'runtime> TrialCtx<'runtime> {
     /// `true` once a scheduler has answered
     /// [`Decision::Prune`] for this trial.
     ///
-    /// The study loop consults this rather than trusting the objective's return
-    /// value: `let _ = ctx.report(step, &[loss]);` discards the sentinel, and a
-    /// trial whose fate the scheduler has already decided must not be recorded
-    /// as `Complete` merely because the user's loop kept going. An out-of-tree
-    /// driver (the `atune_py` bindings run their own ask/tell loop) must consult
-    /// it for the same reason — a Python objective that catches `atune.Pruned`
-    /// and returns a value has still been pruned.
+    /// The study loop treats this scheduler decision as authoritative even if
+    /// the objective catches or discards the report's prune error.
     #[must_use]
     pub const fn is_pruned(&self) -> bool {
         self.run.pruned
@@ -335,10 +322,9 @@ impl<'runtime> TrialCtx<'runtime> {
     /// `true` once a scheduler has answered
     /// [`Decision::Pause`] for this trial.
     ///
-    /// Consulted by the study loop (and any out-of-tree driver such as the
-    /// `atune_py` bindings) like [`is_pruned`](TrialCtx::is_pruned): the pause is
-    /// authoritative whether or not the objective propagated the
-    /// [`Error::TrialPaused`] sentinel.
+    /// The study loop treats this decision as authoritative even if the
+    /// objective catches or discards [`Error::TrialPaused`], like
+    /// [`is_pruned`](TrialCtx::is_pruned).
     #[must_use]
     pub const fn is_paused(&self) -> bool {
         self.run.paused
@@ -351,13 +337,8 @@ impl<'runtime> TrialCtx<'runtime> {
 
     /// Returns the configuration this context can replay in full.
     ///
-    /// `params()` intentionally exposes only values the objective has already
-    /// resolved. Lifecycle recovery needs the stronger snapshot: ask-time
-    /// fixed and relative values may already be durable even when the
-    /// objective has not reached their `suggest` calls, while resolved values
-    /// include independent samples taken later. The merge order mirrors the
-    /// suggestion priority chain and is crate-private because it is recovery
-    /// plumbing rather than a user-facing view.
+    /// Unlike `params()`, this includes fixed and relative values resolved at
+    /// ask time, even before the objective suggests them.
     pub(crate) fn configuration_snapshot(&self) -> Assignment {
         let mut configuration = self.run.fixed.clone();
         configuration.merge_from(&self.run.relative);
@@ -382,13 +363,8 @@ impl<'runtime> TrialCtx<'runtime> {
 
     /// What this trial's `suggest_*` calls have resolved **so far**, by name.
     ///
-    /// The objective's own view of its configuration mid-run — what a log line,
-    /// a checkpoint directory name or a `Trial.params` binding reads. It grows as
-    /// the objective suggests: a name it has not asked for yet is absent even
-    /// when a template fixed the value, because until it is suggested no
-    /// distribution has been attached to it and the trial has not decided it.
-    /// Every entry is exactly what a repeat `suggest` of that name would replay
-    /// (step 1 of the priority chain).
+    /// Contains only values already requested by the objective. A fixed value
+    /// is absent until suggested; repeated suggestions replay the resolved value.
     #[must_use]
     pub const fn params(&self) -> &Assignment {
         &self.run.resolved
@@ -397,10 +373,8 @@ impl<'runtime> TrialCtx<'runtime> {
     /// The distribution `name` was suggested under in this trial, or `None` if
     /// it has not been suggested.
     ///
-    /// The companion of [`params`](TrialCtx::params), and not a convenience: a
-    /// categorical's [`ParamValue::Cat`] is an *index* into the choice set of the
-    /// distribution it was drawn from, so a reader that resolves a parameter back
-    /// to a value needs both halves.
+    /// The companion to [`params`](TrialCtx::params), needed to interpret
+    /// [`ParamValue::Cat`], whose index refers to this distribution's choice set.
     #[must_use]
     pub fn distribution(&self, name: &str) -> Option<&Distribution> {
         self.run.recorded.get(name)
@@ -408,9 +382,8 @@ impl<'runtime> TrialCtx<'runtime> {
 
     /// A seed for one of this trial's random streams.
     ///
-    /// Equal to `seed_for(study_seed, trial_number, stream)` — a pure function
-    /// of the trial *number*, so it does not depend on which worker ran the
-    /// trial.
+    /// A pure function of `(study_seed, trial_number, stream)`, independent of
+    /// which worker runs the trial.
     #[must_use]
     pub const fn seed(&self, stream: Stream) -> u64 {
         seed::seed_for(self.study_seed, self.meta.number.get(), stream)
@@ -427,15 +400,11 @@ impl<'runtime> TrialCtx<'runtime> {
 
     /// The seed the objective should run its environment under.
     ///
-    /// This is the accessor a multi-seed objective reads instead of
-    /// `seed(Stream::Objective)`: when the study loop is driving a
-    /// [`SeedProtocol`](crate::seed_protocol::SeedProtocol) fan it returns the
-    /// **replicate's** seed — common across trials under
-    /// [`Pairing::Paired`](crate::seed_protocol::Pairing::Paired), which is the
-    /// common-random-numbers variance reduction — so trial *i* and trial
-    /// *i + 1* evaluate their replicate *j* under identical randomness. Outside a
-    /// fan it is exactly `seed(Stream::Objective)`, so an objective written for
-    /// multi-seed still works in a single-seed study.
+    /// Returns the active replicate's seed in a
+    /// [`SeedProtocol`](crate::seed_protocol::SeedProtocol) fan, otherwise
+    /// [`seed(Stream::Objective)`](TrialCtx::seed). Paired protocols use the
+    /// same replicate seed across trials under
+    /// [`Pairing::Paired`](crate::seed_protocol::Pairing::Paired).
     #[must_use]
     pub fn replicate_seed(&self) -> u64 {
         match self.run.fan.as_ref() {
@@ -446,27 +415,19 @@ impl<'runtime> TrialCtx<'runtime> {
 
     /// The checkpoint reference this trial should start from, if any.
     ///
-    /// `Some` in exactly two cases, both resolved by the study loop at ask
-    /// time (see [population-based training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/)):
+    /// A checkpoint-inheriting fork or [`ShrinkPerturb`](crate::scheduler::RestartMode::ShrinkPerturb)
+    /// restart receives its donor's latest reference. A resumed trial receives
+    /// its own latest reference. [`Fresh`](crate::scheduler::RestartMode::Fresh)
+    /// restarts and ordinary trials receive none. See the guide to
+    /// [population-based training](https://andrejorsula.github.io/atune/latest/howto/population-based-training/).
     ///
-    /// - a **forked** child — the reference is the *parent's* latest checkpoint,
-    ///   so the child continues the parent's run (PBT exploit);
-    /// - a **resumed** trial — the reference is the trial's *own* latest
-    ///   checkpoint, recorded before it was paused.
+    /// The reference is opaque. [`record_checkpoint`](TrialCtx::record_checkpoint)
+    /// stores it, and atune does not read checkpoint bytes. A subprocess receives
+    /// it in [`ENV_CHECKPOINT`](crate::exec::ENV_CHECKPOINT).
     ///
-    /// `None` for an ordinary trial. It is an opaque reference — a run-directory
-    /// path, an artifact id — that atune never reads
-    /// ([`record_checkpoint`](TrialCtx::record_checkpoint) wrote it); an
-    /// objective (or the subprocess it launches) is what restores from it. For a
-    /// [`Subprocess`](crate::exec::Subprocess) trial the same reference is handed
-    /// to the child as the [`ENV_CHECKPOINT`](crate::exec::ENV_CHECKPOINT)
-    /// environment variable.
-    ///
-    /// Inside a multi-seed fan the reference is per replicate: the source
-    /// trial's latest reference for this replicate when it recorded one there,
-    /// and its trial-level latest otherwise. Between the segments of a
-    /// rung-synchronous fan it is the replicate's own latest reference (see
-    /// [`StudyBuilder::fan_sync_steps`](crate::study::StudyBuilder::fan_sync_steps)).
+    /// In a multi-seed fan, each replicate uses its own latest reference, or
+    /// the trial-level reference if it has none. Synchronized segments resume
+    /// from that replicate's latest checkpoint.
     #[must_use]
     pub fn parent_checkpoint(&self) -> Option<&str> {
         match self.run.fan.as_ref() {
@@ -478,25 +439,14 @@ impl<'runtime> TrialCtx<'runtime> {
     /// The resource **step** the [`parent_checkpoint`](TrialCtx::parent_checkpoint)
     /// was recorded at, if this trial starts from one.
     ///
-    /// `Some(step)` in exactly the two cases
-    /// [`parent_checkpoint`](TrialCtx::parent_checkpoint) is `Some` — a **forked**
-    /// child (the parent's latest checkpoint step) or a **resumed** trial (its own
-    /// latest checkpoint step) — and `None` for an ordinary trial, both resolved
-    /// by the study loop at ask time from the very `(step, reference)` pair the
-    /// checkpoint reference itself came from.
+    /// Present exactly when [`parent_checkpoint`](TrialCtx::parent_checkpoint)
+    /// is present: the source checkpoint's step for a fork, checkpoint-inheriting
+    /// restart, or resume.
     ///
-    /// An objective that reports intermediate values against a resource axis uses
-    /// this to **continue** that axis across the boundary. A fork child inherits
-    /// its parent's carried training, so its first report must land at
-    /// `parent_step + its own progress` — not back at zero, where a
-    /// successive-halving scheduler
-    /// ([`Pbt`](crate::scheduler::Pbt)/[`AshaPruner`](crate::scheduler::AshaPruner))
-    /// would rank it against a rung cohort it has already outgrown (the PBT
-    /// depth contract). An ordinary trial reads `None` and reports from zero,
-    /// exactly as before.
-    ///
-    /// Inside a multi-seed fan it is the step of the replicate's own
-    /// [`parent_checkpoint`](TrialCtx::parent_checkpoint).
+    /// Continue reporting from this step plus the objective's new progress.
+    /// In a multi-seed fan this is the step of the replicate's checkpoint;
+    /// [`Pbt`](crate::scheduler::Pbt) and [`AshaPruner`](crate::scheduler::AshaPruner)
+    /// use reported resource steps for rung comparisons.
     #[must_use]
     pub fn parent_step(&self) -> Option<u64> {
         match self.run.fan.as_ref() {
@@ -505,19 +455,17 @@ impl<'runtime> TrialCtx<'runtime> {
         }
     }
 
-    /// The restart this trial was started as, if it is a
-    /// [`Restart`](crate::scheduler::Decision::Restart) child.
+    /// The restart mode, if this is a [`Restart`](crate::scheduler::Decision::Restart) child.
     ///
-    /// `Some` only for the first run of a restart child: the mode tells the
-    /// objective whether to re-initialize from scratch
-    /// ([`RestartMode::Fresh`](crate::scheduler::RestartMode::Fresh), which also
-    /// has no [`parent_checkpoint`](TrialCtx::parent_checkpoint)) or to load the
-    /// donor's checkpoint and shrink and perturb it
-    /// ([`RestartMode::ShrinkPerturb`](crate::scheduler::RestartMode::ShrinkPerturb)),
-    /// and the seed drives that re-initialization or noise. `None` for an
-    /// ordinary trial, a plain fork, a resumed trial (which continues its own
-    /// checkpoint), and a re-evaluation replay. A [`Subprocess`](crate::exec::Subprocess)
-    /// child reads the same values from the `ATUNE_RESTART_*` variables.
+    /// Present only on the first run of a restart child. A
+    /// [`RestartMode::Fresh`](crate::scheduler::RestartMode::Fresh) restart
+    /// initializes from scratch and has no
+    /// [`parent_checkpoint`](TrialCtx::parent_checkpoint). A
+    /// [`RestartMode::ShrinkPerturb`](crate::scheduler::RestartMode::ShrinkPerturb)
+    /// restart loads the donor's checkpoint, then shrinks and perturbs it.
+    /// The trial seed drives initialization or perturbation. It is `None` for
+    /// ordinary trials, forks, resumes, and replay; subprocesses receive the
+    /// mode through `ATUNE_RESTART_*`.
     #[must_use]
     pub const fn restart(&self) -> Option<Restart> {
         self.run.restart
@@ -525,18 +473,15 @@ impl<'runtime> TrialCtx<'runtime> {
 
     /// The final-stage estimand this evaluation computes, if it is one.
     ///
-    /// [`Evaluation::Checkpoint`](crate::study::Evaluation::Checkpoint) during
-    /// [`Study::evaluate_checkpoints`](crate::study::Study::evaluate_checkpoints):
-    /// load [`parent_checkpoint`](TrialCtx::parent_checkpoint) (the trial's
-    /// latest checkpoint, recorded at [`parent_step`](TrialCtx::parent_step))
-    /// and evaluate it under the replicate seed, without training.
-    /// [`Evaluation::Recipe`](crate::study::Evaluation::Recipe) during
-    /// [`Study::replay_recipes`](crate::study::Study::replay_recipes): train
-    /// afresh following [`recipe`](TrialCtx::recipe), whose first segment's
-    /// configuration `suggest` returns. `None` for a live trial and for a
-    /// [`reevaluate`](crate::study::Study::reevaluate) replay, which trains the
-    /// fixed configuration afresh. A [`Subprocess`](crate::exec::Subprocess)
-    /// child reads the name from `ATUNE_EVALUATE`.
+    /// [`Evaluation::Checkpoint`](crate::study::Evaluation::Checkpoint), run by
+    /// [`Study::evaluate_checkpoints`](crate::study::Study::evaluate_checkpoints),
+    /// evaluates the latest checkpoint at [`parent_step`](TrialCtx::parent_step)
+    /// without training. [`Evaluation::Recipe`](crate::study::Evaluation::Recipe)
+    /// trains according to [`recipe`](TrialCtx::recipe), as run by
+    /// [`Study::replay_recipes`](crate::study::Study::replay_recipes). Live trials
+    /// and [`reevaluate`](crate::study::Study::reevaluate) replays return `None`.
+    /// Subprocesses receive the mode in `ATUNE_EVALUATE` via
+    /// [`Subprocess`](crate::exec::Subprocess).
     #[must_use]
     pub const fn evaluation(&self) -> Option<Evaluation> {
         self.run.evaluation
@@ -544,12 +489,10 @@ impl<'runtime> TrialCtx<'runtime> {
 
     /// The schedule a recipe-replay evaluation follows, if this is one.
     ///
-    /// `Some` only when [`evaluation`](TrialCtx::evaluation) is
-    /// [`Evaluation::Recipe`](crate::study::Evaluation::Recipe);
-    /// [`Recipe::params_at`](crate::study::Recipe::params_at) gives the
-    /// configuration to train with at each step. A
-    /// [`Subprocess`](crate::exec::Subprocess) child reads the same recipe as
-    /// compact JSON from `ATUNE_RECIPE`.
+    /// Present only when [`evaluation`](TrialCtx::evaluation) is a recipe replay.
+    /// [`Recipe::params_at`](crate::study::Recipe::params_at)
+    /// gives the configuration at each step; subprocesses receive compact JSON
+    /// in `ATUNE_RECIPE`.
     #[must_use]
     pub const fn recipe(&self) -> Option<&Recipe> {
         self.run.recipe.as_ref()
@@ -584,35 +527,25 @@ impl<'runtime> TrialCtx<'runtime> {
 
     /// Records a checkpoint **reference** for this trial at `step`.
     ///
-    /// atune stores the reference and never reads its bytes: `reference` is
-    /// whatever the objective
-    /// wrote — a run-directory path, an artifact id — and the framework only
-    /// hands it back to a later [`Fork`](crate::scheduler::Decision::Fork) or
-    /// [`resume`](crate::scheduler::Command::ResumeTrial) of the trial, through
-    /// [`parent_checkpoint`](TrialCtx::parent_checkpoint). Recording a reference
-    /// at a `step` already present replaces it; the most advanced one is what a
-    /// fork or resume starts from.
+    /// atune stores this opaque reference without reading checkpoint bytes.
+    /// Forks, checkpoint-inheriting restarts, and
+    /// [`resumed`](crate::scheduler::Command::ResumeTrial) trials receive the
+    /// latest recorded reference through
+    /// [`parent_checkpoint`](TrialCtx::parent_checkpoint). Recording again at an
+    /// existing step replaces that reference.
     ///
-    /// It is kept as typed state
-    /// ([`Scope::Named`], keyed by the trial), so
-    /// it survives a resume and is readable through
-    /// [`Study::trial_checkpoints`](crate::study::Study::trial_checkpoints). A
-    /// study that never calls this writes no checkpoint state. Inside a
-    /// multi-seed fan the reference is also kept under the replicate's index
-    /// ([`TrialCheckpoints::replicates`]), so replicates never replace each
-    /// other's references.
+    /// References are typed state ([`Scope::Named`]), survive resume, and are
+    /// readable through [`Study::trial_checkpoints`](crate::study::Study::trial_checkpoints).
+    /// In a multi-seed fan each replicate has its own reference
+    /// ([`TrialCheckpoints::replicates`]).
     ///
     /// # It is a no-op on a read-only replay
     ///
-    /// For the reason [`record_constraints`](TrialCtx::record_constraints)
-    /// never writes canonical state there: the held-out re-evaluation stage
-    /// ([`Study::reevaluate`](crate::study::Study::reevaluate)) replays a
-    /// **finished** trial's configuration under the test seeds, and a finished
-    /// trial is immutable. A reference recorded there would replace the trial's
-    /// most advanced tune-stage checkpoint, so a later
-    /// [`Fork`](crate::scheduler::Decision::Fork) of that trial would resume from
-    /// a *test-seed* run. A **resumed** trial is not affected — it is live, and
-    /// records normally.
+    /// As with [`record_constraints`](TrialCtx::record_constraints), held-out
+    /// [`Study::reevaluate`](crate::study::Study::reevaluate) replay
+    /// leaves the finished source trial unchanged, preventing test-seed
+    /// checkpoints from replacing tune-stage state. Resumed trials are live
+    /// and record normally.
     ///
     /// # Errors
     ///
@@ -649,79 +582,51 @@ impl<'runtime> TrialCtx<'runtime> {
             .fenced_mutate(FencedMutation::PutState { scope, blob })
     }
 
-    /// Records this trial's **constraint values** — the feasibility-first
-    /// side-channel described under
-    /// [Constraints](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/).
+    /// Records this trial's **constraint values** for feasibility-first ranking
+    /// (see [Constraints](https://andrejorsula.github.io/atune/latest/howto/multi-objective-and-constraints/)).
     ///
-    /// **`≤ 0` is satisfied, `> 0` is violated** (Optuna's convention, so a
-    /// constraint function ported from there keeps its sign). The magnitude
-    /// matters: it is what ranks two infeasible configurations against each
-    /// other, driving an infeasible population back toward the feasible region
-    /// rather than leaving it to drift.
+    /// **`≤ 0` is satisfied; `> 0` is violated.** Violation magnitude ranks
+    /// infeasible configurations.
     ///
-    /// A multi-objective sampler ([`Nsga2`](crate::sampler::Nsga2)) then ranks by
-    /// [`constrained_dominates`](crate::pareto::constrained_dominates) — a
-    /// feasible solution beats an infeasible one whatever their objectives say —
-    /// and
-    /// [`Study::pareto_front`](crate::study::Study::pareto_front) reports the
-    /// **feasible** front. A study whose trials never call this is ranked by
-    /// plain Pareto dominance and writes no constraint state at all.
+    /// [`Nsga2`](crate::sampler::Nsga2) uses
+    /// [`constrained_dominates`](crate::pareto::constrained_dominates), where a
+    /// feasible solution beats an infeasible one;
+    /// [`Study::pareto_front`](crate::study::Study::pareto_front) reports
+    /// feasible trials. If no trial records constraints, ranking uses plain
+    /// Pareto dominance and no constraint state is written.
     ///
-    /// The values are kept as **typed state**
-    /// ([`Scope::Named`], keyed by the trial —
-    /// never an extra objective column and never a new storage operation, see
-    /// [`pareto::constraint`](crate::pareto::constraint)), so they survive a
-    /// resume, are readable through
+    /// Values are typed state ([`Scope::Named`], see
+    /// [`pareto::constraint`](crate::pareto::constraint)), survive resume, and
+    /// are readable through
     /// [`Study::trial_constraints`](crate::study::Study::trial_constraints), and
     /// reach the sampler through
     /// [`FrozenTrial::constraints`](crate::trial::FrozenTrial::constraints).
-    /// Calling it twice with non-empty values **within one evaluation** replaces
-    /// the previous values. An empty slice is a no-op: it declares no
-    /// constraints and does not create or mutate the canonical constraint
-    /// state, so a later non-empty call in the same evaluation can still
-    /// declare the vector.
+    /// A later non-empty call in the same evaluation replaces the vector; an
+    /// empty slice is a no-op and declares no constraints.
     ///
     /// # A multi-seed fan records one vector per replicate
     ///
-    /// Under a [`SeedProtocol`](crate::seed_protocol::SeedProtocol) fan the
-    /// objective runs `k` times for one trial, so this is called once per
-    /// replicate and the calls do **not** overwrite each other. Each replicate's
-    /// vector is kept on its
-    /// [`ReplicateResult::constraints`](crate::seed_protocol::ReplicateResult::constraints)
-    /// — exactly where its per-seed objective values are kept — and the trial
-    /// carries their componentwise **worst**
-    /// ([`worst_constraints`](crate::pareto::worst_constraints)), because a
-    /// configuration counts as feasible only if it is feasible under **every**
-    /// seed. A configuration that satisfies its constraints on two replicates and
-    /// violates them on the third is therefore ranked infeasible, which is the
-    /// conservative reading and the only one that makes the fan's aggregate
-    /// objective trustworthy.
+    /// In a [`SeedProtocol`](crate::seed_protocol::SeedProtocol) fan, each
+    /// replicate records its own vector in
+    /// [`ReplicateResult::constraints`](crate::seed_protocol::ReplicateResult::constraints).
+    /// The trial uses their componentwise worst
+    /// ([`worst_constraints`](crate::pareto::worst_constraints)), so a
+    /// configuration is feasible only when every replicate is feasible.
     ///
     /// # A read-only replay keeps them on its test replicates
     ///
-    /// [`Study::reevaluate`](crate::study::Study::reevaluate) replays a
-    /// **finished** trial's fixed configuration under the held-out test seeds. A
-    /// finished trial is immutable, so that
-    /// context resolves parameters without writing them — and this method
-    /// never writes the trial's canonical constraint state there. Each test
-    /// replicate's vector is kept on its
-    /// [`ReplicateResult::constraints`](crate::seed_protocol::ReplicateResult::constraints)
-    /// in the fan's `test` rows, and their componentwise worst ranks the
-    /// [`FinalReport`](crate::study::FinalReport) feasibility-first. Without the
-    /// gate the test stage would overwrite the trial's *tune-stage* constraints
-    /// with the last test replicate's, silently changing which trials
-    /// [`Study::pareto_front`](crate::study::Study::pareto_front) reports.
+    /// [`Study::reevaluate`](crate::study::Study::reevaluate) keeps test
+    /// replicate vectors in [`ReplicateResult::constraints`](crate::seed_protocol::ReplicateResult::constraints)
+    /// and ranks the [`FinalReport`](crate::study::FinalReport) by their
+    /// componentwise worst. It does not overwrite the finished trial's
+    /// tune-stage constraints.
     ///
-    /// A **resumed** trial is deliberately *not* covered: it is live rather than
-    /// finished (only its parameters are settled), so it records its constraints
-    /// exactly as any other running trial does.
+    /// Resumed trials are live and record constraints normally.
     ///
     /// # Errors
     ///
-    /// [`Error::OutOfRange`] if any value is **non-finite**: a `NaN` constraint
-    /// is a constraint that could not be evaluated, and a `±∞` one cannot
-    /// be stored in the JSON state blob (which refuses it), so both are
-    /// refused at the source rather than failing the write later.
+    /// [`Error::OutOfRange`] if a value is non-finite or the vector exceeds
+    /// `u32::MAX` entries.
     /// [`Error::Storage`] if the values cannot be written.
     ///
     /// ```
@@ -850,12 +755,9 @@ impl<'runtime> TrialCtx<'runtime> {
 
     /// Reports intermediate values at `step`.
     ///
-    /// `step` counts the study's declared
-    /// [`ResourceUnit`](crate::study::ResourceUnit). A live trial renews its
-    /// lease independently of reporting; this call persists the report and
-    /// gives the scheduler its decision point. Call
-    /// [`should_stop`](TrialCtx::should_stop) right after to act on it — or
-    /// simply propagate this call's own error, which carries the same signal.
+    /// `step` counts the study's [`ResourceUnit`](crate::study::ResourceUnit).
+    /// This persists the report and asks the scheduler for a decision. Propagate
+    /// its error or call [`should_stop`](TrialCtx::should_stop) afterward.
     ///
     /// # What the scheduler's answer does
     ///
@@ -866,25 +768,16 @@ impl<'runtime> TrialCtx<'runtime> {
     /// | `Pause` | the trial is marked paused and [`Error::TrialPaused`] is returned |
     /// | `Fork` | the fork is buffered for the study loop; `Ok(())` — a fork does not stop this trial |
     ///
-    /// **`Pause` and `Fork` are executed by the study loop.** A `Pause` stops the
-    /// trial and the study
-    /// loop records it [`Paused`](crate::trial::TrialState::Paused) — a
-    /// resumable, non-terminal state that keeps the trial's checkpoint
-    /// reference. A `Fork` does **not** stop the reporting trial
-    /// ([`Decision::Fork`] is PBT's
-    /// exploit-and-explore, which spawns a *sibling*): it is recorded on the
-    /// context and the study loop materializes a child trial from it once this
-    /// trial ends. [`NopScheduler`](crate::scheduler::NopScheduler) and the
-    /// pruners answer only `Continue`/`Prune`, so both fire only for a
-    /// population scheduler ([`Pbt`](crate::scheduler::Pbt) forks,
-    /// [`FreezeThaw`](crate::scheduler::FreezeThaw) pauses).
+    /// The study loop executes `Pause` and `Fork`: pause leaves the trial in
+    /// [`TrialState::Paused`](crate::trial::TrialState::Paused); fork buffers a
+    /// child request and does not stop this trial. [`Decision::Fork`](crate::scheduler::Decision::Fork)
+    /// is used by [`Pbt`](crate::scheduler::Pbt) to fork, while
+    /// [`FreezeThaw`](crate::scheduler::FreezeThaw) pauses. The
+    /// [`NopScheduler`](crate::scheduler::NopScheduler) and pruners only
+    /// continue or prune.
     ///
-    /// A scheduler that **fails** is treated as "no decision" and the trial
-    /// continues, exactly as
-    /// [`Scheduler::on_report`](crate::scheduler::Scheduler::on_report)
-    /// specifies. The view it is handed is the ask-time snapshot: a report
-    /// happens inside the objective's inner loop and must not cost a storage
-    /// round trip.
+    /// Scheduler failure means no decision, so the trial continues. The
+    /// scheduler receives the ask-time snapshot.
     ///
     /// # Errors
     ///
@@ -934,9 +827,8 @@ impl<'runtime> TrialCtx<'runtime> {
 
     /// Asks whether the trial should stop.
     ///
-    /// Returns `Ok(())` to continue and [`Error::TrialPruned`] to stop, so an
-    /// objective can simply write `ctx.should_stop()?;` in its training loop
-    /// and let `?` do the rest.
+    /// Returns `Ok(())` to continue, [`Error::TrialPruned`] to prune, or
+    /// [`Error::TrialPaused`] to pause.
     ///
     /// ```no_run
     /// # use atune_core::error::Result;
@@ -956,11 +848,8 @@ impl<'runtime> TrialCtx<'runtime> {
     /// [`Error::TrialPruned`] if a scheduler decided to prune this trial;
     /// [`Error::TrialPaused`] if a scheduler decided to pause it.
     ///
-    /// It answers from the decision [`report`](TrialCtx::report) already
-    /// obtained rather than re-reading storage: the check sits in an inner
-    /// training loop and must stay free. A trial pruned by *another* worker is
-    /// therefore not observed here — no built-in scheduler prunes a trial it
-    /// does not own, and the executor is what makes remote prunes real.
+    /// Checks the last decision from [`report`](TrialCtx::report) without
+    /// reading storage. It does not observe a prune made by another worker.
     pub fn should_stop(&mut self) -> Result<()> {
         if self.run.pruned {
             return Err(Error::TrialPruned);
@@ -1154,18 +1043,8 @@ mod tests {
         ));
     }
 
-    /// A held-out replay resolves a **categorical** fixed parameter
-    /// from the trial's own record with no distribution consulted, recorded,
-    /// or invented — the exact case a fabricated stand-in got silently wrong
-    /// (it rendered the index, e.g. `"1"`, instead of refusing to answer a
-    /// question it cannot truthfully answer). This drives `suggest_declared`
-    /// through the real `Study::reevaluate` replay path — the same
-    /// `TrialRuntime` construction `held_out_subprocess_replay_...` and
-    /// `tuned_config_beats_the_default_on_test_seeds` exercise — rather than
-    /// a hand-built context, so it is the production code path, not a stand-in
-    /// for it. A resumed trial shares the identical `params_are_settled`
-    /// branch (see `suggest_declared`'s "Resumed and held-out trials"), so
-    /// this test covers both trial states by construction, not by analogy.
+    /// A held-out replay must recover a categorical parameter's label and
+    /// distribution from the trial record; no ask-time space exists here.
     #[test]
     fn suggest_declared_resolves_a_held_out_categorical_replay_with_nothing_invented() {
         let space = SpaceSchema::try_new([ParamSpec::try_new(
@@ -1193,11 +1072,8 @@ mod tests {
             .reevaluate(
                 move |ctx: &mut TrialCtx<'_>| -> Result<Outcome> {
                     let replayed = ctx.suggest_declared("opt")?;
-                    // The replay answers `distribution` from the trial's own
-                    // recorded audit trail — not from an ask-time space (none
-                    // exists here) and never from thin air. That is what lets
-                    // a replaying objective resolve a categorical index back
-                    // to its label, which a bare `Cat(u32)` cannot do alone.
+                    // The recorded distribution maps the categorical index
+                    // back to its label; a bare `Cat(u32)` cannot do that.
                     let recorded = ctx.distribution("opt").is_some_and(|dist| {
                         *dist
                             == Distribution::try_new_with_categorical_labels(["adam", "sgd"])

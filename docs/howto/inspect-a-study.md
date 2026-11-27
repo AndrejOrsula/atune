@@ -1,12 +1,15 @@
 # Inspect a study
 
-Use the CLI to read a study file while a run is active or after it ends. The commands below are read-only, including `atune top` while workers write to the same study.
+Run these CLI commands while workers are writing or after they finish. They only read the study; `atune top` refreshes without changing it.
 
---8\<-- "examples/cli/inspect_a_study.md"
+--8<-- "examples/cli/inspect_a_study.md"
 
 ## The same study, in a DataFrame
 
-In Python, `study.trials_dataframe()` returns a dict of columns (`number`, `state`, `value` or `values_0`…, and `param_<name>`). Numeric columns are NumPy arrays; states and categorical values are Python lists. Convert it with `pandas.DataFrame(study.trials_dataframe())` if needed; atune does not depend on pandas.
+In Python, `study.trials_dataframe()` returns `number`, `state`, `value` (or
+`values_0`…) and `param_<name>` columns. Numeric columns are NumPy arrays;
+states and categorical values are Python lists. Wrap the result in
+`pandas.DataFrame(...)` if needed. atune itself does not require pandas.
 
 For details not represented by columns, inspect each `FrozenTrial` in `study.trials`. Use `study.get_trials(states=["complete"])` to filter by state.
 

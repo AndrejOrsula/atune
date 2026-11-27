@@ -1,4 +1,4 @@
-// The journal replays as Optuna 5.0.0's `JournalStorageReplayResult`
+// the journal replays as Optuna 5.0.0's `JournalStorageReplayResult`
 // (`optuna/storages/journal/_storage.py`) replays it. Optuna appends every
 // operation before it replays it, so a journal it wrote holds operations its own
 // replay rejects; each test below is one such rejection rule.
@@ -23,7 +23,7 @@ fn state_line(trial_id: usize, state: i64, values: &str) -> String {
 const UNIT_FLOAT: &str = r#"{"name": "FloatDistribution", "attributes": {"low": 0.0, "high": 1.0, "log": false, "step": null}}"#;
 
 #[test]
-fn n102_a_repeated_create_study_resumes_the_existing_study() {
+fn a_repeated_create_study_resumes_the_existing_study() {
     // `a` with two trials, a `create_study(load_if_exists=True)` resume of `a`,
     // then `b` (maximize) with three: Optuna's `_apply_create_study` skips the
     // second `a`, so `b` is study 1 and owns the last three trials.
@@ -60,7 +60,7 @@ fn n102_a_repeated_create_study_resumes_the_existing_study() {
 }
 
 #[test]
-fn n102_a_name_freed_by_delete_study_names_a_new_study() {
+fn a_name_freed_by_delete_study_names_a_new_study() {
     // Deletion removes the name from Optuna's live studies, so the next
     // `CREATE_STUDY` of that name is a new study with the next id.
     let mut text = String::new();
@@ -85,7 +85,7 @@ fn n102_a_name_freed_by_delete_study_names_a_new_study() {
 }
 
 #[test]
-fn n103_a_trial_created_for_a_deleted_study_takes_no_trial_id() {
+fn a_trial_created_for_a_deleted_study_takes_no_trial_id() {
     // Optuna's `_apply_create_trial` skips the trial of deleted `a`, so `b`'s
     // trial is Optuna trial 1 and the trial_id-keyed ops that follow are its.
     let mut text = String::new();
@@ -114,7 +114,7 @@ fn n103_a_trial_created_for_a_deleted_study_takes_no_trial_id() {
 }
 
 #[test]
-fn n103_a_state_change_after_a_finish_is_ignored() {
+fn a_state_change_after_a_finish_is_ignored() {
     // `_trial_exists_and_updatable`: a finished trial takes no state update,
     // so FAIL then COMPLETE stays failed.
     let mut text = String::from(r#"{"op_code":0,"study_name":"s","directions":[1]}"#);
@@ -132,7 +132,7 @@ fn n103_a_state_change_after_a_finish_is_ignored() {
 }
 
 #[test]
-fn n103_a_running_update_of_a_running_trial_is_rejected() {
+fn a_running_update_of_a_running_trial_is_rejected() {
     // `_apply_set_trial_state_values` rejects RUNNING on a running trial (the
     // trial another worker already popped) with everything the op carries.
     let mut text = String::from(r#"{"op_code":0,"study_name":"s","directions":[1]}"#);
@@ -149,7 +149,7 @@ fn n103_a_running_update_of_a_running_trial_is_rejected() {
 }
 
 #[test]
-fn n103_a_state_update_without_values_keeps_the_recorded_values() {
+fn a_state_update_without_values_keeps_the_recorded_values() {
     // `_apply_set_trial_state_values` assigns `values` only when the op
     // carries some: an enqueued (WAITING) trial popped with values, then
     // finished without, completes with the popped values.
@@ -170,7 +170,7 @@ fn n103_a_state_update_without_values_keeps_the_recorded_values() {
 }
 
 #[test]
-fn n103_an_intermediate_value_after_a_finish_is_ignored() {
+fn an_intermediate_value_after_a_finish_is_ignored() {
     let mut text = String::from(r#"{"op_code":0,"study_name":"s","directions":[1]}"#);
     text.push('\n');
     text.push_str(r#"{"op_code":4,"study_id":0,"datetime_start":null}"#);
@@ -189,9 +189,9 @@ fn n103_an_intermediate_value_after_a_finish_is_ignored() {
 }
 
 #[test]
-fn n103_params_and_attrs_after_a_finish_are_ignored() {
-    // The same `_trial_exists_and_updatable` gate guards SET_TRIAL_PARAM,
-    // SET_TRIAL_USER_ATTR and SET_TRIAL_SYSTEM_ATTR.
+fn params_and_attrs_after_a_finish_are_ignored() {
+    // The same `_trial_exists_and_updatable` check rejects parameter and
+    // attribute writes after the trial finishes.
     let mut text = String::from(r#"{"op_code":0,"study_name":"s","directions":[1]}"#);
     text.push('\n');
     text.push_str(r#"{"op_code":4,"study_id":0,"datetime_start":null}"#);
@@ -223,7 +223,7 @@ fn n103_params_and_attrs_after_a_finish_are_ignored() {
 }
 
 #[test]
-fn n103_a_param_incompatible_with_the_studys_first_holder_is_ignored() {
+fn a_param_incompatible_with_the_studys_first_holder_is_ignored() {
     // `_apply_set_trial_param` compares a new distribution with the one held by
     // the study's earliest trial that has the parameter
     // (`check_distribution_compatibility`): another class, another `log`, or
@@ -296,7 +296,7 @@ fn import_two_settings(
 }
 
 #[test]
-fn n103_an_update_naming_the_next_trial_id_is_malformed() {
+fn an_update_naming_the_next_trial_id_is_malformed() {
     let mut text = String::from(r#"{"op_code":0,"study_name":"s","directions":[1]}"#);
     text.push('\n');
     text.push_str(r#"{"op_code":4,"study_id":0,"datetime_start":null}"#);
@@ -310,7 +310,7 @@ fn n103_an_update_naming_the_next_trial_id_is_malformed() {
 }
 
 #[test]
-fn n103_an_unreadable_later_distribution_stays_malformed() {
+fn an_unreadable_later_distribution_stays_malformed() {
     // The compatibility check must not skip a document it cannot read: the
     // param's own validation reports it.
     let float = r#"{"name": "FloatDistribution", "attributes": {"low": 0.5, "high": 1.0}}"#;
@@ -344,7 +344,7 @@ fn n103_an_unreadable_later_distribution_stays_malformed() {
 }
 
 #[test]
-fn n103_a_repeated_unsupported_distribution_is_compatible_and_incompatible_for_atune() {
+fn a_repeated_unsupported_distribution_is_compatible_and_incompatible_for_atune() {
     // Optuna keeps both `UniformDistribution` params (one class); atune then
     // skips both trials as unrepresentable rather than keeping the second bare.
     let uniform = r#"{"name": "UniformDistribution", "attributes": {"low": 0.0, "high": 1.0}}"#;
@@ -353,7 +353,7 @@ fn n103_a_repeated_unsupported_distribution_is_compatible_and_incompatible_for_a
 }
 
 #[test]
-fn n103_param_compatibility_follows_python_equality() {
+fn param_compatibility_follows_python_equality() {
     // (holder, new, internal, Optuna drops the second trial's `x`).
     let float = |log: &str| {
         format!(

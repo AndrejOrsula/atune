@@ -5,7 +5,7 @@
 //!
 //! # The two kinds of claim
 //!
-//! - **Exact goldens.** The TV kernel `temporal · matern52`, the TV-GP
+//! - **Reference values.** The TV kernel `temporal · matern52`, the TV-GP
 //!   posterior mean/variance, and the GP-UCB acquisition are pinned to an
 //!   INDEPENDENT 60-dps `mpmath` reference (the Cholesky solve done in `mpmath`).
 //!   A sign/exponent slip in the temporal forgetting factor or a Cholesky misuse
@@ -71,9 +71,9 @@ fn close(got: f64, want: f64, tol: f64, what: &str) {
     );
 }
 
-// ============================================================== 1. exact goldens
+// ============================================================== 1. reference values
 
-/// THE TV-kernel GOLDEN: `temporal(|Δt|, ε) · matern52(‖Δθ‖, ℓ, σ_f²)` at a fixed
+/// TV-kernel REFERENCE VALUE: `temporal(|Δt|, ε) · matern52(‖Δθ‖, ℓ, σ_f²)` at a fixed
 /// point, against the independent `mpmath` reference. A temporal-factor sign or
 /// exponent slip reddens it.
 #[test]
@@ -88,7 +88,7 @@ fn tv_kernel_golden() {
     );
 }
 
-/// THE TV-GP posterior and GP-UCB GOLDENS: a three-point fit with explicit
+/// TV-GP posterior and GP-UCB REFERENCE VALUES: a three-point fit with explicit
 /// hyperparameters (no standardization), asserted at an interpolation query against
 /// the `mpmath` reference (Cholesky solve in `mpmath`).
 #[test]
@@ -326,7 +326,7 @@ fn pb2_forks_and_assembles_a_schedule() {
     );
 }
 
-/// The opt-in model fixes, measured on the fast-drift problem beside the
+/// Optional model settings measured on the fast-drift problem beside the
 /// tuned default. This records each setting's mean and win count against the
 /// default; it asserts determinism and finiteness, not a quality ranking —
 /// whether a fix helps needs broader evaluation, and this toy
@@ -365,7 +365,7 @@ fn d104_fixes_are_measured_on_the_drift_problem() {
         ),
     ];
     println!(
-        "PB2 arms (fast-drift, budget {BUDGET}): default mean {:.2}",
+        "PB2 settings (fast-drift, budget {BUDGET}): default mean {:.2}",
         base_arm.mean
     );
     for (name, pb2) in arms {

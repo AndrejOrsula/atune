@@ -5,7 +5,7 @@
 //! pieces here, and DEHB reuses them unchanged:
 //!
 //! - a [`RungLadder`] — the geometric ladder of resource levels
-//!   `min · η⁰, min · η¹, …` a trial is gated at, derived once from
+//!   `min · η⁰, min · η¹, …` where trials are checked, derived once from
 //!   `(min_resource, max_resource, reduction_factor)`;
 //! - the async promotion rule [`is_promotable`] — whether a value belongs to
 //!   the top `1/η` of the values that have reached a rung so far;
@@ -47,12 +47,12 @@ use serde::{Deserialize, Serialize};
 /// least a doubling to have distinct rungs.
 pub const MIN_REDUCTION_FACTOR: u32 = 2;
 
-/// A geometric ladder of resource levels a successive-halving scheduler gates
-/// trials at.
+/// A geometric ladder of resource levels where successive-halving schedulers
+/// compare and prune trials.
 ///
 /// The rungs are `min_resource · reduction_factorⁱ` for `i = 0, 1, …` while the
 /// level stays **strictly below** `max_resource` — a trial that reaches
-/// `max_resource` has finished and needs no promotion decision, and gating it
+/// `max_resource` has finished and needs no promotion decision, and comparing it
 /// there would replace its true objective value with a mid-run report. A ladder
 /// whose `min_resource == max_resource` therefore has **no rungs at all**: there
 /// is no fidelity to trade, so nothing is ever pruned (a clean degenerate case,
@@ -61,7 +61,7 @@ pub const MIN_REDUCTION_FACTOR: u32 = 2;
 /// ```
 /// use atune_core::scheduler::RungLadder;
 ///
-/// // η = 3, from 1 up to 27: gating rungs are 1, 3, 9 (27 is the finish line).
+/// // η = 3, from 1 up to 27: comparison rungs are 1, 3, 9 (27 is the finish line).
 /// let ladder = RungLadder::try_new(1, 27, 3)?;
 /// assert_eq!(ladder.rungs(), [1, 3, 9]);
 /// assert_eq!(ladder.rung_at_step(9), Some(2));
@@ -78,7 +78,7 @@ pub struct RungLadder {
     /// The geometric factor between consecutive rungs; at least
     /// [`MIN_REDUCTION_FACTOR`].
     reduction_factor: u32,
-    /// The gating resource levels, ascending, each strictly below
+    /// The resource levels where trials are compared, ascending, each below
     /// `max_resource`.
     rungs: Vec<u64>,
 }
@@ -95,8 +95,8 @@ impl RungLadder {
     pub fn try_new(min_resource: u64, max_resource: u64, reduction_factor: u32) -> Result<Self> {
         if min_resource == 0 {
             return Err(Error::InvalidSpace(
-                "a rung ladder needs min_resource >= 1: a rung at step 0 gates every trial before \
-                 it has run"
+                "a rung ladder needs min_resource >= 1: a rung at step 0 would compare trials \
+                 before they run"
                     .into(),
             ));
         }
@@ -126,7 +126,7 @@ impl RungLadder {
         })
     }
 
-    /// The gating resource levels, ascending.
+    /// Resource levels where trials are compared, ascending.
     #[must_use]
     pub fn rungs(&self) -> &[u64] {
         &self.rungs
@@ -150,13 +150,13 @@ impl RungLadder {
         self.reduction_factor
     }
 
-    /// The number of gating rungs.
+    /// The number of comparison rungs.
     #[must_use]
     pub fn len(&self) -> usize {
         self.rungs.len()
     }
 
-    /// `true` when there is nothing to gate — the single-fidelity degenerate
+    /// `true` when no comparison is needed — the single-fidelity degenerate
     /// case `min_resource == max_resource`.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -169,9 +169,9 @@ impl RungLadder {
     /// level, so that the value being judged is the trial's value *at that
     /// resource* — the same resource every competitor is judged at. A report
     /// between rungs (or at the finish line `max_resource`) returns `None` and
-    /// is not gated. A trial whose reporting cadence never lands on a rung level
-    /// is simply never gated at it — a safe omission (it is never *wrongly*
-    /// pruned), documented on [`AshaPruner`](super::AshaPruner).
+    /// is not compared. If a trial never reports at a rung level, it is not
+    /// compared there and cannot be pruned there. See
+    /// [`AshaPruner`](super::AshaPruner).
     #[must_use]
     pub fn rung_at_step(&self, step: u64) -> Option<usize> {
         self.rungs.iter().position(|&level| level == step)
@@ -187,7 +187,7 @@ impl RungLadder {
 /// A trial's objective value at an exact resource level `step`, if it reported
 /// one.
 ///
-/// `obj` selects the objective dimension (these schedulers gate on a single
+/// `obj` selects the objective dimension (these schedulers compare one
 /// objective). Reports are matched by an exact `step` equality, which is what
 /// makes every trial's rung value the value *at that resource* rather than
 /// whatever it last happened to report.
@@ -346,7 +346,7 @@ pub struct RungOccupancy {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RungTable {
-    /// One entry per gating rung, ascending by resource.
+    /// One entry per comparison rung, ascending by resource.
     pub rungs: Vec<RungOccupancy>,
 }
 
@@ -510,11 +510,11 @@ mod tests {
 
     #[test]
     fn a_single_fidelity_ladder_has_no_rungs_and_is_clean() {
-        // min == max: nothing to trade, nothing to gate — not an error.
+        // min == max: no resource trade or comparison is needed; this is valid.
         let ladder = RungLadder::try_new(5, 5, 3).unwrap();
         assert!(ladder.is_empty());
         assert_eq!(ladder.rung_at_step(5), None);
-        // A single gating rung is equally clean.
+        // A single comparison rung is valid too.
         let single = RungLadder::try_new(5, 10, 3).unwrap();
         assert_eq!(single.rungs(), [5], "5 < 10, 15 >= 10");
         assert_eq!(single.len(), 1);
@@ -681,7 +681,7 @@ mod tests {
     // ---- crc32 + brackets --------------------------------------------------
 
     /// The standard CRC-32 check value pins the implementation to real IEEE
-    /// `crc32`, so the bracket golden below is reproducible with any zlib.
+    /// `crc32`, so the expected bracket value below is reproducible with any zlib.
     #[test]
     fn crc32_matches_the_standard_check_value() {
         assert_eq!(super::crc32_ieee(b"123456789"), 0xcbf4_3926);

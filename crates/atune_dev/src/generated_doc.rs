@@ -101,8 +101,7 @@ pub trait GeneratedDoc {
 pub enum Mode {
     /// Rewrite each page's generated region in place.
     Write,
-    /// Compare each page against what would be written, and fail on any
-    /// difference. This is the gate.
+    /// Compare each page with generated output and fail on differences.
     Check,
     /// Print what each generator produces, touching nothing.
     DryRun,
@@ -266,15 +265,9 @@ fn whole_file(content: &str) -> String {
 
 /// Ends a page with exactly one newline.
 ///
-/// This is the one byte of a pragma page that framing-preservation does *not*
-/// leave to the author. The blind spot was that [`splice`] copies the framing —
-/// the final newline included — from the file on disk, so a page whose last
-/// byte had been stripped produced expected bytes that were also missing it,
-/// and `--mode check` compared them equal. `check` and `write` agreed, so
-/// nothing was ever *inconsistent*; a byte of formatting was simply unenforced,
-/// and a text file without its final newline is the kind of thing every diff
-/// tool complains about and no gate noticed. Normalising here means `write`
-/// fixes it and `check` reports it as drift on the last line.
+/// [`splice`] preserves the framing from disk, including the final newline.
+/// Without normalization, a page missing that newline would appear current.
+/// `write` restores it; `check` reports the difference.
 fn normalise_final_newline(page: &str) -> String {
     format!("{}\n", page.trim_end_matches('\n'))
 }
@@ -576,10 +569,8 @@ mod tests {
 
     #[test]
     fn a_stripped_final_newline_is_no_longer_invisible() {
-        // A former blind spot. The splice copies the framing from disk, so a
-        // page missing its final byte produced expected bytes missing it too and
-        // `--mode check` compared them equal. Normalising is what makes the two
-        // differ, which is what makes the gate able to report it.
+        // Framing preserves a missing final newline, so expected and actual
+        // output would match. Normalization exposes the difference.
         let page = spliced_page("body");
         let stripped = page.trim_end_matches('\n').to_owned();
         let spliced = super::splice(&Fake("body"), &stripped, "body").unwrap();

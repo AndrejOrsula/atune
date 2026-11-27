@@ -28,11 +28,11 @@ pub enum MoSearcher {
     /// [`Tpe`] with the opt-in Optuna 5-style multi-objective split
     /// ([`Tpe::with_hssp`]): nondomination-rank fronts, HSSP (exact
     /// hypervolume subset selection) on the partial front — MOTPE. Measured by
-    /// the `atune-mo-suite` harness, not gated by the oracle.
+    /// the `atune-mo-suite` harness, outside the regression tests.
     TpeHssp,
     /// The opt-in reference-point [`Nsga3`], at the same population as
     /// [`Nsga2`](MoSearcher::Nsga2). Measured by the `atune-mo-suite` harness,
-    /// not gated by the oracle.
+    /// outside the regression tests.
     Nsga3,
 }
 
@@ -40,10 +40,9 @@ impl MoSearcher {
     /// Every searcher, in a fixed order.
     pub const ALL: [Self; 4] = [Self::Random, Self::Tpe, Self::Nsga2, Self::CrowdBlind];
 
-    /// The arms the `atune-mo-suite` measurement harness runs by default, in a
+    /// The samplers the `atune-mo-suite` measurement harness runs by default, in a
     /// fixed order: the baseline, both TPE configurations, and both genetic
-    /// algorithms. Separate from [`ALL`](MoSearcher::ALL), which is the
-    /// oracle's gated set and stays unchanged.
+    /// algorithms. [`ALL`](MoSearcher::ALL) also includes the crowding ablation.
     pub const MEASURED: [Self; 5] = [
         Self::Random,
         Self::Tpe,

@@ -1,11 +1,9 @@
 # `atune`
 
-**Rust-native hyperparameter optimization for reinforcement learning.**
+**Hyperparameter optimization for reinforcement learning, written in Rust.**
 
-This facade curates [`atune_core`](https://crates.io/crates/atune_core) and
-owns feature wiring for optional algorithms and storage backends. Depend on
-`atune` for the public API; its re-exports are the project's supported Rust
-surface.
+Rust API built on [`atune_core`](https://crates.io/crates/atune_core), with
+optional algorithms and storage backends.
 
 ## Quickstart
 
@@ -28,43 +26,35 @@ study.optimize(|ctx| {
 let best = study.best_trial()?.expect("256 trials were evaluated");
 ```
 
-Storage is in memory by default; call `.storage(..)` for durable studies.
-`optimize_with(&dyn Objective)` accepts the general objective trait.
-
-The same study as a runnable file, with its output printed, is
-`cargo run -p atune --example rastrigin`.
+Storage defaults to memory; use `.storage(..)` for durable studies. Run the
+example with `cargo run -p atune --example rastrigin`.
 
 ## What you get
 
-- **Studies:** ask/tell, parallel `optimize`, budgets, retries, and durable
-  resume. Memory storage is the default.
-- **Algorithms:** ten samplers, nine schedulers, four storage backends, and
-  multi-objective studies. The catalog lists each algorithm and its feature.
-- **Search spaces:** `#[derive(Space)]`, a string DSL, or define-by-run
-  `suggest_*`; declared open bounds can grow during a study. `diagnose` reports
-  actionable findings without changing a study.
+- **Studies:** ask/tell, parallel `optimize`, budgets, retries, and resume.
+- **Algorithms:** samplers, schedulers, storage backends, and multi-objective
+  studies. See the generated
+  [catalog](https://andrejorsula.github.io/atune/latest/reference/catalog/).
+- **Search spaces:** `#[derive(Space)]`, the string DSL, or define-by-run
+  `suggest_*`; open bounds can grow during a study. `diagnose` is read-only.
 - **Reinforcement learning:** multi-seed evaluation, PBT/PB2 lineages,
   checkpoint and recipe evaluation, resource ledgers, and online tuning. See
   the [population training guide](https://andrejorsula.github.io/atune/latest/howto/population-based-training/).
 - **Interoperability:** Optuna journal import/export, RDB-SQLite export,
-  warm-start transfer, PED-ANOVA importance, and Python bindings.
-- **Reproducibility:** fixed seeds produce repeatable trajectories, including
-  replayable histories for stateful samplers.
+  warm starts, PED-ANOVA importance, and Python bindings.
+- **Reproducibility:** fixed seeds and deterministic objectives repeat on one
+  worker; parallel stateful runs can be replayed from history.
 
-Every sampler, scheduler and storage backend, with its feature and its own
-one-line summary, is on the
-[catalog](https://andrejorsula.github.io/atune/latest/reference/catalog/);
-it is generated from this crate's re-export lists, so it cannot describe
-something the facade does not export.
+<a id="surface"></a>
 
-## Surface
+## Module paths
 
 | Path | Contents |
 |---|---|
-| `atune::{attrs, checkpoint, clock, error, exec, id, objective, online, pareto, sampler, scheduler, seed, seed_protocol, space, storage, study, telemetry, trial}` | Core APIs and extension seams |
-| `atune::{cmaes, gp, pb2, carbs, sqlite, remote, importance, optuna_compat, diagnose}` | Optional algorithms and backends, gated by matching features |
+| `atune::{attrs, checkpoint, clock, error, exec, id, objective, online, pareto, sampler, scheduler, seed, seed_protocol, space, storage, study, telemetry, trial}` | Core APIs and extension points |
+| `atune::{cmaes, gp, pb2, carbs, sqlite, remote, importance, optuna_compat, diagnose}` | Optional algorithms and backends, enabled by matching features |
 | `atune::{transfer, auto_sampler, output}` | Warm starts, sampler selection, and staged file publication (`system`) |
-| `atune::atune_core` | Uncurated core escape hatch |
+| `atune::atune_core` | Direct access to the core crate |
 
 ## Features
 

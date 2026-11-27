@@ -1,21 +1,19 @@
 #![forbid(unsafe_code)]
 //! `atune-bench` — the human-facing curve printer.
 //!
-//! Runs every built-in sampler on every standard problem for a fixed budget and
-//! a small fan of seeds, then prints the mean best-value curve (downsampled) and
-//! a summary of the final gap to the known optimum. This is the
-//! `cargo bench`-style entry point a person reads; the regression test is what
-//! CI enforces.
+//! Runs each built-in sampler on each standard problem with a fixed budget and
+//! several seeds. Prints the downsampled mean best-value curve and the final gap
+//! to the known optimum. Regression tests enforce the sampler-quality checks in
+//! CI.
 //!
 //! ```text
 //! cargo run -p atune_bench --bin atune-bench           # default budget/seeds
 //! cargo run -p atune_bench --bin atune-bench -- 300 8  # budget=300, seeds=0..8
 //! ```
 //!
-//! A second section prints the **multi-fidelity** curve: DEHB against
-//! full-fidelity baselines on the *resource-unit* axis, because a
-//! multi-fidelity sampler compared at a matched trial count is being handed
-//! `max/min` times the compute (`atune_bench::dehb_bench`).
+//! The multi-fidelity section compares DEHB with full-fidelity baselines using
+//! resource units. At the same trial count, a multi-fidelity sampler may use
+//! up to `max/min` times as much compute (`atune_bench::dehb_bench`).
 //!
 //! With `ATUNE_BENCH_JSON=<path>` set, the same numbers are additionally
 //! written as a JSON artifact — final gaps per (problem, sampler) and the
@@ -203,7 +201,7 @@ fn print_verdicts(problem: &Problem, finals: &[(SamplerKind, f64)]) {
 ///
 /// The printer's stdout stays the human surface; this file exists so a page
 /// quoting the numbers can point at a committed artifact. Absent the variable,
-/// nothing is written — the ordinary test-gate invocations stay side-effect
+/// nothing is written, so ordinary test runs stay side-effect
 /// free.
 fn write_json_artifact(
     budget: usize,

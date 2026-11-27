@@ -1,4 +1,4 @@
-//! The gate itself: load the manifest, run every pair, collect every failure.
+//! Loads the parity manifest, runs each pair, and collects failures.
 
 use core::result;
 use std::env;
@@ -10,21 +10,20 @@ use super::{golden, runner};
 use crate::error::{Error, Result};
 use crate::generated_doc;
 
-/// Runs the parity gate.
+/// Compares the examples listed in the parity manifest.
 ///
-/// With `rust_golden`, only the Rust arms run and each is compared to its
-/// committed golden. Otherwise both arms run and are compared to each other.
+/// With `rust_golden`, only Rust examples run and are compared with saved output.
+/// Otherwise, both examples run and their output is compared.
 ///
 /// # Errors
 ///
-/// Every failure, collected rather than short-circuited: one run should report
-/// every disagreeing pair, not just the first.
+/// Returns every failure so one run reports all pairs that disagree.
 pub fn check(rust_golden: bool) -> result::Result<(), Vec<Error>> {
     let root = generated_doc::repo_root();
     check_at_root(root, rust_golden)
 }
 
-/// Loads the gate inputs, checks every pair, then reports the aggregate result.
+/// Loads the inputs, checks each pair, and reports the result.
 fn check_at_root(root: &Path, rust_golden: bool) -> result::Result<(), Vec<Error>> {
     let (manifest, blessing) = load_gate_inputs(root).map_err(|error| vec![error])?;
 
@@ -34,7 +33,7 @@ fn check_at_root(root: &Path, rust_golden: bool) -> result::Result<(), Vec<Error
     report_gate_result(checked, failures, rust_golden)
 }
 
-/// Loads and validates the inputs used by a parity gate run.
+/// Loads and validates the parity check inputs.
 fn load_gate_inputs(root: &Path) -> Result<(Manifest, bool)> {
     let manifest = Manifest::load(root)?;
     let blessing = golden::blessing(
@@ -45,27 +44,22 @@ fn load_gate_inputs(root: &Path) -> Result<(Manifest, bool)> {
     Ok((manifest, blessing))
 }
 
-/// Refuses a gate manifest with no pair to compare.
+/// Requires at least one pair in the manifest.
 ///
-/// A gate with nothing to check is not a gate. An empty `[[pair]]` list (the
-/// manifest emptied by a bad merge, or every pair moved to `unpaired`) printed
-/// "0 pair(s) agree bit-for-bit" and exited 0, which reads in a CI log exactly
-/// like the gate having run. `check_api_links.rs` was hardened against that
-/// shape while these two were not.
+/// An empty pair list can make CI pass without checking anything. Require at
+/// least one pair so a successful run means examples were compared.
 fn validate_pairs(pairs: &[Pair]) -> Result<()> {
     if pairs.is_empty() {
         return Err(Error::manifest(
             Path::new(manifest::MANIFEST),
-            "declares no `[[pair]]`, so the cross-language gate has nothing to compare and \
-             would pass by having no work. The gate's whole claim is that the Rust and Python arms \
-             agree bit for bit; a manifest with no pairs cannot make it."
+            "declares no `[[pair]]` entries; check-parity needs at least one pair to compare."
                 .to_owned(),
         ));
     }
     Ok(())
 }
 
-/// Runs one pair in the selected gate mode.
+/// Runs one pair in the selected comparison mode.
 fn check_pair(root: &Path, pair: &Pair, rust_golden: bool, blessing: bool) -> Result<()> {
     if rust_golden {
         golden::check_against_golden(root, pair, blessing)
@@ -103,17 +97,17 @@ fn report_gate_result(
     Ok(())
 }
 
-/// Formats the aggregate success line for the selected gate mode.
+/// Formats the success line for the selected comparison mode.
 fn gate_success_message(checked: usize, rust_golden: bool) -> String {
     let what = if rust_golden {
-        "Rust arm(s) match their golden"
+        "Rust example(s) match saved output"
     } else {
-        "pair(s) agree bit-for-bit"
+        "example pair(s) pass their declared comparison"
     };
     format!("{checked} {what}")
 }
 
-/// Runs both arms of one pair and compares their blocks.
+/// Runs both examples in one pair and compares their output blocks.
 fn check_across_languages(root: &Path, pair: &Pair) -> Result<()> {
     let (rust, python) = run_arms(root, pair)?;
     let fields = compare_arm_output(pair, &rust, &python)?;
@@ -121,20 +115,20 @@ fn check_across_languages(root: &Path, pair: &Pair) -> Result<()> {
     Ok(())
 }
 
-/// Runs both language arms and returns their raw output.
+/// Runs the Rust and Python examples and returns their output.
 fn run_arms(root: &Path, pair: &Pair) -> Result<(String, String)> {
     runner::run_rust_arm(root, pair)
         .and_then(|rust| runner::run_python_arm(root, pair).map(|python| (rust, python)))
 }
 
-/// Parses and compares both arm outputs, returning their shared field count.
+/// Parses and compares both outputs, returning their shared field count.
 fn compare_arm_output(pair: &Pair, rust: &str, python: &str) -> Result<usize> {
     let left = Side {
-        label: "the Rust arm".to_owned(),
+        label: "the Rust example".to_owned(),
         block: Block::parse(rust, &runner::rust_origin(pair))?,
     };
     let right = Side {
-        label: "the Python arm".to_owned(),
+        label: "the Python example".to_owned(),
         block: Block::parse(python, &runner::python_origin(pair))?,
     };
     let fields = left.block.field_count();
@@ -144,7 +138,7 @@ fn compare_arm_output(pair: &Pair, rust: &str, python: &str) -> Result<usize> {
 
 /// Formats a successful pair's progress line.
 fn pair_success_message(name: &str, fields: usize) -> String {
-    format!("{name}: {fields} fields agree across the binding")
+    format!("{name}: {fields} fields pass comparison between the Rust and Python examples")
 }
 
 #[cfg(test)]
@@ -177,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_nonempty_gate_inputs_without_running_arms() {
+    fn loads_nonempty_inputs_without_running_examples() {
         let root = generated_doc::repo_root();
         let (manifest, _) = super::load_gate_inputs(root).unwrap();
 
@@ -211,15 +205,15 @@ mod tests {
     fn reports_success_messages_for_both_gate_modes() {
         assert_eq!(
             super::gate_success_message(3, true),
-            "3 Rust arm(s) match their golden"
+            "3 Rust example(s) match saved output"
         );
         assert_eq!(
             super::gate_success_message(3, false),
-            "3 pair(s) agree bit-for-bit"
+            "3 example pair(s) pass their declared comparison"
         );
         assert_eq!(
             super::pair_success_message("rastrigin", 8),
-            "rastrigin: 8 fields agree across the binding"
+            "rastrigin: 8 fields pass comparison between the Rust and Python examples"
         );
     }
 

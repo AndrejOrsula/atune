@@ -55,12 +55,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Cases per property.
 ///
-/// Everything here runs against [`MemStorage`], so a case is pure in-process
-/// work with no I/O: all four properties together measure at ~0.02 s, which is
-/// noise inside the workspace gate. Raising it buys diminishing returns — at
-/// this count the generator already covers every trial state, every rejection
-/// path and both study arities many times over, as the tally recorded on
-/// [`op_strategy`] shows.
+/// These four properties use [`MemStorage`] and take about 0.02 s across 96
+/// cases. Generated calls cover all trial states, rejection paths, and both
+/// study arities; see [`op_strategy`].
 const CASES: u32 = 96;
 
 // =========================================================================
@@ -159,16 +156,15 @@ enum ParamShape {
     /// The same *kind*, bounds moved — a define-by-run space that widened. Must
     /// be accepted, and the drifted distribution recorded on this trial.
     Drifted,
-    /// A different kind under the same name — must hit the compatibility gate.
+    /// The same name with a different distribution kind is incompatible.
     Incompatible,
 }
 
 /// The four parameter names a generated sequence uses.
 ///
-/// A tiny fixed vocabulary is the point: the compatibility gate is *study-wide
-/// and keyed by name*, so it is only exercised when the same name comes back
-/// with a different shape. Random names would make every write a first write
-/// and the gate would never fire.
+/// Reusing these names exercises the study-wide rule: distribution kind, log
+/// flag, and categorical choices stay fixed, while numeric bounds may widen or
+/// narrow. Fresh random names would test only first writes.
 const PARAMS: [&str; 4] = ["lr", "wd", "units", "opt"];
 
 fn param_entry(param: u8, raw: u8, shape: ParamShape) -> ParamWrite {
@@ -209,10 +205,8 @@ fn param_entry(param: u8, raw: u8, shape: ParamShape) -> ParamWrite {
             Distribution::try_new_with_int(1, 512).unwrap(),
             ParamValue::I64(i64::from(raw) * 2 + 1),
         ),
-        // A categorical's choice *set* is part of its identity, so a "drifted"
-        // categorical is an incompatible one. That is the point of generating
-        // it: the gate must not confuse a widened numeric bound with a widened
-        // choice list.
+        // A categorical's choices are part of its identity. Adding "lion" is
+        // incompatible, unlike widening a numeric distribution's bounds.
         (3, ParamShape::Canonical) => (
             Distribution::try_new_with_categorical_labels(["adam", "sgd", "rmsprop"]).unwrap(),
             ParamValue::Cat(u32::from(raw % 3)),
@@ -233,16 +227,14 @@ fn param_entry(param: u8, raw: u8, shape: ParamShape) -> ParamWrite {
 
 /// The op mix.
 ///
-/// The weights are not decoration; they were tuned against a measurement. A
-/// tally of every op's outcome and every trial's final state was printed once
-/// during development (over the same 96 sequences the properties run) and then
-/// deleted. At these weights it reads:
+/// These weights produce varied calls and trial states across 96 generated
+/// sequences:
 ///
 /// - **final states**, 312 trials: `Waiting` 155, `Running` 55, `Failed` 49,
 ///   `Complete` 42, `Pruned` 9, `Paused` 2 — all six reached, and the finishing
 ///   paths that carry `values` and `finished_at_millis` are the bulk of them;
-/// - **`WriteParams`**: 151 accepted, 74 `Conflict` (a finished trial), 12
-///   `Incompatible` (the study-wide compatibility gate actually firing);
+/// - **`WriteParams`**: 151 accepted, 74 `Conflict` (finished trial), 12
+///   `Incompatible` (different kinds under a reused name);
 /// - **`Transition`** (the blind `from`/`to` pair): 103 lost races, 13
 ///   `Conflict`, 6 won — so the "rejected changes nothing" property is fed
 ///   overwhelmingly by *real* rejections rather than by no-ops;
@@ -250,12 +242,9 @@ fn param_entry(param: u8, raw: u8, shape: ParamShape) -> ParamWrite {
 /// - up to **4 studies** and **11 trials in one study** per sequence, so
 ///   interleaved numbering is genuinely exercised.
 ///
-/// Two earlier shapes were rejected by that measurement. A flat mix starved
-/// [`Op::Advance`] and left nearly every trial `Waiting`. Keeping `Advance` but
-/// picking its successor *uniformly* among the legal ones was worse in a
-/// subtler way: `Failed` is legal from every non-terminal state, so trials died
-/// on their first step and the tally was 94 `Failed` against 9 `Complete`. Both
-/// are generators that can only produce trivial studies — a decorative test.
+/// A flat operation mix left nearly every trial `Waiting`. Choosing uniformly
+/// among legal successors caused most trials to end as `Failed` (94 `Failed`,
+/// 9 `Complete`) because failure is legal from every non-terminal state.
 fn op_strategy() -> impl Strategy<Value = Op> {
     prop_oneof![
         1 => arbitrary::any::<bool>().prop_map(|multi| Op::CreateStudy { multi }),
@@ -768,9 +757,8 @@ proptest! {
     /// just its own target.
     ///
     /// `check_write_params_is_atomic` and `check_finished_trials_are_immutable`
-    /// pin the target-local half of this. The half nobody can script is the
-    /// *neighbour*: the parameter-compatibility gate is study-wide state, the
-    /// delta feed is study-wide state, and a backend that records a name's
+    /// cover the target trial. Parameter distributions and the delta feed are
+    /// study-wide state, so a backend that records a name's
     /// distribution before validating the value — or that burns a sequence
     /// number on a rejected op and thereby drops a *later* trial out of some
     /// reader's page — corrupts a trial the failed call never named. Comparing

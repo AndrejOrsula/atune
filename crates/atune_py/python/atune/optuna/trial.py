@@ -1,10 +1,8 @@
-"""Optuna's ``optuna.trial`` names over atune's live and frozen trials.
+"""Optuna's ``optuna.trial`` API for atune trials.
 
-:class:`Trial` wraps the live :class:`atune.Trial` an objective receives and
-:class:`FrozenTrial` wraps a recorded :class:`atune.FrozenTrial`; both answer
-Optuna's attribute names and types. Attributes they do not define fall
-through to the wrapped atune object, so atune-only methods such as
-``trial.seed()`` or ``trial.record_checkpoint(...)`` remain reachable.
+:class:`Trial` wraps the live trial passed to an objective; :class:`FrozenTrial`
+wraps a recorded trial. Both use Optuna's attributes and types, and retain
+atune methods such as ``trial.seed()`` and ``trial.record_checkpoint(...)``.
 """
 
 from __future__ import annotations
@@ -230,21 +228,13 @@ class FixedTrial(_FixedSuggestMixin, BaseTrial):
 
 
 class Trial(BaseTrial):
-    """The live trial an objective receives, with Optuna's methods.
+    """A live trial with Optuna's methods and pruning behavior.
 
-    The difference from atune's own :class:`atune.Trial` is pruning: atune's
-    ``report`` raises :class:`atune.Pruned` itself, while Optuna's ``report``
-    only records the value and the objective decides with ``should_prune``.
-    This wrapper takes Optuna's side. ``report`` records the value and, when
-    the pruner stops the trial, remembers the decision for ``should_prune``.
-    The pruner's decision stands either way: a pruned trial is recorded
-    pruned even when the objective returns a value instead of raising
-    ``TrialPruned``.
-
-    An enqueued trial whose categorical value atune cannot store yet (the
-    study has not seen that parameter's choices) runs *detached*: the facade
-    answers ``suggest_*`` from the enqueued values, draws any other parameter
-    uniformly at random, and records the finished trial as history.
+    ``report`` records values; ``should_prune`` returns the pruner's decision.
+    The trial is recorded as pruned even if the objective returns instead of
+    raising ``TrialPruned``. An enqueued categorical value unknown to atune
+    runs detached: suggestions use the queued values or uniform random draws,
+    and the finished trial is added to history.
     """
 
     def __init__(
@@ -523,11 +513,9 @@ def _deprecated(old: str, new: str) -> None:
 class FrozenTrial(_FixedSuggestMixin, BaseTrial):
     """A recorded trial with Optuna's attributes.
 
-    Reads go to the wrapped :class:`atune.FrozenTrial`; ``suggest_*`` return the
-    recorded parameter, so ``objective(study.best_trial)`` re-runs the best
-    configuration as it does under Optuna. ``set_user_attr`` changes this
-    snapshot only. Calling the constructor builds terminal history with
-    :func:`create_trial`'s rules.
+    ``suggest_*`` returns recorded parameters, so it can rerun a best trial.
+    ``set_user_attr`` changes this snapshot only. Construction follows
+    :func:`create_trial` rules for terminal history.
     """
 
     def __init__(
@@ -737,13 +725,13 @@ def create_trial(
     intermediate_values: dict[int, float] | None = None,
     constraints: dict[str, float] | None = None,
 ) -> FrozenTrial:
-    """Build terminal history for ``Study.add_trial`` without running an objective.
+    """Build terminal history for ``Study.add_trial`` without an objective.
 
-    ``system_attrs`` may carry only Optuna's ``"constraints"`` list, which
-    becomes named constraints ``"0"``, ``"1"``, ...; atune has no other system
-    attributes. Only ``COMPLETE``, ``PRUNED`` and ``FAIL`` are supported. A
-    pruned trial keeps explicit values; without them its value comes
-    from its last intermediate value. A failed trial records none.
+    Only ``COMPLETE``, ``PRUNED`` and ``FAIL`` are supported. ``system_attrs``
+    may contain Optuna's ``"constraints"`` list, mapped to names ``"0"``,
+    ``"1"``, and so on. Other system attributes raise a warning and are dropped.
+    Store custom data in ``user_attrs``. A pruned trial keeps explicit values or
+    uses its last intermediate value. A failed trial records no values.
     """
     constraints = _created_constraints(system_attrs, constraints)
     mapped = _state(state)
@@ -769,11 +757,9 @@ def create_trial(
 
 
 def _native_frozen(trial: Any) -> Any:
-    """Return atune terminal history for a facade, atune or real Optuna frozen trial.
+    """Convert an atune or real Optuna frozen trial to atune history.
 
-    A real Optuna trial (for example from an Optuna study's ``trials``) is
-    converted; Optuna's internal system attributes other than constraints are
-    not copied.
+    Real Optuna system attributes are omitted except for ``"constraints"``.
     """
     if type.__instancecheck__(FrozenTrial, trial):
         return trial._native

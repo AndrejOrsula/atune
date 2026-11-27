@@ -1,4 +1,4 @@
-//! Interpreter selection for the pinned Optuna interop gate.
+//! Interpreter selection for pinned Optuna interoperability tests.
 
 use std::env;
 use std::ffi::OsString;

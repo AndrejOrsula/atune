@@ -1,10 +1,9 @@
-"""Optuna pruners adapted to atune schedulers.
+"""Optuna pruners backed by atune schedulers where supported.
 
-Custom ``prune(study, trial)`` implementations run in Python when
-``trial.should_prune()`` is called. Native pruners use atune schedulers, with
-``"auto"`` resource bounds inferred from the first completed trial. Unsupported
-options select real Optuna fallback instead of being ignored. Atune scheduler
-handles are also accepted, including pause-and-fork schedulers.
+Custom ``prune(study, trial)`` methods run from ``trial.should_prune()``.
+``"auto"`` resource bounds use the first completed trial. Unsupported options
+can use installed Optuna through :func:`atune.optuna.set_fallback`. You can
+also pass atune schedulers, including pause-and-fork schedulers.
 """
 
 from __future__ import annotations
@@ -41,11 +40,10 @@ _UNBOUNDED_RUNGS = 30
 
 
 class BasePruner(metaclass=OptunaCompatMeta):
-    """Base class of the facade's pruners, with Optuna's pruner interface.
+    """Base class for Optuna-style pruners.
 
-    Subclass it and implement :meth:`prune` for a custom pruner: the facade
-    calls ``prune(study, trial)`` from ``trial.should_prune()`` with the atune
-    study and a snapshot of the running trial, as Optuna does.
+    Implement :meth:`prune`; ``trial.should_prune()`` calls it with the atune
+    study and a snapshot of the running trial.
     """
 
     def prune(self, study: Any, trial: Any) -> bool:
@@ -154,11 +152,9 @@ def _is_int(value: Any) -> bool:
 class SuccessiveHalvingPruner(BasePruner):
     """Asynchronous successive halving (:func:`atune.schedulers.Asha`).
 
-    ``min_resource="auto"`` (the default) is estimated as Optuna estimates it:
-    one hundredth of the last step of the first completed trial, at least 1.
-    Until a trial completes, nothing is pruned. ``min_early_stopping_rate``
-    raises the bottom rung by that many reduction steps, which is how Optuna
-    defines it.
+    ``min_resource="auto"`` uses one hundredth of the largest last step among
+    completed trials, at least 1. No pruning occurs before one completes.
+    ``min_early_stopping_rate`` raises the bottom rung by that many reductions.
     """
 
     def __init__(
@@ -211,9 +207,8 @@ class SuccessiveHalvingPruner(BasePruner):
 class HyperbandPruner(BasePruner):
     """Hyperband (:func:`atune.schedulers.Hyperband`).
 
-    ``max_resource="auto"`` (the default) is estimated as Optuna estimates it:
-    the last step of the first completed trial plus one. Until a trial
-    completes, nothing is pruned.
+    ``max_resource="auto"`` uses the largest completed trial's last step plus
+    one. No pruning occurs before a trial completes.
     """
 
     def __init__(
@@ -306,10 +301,9 @@ class PatientPruner(BasePruner):
 class WilcoxonPruner(BasePruner):
     """Wilcoxon signed-rank pruning (:func:`atune.schedulers.Wilcoxon`).
 
-    ``p_threshold`` is atune's ``alpha``. ``n_startup_steps`` counts steps and
-    atune's ``min_pairs`` counts paired reports, so a value other than
-    Optuna's default runs the study on Optuna; pass
-    ``atune.schedulers.Wilcoxon(min_pairs=...)`` to tune it on atune.
+    ``p_threshold`` maps to atune's ``alpha``. A non-default
+    ``n_startup_steps`` uses Optuna; atune's ``min_pairs`` counts paired
+    reports. Pass ``atune.schedulers.Wilcoxon(min_pairs=...)`` to set it.
     """
 
     def __init__(self, *, p_threshold: float = 0.1, n_startup_steps: int = 2) -> None:

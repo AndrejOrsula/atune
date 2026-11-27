@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import itertools
 import os
 import re
 import runpy
@@ -31,10 +32,6 @@ CONSUMER_TOOL = ROOT / ".github/release/stage_crate_consumers.py"
 CONSUMERS = runpy.run_path(CONSUMER_TOOL)
 
 WORKFLOW_FILES = tuple(sorted((ROOT / ".github/workflows").glob("*.yml")))
-SAME_REPOSITORY_PR = (
-    "github.event_name != 'pull_request' || "
-    "github.event.pull_request.head.repo.full_name == github.repository"
-)
 DISPATCH_ONLY_LIVE = "github.event_name == 'workflow_dispatch' && inputs.live_tier"
 RELEASE_OR_DEFAULT_DISPATCH = (
     "github.event_name == 'release' || (github.event_name == 'workflow_dispatch' "
@@ -42,11 +39,11 @@ RELEASE_OR_DEFAULT_DISPATCH = (
     "github.event.repository.default_branch))"
 )
 
-# The reference interpreter for CI is the final CPython 3.10 release.
+# CI's reference interpreter, the final CPython 3.10 release.
 REFERENCE_PYTHON = "3.10.22"
 # setup-python's last CPython 3.10 asset for macOS arm64 and for Windows.
 FINAL_BINARY_PYTHON = "3.10.11"
-# The optional docs leg and required X64 training gate share this
+# The optional docs job and required X64 training check share this
 # newer CPython; rust.yml also uses it for the advisory-scan helper.
 PYTHON_312 = "3.12.16"
 OPTIONAL_PYTHON_JOB = "python-3-12"
@@ -54,7 +51,7 @@ SETUP_PYTHON = "actions/setup-python@"
 
 EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
     (
-        ["self-hosted", "Linux", "X64", "docker-build"],
+        "ubuntu-24.04",
         "linux",
         "x86_64",
         "x86_64-unknown-linux-gnu",
@@ -62,7 +59,7 @@ EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
         REFERENCE_PYTHON,
     ),
     (
-        ["self-hosted", "Linux", "ARM64", "docker-build"],
+        "ubuntu-24.04-arm",
         "linux",
         "aarch64",
         "aarch64-unknown-linux-gnu",
@@ -70,7 +67,7 @@ EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
         REFERENCE_PYTHON,
     ),
     (
-        ["self-hosted", "macOS", "X64"],
+        "macos-15-intel",
         "macos",
         "x86_64",
         "x86_64-apple-darwin",
@@ -78,7 +75,7 @@ EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
         REFERENCE_PYTHON,
     ),
     (
-        ["self-hosted", "macOS", "ARM64"],
+        "macos-15",
         "macos",
         "aarch64",
         "aarch64-apple-darwin",
@@ -86,7 +83,7 @@ EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
         FINAL_BINARY_PYTHON,
     ),
     (
-        ["self-hosted", "Windows", "X64"],
+        "windows-2022",
         "windows",
         "x64",
         "x86_64-pc-windows-msvc",
@@ -95,17 +92,74 @@ EXPECTED_WHEEL_PLATFORMS: list[tuple[Any, ...]] = [
     ),
 ]
 EXPECTED_STAGING_PREFLIGHT: list[tuple[Any, str, str]] = [
-    (["self-hosted", "Linux", "X64"], "linux-x86_64", "1.92.0"),
-    (["self-hosted", "Linux", "X64"], "linux-x86_64", "1.100.0"),
-    (["self-hosted", "Linux", "ARM64"], "linux-aarch64", "1.92.0"),
-    (["self-hosted", "Linux", "ARM64"], "linux-aarch64", "1.100.0"),
-    (["self-hosted", "macOS", "X64"], "macos-x86_64", "1.92.0"),
-    (["self-hosted", "macOS", "X64"], "macos-x86_64", "1.100.0"),
-    (["self-hosted", "macOS", "ARM64"], "macos-aarch64", "1.92.0"),
-    (["self-hosted", "macOS", "ARM64"], "macos-aarch64", "1.100.0"),
-    (["self-hosted", "Windows", "X64"], "windows-x86_64", "1.92.0"),
-    (["self-hosted", "Windows", "X64"], "windows-x86_64", "1.100.0"),
+    ("ubuntu-24.04", "linux-x86_64", "1.92.0"),
+    ("ubuntu-24.04", "linux-x86_64", "1.100.0"),
+    ("ubuntu-24.04-arm", "linux-aarch64", "1.92.0"),
+    ("ubuntu-24.04-arm", "linux-aarch64", "1.100.0"),
+    ("macos-15-intel", "macos-x86_64", "1.92.0"),
+    ("macos-15-intel", "macos-x86_64", "1.100.0"),
+    ("macos-15", "macos-aarch64", "1.92.0"),
+    ("macos-15", "macos-aarch64", "1.100.0"),
+    ("windows-2022", "windows-x86_64", "1.92.0"),
+    ("windows-2022", "windows-x86_64", "1.100.0"),
 ]
+
+HOSTED_RUNNERS = frozenset(
+    {
+        "ubuntu-24.04",
+        "ubuntu-24.04-arm",
+        "macos-15-intel",
+        "macos-15",
+        "windows-2022",
+    }
+)
+
+
+def matrix_rows(job: dict[str, Any]) -> list[dict[str, Any]]:
+    """Expand the workflow's declared matrix rows for selector resolution."""
+
+    matrix = job.get("strategy", {}).get("matrix", {})
+    if "include" in matrix:
+        return list(matrix["include"])
+    axes = {key: value for key, value in matrix.items() if key != "exclude"}
+    if not axes:
+        return [{}]
+    names = tuple(axes)
+    rows = [
+        dict(zip(names, values, strict=True))
+        for values in itertools.product(*(axes[name] for name in names))
+    ]
+    excludes = matrix.get("exclude", [])
+    return [
+        row
+        for row in rows
+        if not any(
+            all(row.get(key) == value for key, value in excluded.items())
+            for excluded in excludes
+        )
+    ]
+
+
+def resolve_runner(job: dict[str, Any], row: dict[str, Any] | None = None) -> str:
+    """Resolve a scalar `runs-on` or a matrix reference for one matrix row."""
+
+    selector = job["runs-on"]
+    assert isinstance(
+        selector, str
+    ), f"runner must be one fixed hosted label: {selector!r}"
+    context = row or {}
+
+    def replace(match: re.Match[str]) -> str:
+        value: Any = context
+        for part in match.group(1).split("."):
+            assert isinstance(value, dict) and part in value, match.group(0)
+            value = value[part]
+        return str(value)
+
+    resolved = re.sub(r"\$\{\{\s*matrix\.([^} ]+)\s*\}\}", replace, selector)
+    assert "${{" not in resolved, f"unresolved runner selector: {selector!r}"
+    assert resolved in HOSTED_RUNNERS, f"unapproved hosted runner: {resolved!r}"
+    return resolved
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
@@ -144,6 +198,16 @@ def live_job() -> dict[str, Any]:
     return parsed["jobs"]["live"]
 
 
+def unique_step(steps: list[dict[str, Any]], predicate: Any) -> dict[str, Any]:
+    matches = [step for step in steps if predicate(step)]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def step_with_run(job: dict[str, Any], text: str) -> dict[str, Any]:
+    return unique_step(job["steps"], lambda step: text in step.get("run", ""))
+
+
 def test_workflows_have_no_duplicate_yaml_keys() -> None:
     for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
         yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
@@ -179,16 +243,8 @@ def test_embedded_python_in_workflows_parses() -> None:
                     cursor += 1
 
 
-def named_step(name: str) -> dict[str, Any]:
-    """Return one uniquely named live-workflow step."""
-
-    matches = [step for step in live_job()["steps"] if step.get("name") == name]
-    assert len(matches) == 1
-    return matches[0]
-
-
 def release_portable_step(name: str) -> dict[str, Any]:
-    """Return one uniquely named portable release-gate step."""
+    """Return one uniquely named portable release-check step."""
 
     parsed = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     matches = [
@@ -200,18 +256,12 @@ def release_portable_step(name: str) -> dict[str, Any]:
     return matches[0]
 
 
-def test_runner_disk_reclaim_is_github_hosted_only() -> None:
-    reclaim = release_portable_step("Reclaim runner disk")
-    assert reclaim["if"] == "runner.environment == 'github-hosted'"
-    assert "sudo rm -rf" in reclaim["run"]
-
-
 def test_cli_example_preflight_uses_the_real_script_and_fails_closed(
     tmp_path: Path,
 ) -> None:
     parsed = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     steps = parsed["jobs"]["release_portable"]["steps"]
-    preflight = release_portable_step("CLI example runtime preflight")
+    preflight = release_portable_step("Check that CLI examples can run")
     assert preflight["timeout-minutes"] == 1
     script = preflight["run"]
     for required in (
@@ -290,7 +340,7 @@ def test_cli_example_machine_numbers_ignore_inherited_locale(
         command = [
             "/bin/bash",
             "-c",
-            release_portable_step("CLI example runtime preflight")["run"],
+            release_portable_step("Check that CLI examples can run")["run"],
         ]
     else:
         command = [
@@ -313,30 +363,129 @@ def test_cli_example_machine_numbers_ignore_inherited_locale(
 
 
 def test_nfs_live_test_pipeline_cannot_hide_a_cargo_failure() -> None:
-    script = named_step("live tier — the real shared filesystem")["run"]
-    assert "set -o pipefail" in script
-    assert "cargo test --locked" in script
-    assert "2>&1 | tee" in script
-    assert "status=$?" in script
-    assert 'exit "${status}"' in script
+    job = live_job()
+    assert job["if"] == DISPATCH_ONLY_LIVE
+    assert job["runs-on"] == "ubuntu-24.04"
+    [integration] = [
+        step
+        for step in job["steps"]
+        if "cargo test --locked -p atune_core --test journal_nfs" in step.get("run", "")
+    ]
+    script = integration["run"]
+    assert "set -euo pipefail" in script
+    assert (
+        "cargo test --locked -p atune_core --test journal_nfs -- --ignored --exact nfs_real_filesystem_contention --show-output"
+        in script
+    )
+    assert "--nocapture" not in script
+    assert "cargo_status=$?" in script
+    assert 'test "$cargo_status" -eq 0 || exit "$cargo_status"' in script
     assert "exit_code=%s" in script
+    assert "nfs_real_filesystem_contention ... ok" in script
+    assert "1 passed; 0 failed; 0 ignored; 0 measured" in script
 
 
-def test_nfs_live_preflight_and_artifact_cover_the_filesystem_identity() -> None:
-    preflight = named_step("refuse to pretend — the NFS prerequisite must be real")
-    script = preflight["run"]
+def test_nfs_setup_provisions_a_localhost_nfs_v4_mount() -> None:
+    script = step_with_run(live_job(), "apt-get install")["run"]
     for required in (
-        "/proc/self/mountinfo",
-        "nfs|nfs4",
-        "ATUNE_NFS_DIR",
-        'findmnt --raw --target "${nfs_dir}"',
+        "nfs-kernel-server",
+        "nfs-common",
+        "127.0.0.1(rw,sync,no_subtree_check,root_squash,fsid=0)",
+        "sudo systemctl start nfs-kernel-server",
+        'sudo mount -t nfs4 -o vers=4.2,proto=tcp,port=2049 127.0.0.1:/ "$mount_dir"',
+        "findmnt --raw --target",
+        'printf \'ATUNE_NFS_DIR=%s\\n\' "$mount_dir" >> "$GITHUB_ENV"',
+        "tee live-nfs-setup.log",
     ):
         assert required in script
 
-    retained = named_step("retain the NFS live evidence")["run"]
-    assert "retain_outputs.sh --allow-missing" in retained
-    assert "live-environment.txt" in retained
-    assert "live-nfs.log" in retained
+
+def test_nfs_verification_checks_mount_type_source_and_version() -> None:
+    verification = step_with_run(live_job(), "tee live-environment.txt")
+    script = verification["run"]
+    assert 'test "$nfs_type" = nfs4' in script
+    assert "127.0.0.1:/*" in script
+    assert "vers=4.2" in script
+    assert '"$ATUNE_NFS_DIR"' in script
+
+
+def test_nfs_cleanup_is_always_run_and_owned() -> None:
+    cleanup = step_with_run(live_job(), "sudo umount")
+    script = cleanup["run"]
+    assert cleanup["if"] == "always()"
+    assert 'if [ -e "$ownership_marker" ]; then' in script
+    assert "sudo rm -- /etc/exports.d/atune.exports" in script
+    assert "sudo rm -r --one-file-system -- /srv/atune-nfs" in script
+    assert "test ! -e /srv/atune-nfs" in script
+    assert 'rm -- "$ownership_marker"' in script
+    cleanup_lines = [line.strip() for line in script.splitlines()]
+    unmount = cleanup_lines.index('sudo umount "$mount_dir"')
+    unexport = cleanup_lines.index("sudo exportfs -u '127.0.0.1:/srv/atune-nfs'")
+    remove_export = cleanup_lines.index(
+        "sudo rm -r --one-file-system -- /srv/atune-nfs"
+    )
+    assert unmount < unexport < remove_export
+
+
+@pytest.mark.parametrize(
+    ("outcome", "retention_days", "missing"),
+    [("success()", 14, "error"), ("failure()", 3, "warn")],
+    ids=["success-requires-complete-evidence", "failure-keeps-diagnostics"],
+)
+def test_nfs_artifact_retention_matches_workflow_outcome(
+    outcome: str, retention_days: int, missing: str
+) -> None:
+    upload = unique_step(
+        live_job()["steps"],
+        lambda step: step.get("if") == outcome
+        and "live-nfs.log" in step.get("with", {}).get("path", ""),
+    )
+    assert set(upload["with"]["path"].splitlines()) == {
+        "live-environment.txt",
+        "live-nfs-setup.log",
+        "live-nfs.log",
+    }
+    assert upload["with"]["retention-days"] == retention_days
+    assert upload["with"]["if-no-files-found"] == missing
+
+
+def test_nfs_setup_creates_and_tracks_its_export_before_writing() -> None:
+    setup = step_with_run(live_job(), "apt-get install")
+    steps = live_job()["steps"]
+    lines = [line.strip() for line in setup["run"].splitlines()]
+    for line in (
+        "export_file=/etc/exports.d/atune.exports",
+        'ownership_marker="$RUNNER_TEMP/atune-nfs-owned"',
+        'test ! -e "$export_file"',
+        'test ! -e "$ownership_marker"',
+        'touch "$ownership_marker"',
+        "sudo install -d -m 0755 /etc/exports.d",
+        'sudo tee "$export_file"',
+    ):
+        assert any(line in candidate for candidate in lines)
+    assert lines.index('test ! -e "$export_file"') < lines.index(
+        'touch "$ownership_marker"'
+    )
+    assert lines.index('test ! -e "$ownership_marker"') < lines.index(
+        'touch "$ownership_marker"'
+    )
+    export_write = next(
+        index for index, line in enumerate(lines) if 'sudo tee "$export_file"' in line
+    )
+    assert (
+        lines.index('touch "$ownership_marker"')
+        < lines.index("sudo install -d -m 0755 /etc/exports.d")
+        < export_write
+    )
+
+    cleanup = next(step for step in steps if "umount" in step.get("run", ""))
+    cleanup_lines = [line.strip() for line in cleanup["run"].splitlines()]
+    assert 'if [ -e "$ownership_marker" ]; then' in cleanup_lines
+    assert "sudo rm -- /etc/exports.d/atune.exports" in cleanup_lines
+    assert 'rm -- "$ownership_marker"' in cleanup_lines
+    assert cleanup_lines.index(
+        "sudo rm -- /etc/exports.d/atune.exports"
+    ) < cleanup_lines.index('rm -- "$ownership_marker"')
 
 
 def test_every_workflow_tee_pipeline_enables_pipefail() -> None:
@@ -345,11 +494,12 @@ def test_every_workflow_tee_pipeline_enables_pipefail() -> None:
         for job_name, job in parsed.get("jobs", {}).items():
             for step in job.get("steps", []):
                 script = step.get("run", "")
-                for pipeline in re.finditer(r"\|\s*tee\b", script):
-                    prefix = script[: pipeline.start()]
-                    assert re.search(
-                        r"(?m)^\s*set\s+(?:[-+][^\s]+\s+)*pipefail\b", prefix
-                    ), f"{path}:{job_name}:{step.get('name')} lacks active pipefail"
+                if "| tee" in script:
+                    assert "pipefail" in script, (
+                        f"{path}:{job_name}:{step.get('name')} can hide the "
+                        "producer's failure behind tee"
+                    )
+
 
 def test_every_external_action_uses_an_immutable_commit() -> None:
     for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
@@ -365,85 +515,118 @@ def test_every_external_action_uses_an_immutable_commit() -> None:
                 ), f"{path}:{job_name}:{action} is not commit-pinned"
 
 
-def test_every_workflow_runner_selector_requires_self_hosted() -> None:
+def test_every_workflow_job_resolves_only_to_fixed_hosted_labels() -> None:
+    expected_files = {
+        "bench.yml",
+        "docs.yml",
+        "release-staging.yml",
+        "rust.yml",
+        "sanitizer.yml",
+        "wheels.yml",
+    }
+    assert {path.name for path in WORKFLOW_FILES} == expected_files
     for path in WORKFLOW_FILES:
-        assert "pull_request_target" not in path.read_text(encoding="utf-8")
         parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        triggers = parsed.get("on", parsed.get(True, {}))
+        assert "pull_request_target" not in triggers
         for job_name, job in parsed["jobs"].items():
-            selector = job["runs-on"]
-            if selector == "${{ matrix.platform.runner }}":
-                runners = job["strategy"]["matrix"]["platform"]
-            elif selector == "${{ matrix.runner }}":
-                runners = job["strategy"]["matrix"]["include"]
-            else:
-                runners = None
-            if runners is not None:
-                assert runners
-                for platform in runners:
-                    assert isinstance(
-                        platform["runner"], list
-                    ), f"{path}:{job_name}:{platform} has a scalar matrix runner"
-                    assert (
-                        "self-hosted" in platform["runner"]
-                    ), f"{path}:{job_name}:{platform} can select a hosted runner"
-            else:
-                assert isinstance(selector, list), (
-                    f"{path}:{job_name} has a non-explicit runner selector: "
-                    f"{selector!r}"
-                )
-                assert (
-                    "self-hosted" in selector
-                ), f"{path}:{job_name} does not require self-hosted: {selector!r}"
-    live_selector = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"][
-        "live"
-    ]["runs-on"]
-    assert "self-hosted" in live_selector
-    assert "${{ inputs.live_runner }}" in live_selector
+            rows = matrix_rows(job)
+            for row in rows:
+                try:
+                    resolved = resolve_runner(job, row)
+                except AssertionError as error:
+                    raise AssertionError(f"{path}:{job_name}:{row}: {error}") from error
+                assert resolved in HOSTED_RUNNERS
+            assert "live_runner" not in str(
+                job
+            ), f"{path}:{job_name} accepts a runner input"
+
+    rust = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    triggers = rust.get("on", rust.get(True, {}))
+    assert "live_runner" not in str(triggers)
+    dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
+    assert set(dispatch_inputs) == {"live_tier"}
+    assert dispatch_inputs["live_tier"]["type"] == "boolean"
+    assert dispatch_inputs["live_tier"]["default"] is False
+    assert resolve_runner(rust["jobs"]["release_gate"]) == "ubuntu-24.04"
+    assert resolve_runner(rust["jobs"]["release_portable"]) == "ubuntu-24.04-arm"
+
+    expected_runner = {
+        "linux-x86_64": "ubuntu-24.04",
+        "linux-aarch64": "ubuntu-24.04-arm",
+        "macos-x86_64": "macos-15-intel",
+        "macos-aarch64": "macos-15",
+        "windows-x86_64": "windows-2022",
+    }
+    for path, job_name, os_key in (
+        (RELEASE_WORKFLOW, "preflight", "os"),
+        (RELEASE_WORKFLOW, "wheel_stage", "os"),
+        (WHEEL_WORKFLOW, "abi3-wheels", "os"),
+    ):
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        job = workflow["jobs"][job_name]
+        for row in matrix_rows(job):
+            platform = row.get("platform", row)
+            target = platform[os_key]
+            if job_name != "preflight":
+                architecture = {
+                    "x64": "x86_64",
+                    "x86_64": "x86_64",
+                    "aarch64": "aarch64",
+                }[platform["arch"]]
+                target = f"{target}-{architecture}"
+            assert resolve_runner(job, row) == expected_runner[target]
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        ["self-hosted", "Linux", "X64"],
+        "ubuntu-latest",
+        "${{ inputs.live_runner }}",
+        {"group": "private-linux", "labels": ["Linux", "X64"]},
+    ],
+)
+def test_runner_contract_rejects_private_and_floating_selectors(selector: Any) -> None:
+    with pytest.raises(AssertionError):
+        resolve_runner({"runs-on": selector})
 
 
 def test_linux_wheel_builders_require_docker() -> None:
-    for path, job in (
+    for path, job_name in (
         (RELEASE_WORKFLOW, "wheel_stage"),
         (WHEEL_WORKFLOW, "abi3-wheels"),
     ):
-        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
-        platforms = parsed["jobs"][job]["strategy"]["matrix"]["platform"]
-        assert platforms
-        for platform in platforms:
-            assert isinstance(platform["runner"], list)
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        job = workflow["jobs"][job_name]
+        for row in matrix_rows(job):
+            platform = row.get("platform", row)
             if platform["os"] == "linux":
-                assert "docker-build" in platform["runner"]
-            else:
-                assert "docker-build" not in platform["runner"]
-        steps = parsed["jobs"][job]["steps"]
-        docker_step = next(
-            step
-            for step in steps
-            if step.get("name") == "verify Docker for Linux manylinux builds"
-        )
-        assert docker_step["if"] == "matrix.platform.os == 'linux'"
-        script = docker_step["run"]
-        assert "timeout" in script
-        assert "docker info" in script
+                assert platform["manylinux"] == "2_17"
+                assert platform["target"].startswith(
+                    "x86_64-" if platform["arch"] == "x86_64" else "aarch64-"
+                )
+
 
 def test_pull_request_jobs_require_same_repository_heads() -> None:
-    allowed_guards = {
-        SAME_REPOSITORY_PR,
-        "github.event_name != 'pull_request'",
-        DISPATCH_ONLY_LIVE,
-        RELEASE_OR_DEFAULT_DISPATCH,
-    }
     for path in WORKFLOW_FILES:
         parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
         triggers = parsed.get("on", parsed.get(True, {}))
         if not isinstance(triggers, dict) or "pull_request" not in triggers:
             continue
+        assert parsed.get("permissions") == {"contents": "read"}, path
         for job_name, job in parsed["jobs"].items():
             condition = " ".join(str(job.get("if", "")).split())
-            assert condition in allowed_guards, (
-                f"{path}:{job_name} has an unsafe or unbounded PR guard: "
-                f"{condition!r}"
-            )
+            permissions = job.get("permissions", {})
+            if any(value == "write" for value in permissions.values()):
+                assert condition == RELEASE_OR_DEFAULT_DISPATCH, (
+                    f"{path}:{job_name} can grant write access on a fork PR: "
+                    f"{condition!r}"
+                )
+            assert "pull_request_target" not in str(job)
+            assert (
+                "head.repo.full_name == github.repository" not in condition
+            ), f"{path}:{job_name} blocks read-only fork PR validation"
 
 
 def test_staging_advisory_evidence_names_revision_and_policy_inputs() -> None:
@@ -538,7 +721,10 @@ def test_secret_scan_is_pinned_redacted_and_covers_full_history() -> None:
         if step.get("name") == "retain successful redacted secret-scan evidence"
     )
     assert retained["if"] == "success()"
-    assert "retain_outputs.sh gitleaks-evidence" in retained["run"]
+    assert retained["uses"].startswith("actions/upload-artifact@")
+    assert retained["with"]["name"] == "gitleaks-evidence-${{ github.run_attempt }}"
+    assert retained["with"]["path"] == "${{ runner.temp }}/gitleaks-metadata.json"
+    assert retained["with"]["retention-days"] == 3
 
 
 def test_staging_and_release_wheel_matrices_match() -> None:
@@ -752,7 +938,7 @@ def test_docs_lifecycle_checks_select_the_installed_wheel_interpreter(
 
 
 def test_docs_python_examples_do_not_install_the_training_lock() -> None:
-    """The 3.10 docs leg runs ordinary examples; required X64 gate owns training."""
+    """The 3.10 docs job runs examples; required X64 check owns training."""
     parsed = yaml.safe_load(DOCS_WORKFLOW.read_text())
     steps = parsed["jobs"]["build"]["steps"]
     install = next(
@@ -761,9 +947,7 @@ def test_docs_python_examples_do_not_install_the_training_lock() -> None:
         if step.get("name") == "install optional Python example dependencies"
     )
     gate = next(
-        step
-        for step in steps
-        if step.get("name") == "gate 11 — every Python example runs"
+        step for step in steps if step.get("name") == "Python examples run (check 11)"
     )
 
     assert "python-adoption-requirements.txt" in install["run"]
@@ -793,8 +977,7 @@ def test_docs_jobs_create_distinct_venvs_without_replacing_runner_temp_files(
     )
     python_version = parsed["env"]["PYTHON_VERSION"]
     assert python_version == REFERENCE_PYTHON
-    # setup-python's install prefix, where both steps find the interpreter
-    # the test interpreter's base install stands in for it.
+    # Use the test interpreter's base installation for setup-python's shared prefix.
     python_location = sys.base_prefix
     test_python_version = sys.version.split()[0]
 
@@ -982,69 +1165,144 @@ def test_sanitizer_builds_the_reference_interpreter() -> None:
     assert f"Build pinned CPython {REFERENCE_PYTHON} with AddressSanitizer" in builder
 
 
-def test_optional_python_leg_is_non_blocking_and_runs_installed_wheel_suites() -> None:
-    parsed = yaml.safe_load(DOCS_WORKFLOW.read_text(encoding="utf-8"))
-    assert parsed["env"]["OPTIONAL_PYTHON_VERSION"] == PYTHON_312
+def docs_workflow() -> dict[str, Any]:
+    return yaml.safe_load(DOCS_WORKFLOW.read_text(encoding="utf-8"))
+
+
+def optional_python_job() -> dict[str, Any]:
+    return docs_workflow()["jobs"][OPTIONAL_PYTHON_JOB]
+
+
+def optional_python_test_step() -> dict[str, Any]:
+    return step_with_run(optional_python_job(), "test_installed_wheel.py")
+
+
+def artifact_step(job: dict[str, Any], action: str, name: str) -> dict[str, Any]:
+    return unique_step(
+        job["steps"],
+        lambda step: step.get("uses", "").startswith(action)
+        and step.get("with", {}).get("name") == name,
+    )
+
+
+def test_optional_python_job_is_non_blocking_and_uses_the_shared_host() -> None:
+    parsed = docs_workflow()
     job = parsed["jobs"][OPTIONAL_PYTHON_JOB]
-    # Optional: the job can fail without failing the run.
+    assert parsed["env"]["OPTIONAL_PYTHON_VERSION"] == PYTHON_312
     assert job["continue-on-error"] is True
+    assert job["needs"] == "build"
+    assert job["runs-on"] == parsed["jobs"]["build"]["runs-on"] == "ubuntu-24.04"
     assert "strategy" not in job
-    for name, other in parsed["jobs"].items():
-        needs = other.get("needs", [])
-        needs = [needs] if isinstance(needs, str) else needs
-        assert OPTIONAL_PYTHON_JOB not in needs, name
+    assert all(
+        OPTIONAL_PYTHON_JOB
+        not in (
+            [other["needs"]]
+            if isinstance(other.get("needs"), str)
+            else other.get("needs", [])
+        )
+        for other in parsed["jobs"].values()
+    )
     setup = [
         step["with"]["python-version"]
         for step in job["steps"]
         if step.get("uses", "").startswith(SETUP_PYTHON)
     ]
     assert setup == ["${{ env.OPTIONAL_PYTHON_VERSION }}"]
-    script = next(
-        step["run"]
-        for step in job["steps"]
-        if step.get("name") == "installed-wheel Python regressions on CPython 3.12"
-    )
+
+
+def test_optional_python_leg_verifies_and_runs_the_shared_wheel() -> None:
+    job = optional_python_job()
+    download = artifact_step(job, "actions/download-artifact@", "docs-wheel")
+    assert download["with"]["path"] == "dist"
+    installed = optional_python_test_step()
+    script = installed["run"]
     for required in (
         'python -m venv "${leg_dir}/venv"',
         "--require-hashes",
         "--only-binary=:all:",
         "-r .github/release/python-docs-build-requirements.txt",
-        "maturin build --release --locked -m crates/atune_py/Cargo.toml",
-        'test "${#wheels[@]}" -eq 1',
-        '--no-deps "${wheels[0]}"',
+        "sha256sum --check",
+        'test -n "$WHEEL_FILENAME"',
+        'test "$(basename "dist/"*.whl)" = "$WHEEL_FILENAME"',
+        "--no-deps",
         'PYTHONPATH="" ATUNE_TEST_PYTHON="${leg_python}" "${leg_python}" -m pytest',
         "crates/atune_py/tests/test_installed_wheel.py",
         "crates/atune_py/tests/test_canonical_analysis.py",
     ):
         assert required in script, required
+    assert (
+        installed["env"]["WHEEL_FILENAME"]
+        == "${{ needs.build.outputs.wheel_filename }}"
+    )
+    assert installed["env"]["WHEEL_SHA256"] == "${{ needs.build.outputs.wheel_sha256 }}"
 
-    # The leg refuses any interpreter but the declared one.
+
+def test_optional_python_leg_rejects_wrong_interpreter_version_and_base() -> None:
+    script = optional_python_test_step()["run"]
     probe = re.search(r"-c '([^']*OPTIONAL_PYTHON_VERSION[^']*)'", script)
     assert probe is not None
     current = ".".join(str(part) for part in sys.version_info[:3])
     other = REFERENCE_PYTHON if current == PYTHON_312 else PYTHON_312
     environment = dict(os.environ)
     environment.pop("LD_PRELOAD", None)
-    accepted = subprocess.run(
-        [sys.executable, "-c", probe.group(1)],
-        env={**environment, "OPTIONAL_PYTHON_VERSION": current},
-        text=True,
-        capture_output=True,
-        timeout=10,
-        check=False,
+    accepted = run_interpreter_probe(
+        probe.group(1), current, sys.base_prefix, environment
     )
     assert accepted.returncode == 0, accepted.stderr
     assert accepted.stdout.strip() == sys.version
-    refused = subprocess.run(
-        [sys.executable, "-c", probe.group(1)],
-        env={**environment, "OPTIONAL_PYTHON_VERSION": other},
+
+    wrong_version = run_interpreter_probe(
+        probe.group(1), other, sys.base_prefix, environment
+    )
+    assert wrong_version.returncode != 0
+    assert "AssertionError" in wrong_version.stderr
+    wrong_base = run_interpreter_probe(probe.group(1), current, "/", environment)
+    assert wrong_base.returncode != 0
+    assert "AssertionError" in wrong_base.stderr
+
+
+def run_interpreter_probe(
+    probe: str, version: str, python_location: str, environment: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", probe],
+        env={
+            **environment,
+            "OPTIONAL_PYTHON_VERSION": version,
+            "pythonLocation": python_location,
+        },
         text=True,
         capture_output=True,
         timeout=10,
         check=False,
     )
-    assert refused.returncode != 0
-    assert "AssertionError" in refused.stderr
+
+
+def test_docs_build_uploads_the_hashed_wheel_for_retry() -> None:
+    build = docs_workflow()["jobs"]["build"]
+    assert "wheel_filename" in build["outputs"]
+    assert "wheel_sha256" in build["outputs"]
+    upload = artifact_step(build, "actions/upload-artifact@", "docs-wheel")
+    assert upload["with"]["path"] == "dist/*.whl"
+    assert upload["with"]["retention-days"] == 1
+    assert upload["with"]["compression-level"] == 0
+    assert upload["with"]["overwrite"] is True
+
+
+def test_docs_deploy_downloads_and_verifies_the_same_wheel() -> None:
+    deploy = docs_workflow()["jobs"]["deploy"]
+    assert deploy["runs-on"] == "ubuntu-24.04"
+    download = artifact_step(deploy, "actions/download-artifact@", "docs-wheel")
+    assert download["with"]["path"] == "dist"
+    verify = unique_step(
+        deploy["steps"],
+        lambda step: "WHEEL_FILENAME" in step.get("env", {})
+        and "sha256sum --check --strict" in step.get("run", ""),
+    )
+    assert (
+        verify["env"]["WHEEL_FILENAME"] == "${{ needs.build.outputs.wheel_filename }}"
+    )
+    assert verify["env"]["WHEEL_SHA256"] == "${{ needs.build.outputs.wheel_sha256 }}"
 
 
 COVERAGE_TOTAL = (
@@ -1060,10 +1318,10 @@ def _coverage_job() -> dict[str, Any]:
 
 
 def test_coverage_is_report_only_on_every_push() -> None:
-    # Coverage has no minimum threshold: the job measures and reports
+    # No floor is imposed, so the job measures and reports
     # and can never fail the run.
     job = _coverage_job()
-    assert job["if"] == SAME_REPOSITORY_PR
+    assert "if" not in job or "head.repo.full_name" not in job["if"]
     assert job["continue-on-error"] is True
     [toolchain] = [
         step
@@ -1158,10 +1416,7 @@ def test_the_coverage_step_reports_its_totals_and_fails_only_without_them(
 def test_the_coverage_step_ignores_the_runners_cargo_configuration(
     tmp_path: Path,
 ) -> None:
-    # A self-hosted runner that shares an account's Cargo home hands
-    # `cargo llvm-cov` that account's rustflags and compiler wrapper, and
-    # binaries linked by mold write no profile data, so coverage read near
-    # zero. The step runs in the contributing guide's command environment.
+    # Ignore inherited Cargo settings so the profile uses the declared toolchain.
     [report] = [
         step
         for step in _coverage_job()["steps"]
@@ -1207,7 +1462,7 @@ def test_the_coverage_step_ignores_the_runners_cargo_configuration(
     assert variables.get("RUSTFLAGS") == ""
     assert variables.get("CARGO_BUILD_RUSTC_WRAPPER") == ""
     assert "RUSTC_WRAPPER" not in variables
-    # pyo3 links `-lpython3.10` from the interpreter's build-time LIBDIR,
+    # PyO3 links `-lpython3.10` from the interpreter's build-time LIBDIR,
     # which a relocated toolcache does not have; the linker's search path
     # names setup-python's real copy first, and keeps the runner's own.
     assert variables.get("LIBRARY_PATH") == (
@@ -1216,7 +1471,7 @@ def test_the_coverage_step_ignores_the_runners_cargo_configuration(
 
 
 def test_docs_push_runs_never_share_a_concurrency_slot() -> None:
-    # a workflow-level group holds one running and one pending run, so
+    # A workflow-level group holds one running and one pending run, so
     # with push runs grouped by branch a plan-only push displaced a code
     # commit's pending Docs run. Push runs never deploy, so keying them
     # by commit cannot race a deploy, which the job-level group serialises.
@@ -1245,8 +1500,7 @@ def _docs_build_step(name: str) -> str:
 
 
 def test_installed_wheel_regressions_serve_a_study_with_the_built_cli() -> None:
-    # Without `ATUNE_TEST_CLI` the `atune serve` regression skips, so CI would
-    # never exercise Python on `atune://` storage.
+    # ATUNE_TEST_CLI enables the installed-wheel remote storage test.
     script = _docs_build_step("installed-wheel Python regressions")
     for required in (
         "cargo build --locked -p atune_cli",

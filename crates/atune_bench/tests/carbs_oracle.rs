@@ -5,7 +5,7 @@
 //!
 //! # The two kinds of claim
 //!
-//! - **Exact goldens.** The analytic Expected Improvement, the log-cost
+//! - **Reference values.** Analytic Expected Improvement, the log-cost
 //!   transform, the per-cost baseline GP posterior, and the baseline-lookup-feeding-
 //!   EI chain are pinned to an INDEPENDENT 60-dps `mpmath` reference (the Cholesky
 //!   solve done in `mpmath`). A wrong `z`, a dropped `σφ(z)` term, or a Cholesky
@@ -23,8 +23,8 @@
 //! # Feature isolation
 //!
 //! CARBS pulls `faer` (through the shared `gp` core) and lives in the `atune`
-//! **facade**, never in `atune_core`. That `atune_core` gains no `faer` edge in any
-//! feature combination is a gate command, not a unit test:
+//! **facade**, never in `atune_core`. Confirm that `atune_core` has no `faer`
+//! edge in any feature combination with:
 //! `cargo tree -p atune_core --all-features | grep -c faer` is `0`.
 
 #![expect(
@@ -71,9 +71,9 @@ fn close(got: f64, want: f64, tol: f64, what: &str) {
     );
 }
 
-// ============================================================== 1. exact goldens
+// ============================================================== 1. reference values
 
-/// THE ANALYTIC EI GOLDEN: `σ·(φ(z) + z·Φ(z))` against a 60-dps `mpmath`
+/// ANALYTIC EI REFERENCE VALUE: `σ·(φ(z) + z·Φ(z))` against a 60-dps `mpmath`
 /// reference. A wrong `z` or a dropped `σφ(z)` term reddens it.
 #[test]
 fn expected_improvement_golden() {
@@ -95,7 +95,7 @@ fn expected_improvement_golden() {
     assert_eq!(carbs::expected_improvement(2.0, 0.0, 1.0, 0.0), 0.0);
 }
 
-/// THE LOG-COST TRANSFORM GOLDEN: CARBS models `log(cost)`, guarding the
+/// LOG-COST TRANSFORM REFERENCE VALUE: CARBS models `log(cost)`, guarding the
 /// non-positive costs that have no place on the axis.
 #[test]
 fn log_cost_golden() {
@@ -110,7 +110,7 @@ fn log_cost_golden() {
     assert_eq!(carbs::log_cost(-1.0), None);
 }
 
-/// THE PER-COST BASELINE-GP GOLDEN: the 1-D baseline `log-cost → oriented
+/// PER-COST BASELINE-GP REFERENCE VALUE: the 1-D baseline `log-cost → oriented
 /// performance` posterior at an interpolation query, against a 60-dps `mpmath`
 /// Cholesky solve. This surrogate's value becomes `best_mu` in the acquisition.
 #[test]
@@ -131,7 +131,7 @@ fn baseline_gp_posterior_golden() {
     close(var, 0.251_029_608_320_456_187_07, 1e-9, "baseline σ²@1.5");
 }
 
-/// THE CHAIN GOLDEN: the baseline lookup feeding EI at one candidate —
+/// CHAIN REFERENCE VALUE: the baseline lookup feeding EI at one candidate —
 /// `best_mu = baseline(predicted log-cost)`, then `EI(perf μ, perf σ, best_mu)` —
 /// the exact acquisition computation, against the independent reference.
 #[test]

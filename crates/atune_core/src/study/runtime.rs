@@ -5,10 +5,6 @@
 //! here — rather than in [`objective`](crate::objective) — is what lets the
 //! study loop grow its plumbing without touching the frozen public method
 //! signatures an objective calls.
-// Design provenance:
-// immutable finished trials and the sampling priority chain —
-// `docs/concepts/study-and-trial.md`, `docs/concepts/search-spaces.md`.
-
 use crate::clock::Clock;
 use crate::error::{Error, Result};
 use crate::id::{StudyId, TrialId};
@@ -625,8 +621,7 @@ impl TrialRuntime<'_> {
     /// from the finalizing thread or from inside a callback gets backpressure,
     /// since waiting there would wait on itself; callback-spawned workers are
     /// rejected earlier by [`Study::ask`](crate::study::Study::ask) for the
-    /// same reason. The wait blocks on the coordinator's condition variable
-    /// rather than spinning.
+    /// same reason. The wait blocks on the coordinator's condition variable.
     pub(crate) fn seam_call<T>(&self, callback: impl FnOnce() -> Result<T>) -> Result<T> {
         loop {
             match self.finalization.enter_seam_wait() {
@@ -1258,7 +1253,7 @@ mod tests {
 
     /// A restarted guard's renewer continues the stopped renewer's grace
     /// window instead of starting a fresh one, so a restart cannot extend
-    /// the loss grace.
+    /// the loss grace period.
     #[cfg(feature = "system")]
     #[test]
     fn restart_continues_the_stopped_renewers_grace_window() {

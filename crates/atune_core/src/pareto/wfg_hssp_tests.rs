@@ -1,4 +1,4 @@
-//! Goldens and brute-force cross-checks for [`hypervolume_wfg`] and [`hssp`].
+//! Fixed expected values and brute-force cross-checks for [`hypervolume_wfg`] and [`hssp`].
 //!
 //! The references are independent of the code under test: hand-computed
 //! volumes, voxel counts on integer grids, the inclusion–exclusion formula

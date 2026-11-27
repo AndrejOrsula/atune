@@ -1,17 +1,11 @@
-"""Runs every Python example, so none of them can rot silently.
-
-The Python examples used to appear in no workflow and no test: they are the
-first thing a ``pip install atune`` user reads, and nothing checked that they
-still ran. This module is the gate — ``pytest examples/python`` after ``maturin
-develop``.
+"""Run every Python example after building the local module with ``maturin develop``.
 
 Each example is imported and its ``main()`` called, rather than run as a
 subprocess, for two reasons: an import failure names the offending line, and a
 ``SystemExit`` from a stray ``sys.exit`` would otherwise be invisible.
 
-The parity **comparison** is not done here. That is ``cargo dev check-parity``,
-which runs both languages' arms and compares their blocks; this file only
-guarantees the Python arm runs at all.
+The parity comparison runs separately with ``cargo dev check-parity``, which
+runs both languages and compares their output.
 """
 
 from __future__ import annotations
@@ -40,11 +34,7 @@ CPU_TRAINING_EXAMPLES = frozenset(
 
 
 def test_examples_were_discovered() -> None:
-    """Guards against a glob that silently matches nothing.
-
-    A parametrised test over an empty list is a green test that ran nothing —
-    exactly a gate that cannot go red.
-    """
+    """Check that the glob finds examples and the training examples are present."""
     assert EXAMPLES, f"no examples found under {HERE}"
     assert CPU_TRAINING_EXAMPLES <= set(EXAMPLES), "a CPU training example is missing"
 
@@ -67,8 +57,8 @@ def test_example_runs(
 
     The example gets a private temporary directory and must leave none of its
     own ``atune-*`` files there: a journal is a head file plus a ``.d/`` extent
-    directory, and an example that deletes only the head leaves the rest behind
-    on every run. Libraries' own scratch (Stable-Baselines3's default
+    directory, and an example that deletes only the head leaves the rest behind.
+    Libraries' own scratch (Stable-Baselines3's default
     logger folders, lazily created caches) is theirs and is not checked.
     """
     path = HERE / name
@@ -151,10 +141,10 @@ def test_resume_check_accepts_the_same_answer() -> None:
 def test_resume_check_refuses_a_divergent_answer(
     resumed: object, control: object, message: str
 ) -> None:
-    """Each way a resumed study can disagree with its control is reported.
+    """Report each way a resumed study can disagree with its control.
 
-    The example's own run only ever takes the agreeing path, so without this
-    the check could stop checking and every gate would stay green.
+    The example run only takes the agreeing path, so these cases check that
+    ``require_identical`` still rejects different results.
     """
     check = _resume_check()["require_identical"]
     with pytest.raises(AssertionError, match=message):

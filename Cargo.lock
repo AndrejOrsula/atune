@@ -201,7 +201,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "atune"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "atune_core",
  "atune_derive",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "atune_bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "atune",
  "atune_core",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "atune_cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "assert_cmd",
  "atune",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "atune_core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libm",
  "proptest",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "atune_derive"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "atune_dev"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "atune_cli",
  "atune_py",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "atune_gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "atune",
  "atune_core",
@@ -308,14 +308,14 @@ dependencies = [
 
 [[package]]
 name = "atune_plugin_example"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "atune_core",
 ]
 
 [[package]]
 name = "atune_py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "atune",
  "numpy",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "atune_showcase"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "atune",
  "atune_core",

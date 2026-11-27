@@ -76,7 +76,7 @@ pub(super) const MAX_TOP_SET: usize = 64;
 /// actually achieved, so it does not get a vote; under ASHA/Hyperband, where
 /// most trials are pruned, this is a real cost that makes such a study grow
 /// more slowly. An objective vector of the wrong arity, or one carrying a
-/// `NaN`, cannot be ranked and is dropped — the same comparability gate
+/// `NaN`, cannot be ranked and is dropped by the same comparability check
 /// [`crate::pareto::dominates`] applies.
 ///
 /// Constraints use the same declared-first, feasibility-first relation as
@@ -138,7 +138,7 @@ pub fn top_set(view: &StudyView) -> Vec<&FrozenTrial> {
 }
 
 /// Whether an objective vector can be ranked at all: the right arity and no
-/// `NaN`. The same gate [`crate::pareto::dominates`] applies, checked here
+/// `NaN`. The same rule as [`crate::pareto::dominates`] applies, checked here
 /// before a trial is even allowed to compete for a place in the top set.
 pub(super) fn is_comparable(values: &[f64], directions: &[Direction]) -> bool {
     values.len() == directions.len() && values.iter().all(|value| !value.is_nan())
@@ -364,7 +364,7 @@ fn discrete_band_count(cardinality: u64) -> u64 {
 /// 1.0` — however tightly those 3 sit against the bound. A rarely-taken
 /// branch therefore cannot clear the `pressure >= 0.5` firing threshold
 /// on the strength of the few trials that ever reached it, because
-/// [`top_set`]'s warmup gate (`completed >= max(16, 4 * dim_k)`) is
+/// [`top_set`]'s warmup condition (`completed >= max(16, 4 * dim_k)`) is
 /// global, not per-parameter: there is no separate, smaller warmup for a
 /// branch most trials never take. atune documents conditional parameters as
 /// a supported pattern, so a reader of this function will meet this case —

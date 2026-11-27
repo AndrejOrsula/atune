@@ -1,10 +1,9 @@
 ## Let your own script drive the search
 
-Use `ask` and `tell` when a script or scheduler must control execution. Call
-`ask` once per parameter with the same study path, evaluate the trial, then pass
-its objective to `tell`. This example uses `demo.atj` and the thermostat gains
-`kp` and `ki`. The journal and `.session` sidecar preserve the handoff between
-calls; no service stays running.
+Use `ask` and `tell` when a script controls the run. Call `ask` once per
+parameter with the same study path, evaluate the trial, then pass its result to
+`tell`. This example tunes thermostat gains `kp` and `ki` in `demo.atj`. The
+journal and `.session` file carry state between calls; no service stays running.
 
 ### Ask, work, tell
 
@@ -27,8 +26,8 @@ $ atune ask --study demo.atj ki 'loguniform(1e-4, 1e-1)'
 
 ```
 
-The atomic, versioned `demo.atj.session` pointer identifies the storage, study,
-trial, worker, owner epoch, and sampler. One worker needs no environment setup:
+The `demo.atj.session` file records the storage, study, trial, worker, owner
+epoch, and sampler. One worker needs no environment setup:
 
 ```console
 $ atune trials --study demo.atj
@@ -65,10 +64,9 @@ $ ATUNE_JOURNAL=demo.atj atune ask ki 'loguniform(1e-4, 1e-1)'
 
 ```
 
-By default, `ask` samples with `random`. Each draw depends only on the trial's
-sampler seed, parameter name, and distribution; the sampler seed derives from
-the study seed and trial number. The same trial therefore gets the same values
-across machines and call order.
+By default, `ask` samples with `random`. Each draw depends on the trial's
+sampler seed, parameter name, and distribution. The sampler seed comes from the
+study seed and trial number, so call order and machine do not change the values.
 
 `--sampler tpe` rebuilds proposals from recorded trials on each `ask`. GP-EI
 needs a declared search space; without one, it draws as `random` does. `tell`

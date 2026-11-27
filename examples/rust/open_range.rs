@@ -1,10 +1,6 @@
-//! Grows an open search range when the seed's initial guess excludes the optimum.
-//!
-//! The range starts at `[0, 10]`, while the optimum is `x = 100`. It can grow
-//! upward to 200 as the best trials crowd the bound; each trial retains the
-//! range it used. With one worker and a fixed seed, growth is reproducible. The
-//! Python twin prints the same parity block, including the growth trajectory,
-//! checked bit for bit by `cargo dev check-parity`.
+//! Grows `[0, 10]` toward the optimum `x = 100`, up to 200. Each trial keeps the
+//! range it used. The fixed seed makes growth repeatable; `cargo dev
+//! check-parity` compares its trajectory with the Python example.
 
 use std::sync::Arc;
 

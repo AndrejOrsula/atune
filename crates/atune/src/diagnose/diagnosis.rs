@@ -14,14 +14,12 @@ use core::slice;
 /// [`Diagnosis::insufficient_data`] and emits no findings at all.
 pub const MIN_TRIALS_TO_DIAGNOSE: u64 = 8;
 
-/// [`Rule::Inert`]'s trial floor: below this many completed trials, an
-/// importance estimate is noise, and calling a parameter useless on that
-/// basis is the worst false positive this module can produce.
+/// [`Rule::Inert`]'s trial floor. Below this count, an importance estimate is
+/// too noisy to support an inert-parameter finding.
 pub const MIN_TRIALS_FOR_INERT: u64 = 32;
 
-/// [`Rule::Inert`]'s importance floor: a PED-ANOVA importance below this, on
-/// every objective, is indistinguishable from a parameter that does not
-/// matter.
+/// [`Rule::Inert`]'s importance floor. The rule applies when PED-ANOVA
+/// importance is below this value for every objective.
 pub const INERT_THRESHOLD: f64 = 0.01;
 
 /// A recommendation the user can act on.
@@ -53,11 +51,9 @@ impl Fix {
 
 /// Which rule produced a [`Finding`], with that rule's own measurements.
 ///
-/// Embedding the measurement (not just the rule's name) is what makes the
-/// `--format json` output a machine-checkable contract rather than prose a
-/// script would have to parse (a CI sweep wants `pressure >= 0.5` on a
-/// named side, not a sentence to grep). New rule kinds may be added, so Rust
-/// callers must account for rules this version does not recognize.
+/// The measurements make `--format json` machine-checkable without parsing
+/// `message` text. New rule kinds may be added, so Rust callers must account
+/// for rules this version does not recognize.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind")]
@@ -135,8 +131,8 @@ pub enum Rule {
 /// One piece of advice: which rule fired, on which parameter (if any), why,
 /// and what to do about it.
 ///
-/// A finding is advice, never a fact the study proved — see each [`Rule`]
-/// variant's own firing condition for exactly when it is warranted.
+/// A finding is advice. Each [`Rule`] variant documents the condition that
+/// produces it.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
@@ -188,8 +184,8 @@ impl Unchecked {
 
 /// The result of reading one study.
 ///
-/// Serializes to a stable JSON contract: a
-/// nightly CI sweep can fail on a non-empty `findings`, or on
+/// Serializes to a stable JSON contract. A
+/// nightly CI sweep can fail on non-empty `findings` or on
 /// `insufficient_data`, without a renderer in the loop. `unchecked` is
 /// omitted when every rule ran, so a fully evaluated diagnosis serializes
 /// exactly as before the field existed.

@@ -1,11 +1,13 @@
-"""The workflows' inline `python -c` picker finds exactly one built artifact."""
+"""Check artifact selection and installed package identity in release workflows."""
 
 from __future__ import annotations
 
 import re
+import runpy
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -60,3 +62,47 @@ def test_picker_prints_one_match_and_rejects_others(tmp_path: Path, code: str) -
     (tmp_path / "b.whl").touch()
     two = pick()
     assert two.returncode == 1 and "expected one *.whl, got 2" in two.stderr
+
+
+@pytest.mark.parametrize(
+    "artifact, name, version, compiled, matches",
+    [
+        ("atune-1.2.3-cp310-abi3-win_amd64.whl", "Atune", "1.2.3", "1.2.3", True),
+        ("atune-1.2.3.tar.gz", "atune", "1.2.3", "1.2.3", True),
+        ("atune-1.2.3.tar.gz", "other", "1.2.3", "1.2.3", False),
+        ("atune-1.2.3.tar.gz", "atune", "1.2.4", "1.2.3", False),
+        ("atune-1.2.3.tar.gz", "atune", "1.2.3", "1.2.4", False),
+    ],
+)
+def test_installed_artifact_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    artifact: str,
+    name: str,
+    version: str,
+    compiled: str,
+    matches: bool,
+) -> None:
+    dist_info = tmp_path / "atune-1.2.3.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(f"Name: {name}\nVersion: {version}\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    extension = ModuleType("atune")
+    monkeypatch.setattr(extension, "__version__", compiled, raising=False)
+    monkeypatch.setitem(sys.modules, "atune", extension)
+    script = ROOT / ".github/release/check_installed_wheel_identity.py"
+    monkeypatch.setattr(sys, "argv", [str(script), artifact])
+    if matches:
+        runpy.run_path(str(script), run_name="__main__")
+        assert (
+            capsys.readouterr().out.strip()
+            == f"{artifact} matches installed atune 1.2.3"
+        )
+    else:
+        with pytest.raises(SystemExit) as error:
+            runpy.run_path(str(script), run_name="__main__")
+        assert str(error.value) == (
+            f"{artifact} disagrees with installed metadata {name} {version} "
+            f"and extension {compiled}"
+        )

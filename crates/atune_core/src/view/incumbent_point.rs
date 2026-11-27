@@ -7,8 +7,8 @@ use crate::id::TrialNumber;
 pub struct IncumbentPoint {
     /// The trial's number.
     pub number: TrialNumber,
-    /// The trial's own objective value.
+    /// The trial's objective value.
     pub value: f64,
-    /// The incumbent's objective value once this trial is counted.
+    /// The incumbent value after counting this trial.
     pub best: f64,
 }

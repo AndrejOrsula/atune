@@ -119,8 +119,7 @@ fn doctor_exits_three_on_a_finding_and_zero_on_a_clean_study() {
         .assert()
         .success()
         .stdout(
-            "16 completed trial(s) checked: nothing the checks that ran found is costing you \
-             budget\n\
+            "16 completed trials; available checks found no budget issues.\n\
              Not checked:\n  \
              - Inert: needs at least 32 completed trials (16 so far)\n  \
              - SamplerMismatch: needs the study's configured sampler, which was not given\n  \
@@ -172,10 +171,7 @@ fn doctor_reports_the_same_finding_on_an_imported_optuna_journal() {
     assert_eq!(findings[0]["rule"]["side"], "High");
 }
 
-/// `--sampler gp` and `--sampler cmaes` name the samplers `atune run` now
-/// builds, and the budget floor follows each: on ten completed trials over
-/// three parameters GP-EI wants 4 per parameter and CMA-ES 50, while TPE's
-/// floor of 8 is already met.
+/// Ten trials meet the TPE floor. GP-EI needs four per parameter and CMA-ES needs 50.
 #[test]
 fn doctor_budget_floor_follows_gp_and_cmaes() {
     let dir = TempDir::new().unwrap();

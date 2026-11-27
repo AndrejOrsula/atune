@@ -10,12 +10,12 @@ use crate::study::StopHandle;
 use crate::study::runtime::Renewals;
 use std::sync::atomic::AtomicBool;
 
-/// A study: storage, sampler, scheduler, clock and configuration, bound.
+/// A handle for running and inspecting a study.
 ///
-/// A handle is **one worker**. Several handles — threads, processes, machines —
-/// may drive the same study through the same storage at the same time; they
-/// coordinate through storage alone and never through each other ([several
-/// workers, one study](https://andrejorsula.github.io/atune/latest/concepts/storage/)).
+/// Each handle represents one worker. Multiple handles can run the same study
+/// through shared storage, across threads, processes, or machines. They
+/// coordinate through storage ([several workers, one
+/// study](https://andrejorsula.github.io/atune/latest/concepts/storage/)).
 ///
 /// ```
 /// use atune_core::clock::ManualClock;
@@ -38,27 +38,16 @@ use std::sync::atomic::AtomicBool;
 /// # Ok::<(), atune_core::Error>(())
 /// ```
 pub struct Study {
-    /// Which study in the backend.
     pub(super) id: StudyId,
-    /// The configuration the study was created with (or resumed from).
     pub(super) config: StudyConfig,
-    /// The backend every worker coordinates through.
     pub(super) storage: Arc<dyn Storage>,
-    /// Chooses parameters.
     pub(super) sampler: Arc<dyn Sampler>,
-    /// Decides the fate of running trials.
     pub(super) scheduler: Arc<dyn Scheduler>,
-    /// The only source of time.
     pub(super) clock: Arc<dyn Clock>,
-    /// Optional embedding hook for typed lifecycle events.
     pub(super) observer: Option<Arc<dyn StudyObserver>>,
-    /// This handle's identity among the study's workers.
     pub(super) worker: WorkerId,
-    /// What the study may spend.
     pub(super) budget: Budget,
-    /// How many trials this handle evaluates at once.
     pub(super) parallelism: usize,
-    /// What a failed trial costs before it is abandoned.
     pub(super) retry: RetryPolicy,
     /// The multi-seed protocol, single-seed (no fan) by default.
     ///
@@ -86,7 +75,7 @@ pub struct Study {
     /// anew, and it never claims a fresh `max_trials`
     /// slot (the trial already exists and was counted).
     pub(super) resume_queue: Mutex<VecDeque<TrialId>>,
-    /// This handle's local budget gate; durable storage is authoritative.
+    /// This handle's local reservation count; durable storage is authoritative.
     pub(super) reserved: AtomicU64,
     /// The operation each trial this handle currently drives was started under.
     ///
@@ -106,7 +95,7 @@ pub struct Study {
     /// sampler and scheduler still hold their constructed state; the next
     /// `ask` restores the stored state first. Cleared by every restore.
     pub(super) seams_unrestored: AtomicBool,
-    /// The one worker renewing every live trial lease of this handle.
+    /// The worker renewing this handle's live trial leases.
     pub(super) renewals: Renewals,
     /// This handle's cooperative stop flag, checked first by every `ask`.
     pub(super) stop: StopHandle,

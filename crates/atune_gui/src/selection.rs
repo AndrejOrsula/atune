@@ -49,15 +49,15 @@ impl ViewKind {
     /// Human-facing sidebar label.
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::History => "Optimization history",
-            Self::Bands => "Per-seed bands",
+            Self::History => "History",
+            Self::Bands => "Seed bands",
             Self::Parallel => "Parallel coordinates",
             Self::Importance => "Parameter importance",
             Self::Pareto => "Pareto front",
             Self::Lineage => "PBT lineage",
-            Self::Slice => "Slice plot",
+            Self::Slice => "Slice",
             Self::Growth => "Bounds over time",
-            Self::Findings => "Doctor findings",
+            Self::Findings => "Findings",
         }
     }
 

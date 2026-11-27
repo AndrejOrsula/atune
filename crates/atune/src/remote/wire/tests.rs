@@ -531,7 +531,7 @@ fn an_untruncated_sync_page_keeps_the_backend_cursor() {
 /// The encoded response stays within the requested budget plus the stated
 /// framing reserve, independent of the study behind it.
 ///
-/// What this proves, exactly: the wire accounting path bounds the encoded
+/// The wire accounting path bounds the encoded
 /// frame (`encode_frame` serializes once into one `Vec`; every size decision
 /// before it goes through [`encoded_len`], which writes into a counter and
 /// allocates nothing). It does **not** claim a strict process-memory bound:
@@ -896,7 +896,7 @@ fn v5_transport_request_id_round_trips_independently_of_sequence() {
     assert_ne!(decoded.seq, decoded.request_id);
 }
 
-/// FIX C: with a socket read timeout set, a silent peer surfaces as a
+/// With a socket read timeout set, a silent peer surfaces as a
 /// `WouldBlock`/`TimedOut` error rather than blocking `read_frame` forever —
 /// which is what lets the client release the connection `Mutex` and poison it.
 #[test]
@@ -1031,7 +1031,7 @@ fn wire_error_preserves_the_matched_variants() {
     }
 }
 
-/// an uncertain outcome rides the existing `Storage` arm, so the v5
+/// An uncertain outcome rides the existing `Storage` arm, so the v5
 /// grammar is unchanged. A peer built before the variant existed has no arm
 /// for it; a new arm would fail that peer's response decode and poison its
 /// connection, whereas this frame still decodes there as `Error::Storage`
@@ -1190,8 +1190,8 @@ fn user_attrs_are_explicitly_versioned_and_old_trial_frames_default_empty() {
     assert!(decoded.user_attrs.is_empty());
 }
 
-/// v4 payload vectors remain decodable for diagnostics and golden-file
-/// coverage. The v5 handshake still refuses a peer that does not negotiate
+/// v4 payload vectors remain decodable for diagnostics. The v5 handshake
+/// refuses a peer that does not negotiate
 /// the pinned-session capability, but missing additive fields never turn a
 /// valid old frame into a panic or an untyped decode failure.
 #[test]

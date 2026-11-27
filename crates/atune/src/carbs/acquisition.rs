@@ -229,15 +229,15 @@ mod tests {
     use super::{CostModel, Surrogates};
     use crate::gp::Gp;
 
-    /// THE `best_mu` CHAIN GOLDEN. Pins the one line that makes
-    /// CARBS cost-aware and that no other golden reaches: `Surrogates::best_mu`
+    /// Checks the `best_mu` chain. This pins the line that
+    /// makes CARBS cost-aware: `Surrogates::best_mu`
     /// composes the COST GP (a candidate `θ` → its predicted log-cost) with the
     /// per-cost BASELINE GP (that log-cost → the frontier's performance there).
     /// The baseline→EI half is pinned in `carbs::tests`; this pins the cost-GP →
     /// baseline composition, so a swap of the two GPs — or feeding raw cost where
-    /// log-cost is expected (the classic dropped-`ln` bug the units rest on) —
-    /// reddens here rather than shipping green. References are an independent
-    /// 60-dps `mpmath` chain of the two Matérn-5/2 posteriors.
+    /// log-cost is expected (the classic dropped-`ln` bug) — fails here.
+    /// Expected values come from an independent 60-dps `mpmath` calculation
+    /// of the two Matérn-5/2 posteriors.
     #[test]
     fn best_mu_composes_the_cost_and_baseline_gps() {
         // Cost GP: 2-D θ → log-cost, on three points.

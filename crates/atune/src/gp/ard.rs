@@ -563,7 +563,7 @@ pub(crate) fn loss_and_gradient_at(
     Problem::per_dimension(inputs, targets, categorical).loss_and_gradient(raw)
 }
 
-/// The MAP loss alone at a raw point (finite-difference oracle).
+/// The MAP loss alone at a raw point, used as the finite-difference reference.
 #[cfg(test)]
 pub(crate) fn loss_at(
     inputs: &[Vec<f64>],

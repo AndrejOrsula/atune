@@ -1,12 +1,10 @@
 # Write a sampler
 
-A sampler chooses parameter values for each trial through the same public trait
-used by built-ins. This page shows how to implement and register one.
+A sampler chooses trial parameters through the same public trait as built-ins.
 
-The runnable example
 [`examples/rust/custom_sampler.rs`](https://github.com/AndrejOrsula/atune/blob/main/examples/rust/custom_sampler.rs)
-implements stratified uniform search, registers it, and checks its property over
-64 trials. CI runs it with `cargo dev run-examples`; run it with
+implements stratified uniform search and checks it over 64 trials. CI runs it
+with `cargo dev run-examples`; run it locally with
 `cargo run -p atune --example custom_sampler`.
 
 !!! note "One tab, not two — implementing the trait is a Rust exercise"
@@ -16,37 +14,32 @@ implements stratified uniform search, registers it, and checks its property over
 
 ## What the trait asks for
 
-Nine methods, of which **four you must write** and five have defaults that are
-already correct for a stateless sampler:
+The trait has nine methods: four required and five with defaults suited to
+stateless samplers:
 
 | Method | Required | What it does |
 |---|---|---|
-| `infer_relative_space` | yes | Names the joint space to sample in one shot. Usually the study's declared schema; a define-by-run study infers it from history, which is why it can fail. An empty schema is legal and means *sample everything independently*. |
-| `sample_relative` | yes | Draws that whole space at once — the seam where a sampler models correlations between parameters. Must bind every parameter in the space and nothing else. |
+| `infer_relative_space` | yes | Names the joint space to sample at once. Usually this is the study's declared schema. Define-by-run studies infer it from history and may fail. An empty schema means *sample everything independently*. |
+| `sample_relative` | yes | Draws the whole space at once, so the sampler can model correlations between parameters. Must bind every parameter in the space and nothing else. |
 | `sample_independent` | yes | Draws one parameter the relative space did not cover: the fallback for define-by-run code that suggests a name nobody has seen. |
-| `reseed` | yes | Reseeds *auxiliary* randomness so two workers do not draw the same numbers. Per-trial seeds arrive through the trial instead, so for a stateless sampler the correct body is empty — and every built-in sampler's body is empty or only forwards to its inner samplers today, because nothing in the study loop calls it. Do not build a design that needs it. |
-| `after_trial` | no | Called once a trial reaches a terminal state. Where a history-dependent sampler updates its model. An error here does not fail the trial. |
-| `state` | no | The sampler's persistable state, or `None`. The framework writes it to storage so another process can pick the study up. |
-| `snapshots_space` | no | Answers whether the sampler takes a one-time snapshot of the space at construction, as `Grid` does. The default `false` is correct unless yours enumerates a fixed set up front — a study that declares an [open search space](../concepts/search-spaces.md#open-search-spaces) refuses a snapshotting sampler at `create`, exactly as it refuses one whose `state()` is `Some` (a model in fixed-box coordinates cannot follow a growing bound). |
-| `reads_constraints` | no | Answers whether the sampler reads `FrozenTrial::constraints` on the views it is asked with. Constraint values live in typed per-trial state rather than on the trial record, so a synced view carries none; returning `true` makes the study attach them to every completed and pruned trial, one state read per newly synced trial. The default `false` keeps the view raw. `after_trial` receives the finishing trial's constraints either way, which is how `Nsga2` gets them. |
+| `reseed` | yes | Reseeds *auxiliary* randomness across workers. Per-trial seeds arrive through the trial. A stateless sampler can leave the body empty. The study loop currently does not call this method, so do not rely on it for per-trial seeding. |
+| `after_trial` | no | Called once a trial reaches a terminal state. History-dependent samplers can update their model here. An error does not fail the trial. |
+| `state` | no | Returns persistable state, or `None`. The framework writes state to storage so another process can resume the study. |
+| `snapshots_space` | no | Returns whether the sampler snapshots the space at construction, as `Grid` does. Keep the default `false` unless it enumerates a fixed set. Studies with an [open search space](../concepts/search-spaces.md#open-search-spaces) reject snapshotting samplers and samplers with `state() == Some`, since a fixed-box model cannot follow a growing bound. |
+| `reads_constraints` | no | Whether the sampler reads `FrozenTrial::constraints` from views. Synced views omit these typed values by default. Returning `true` attaches constraints to each completed or pruned trial, with one state read per newly synced trial. `after_trial` always receives the finishing trial's constraints. `Nsga2` uses this path. |
 | `restore_state` | no | Called **once**, before any sampling, when a study is created or resumed. |
 
-The trait is object-safe and `Send + Sync`; a study calls one `Arc<dyn Sampler>`
-from every worker. Protect interior mutability with a lock.
+The object-safe trait is `Send + Sync`; workers share one `Arc<dyn Sampler>`.
+Protect interior mutability with a lock.
 
-**What to import**, since the excerpts below begin after the example's own `use`
-block. A plugin that implements the core seam imports its trait and signature
-types from their owning modules, plus `atune_core::seed::seed_for_name` for
-per-name mixing and `atune_core::study::Study` to run a study in a test. A
-facade user imports `Study`, `StudyView` and built-ins from `atune`, and
-`Assignment` and `TrialMeta` from `atune::{space, trial}`. The runnable example
-shows the explicit imports while depending on the facade alone.
+The example imports trait types from `atune_core` for a core plugin, or `Study`,
+`StudyView`, and built-ins from `atune` for a facade plugin. Sampling and tests
+use `seed_for_name`, `Assignment`, and `TrialMeta`.
 
 ## The implementation
 
-`Stratified` splits each parameter's support into `k` equal strata and sends
-trial *n* into stratum *n* mod *k*, jittered inside it. Sixteen uniform draws can
-easily leave a third of a range unvisited; sixteen draws in eight strata cannot.
+`Stratified` splits each parameter's support into `k` equal strata and jitters
+trial *n* within stratum *n* mod *k*.
 
 {{ code_block("custom_sampler", section="sampler") }}
 
@@ -71,18 +64,13 @@ Pass your implementation as `Arc<dyn Sampler>` to the study builder:
 
 ## Proving it
 
-The example reads the stratum back from stored parameters (`to_unit` inverts
-`from_unit`), checking the study's recorded result:
-
 {{ code_block("custom_sampler", section="check") }}
 
-Test the property your sampler promises using stored results; this needs no
-access to atune internals.
+Test promised properties from stored results.
 
 ## Say which determinism grade you are
 
-Every sampler in this repository states its own standing, and yours should too,
-because a user cannot infer it from the outside:
+Document your sampler's determinism grade:
 
 | Grade | The promise | Yours if |
 |---|---|---|
@@ -105,8 +93,6 @@ sampler, or at a version you do not migrate, as
 [`Error::Incompatible`](../reference/errors.md#errorincompatible), the variant
 every built-in restore uses for persisted state it cannot read.
 
-Persisted state is data so it can cross process boundaries; refuse incompatible
-state rather than resuming with a partial model.
 
 ## Where your sampler is allowed to live
 
@@ -115,10 +101,8 @@ For dependency and feature choices that keep a plugin usable in wasm builds, see
 
 ## Errors, and what they mean to the loop
 
-Sampling is fallible on purpose: an infallible draw would force implementations
-to panic when a space is exhausted, and a panicking sampler takes the study down
-with it. Return [`Error::Sampler`](../reference/errors.md#errorsampler) for a
-failure to draw,
+Sampling is fallible so exhaustion need not panic and take down the study.
+Return [`Error::Sampler`](../reference/errors.md#errorsampler) for a failure to draw,
 [`Error::SpaceExhausted`](../reference/errors.md#errorspaceexhausted) when an
 exhaustive sampler has handed out every configuration — a normal end to a study,
 not a fault — and
@@ -130,8 +114,6 @@ wrote it rather than inside a worker thread.
 
 | If you want to | Go to |
 |---|---|
-| Understand the seam before implementing it | [Samplers and schedulers](../concepts/samplers-and-schedulers.md) |
-| Know exactly what determinism promises | [Determinism](../concepts/determinism.md) |
+| Understand the sampler interface | [Samplers and schedulers](../concepts/samplers-and-schedulers.md) |
 | Decide a running trial's *fate* instead of its parameters | [Write a scheduler](scheduler.md) |
-| Ship it as a crate someone can depend on | [Publish a plugin crate](publishing-a-plugin-crate.md) |
 | Read the trait, method by method | [Rust API](../api/rust.md) |

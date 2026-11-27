@@ -1,8 +1,8 @@
-//! The objective seam: the user's code, and the handle it talks to.
+//! The objective interface and its trial context.
 //!
-//! [`TrialCtx`] provides parameter suggestions, reports, checkpoints, and
-//! trial-scoped seeds to objective code. The study loop manages storage and
-//! scheduling around each evaluation.
+//! [`TrialCtx`] gives objective code parameter suggestions, reporting,
+//! checkpoint, and trial-seed access. The study loop handles storage and
+//! scheduling for each evaluation.
 
 mod outcome;
 mod suggest;

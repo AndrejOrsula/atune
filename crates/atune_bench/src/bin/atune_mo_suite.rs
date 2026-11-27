@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 //! `atune-mo-suite` — the multi-objective measurement harness.
 //!
-//! Runs every requested arm on every requested ZDT/DTLZ problem for a fixed
+//! Runs every requested sampler on every requested ZDT/DTLZ problem for a fixed
 //! evaluation budget over a contiguous block of study seeds, records each
-//! cell's final hypervolume and convergence, and compares the arms **paired by
+//! cell's final hypervolume and convergence, and compares samplers **paired by
 //! seed**: per-problem medians, paired win rates (a tie counts half), and a
 //! two-sided Wilcoxon signed-rank p-value for each comparison.
 //!
@@ -12,18 +12,18 @@
 //!     --evaluations 200 --seeds 20260725,20 --jobs 8 --out mo-suite.json
 //! ```
 //!
-//! This is a measurement harness, not a gate: it asserts nothing about who
-//! wins. Results are recorded for analysis, never committed as verdicts.
+//! This harness reports measurements without asserting which sampler wins.
+//! Results are measurements, not assertions about which sampler should win.
 //!
 //! # Hypervolume references
 //!
-//! Every cell records the hypervolume under **both** fixed references the
-//! NSGA-II oracle defines, and every comparison is reported under both:
+//! Every cell records hypervolume under **both** fixed NSGA-II references, and
+//! every comparison is reported under both:
 //!
 //! - `tight` — [`atune_bench::nsga2_bench::MoProblem::reference`]: the true front's nadir plus 10 %, the
-//!   ZDT/DTLZ literature convention and the oracle's headline reference. A
+//!   ZDT/DTLZ literature convention and the primary reference. A
 //!   front that never enters the true front's box scores exactly `0`, so
-//!   unconverged arms tie at zero on the multimodal problems.
+//!   unconverged samplers tie at zero on the multimodal problems.
 //! - `wide` — [`atune_bench::nsga2_bench::MoProblem::wide_reference`]: each objective's analytic upper
 //!   bound over the box, so every evaluated point encloses volume and the
 //!   comparison stays informative before convergence.

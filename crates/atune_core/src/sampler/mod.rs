@@ -1,9 +1,11 @@
-//! The sampler seam: how a trial's parameters are chosen.
+//! The sampler interface: how a trial's parameters are chosen.
 //!
-//! # Deliberate divergences from prior art
+//! <a id="deliberate-divergences-from-prior-art"></a>
 //!
-//! The interface makes failures explicit, supports joint spaces, and persists
-//! algorithm state as typed, versioned blobs.
+//! # Interface
+//!
+//! Sampling errors are explicit. The interface supports joint spaces and
+//! persists algorithm state in typed, versioned blobs.
 //!
 //! # The built-in samplers
 //!
@@ -23,12 +25,12 @@
 //! removing, or reordering other parameters does not change its value. Its
 //! relative and independent sampling paths produce the same draw per parameter.
 //!
-//! [`Tpe`] is history-dependent. It is deterministic with one worker and
-//! replayable from the recorded history, but completion order can affect its
-//! choices under parallelism.
+//! [`Tpe`] is history-dependent. With one worker it is deterministic; in
+//! parallel studies, completion order can change its choices. The recorded
+//! history is replayable.
 //!
 //! [`Dehb`] persists its per-budget differential-evolution populations, so a
-//! resumed study continues with the saved populations. Like [`Tpe`], it is
+//! resumed study continues from them. Like [`Tpe`], it is
 //! deterministic with one worker and replayable from history.
 //!
 //! [`Nsga2`] ranks a saved population by non-domination and crowding distance

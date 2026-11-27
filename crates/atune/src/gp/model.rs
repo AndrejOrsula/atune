@@ -344,7 +344,7 @@ impl Posterior {
 /// variance at any point, and the logEI acquisition over it.
 ///
 /// This is the model behind [`GpEi`](super::GpEi), exposed so the posterior can be inspected
-/// and pinned by an exact golden ([`Gp::try_new_with_hyperparameters`]) and so the
+/// and checked against fixed values ([`Gp::try_new_with_hyperparameters`]) and so the
 /// marginal-likelihood fitting has a seam to plug into. Construct it either with
 /// the v1 heuristic hyperparameters ([`Gp::try_new`]) or with explicit ones
 /// ([`Gp::try_new_with_hyperparameters`]). See the [GP-EI module documentation](crate::gp) for the
@@ -463,8 +463,8 @@ impl Gp {
     /// the targets are the GP's targets verbatim, so the posterior is returned in
     /// the same units.
     ///
-    /// This is the "bypass the median heuristic" entry the exact posterior
-    /// golden pins, and the seam the MLE-fitted hyperparameters plug into.
+    /// This bypasses the median heuristic. Fixed-value tests check the exact
+    /// posterior, and MLE-fitted hyperparameters use this constructor.
     ///
     /// # Errors
     ///

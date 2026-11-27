@@ -27,7 +27,7 @@ use tracing::span::{Attributes, Record};
 use tracing::subscriber::Interest;
 use tracing::{Subscriber, span, subscriber};
 
-/// Diagnostic bound for a hung gate, never a pass condition.
+/// Diagnostic bound for a held rendezvous, never a pass condition.
 const DIAGNOSTIC: Duration = Duration::from_mins(2);
 
 /// The scheduler side of a two-way rendezvous: a held call announces itself,
@@ -65,14 +65,14 @@ impl Gate {
     fn hold(&self) -> Result<()> {
         self.entered
             .lock()
-            .expect("gate entered sender mutex poisoned")
+            .expect("rendezvous entered sender mutex poisoned")
             .send(())
-            .map_err(|error| Error::Scheduler(format!("gate observer left: {error}")))?;
+            .map_err(|error| Error::Scheduler(format!("rendezvous observer left: {error}")))?;
         self.release
             .lock()
-            .expect("gate release receiver mutex poisoned")
+            .expect("rendezvous release receiver mutex poisoned")
             .recv_timeout(DIAGNOSTIC)
-            .map_err(|error| Error::Scheduler(format!("gate never released: {error}")))
+            .map_err(|error| Error::Scheduler(format!("rendezvous never released: {error}")))
     }
 }
 
@@ -91,8 +91,8 @@ impl GateHandle {
 }
 
 /// A scheduler that holds one trial's report or terminal callback at a
-/// [`Gate`], answers `decision` for every other report, and counts terminal
-/// callbacks.
+/// [`Gate`] rendezvous, answers `decision` for other reports, and counts
+/// terminal callbacks.
 #[derive(Debug)]
 struct GateScheduler {
     /// The trial number whose `on_report` is held (and continues).
@@ -451,9 +451,8 @@ impl Subscriber for StudyEvents {
     fn exit(&self, _span: &span::Id) {}
 }
 
-/// a report from another thread while the finalizer is held inside a
-/// terminal callback waits the callback out and then applies its decision.
-/// Before, the wait gave up after a bound and the prune was dropped.
+/// A report from another thread while the finalizer is held inside a terminal
+/// callback waits for the callback to finish and then applies its decision.
 #[test]
 fn a_report_overlapping_a_callback_waits_and_keeps_its_decision() {
     let storage = Arc::new(MemStorage::new());
@@ -474,8 +473,8 @@ fn a_report_overlapping_a_callback_waits_and_keeps_its_decision() {
         let finisher = scope.spawn(move || study.tell(finishing, 0.0.into()));
         // The finalizer is now inside `on_trial_end`, a user callback.
         handle.wait_entered();
-        // Held past the 100 ms test bound removed, so the report below
-        // overlaps the callback; the delay is never a pass condition.
+        // Hold the callback long enough for the report to overlap it; the
+        // delay is never a pass condition.
         let releaser = scope.spawn(move || {
             thread::sleep(Duration::from_millis(300));
             handle.release();
@@ -542,8 +541,8 @@ impl Scheduler for ReportInCallback {
     }
 }
 
-/// A report from inside a user callback, on the finalizing thread,
-/// meets backpressure because waiting there would wait on itself. The
+/// A report from inside a user callback, on the finalizing thread, meets
+/// backpressure because waiting there would wait on itself. The
 /// trial continues without the decision, and says so with a warning instead
 /// of dropping the prune silently.
 #[test]

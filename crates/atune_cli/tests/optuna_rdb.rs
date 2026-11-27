@@ -1,8 +1,8 @@
 //! Fidelity tests for `atune export --optuna-rdb` (the Optuna RDB-sqlite writer).
 //!
 //! The CLI always builds with the `atune` crate's `optuna-rdb` feature on (see
-//! `atune_cli/Cargo.toml`), so — like `optuna_export.rs` — this file is *not*
-//! cfg-gated; it always runs. The exhaustive schema/value assertions live as unit
+//! `atune_cli/Cargo.toml`), so — like `optuna_export.rs` — this file is
+//! unconditionally compiled and always runs. The exhaustive schema/value assertions live as unit
 //! tests inside `atune`'s `optuna_compat::rdb` module (they need `rusqlite` to
 //! read the file back); this file guards the **CLI wiring**:
 //!
@@ -12,7 +12,7 @@
 //! - `--optuna` and `--optuna-rdb` compose (each names its own output), and
 //!   `--optuna-rdb` alone writes nothing to stdout;
 //! - an explicit ignored real-Optuna 5.1.0 load opens the database and
-//!   reads the study back — missing/wrong Optuna fails when the pinned gate
+//!   reads the study back — missing/wrong Optuna fails when the pinned environment
 //!   runs.
 
 #![expect(

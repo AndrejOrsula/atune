@@ -1,13 +1,13 @@
-//! Exact goldens and behaviour tests for the NSGA-II sampler.
+//! Exact expected values and behavior tests for the NSGA-II sampler.
 //!
 //! Every operator constant below is derived **in the test body** from the
 //! published formulas — never by calling the function under test
 //! Where a random draw is involved the test
 //! replays the *same* `ChaCha8Rng` stream (there is no closed form for `ChaCha`)
-//! but applies the formula to it independently, which is what the CMA-ES golden
+//! but applies the formula to it independently, which is what the CMA-ES expected value
 //! does and what makes an equation error visible.
 // Design provenance:
-// the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
+// `docs/project/contributing.md#numerical-validation`.
 
 #![expect(clippy::float_cmp, reason = "tests compare exact constants")]
 
@@ -36,7 +36,7 @@ const STUDY: StudyId = StudyId::new(1);
 
 /// A two-parameter continuous space on the unit square, where `from_unit` is
 /// the identity — so a recorded parameter value **is** its genome coordinate and
-/// a golden can be read straight off the trial record.
+/// an expected value can be read straight off the trial record.
 fn unit_square() -> SpaceSchema {
     SpaceSchema::try_new([
         ParamSpec::try_new("x", Distribution::try_new_with_float(0.0, 1.0).unwrap()).unwrap(),
@@ -87,7 +87,7 @@ fn expected_polynomial_delta(u: f64, eta: f64) -> f64 {
 }
 
 // =========================================================================
-// SBX — the exact golden
+// SBX — exact expected values
 // =========================================================================
 
 /// Simulated binary crossover, longhand from Deb & Agrawal (1995).
@@ -165,7 +165,7 @@ fn a_larger_crossover_eta_keeps_children_closer_to_their_parent() {
 }
 
 // =========================================================================
-// Polynomial mutation — the exact golden
+// Polynomial mutation — exact expected values
 // =========================================================================
 
 /// Polynomial mutation, longhand from Deb & Goyal (1996).
@@ -213,7 +213,7 @@ fn polynomial_mutation_is_the_hand_computed_delta() {
 /// same `ChaCha8Rng`, the documented draw order, and the formulas applied
 /// independently in the test body.
 ///
-/// This is the golden that pins the *composition* — which draw feeds which
+/// These expected values check the *composition* — which draw feeds which
 /// formula — rather than the formulas alone.
 ///
 /// **Injected-error check** — fails when the SBX branch is swapped, when the
@@ -477,7 +477,7 @@ fn the_tournament_prefers_lower_rank_then_larger_crowding() {
 }
 
 /// Crowding distance is measured **within each front**, never over the pooled
-/// population — a hand-worked golden on a population whose two answers differ.
+/// population — hand-calculated values from a population whose two answers differ.
 ///
 /// Six points, minimise/minimise, in two fronts:
 ///
@@ -504,10 +504,10 @@ fn the_tournament_prefers_lower_rank_then_larger_crowding() {
 /// numbers differ from the per-front answer, which is what makes this test able
 /// to tell the two apart.
 ///
-/// **Injected-error check** — this is the golden that catches measuring crowding
+/// **Injected-error check** — these values catch measuring crowding
 /// over the pooled population instead of per front. That defect shipped in this
 /// sampler's first draft and **every other test stayed green**, the failure mode
-/// only an exact golden catches; it is caught here and nowhere else.
+/// only an exact value check catches; it is caught here and nowhere else.
 #[test]
 fn crowding_is_measured_within_each_front_not_over_the_pool() {
     let values = [
@@ -554,11 +554,11 @@ fn crowding_is_measured_within_each_front_not_over_the_pool() {
     );
 }
 
-/// The whole breeding step as an exact golden: a **known** elite, the documented
+/// The whole breeding step checked against exact expected values: a **known** elite, the documented
 /// RNG stream replayed by hand, and the child re-derived from the published
 /// formulas — tournament selection, SBX and polynomial mutation composed.
 ///
-/// This is the multi-step golden the exact-golden discipline asks for: it pins
+/// These multi-step values check the sequence: they pin
 /// not only each operator but *which* population statistic feeds selection and
 /// *in what order* the draws are consumed.
 ///
@@ -657,7 +657,7 @@ fn breeding_one_child_is_the_hand_worked_composition() {
 }
 
 // =========================================================================
-// Elitist survival — the hand-worked golden
+// Elitist survival — hand-calculated expected values
 // =========================================================================
 
 /// The survival step, worked out by hand on a pool the doc comment ranks
@@ -751,7 +751,7 @@ fn elitist_survival_is_the_hand_worked_truncation() {
 }
 
 /// The splitting front's **tie-break direction**, pinned — the one operator the
-/// golden above cannot see.
+/// expected values above cannot show.
 ///
 /// `elitist_survival_is_the_hand_worked_truncation` never observes it: its
 /// splitting front does tie (`d(4) = d(5) = 4/9`) but *both* tied members are cut,

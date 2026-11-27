@@ -89,31 +89,31 @@ impl SamplerChoice {
     pub const fn description(self) -> &'static str {
         match self {
             Self::Random => {
-                "Random draws each trial uniformly from the box, independent of earlier results."
+                "Random samples each trial uniformly from the search space, without using earlier results."
             }
             Self::Grid => {
-                "Grid walks a square lattice over the box in a fixed order, one point per trial: the largest lattice the trial budget holds."
+                "Grid visits the largest square lattice that fits the trial budget, in a fixed order."
             }
             Self::Qmc => {
-                "QMC draws the Sobol low-discrepancy sequence, which spreads points more evenly over the box than independent draws."
+                "QMC uses the Sobol sequence to spread points across the search space more evenly than independent random draws."
             }
             Self::Tpe => {
-                "TPE draws its first 10 trials uniformly (startup), then proposes points from density models of the better and worse trials so far."
+                "TPE samples the first 10 trials uniformly, then uses density models of the better and worse results to choose points."
             }
             Self::Cmaes => {
-                "CMA-ES samples generations from a multivariate normal distribution whose mean and covariance adapt to the ranked results."
+                "CMA-ES samples generations from a multivariate normal distribution. Its mean and covariance adapt to the ranked results."
             }
             Self::GpEi => {
-                "GP-EI starts with 5 uniform trials, then fits a Gaussian process and selects the highest expected improvement from seeded random candidates. Closed-form kernel hyperparameters keep each fit within a frame; its search follows atune's earlier GP-EI design, not Optuna's default."
+                "GP-EI starts with 5 uniform trials, then fits a Gaussian process and picks the candidate with the highest expected improvement. Its search follows atune's earlier design, not Optuna's default. Seeded candidates and closed-form kernel hyperparameters keep each fit within a frame."
             }
             Self::Nsga2 => {
-                "NSGA-II breeds generations of 16 by tournament selection, simulated binary crossover and polynomial mutation; with one objective it is an elitist genetic algorithm."
+                "NSGA-II builds generations of 16 with tournament selection, simulated binary crossover and polynomial mutation. With one objective, it keeps the best results between generations."
             }
             Self::Dehb => {
-                "DEHB breeds points by differential evolution inside Hyperband brackets. Each trial trains for the 1, 3 or 9 steps its bracket assigns, so a short trial's value is its loss at that step."
+                "DEHB combines differential evolution with Hyperband brackets. Each trial trains for 1, 3 or 9 steps; a shorter trial reports its loss at the last step it ran."
             }
             Self::Carbs => {
-                "CARBS adds declared cost as a second objective; cost rises from 1 to 2 across x. It searches the value-cost Pareto frontier shown in the chart."
+                "CARBS optimizes value and cost together. Cost rises from 1 to 2 across x, and the chart shows their Pareto frontier."
             }
         }
     }

@@ -1,15 +1,13 @@
 //! DEHB — Differential-Evolution Hyperband, the low-budget black-box tuner for
 //! RL.
 //!
-//! DEHB is the method the RL-HPO literature singles out as the best cheap
-//! black-box tuner — "DEHB with 64 runs beat a 810-run grid" in the ICML-2023
-//! study — which is what earns it a slot here.
-//! It marries two ideas:
+//! In the ICML 2023 study, DEHB beat an 810-run grid with 64 runs. It combines
+//! two methods:
 //!
 //! - **Hyperband** provides the multi-fidelity *schedule*: a set of successive-
 //!   halving brackets over a geometric ladder of resource levels (fidelities).
 //!   Each bracket allocates configurations to a low fidelity and promotes the
-//!   best `1/η` to the next. This is the very machinery built for
+//!   best `1/η` to the next. This is the same machinery used by
 //!   [`AshaPruner`](crate::scheduler::AshaPruner)/[`HyperbandPruner`](crate::scheduler::HyperbandPruner):
 //!   [`Dehb`] reuses [`RungLadder`](crate::scheduler::RungLadder) for the fidelity ladder and the same
 //!   successive-halving bracket arithmetic.
@@ -22,7 +20,7 @@
 //! In `atune` DEHB is a [`Sampler`](crate::sampler::Sampler) — it *generates configurations* — designed
 //! to be **paired with a
 //! [`HyperbandPruner`](crate::scheduler::HyperbandPruner)** that does the actual
-//! multi-fidelity gating over the same ladder. Each `atune` trial is
+//! multi-fidelity pruning over the same ladder. Each `atune` trial is
 //! one DEHB *job*: one configuration bred for one target fidelity.
 //!
 //! # The algorithm, precisely
@@ -108,7 +106,7 @@
 //! executor to run each job to its budget — and to warm-continue promotions — is
 //! the paired-scheduler integration. Pairing `Dehb`
 //! with a [`HyperbandPruner`](crate::scheduler::HyperbandPruner) over the same
-//! ladder realises the multi-fidelity gating through the trial's report cadence.
+//! ladder applies multi-fidelity pruning at the trial's report cadence.
 //!
 //! # State: DEHB is stateful
 //!

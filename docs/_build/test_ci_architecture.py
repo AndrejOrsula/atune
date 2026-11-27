@@ -72,10 +72,13 @@ def test_sanitizer_provisions_clang_member_for_pinned_llvm_version(
         "#!/usr/bin/env python3\n"
         "import os, sys\n"
         "args = sys.argv[1:]\n"
-        "output = args[args.index('--output') + 1]\n"
-        "with open(os.environ['FIXTURE_LLVM_ARCHIVE'], 'rb') as source, "
-        "open(output, 'wb') as destination:\n"
-        "    destination.write(source.read())\n",
+        "with open(os.environ['FIXTURE_LLVM_ARCHIVE'], 'rb') as source:\n"
+        "    data = source.read()\n"
+        "if '--output' in args:\n"
+        "    with open(args[args.index('--output') + 1], 'wb') as output:\n"
+        "        output.write(data)\n"
+        "else:\n"
+        "    sys.stdout.buffer.write(data)\n",
         encoding="utf-8",
     )
     fake_curl.chmod(0o755)
@@ -102,41 +105,47 @@ def test_sanitizer_provisions_clang_member_for_pinned_llvm_version(
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    installed = runner_cache / "atune-llvm" / version
+    installed = runner_temp / f"atune-llvm-{version}"
     assert (installed / "bin/clang").is_symlink()
     assert os.readlink(installed / "bin/clang") == f"clang-{major}"
     assert f"clang version {version}" in result.stdout
-    assert github_env.read_text(encoding="utf-8") == f"ATUNE_CLANG={installed}/bin\n"
+    assert (installed / ".complete").is_file()
+    assert github_env.read_text(encoding="utf-8").splitlines() == [
+        f"ATUNE_CLANG={installed}/bin",
+        f"ATUNE_LLVM_SHA256={hashlib.sha256(archive.read_bytes()).hexdigest()}",
+    ]
 
 
 def test_release_jobs_are_parallel_and_keep_the_existing_x64_check() -> None:
     release = jobs(RUST)
     x64, portable = release["release_gate"], release["release_portable"]
-    assert x64["runs-on"] == ["self-hosted", "Linux", "X64"]
-    assert portable["runs-on"] == ["self-hosted", "Linux"]
+    assert x64["runs-on"] == "ubuntu-24.04"
+    assert portable["runs-on"] == "ubuntu-24.04-arm"
     assert "needs" not in x64 and "needs" not in portable
-    assert x64["if"] == portable["if"]
-    assert x64["timeout-minutes"] == 90
-    assert portable["timeout-minutes"] == 90
+    assert x64.get("if") == portable.get("if") is None
+    assert x64["timeout-minutes"] == 120
+    assert portable["timeout-minutes"] == 120
     assert x64["env"]["CARGO_TARGET_DIR"] != portable["env"]["CARGO_TARGET_DIR"]
     assert [entry["name"] for entry in x64["steps"] if "run" in entry] == [
-        "bootstrap rustup PATH",
-        "enforce the selected Rust toolchain",
-        "Python deps for the embedded atune_py gate",
+        "Python dependencies for embedded atune_py tests",
         "locate the shared Python library",
         "Linux x86_64 pinned sampler tests",
-        "gate 13 — parity, Rust arms against their goldens",
+        "Rust parity matches saved outputs (check 13)",
         "Optuna adapter and facade adoption (CPython 3.10)",
         "CPU training examples (CPython 3.12.16)",
         "Remove temporary X64 abi3 wheel",
     ]
-    assert step(x64, "gate 13 — parity, Rust arms against their goldens")["run"] == (
+    assert (
+        step(x64, "Linux x86_64 pinned sampler tests")["run"].splitlines()[1].strip()
+        == 'test "$(uname -s)-$(uname -m)" = Linux-x86_64'
+    )
+    assert step(x64, "Rust parity matches saved outputs (check 13)")["run"] == (
         "cargo dev check-parity --rust-golden"
     )
-    # Every generic portable command remains a portable gate.
+    assert "--target" not in step(portable, "cargo test")["run"]
+    # Every general portable command remains a portable check.
     expected = {
-        "Reclaim runner disk",
-        "CLI example runtime preflight",
+        "Check that CLI examples can run",
         "cargo fmt",
         "cargo clippy",
         "cargo test",
@@ -147,8 +156,8 @@ def test_release_jobs_are_parallel_and_keep_the_existing_x64_check() -> None:
         "cargo test -p atune_core --doc --no-default-features",
         "cargo clippy -p atune_core --no-default-features",
         "cargo check -p atune --no-default-features",
-        "gate 9 — generated pages are current",
-        "gate 10 — every Rust example runs",
+        "Generated pages are current (check 9)",
+        "Every Rust example runs (check 10)",
         "every guide link resolves",
         "mirrored lints — atune_py still enforces the workspace table",
         "cargo doc",
@@ -180,9 +189,7 @@ def test_release_jobs_are_parallel_and_keep_the_existing_x64_check() -> None:
             expected.add(f"cargo clippy {crate} on {platform}")
     actual = {entry.get("name") for entry in portable["steps"] if "run" in entry}
     assert actual == expected | {
-        "bootstrap rustup PATH",
-        "enforce the selected Rust toolchain",
-        "Python deps for the embedded atune_py gate",
+        "Python dependencies for embedded atune_py tests",
         "locate the shared Python library",
     }
     assert "--rust-golden" not in str(portable)
@@ -208,7 +215,7 @@ def test_cpu_training_adoption_is_required_x64_and_reuses_one_abi3_wheel(
         entry for entry in x64["steps"] if entry.get("id") == "training-python"
     )
 
-    assert x64["runs-on"] == ["self-hosted", "Linux", "X64"]
+    assert x64["runs-on"] == "ubuntu-24.04"
     assert adoption["timeout-minutes"] == 15
     assert "python-adoption-requirements.txt" in adoption["run"]
     assert "python-callback-requirements.txt" not in adoption["run"]
@@ -374,65 +381,29 @@ def test_pin_filters_require_a_real_successful_test(
     assert not list(tmp_path.glob("atune-x64-pins.*"))
 
 
-@pytest.mark.parametrize("arch", ["X64", "ARM64", "riscv64"])
-def test_docs_deploy_matches_the_native_build_wheel(tmp_path: Path, arch: str) -> None:
+def test_docs_build_and_deploy_share_the_fixed_x64_runner() -> None:
     docs = jobs(DOCS)
     build, deploy = docs["build"], docs["deploy"]
-    assert build["runs-on"] == ["self-hosted", "Linux"]
-    assert build["outputs"]["runner_arch"] == "${{ steps.build_arch.outputs.arch }}"
-    assert deploy["runs-on"] == [
-        "self-hosted",
-        "Linux",
-        "${{ needs.build.outputs.runner_arch }}",
-    ]
-    configure = step(build, "configure the portable build")
-    assert configure["id"] == "build_arch"
-    assert configure["env"]["BUILD_ARCH"] == "${{ runner.arch }}"
-    python = tmp_path / "python"
-    (python / "lib").mkdir(parents=True)
-    (python / "lib/libpython3.10.so").write_bytes(b"shared library fixture")
-    output, environment = tmp_path / "output", tmp_path / "environment"
-    result = subprocess.run(
-        ["bash", "-c", configure["run"]],
-        env={
-            **os.environ,
-            "BUILD_ARCH": arch,
-            "pythonLocation": str(python),
-            "GITHUB_OUTPUT": str(output),
-            "GITHUB_ENV": str(environment),
-            "LIBRARY_PATH": "/existing/lib",
-        },
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
-    if arch in ("X64", "ARM64"):
-        assert result.returncode == 0, result.stderr
-        assert output.read_text() == f"arch={arch}\n"
-        assert environment.read_text() == f"LIBRARY_PATH={python}/lib:/existing/lib\n"
-    else:
-        assert result.returncode != 0
-        assert not output.exists() and not environment.exists()
+    assert build["runs-on"] == deploy["runs-on"] == "ubuntu-24.04"
+    assert "build" in deploy["needs"]
+    assert "runner_arch" not in build.get("outputs", {})
 
 
 def test_build_jobs_isolate_outputs_and_ignore_runner_wrappers() -> None:
+    targets = []
     for job in (
         jobs(RUST)["release_gate"],
         jobs(RUST)["release_portable"],
         jobs(DOCS)["build"],
     ):
         env = job["env"]
-        assert env["CARGO_BUILD_JOBS"] == env["RUST_TEST_THREADS"] == "8"
+        targets.append(env["CARGO_TARGET_DIR"])
         for name in (
             "RUSTFLAGS",
             "CARGO_BUILD_RUSTC_WRAPPER",
             "RUSTC_WRAPPER",
             "LD_PRELOAD",
         ):
-            assert env[name] == ""
+            assert env.get(name, "") == ""
         assert env["CARGO_TARGET_DIR"].startswith("${{ github.workspace }}/target-")
-        library = next(
-            entry for entry in job["steps"] if "LIBRARY_PATH=" in entry.get("run", "")
-        )
-        assert 'test -s "${pythonLocation:?}/lib/libpython3.10.so"' in library["run"]
+    assert len(set(targets)) == len(targets)

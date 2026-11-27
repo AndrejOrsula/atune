@@ -1141,13 +1141,10 @@ fn trace_digest(map: &BTreeMap<u64, Assignment>) -> u64 {
     hash
 }
 
-/// THE DEFAULT-OUTPUT PIN. The seeded default trace over every parameter
-/// kind, captured once when the six modelling settings were promoted to
-/// defaults (the 300-trial pin is [`the_sharpened_seeded_trace_is_pinned`]).
-/// A change here changes every default TPE study's seeded output and needs its
-/// own decision; regenerating the digest is not a repair. Reblessed once, by
-/// when TPE's `Φ`, `ln Φ` and `ln φ` moved onto the shared FDLIBM-based
-/// `crate::special` (was `0x3371_e22a_81b1_f12a`).
+/// The seeded default trace over every parameter kind protects reproducibility:
+/// changing it changes default TPE study outputs. Regenerating the digest is
+/// not a repair. The pin was updated when TPE's `Φ`, `ln Φ` and `ln φ` moved
+/// onto the shared FDLIBM-based `crate::special`.
 ///
 /// Pinned on Linux x86-64 only: the trace runs through the platform's `exp`
 /// and `ln`, which other C libraries may round differently in the last bit.
@@ -1158,14 +1155,10 @@ fn the_default_seeded_trace_is_pinned() {
     assert_eq!(digest, 0x0ba6_4190_d333_14ad, "got {digest:#018x}");
 }
 
-/// THE EARLIER DEFAULT'S PIN. With the six promoted settings turned off, the
-/// trace is the one the default sampler produced before the opt-in kernels
-/// existed: the digest was captured from an earlier source revision, before any of them
-/// was written, and pinned the default until the promotion. It proves the
-/// earlier default stays reachable bit for bit; regenerating it is not a
-/// repair. Reblessed once when TPE's `Φ`, `ln Φ` and `ln φ`
-/// moved onto the shared FDLIBM-based `crate::special` (was
-/// `0xb17c_b523_674f_127b`, the earlier implementation's bits); the settings are unchanged.
+/// With the six promoted settings turned off, this pins the earlier default
+/// output bit for bit. Regenerating the digest is not a repair. The pin was
+/// updated when TPE's `Φ`, `ln Φ` and `ln φ` moved onto the shared
+/// FDLIBM-based `crate::special`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn the_earlier_default_seeded_trace_is_pinned() {
@@ -1173,15 +1166,11 @@ fn the_earlier_default_seeded_trace_is_pinned() {
     assert_eq!(digest, 0x5045_a3ef_a962_9627, "got {digest:#018x}");
 }
 
-/// Longer seeded traces, captured from an earlier source revision before the compact
-/// marginal path and the view's scalar blocks existed: 300 trials cross the
-/// view's 128-row block boundary, so these pin that the faster path is the
-/// same sampler for the earlier default (then `Tpe::new()`), every opt-in
-/// then available, and the multivariate model, each spelled from
-/// [`legacy`]. Regenerating a digest is not a repair. Reblessed once
-/// when TPE's `Φ`, `ln Φ` and `ln φ` moved onto the shared FDLIBM-based
-/// `crate::special` (were `0xbf06_d310_6936_8505`, `0x4ab5_f75b_775d_b7c3` and
-/// `0x2479_c23b_e868_8fee`).
+/// Longer seeded traces cross the view's 128-row block boundary. They pin the
+/// same sampler outputs for the earlier default, the opt-in settings, and the
+/// multivariate model. Regenerating a digest is not a repair. The pins were
+/// updated when TPE's `Φ`, `ln Φ` and `ln φ` moved onto the shared
+/// FDLIBM-based `crate::special`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn seeded_traces_past_the_view_block_boundary_are_pinned() {
@@ -1203,13 +1192,11 @@ fn seeded_traces_past_the_view_block_boundary_are_pinned() {
     }
 }
 
-/// The configuration with five Optuna settings plus sharpening,
-/// captured when sharpening was introduced and benchmarked: 300 trials cross
-/// the 30-observation switch and the view's block boundary. It is the default
-/// configuration since the promotion, so this is also the default's 300-trial
-/// pin. Regenerating the digest is not a repair. Reblessed once
-/// when TPE's `Φ`, `ln Φ` and `ln φ` moved onto the shared FDLIBM-based
-/// `crate::special` (was `0x2a0b_585e_5fe9_28c2`).
+/// This configuration is the default. Its 300-trial trace crosses both the
+/// 30-observation switch and the view's block boundary, protecting the seeded
+/// output of the default sampler. Regenerating the digest is not a repair.
+/// The pin was updated when TPE's `Φ`, `ln Φ` and `ln φ` moved onto the shared
+/// FDLIBM-based `crate::special`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn the_sharpened_seeded_trace_is_pinned() {
@@ -2026,7 +2013,7 @@ fn motpe_independent_startup_counts_completed_observations() {
         "HSSP starts at the configured completed-trial count"
     );
     // On x86_64 Linux, this fixed ten-completion front, pending row, and seed
-    // select this exact unit draw with 64 HSSP candidates. libm goldens are
+    // select this exact unit draw with 64 HSSP candidates. libm expected values are
     // target-specific, as in `motpe_seeded_proposals_are_pinned`.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     assert_eq!(
@@ -2401,7 +2388,7 @@ fn motpe_boundary_selection_supports_more_than_three_objectives() {
     assert_eq!(first.1.len(), 3);
 }
 
-/// THE MOTPE SELECTION ORACLE, through the sampler's `with_hssp` gate, on a
+/// THE MOTPE SELECTION ORACLE, through the sampler's `with_hssp` option, on a
 /// four-objective partial front with a hand-derived HSSP cut.
 ///
 /// The front is `A = (2, 2, 2, 2)` (trial 5), `C = (1.99, 2.01, 2.01, 2.01)`
@@ -2490,7 +2477,7 @@ fn motpe_hssp_cuts_a_four_objective_front_through_the_sampler() {
     assert_ne!(hssp, off, "the flag must route the study through HSSP");
 }
 
-/// A seeded MOTPE history: `n` completed rows with `m` objectives on a
+/// A seeded MOTPE history has `n` completed rows with `m` objectives on a
 /// coarse grid (so fronts hold ties and exact duplicates), every seventh row
 /// infeasible, and two pending liar rows that must never enter the good set.
 fn motpe_seeded_rows(n: u64, m: usize) -> Vec<Observation> {
@@ -2611,7 +2598,7 @@ fn motpe_seeded_good_sets_are_pinned() {
 
 /// seeded MOTPE proposals over a 300-trial two- and three-objective
 /// history, joint and independent, pinned bit for bit on the full-ranking
-/// implementation. x86_64-gated like the other TPE digests (libm results).
+/// implementation. Restricted to `x86_64` like the other TPE digests (libm results).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn motpe_seeded_proposals_are_pinned() {

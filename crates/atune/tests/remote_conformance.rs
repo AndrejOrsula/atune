@@ -118,8 +118,7 @@ mod location_conformance {
     atune_core::lifecycle_location_conformance_tests!(fresh_location);
 }
 
-/// Guards against the concurrent conformance checks silently degrading to no-ops
-/// in the build that is actually gated (mirrors the sqlite suite's guard).
+/// Confirms the feature-enabled conformance suite includes its concurrent checks.
 #[test]
 fn the_gated_build_really_runs_the_concurrent_checks() {
     assert!(
@@ -314,7 +313,7 @@ fn observer_role_reads_but_rejects_every_write() {
         );
     }
 
-    // Raw CRUD mutation families all fail at the server role gate.
+    // The server rejects these raw CRUD operations for this role.
     assert_observer_reject(observer.create_study(StudyConfig::new("blocked")));
     assert_observer_reject(observer.create_trial(study, None));
     assert_observer_reject(observer.try_transition(

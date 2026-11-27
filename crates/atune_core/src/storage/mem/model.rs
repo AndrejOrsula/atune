@@ -26,7 +26,7 @@ pub(super) struct StudyEntry {
     pub(super) updates: BTreeMap<u64, TrialId>,
     /// The first distribution the study ever saw for each parameter name.
     ///
-    /// The compatibility gate compares against this rather than against the
+    /// The compatibility check compares against this rather than against the
     /// previous trial's, so a name's identity is fixed by its first use.
     /// [`Distribution::is_compatible_with`] only inspects attributes that may
     /// never drift (variant, `log`, categorical choices), so "first" and

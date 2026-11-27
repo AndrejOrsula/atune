@@ -1247,13 +1247,16 @@ mod search_tests {
             .with_optuna_search(false)
             .with_warmup(10)
             .fit_search_models(&view, &trial, &space, 1, 17);
-        assert!(ordinary.is_none(), "ordinary GP-EI keeps its warmup gate");
+        assert!(
+            ordinary.is_none(),
+            "ordinary GP-EI waits for 10 trials before fitting"
+        );
 
         let optuna = GpEi::new()
             .with_optuna_search(true)
             .fit_search_models(&view, &trial, &space, 1, 17);
 
-        let models = optuna.expect("Optuna search fits after its startup gate");
+        let models = optuna.expect("Optuna search fits with these 3 startup trials");
         let left = models.objectives[0].posterior(&[0.1]);
         let right = models.objectives[0].posterior(&[0.8]);
         assert!(left.mean.is_finite() && right.mean.is_finite());

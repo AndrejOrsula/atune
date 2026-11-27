@@ -1,29 +1,14 @@
 # Search-space DSL
 
-The two notations for a search space: the string DSL, and the `#[derive(Space)]`
-attributes.
-
-They are two spellings of one engine. `uniform(0, 1)` and
-`#[space(range = 0.0..=1.0)]` build the same distribution, go through the same
-validation and sample identically — so the choice between them is about where the
-space is written, not about what it can express. Text is for a program configured
-from a file or a command line; the derive is for a Rust struct you already have.
-
-Both sections below are generated from the module documentation of the code that
-implements them, which is where the grammar is reviewed and where a parser change
-has to touch it. Every form in the tables is exercised by that module's own
-doctests and by a round-trip property test, so a form that stopped working would
-fail the test suite before it could reach this page.
-
-**Generated file.** Do not edit between the pragmas below — run
-`cargo dev generate-all --mode write` instead. Everything outside them is
-hand-written and is never touched.
+Use the string DSL in a config file or on the command line. Use `#[derive(Space)]`
+on a Rust struct. Both use the same distributions, validation and sampling.
+For example, `uniform(0, 1)` and `#[space(range = 0.0..=1.0)]` are equivalent.
 
 <!-- Begin auto-generated space-dsl -->
 
 ## The string DSL
 
-Declare one parameter per line with `atune_core::space::dsl`. `atune run --param` and TOML overlays accept this syntax.
+Write one parameter per line with `atune_core::space::dsl`. Use this syntax with `atune run --param` and TOML overlays.
 
 Source: the module documentation in `crates/atune_core/src/space/dsl.rs`.
 
@@ -161,7 +146,7 @@ open.
 
 ## The `#[derive(Space)]` attributes
 
-Declare distributions on Rust struct fields with `#[space(...)]`; the derive checks the attributes at compile time. Import it with `use atune::Space;`.
+Set distributions on Rust struct fields with `#[space(...)]`. The derive checks them at compile time. Import it with `use atune::Space;`.
 
 Source: the module documentation in `crates/atune_derive/src/lib.rs`.
 

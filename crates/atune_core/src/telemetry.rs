@@ -1,31 +1,22 @@
-//! Operation correlation and bounded metrics.
+//! Correlate study operations and emit bounded metrics.
 //!
-//! Two seams live here, and both exist so that observability can survive a
-//! process boundary without this crate acquiring an opinion about where the
-//! data goes.
+//! [`OperationId`] is created at an operation boundary and copied into each
+//! [`StudyEvent`](crate::study::StudyEvent) the operation emits. Consumers can
+//! use it to group lifecycle events such as `Waiting -> Running -> Complete`.
+//! The id is a `u64` newtype so it can be copied with the event.
 //!
-//! [`OperationId`] is the correlation key: one id is minted at an operation
-//! boundary and carried by every [`StudyEvent`](crate::study::StudyEvent) that
-//! operation emits, so a consumer can stitch a trial's
-//! `Waiting -> Running -> Complete` story back together instead of guessing
-//! from timestamps. It is a plain `u64` newtype and `Copy` because
-//! [`StudyEvent`](crate::study::StudyEvent) is `Copy` and every emit site
-//! depends on that.
+//! [`record`] emits a structured `tracing` event with a closed [`Metric`] and
+//! [`Outcome`], a `u64` value, and the associated operation id. Hydrated study
+//! snapshots also report trial, side-state, and pending-finalization counts.
+//! These snapshot metrics use [`OperationId::NONE`] because they do not belong
+//! to lifecycle work.
 //!
-//! [`record`] is the metric hook: a closed [`Metric`] × [`Outcome`] pair, a
-//! `u64` value and the operation it belongs to, emitted as one structured
-//! `tracing` event on the [`METRICS_TARGET`] target.
-//! Hydrated study snapshots additionally report their trial, side-state, and
-//! pending-finalization counts through three closed-cardinality metrics; those
-//! observations use [`OperationId::NONE`] because they are not lifecycle work.
+//! <a id="no-global-state-no-subscriber"></a>
 //!
-//! # No global state, no subscriber
-//!
-//! The only process-global things in this module are the id counter and the
-//! active-lease gauge. Nothing here installs a `tracing` subscriber, allocates
-//! a buffer, or spawns a thread — an *application* installs a subscriber and
-//! owns the exporter. Without one, [`record`] is a disabled-callsite check and
-//! a return.
+//! The process-global state here consists of the operation counter and the
+//! active-lease gauge. The application installs a `tracing` subscriber and
+//! owns any exporter. Without a subscriber, [`record`] returns after checking
+//! whether its callsite is enabled.
 
 use core::fmt;
 use core::fmt::{Display, Formatter};

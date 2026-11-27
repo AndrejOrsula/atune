@@ -36,8 +36,18 @@ fn cli_arguments_shape_report_and_cell_progress() {
 
     let stdout = String::from_utf8(output.stdout).expect("stdout is UTF-8");
     assert!(stdout.lines().any(|line| {
-        line == "atune multi-objective suite: 1 problems x 1 arms x 2 seeds (40..41), 8 evaluations, population 4, 1 jobs"
+        line == "atune multi-objective suite: problems=1, samplers=1, seeds=2 (40..41), evaluations=8, population=4, jobs=1"
     }));
+
+    assert!(stdout.lines().any(|line| line.split_whitespace().eq([
+        "sampler",
+        "median",
+        "hypervolume",
+        "wide",
+        "hypervolume",
+        "convergence",
+        "IGD"
+    ])));
 
     let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
     let progress: Vec<&str> = stderr.lines().collect();

@@ -23,11 +23,13 @@
 //! parameters. See the [population-based training
 //! guide](https://andrejorsula.github.io/atune/latest/howto/population-based-training/).
 //!
-//! # Determinism honesty
+//! <a id="determinism-honesty"></a>
+//!
+//! # Determinism
 //!
 //! History-based scheduler decisions can depend on completion order under
-//! parallelism. Such studies are replayable from their recorded history; with
-//! one worker and a fixed seed, decisions are reproducible. See the
+//! parallelism. Their recorded history is replayable. With one worker and a
+//! fixed seed, decisions are reproducible. See the
 //! [determinism contract](https://andrejorsula.github.io/atune/latest/concepts/samplers-and-schedulers/).
 
 mod api;

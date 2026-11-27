@@ -2,28 +2,27 @@
 //!
 //! Two tiers, deliberately kept apart:
 //!
-//! - **The gate kinds** ([`SamplerKind::ALL`]) — the uniform [`Random`]
-//!   baseline, the quasi-random Sobol [`Qmc`], and the learning [`Tpe`]. This
-//!   array *is* the gate matrix: the quality oracle iterates it and pins a
-//!   golden curve against it, so it is a contract rather than a convenience.
-//!   Adding a kind to it silently changes what the gate measures.
+//! - **The regression-suite kinds** ([`SamplerKind::ALL`]) — the uniform
+//!   [`Random`] baseline, quasi-random Sobol [`Qmc`], and learning [`Tpe`]. The
+//!   quality regression test iterates this array and compares results with a
+//!   pinned TPE curve. Adding a kind changes what that test measures.
 //! - **The frontier kinds** ([`SamplerKind::FRONTIER`]) — the facade
 //!   samplers [`Gp`](SamplerKind::Gp) (GP-EI) and [`Cmaes`](SamplerKind::Cmaes),
 //!   plus the rule-based [`Auto`](SamplerKind::Auto) picker. They exist so
 //!   `atune-solver --sampler` can put the frontier work on an *external*
 //!   benchmark's axes (kurobako, next to Optuna's own solvers), and they stay
-//!   out of the in-tree gate on purpose: each already has a dedicated oracle
-//!   with a differential and a regression bite (`tests/gp_oracle.rs`,
-//!   `tests/cmaes_oracle.rs`), which pins far more than a curve in the gate
-//!   matrix would, and [`Auto`](SamplerKind::Auto) is not a sampler at all —
+//!   out of the in-tree quality comparison: each has a dedicated regression
+//!   test with a differential check (`tests/gp_oracle.rs`,
+//!   `tests/cmaes_oracle.rs`), which checks more than a curve can, and
+//!   [`Auto`](SamplerKind::Auto) is not a sampler at all:
 //!   it is a *pick*, so it has no behaviour of its own to pin.
 //!
-//! Every kind is built with its default configuration; the point of the gate is
-//! to guard *those* defaults, so [`SamplerKind`] deliberately exposes no knobs.
+//! Every kind is built with its default configuration. The regression suite
+//! checks those defaults, so [`SamplerKind`] deliberately exposes no knobs.
 //! The sampler settings live apart, in [`SamplerConfig`] and [`OptIn`]: only
 //! `atune-solver --opt-in`/`--opt-out` read them, to put each configuration on
-//! an external benchmark next to its Optuna counterpart, and the in-tree gate
-//! never does. Most settings are off by default; the
+//! an external benchmark next to its Optuna counterpart. The in-tree quality
+//! comparison uses the defaults. Most settings are off by default; the
 //! [promoted](OptIn::is_default) ones are on by default and `--opt-out` turns
 //! them off, which reproduces the earlier default.
 //!
@@ -120,26 +119,26 @@ pub enum SamplerKind {
 }
 
 impl SamplerKind {
-    /// The **gate** kinds, in a fixed order — the sampler-quality matrix.
+    /// The regression-suite kinds, in a fixed order.
     ///
-    /// The quality oracle iterates exactly this array and the pinned TPE
-    /// baseline golden is measured over it, so its contents are part of what
-    /// the gate asserts. New kinds go in [`FRONTIER`](Self::FRONTIER), never
-    /// here; use [`ALL_KINDS`](Self::ALL_KINDS) to iterate everything.
+    /// The quality regression test iterates this array and measures its pinned
+    /// TPE baseline across these samplers. New kinds go in
+    /// [`FRONTIER`](Self::FRONTIER), never here; use
+    /// [`ALL_KINDS`](Self::ALL_KINDS) to iterate everything.
     pub const ALL: [Self; 3] = [Self::Random, Self::Sobol, Self::Tpe];
 
-    /// The **frontier** kinds, in a fixed order — the facade arms reachable from
-    /// `atune-solver --sampler` but outside the in-tree quality gate (see the
+    /// The **frontier** kinds, in a fixed order: facade arms reachable from
+    /// `atune-solver --sampler` but outside the in-tree quality comparison (see the
     /// [module docs](self) for why).
     pub const FRONTIER: [Self; 3] = [Self::Gp, Self::Cmaes, Self::Auto];
 
-    /// Every kind, gate arms first then frontier arms — the exhaustive list, for
-    /// a caller that wants all of them (label round-trips, CLI help, a
-    /// construction smoke test).
+    /// Every kind, regression-suite kinds first and frontier kinds second. Use
+    /// this exhaustive list for label round-trips, CLI help, and construction
+    /// tests.
     ///
     /// Deliberately *not* [`ALL`](Self::ALL): that array's contents are the
-    /// gate's contract, and widening it would quietly change what the gate
-    /// measures.
+    /// regression suite's contract, and widening it would change what the
+    /// suite measures.
     pub const ALL_KINDS: [Self; 6] = [
         Self::Random,
         Self::Sobol,
@@ -231,9 +230,9 @@ impl FromStr for SamplerKind {
 
 /// One sampler setting an external benchmark arm can switch on or off.
 ///
-/// Most settings are **off by default** in the sampler itself;
-/// the [promoted](Self::is_default) ones
-/// are **on by default**. [`SamplerKind::build_for`] builds the sampler's own
+/// Most settings are **off by default** in the sampler itself; the settings
+/// marked by [`is_default`](Self::is_default) are **on by default**.
+/// [`SamplerKind::build_for`] builds the sampler's own
 /// default; a [`SamplerConfig`] carries departures from it explicitly, so
 /// `atune-solver --opt-in` and `--opt-out` can put each configuration next to
 /// its Optuna counterpart. Only the single-objective,
@@ -913,7 +912,7 @@ mod tests {
         }
     }
 
-    /// The gate matrix is the first three kinds of the exhaustive list, and the
+    /// The regression-suite kinds are the first three entries, and the
     /// frontier arms are the rest — i.e. the split is a partition, not two
     /// overlapping hand-maintained lists.
     #[test]

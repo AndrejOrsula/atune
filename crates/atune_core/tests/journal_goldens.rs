@@ -4,51 +4,43 @@
               nothing to document"
 )]
 #![cfg(feature = "system")]
-//! Byte-level goldens for a full study.
+//! Saved journal files for a full study.
 //!
 //! Fixed public Storage/lifecycle operations with a [`ManualClock`] produce a
 //! **byte-identical** journal every time. Background runtime renewal is not
 //! part of this fixed schedule; it is covered by runtime integration tests.
-//! This is the golden-trace
-//! discipline used across the `shared Rust` ecosystem (`docs/concepts/determinism.md`:
-//! *"golden tests replay full studies byte-for-byte"*), and it is what makes an
-//! accidental change to the on-disk format impossible to land: any drift in the
-//! record layout, the field order, the float spelling or the map ordering
-//! changes the bytes, and this test goes red.
+//! The test compares generated journals with the committed files byte for
+//! byte. Changes to record layout, field order, float spelling, or map ordering
+//! therefore require an explicit fixture update.
 //!
 //! # What is pinned, and what is normalised
 //!
-//! Everything a reader parses is pinned verbatim: every op record in sequence,
-//! the JSON field order, the `NaN`/`Infinity` spellings, and the sorted-by-name
-//! parameter maps. The volatile `atune` version string is compatibility-
-//! normalised. Nothing else varies — the
-//! writer data filename is normalized to the same width. The clock is manual,
-//! the worker id is fixed, every timestamp is caller-controlled,
-//! and no map is iterated in hash order.
+//! The saved files preserve every op record, JSON field order, `NaN`/`Infinity`
+//! spelling, and sorted parameter map. The test normalizes the package version
+//! and writer data filename. A manual clock, fixed worker id, caller-controlled
+//! timestamps, and sorted maps keep all other bytes stable.
 //!
-//! # Regenerating the golden
+//! # Updating the saved journal
 //!
-//! The current golden lives at `tests/goldens/journal_full_study_v7.jsonl` and its `.d` data file
-//! (format v7, immutable extents and a bounded head). When a **deliberate** format change
-//! lands (which requires a `FORMAT_VERSION` bump), or a
-//! deliberate change alters the valid operation schedule without
-//! changing the format, regenerate it with:
+//! The current files are `tests/goldens/journal_full_study_v7.jsonl` and its
+//! `.d` data file (format v7, immutable extents, bounded head). After a format
+//! change with a `FORMAT_VERSION` bump, or a schedule
+//! change, regenerate them with:
 //!
 //! ```text
 //! ATUNE_BLESS_JOURNAL_GOLDEN=1 cargo test -p atune_core --test journal_goldens
 //! ```
 //!
-//! then read the diff to confirm the change is the one you intended before
-//! committing the new golden. A regeneration is never automatic: without the
-//! environment variable this test only ever *compares*.
+//! Review the diff before keeping the update. Without the environment variable,
+//! the test only compares the generated and saved files.
 //!
 //! # Backward compatibility
 //!
-//! The previous-format goldens `tests/goldens/journal_full_study_v1.jsonl`
+//! The earlier-format files `tests/goldens/journal_full_study_v1.jsonl`
 //! through `journal_full_study_v6.jsonl` (with its `.d` data file) and
-//! `journal_policy_v6.jsonl` are **kept, unchanged**, as compatibility
-//! fixtures: the compatibility tests replay them through this build to prove
-//! older journals still open. The v4 golden is the same raw-CRUD trace with
+//! `journal_policy_v6.jsonl` remain unchanged as compatibility fixtures. Tests
+//! replay them through this build to check that older journals still open. The
+//! v4 file has the same raw-CRUD trace with
 //! the v4 header; lifecycle ops are covered by focused tests in the journal
 //! module. A v7 journal that has never compacted differs from v6 only in its
 //! header's format number; compaction's base record is covered by focused
@@ -85,32 +77,32 @@ use support::TempDir;
 /// The placeholder the volatile `atune` version string is normalised to.
 const VERSION_PLACEHOLDER: &str = "0.0.0";
 
-/// The current committed golden, relative to the crate manifest.
+/// Path to the current saved journal, relative to the crate manifest.
 fn golden_path() -> PathBuf {
     goldens_dir().join("journal_full_study_v7.jsonl")
 }
 
-/// The previous-format (v6) compatibility fixture, kept verbatim.
+/// Path to the unchanged v6 compatibility journal.
 fn v6_golden_path() -> PathBuf {
     goldens_dir().join("journal_full_study_v6.jsonl")
 }
 
-/// The previous-format compatibility fixture, kept verbatim.
+/// Path to the unchanged v1 compatibility journal.
 fn v1_golden_path() -> PathBuf {
     goldens_dir().join("journal_full_study_v1.jsonl")
 }
 
-/// The immediately previous-format compatibility fixture, kept verbatim.
+/// Path to the unchanged v3 compatibility journal.
 fn v3_golden_path() -> PathBuf {
     goldens_dir().join("journal_full_study_v3.jsonl")
 }
 
-/// The immediately previous-format compatibility fixture, kept verbatim.
+/// Path to the unchanged v4 compatibility journal.
 fn v4_golden_path() -> PathBuf {
     goldens_dir().join("journal_full_study_v4.jsonl")
 }
 
-/// The goldens directory.
+/// Directory containing saved journal files.
 fn goldens_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -129,7 +121,7 @@ fn build_full_study(path: &Path, clock: &Arc<ManualClock>) {
         .worker(WorkerId::new(0))
         .clock(Arc::clone(clock) as Arc<dyn Clock>)
         .durability(Durability::Record)
-        // No automatic snapshots: the log is the sole artifact the golden pins.
+        // No snapshots: the test compares the journal log and data file.
         .snapshot_every(None);
     let storage = JournalStorage::try_new_with_options(path, options).unwrap();
 
@@ -249,7 +241,7 @@ fn build_full_study(path: &Path, clock: &Arc<ManualClock>) {
         .unwrap();
 
     // Trial 4 — non-finite reported and final values, to pin the NaN/Infinity
-    // spellings into the golden bytes.
+    // spellings in the saved journal.
     clock.advance(1_000);
     let t4 = storage.create_trial(study, None).unwrap().id;
     storage
@@ -266,7 +258,7 @@ fn build_full_study(path: &Path, clock: &Arc<ManualClock>) {
     drop(storage);
 }
 
-/// Replaces the volatile package version with the golden placeholder.
+/// Replaces the volatile package version with the saved-file placeholder.
 fn normalise(bytes: &[u8]) -> String {
     let text = String::from_utf8(bytes.to_vec()).expect("the journal is UTF-8");
     let from = format!("\"atune\":\"{}\"", env!("CARGO_PKG_VERSION"));
@@ -346,30 +338,25 @@ fn a_full_study_produces_the_byte_golden() {
     }
 }
 
-/// The golden is not just bytes: it is a valid journal that replays to the
-/// study that produced it. This guards against a golden that was blessed from
-/// corrupt output.
+/// The saved journal must replay to the study that produced it.
 #[test]
 fn the_golden_is_a_replayable_journal() {
-    // The golden stores the placeholder version in its header. To replay it we
-    // need a header this build accepts, so we regenerate the bytes into a temp
-    // file (the version there is real) and assert the *normalised* form matches
-    // the golden, then replay the temp file.
+    // The saved header has a placeholder version, so replay the generated file
+    // with this build's version. The other test checks its normalized bytes.
     let dir = TempDir::new("replay");
     let path = dir.join("study.jsonl");
     let clock = Arc::new(ManualClock::new(1_000_000));
     build_full_study(&path, &clock);
 
-    // The bytes on disk match the golden once normalised (proven by the sister
-    // test); here we simply replay them.
+    // Replay the generated journal after the byte comparison in the other test.
     let resumed = JournalStorage::try_new(&path).unwrap();
     let study = StudyId::new(0);
     let cfg = resumed.study_config(study).unwrap();
     assert_eq!(cfg.name(), "golden");
     assert_eq!(cfg.seed(), 0x00a7);
     assert_eq!(cfg.directions().len(), 2);
-    // The golden study is fan-free, so its config carries (and its bytes omit)
-    // the single-seed default protocol.
+    // This study has no fan; its config uses the single-seed default protocol,
+    // which is omitted from the journal.
     assert_eq!(cfg.seed_protocol(), SeedProtocol::new());
     assert_eq!(
         resumed.study_user_attrs(study).unwrap().get("team"),
@@ -407,9 +394,7 @@ fn the_golden_is_a_replayable_journal() {
     assert!(blob.is("tpe", 1));
 }
 
-/// The build routine is itself deterministic: two independent runs produce
-/// byte-identical journals (after volatile filename normalisation). If this ever fails, the
-/// golden's stability rests on luck, not construction.
+/// Two builds produce identical journal and data bytes after filename normalization.
 #[test]
 fn the_build_is_reproducible_byte_for_byte() {
     let build = || {
@@ -597,11 +582,11 @@ fn a_v4_journal_opens_under_the_v5_reader_with_empty_attrs() {
     assert!(deltas.iter().all(|delta| delta.trial.user_attrs.is_empty()));
 }
 
-/// The policy-bearing golden: a study whose growth policy writes one
+/// The policy journal: a study whose growth policy writes one
 /// `atune.space_policy.*` blob per open parameter, pinned byte for byte in its
 /// own fixture so the blob's on-disk encoding — kind, version, and `Open`'s
 /// serde shape — cannot drift silently. A study with no open parameter writes
-/// no blob at all, which is why the ordinary v5 golden above is unchanged and
+/// no blob at all, which is why the ordinary v5 journal above is unchanged and
 /// needs no serde guard.
 fn policy_golden_path() -> PathBuf {
     goldens_dir().join("journal_policy_v7.jsonl")
@@ -609,7 +594,7 @@ fn policy_golden_path() -> PathBuf {
 
 /// Drives a fixed two-parameter open study through the **public** surface:
 /// `StudyBuilder::policy` at create (the slot writes), then one deterministic
-/// lifecycle schedule so the golden also carries a managed trial beside the
+/// lifecycle schedule so the journal also carries a managed trial beside the
 /// blobs without depending on the runtime's background renewal timing.
 fn build_policy_study(path: &Path, clock: &Arc<ManualClock>) {
     use atune_core::OperationId;
@@ -773,7 +758,7 @@ fn a_policy_bearing_study_produces_its_own_byte_golden() {
     );
 }
 
-/// The policy golden replays: a fresh handle on the same journal reads both
+/// The policy journal replays: a fresh handle on the same file reads both
 /// slots back equal to what was declared — the on-demand policy read, across a
 /// process boundary in miniature.
 #[test]
@@ -836,14 +821,13 @@ fn a_v5_journal_opens_read_only_without_migration() {
     assert_eq!(fs::read(path).unwrap(), before);
 }
 
-/// The switch that rewrites this file's golden: set it to `1`.
+/// Set to `1` to rewrite this file's saved journal.
 const BLESS_JOURNAL_GOLDEN: &str = "ATUNE_BLESS_JOURNAL_GOLDEN";
 
-/// Whether [`BLESS_JOURNAL_GOLDEN`] asks this run to rewrite the golden.
+/// Whether [`BLESS_JOURNAL_GOLDEN`] asks this run to rewrite the saved file.
 ///
-/// Any value but `1` fails, and so does blessing under CI: a leaked or
-/// mistyped variable must not turn a golden gate into a pass that compares
-/// nothing.
+/// Any value but `1` fails, and blessing under CI is refused. A leaked or
+/// mistyped variable cannot skip the comparison.
 fn bless_requested() -> bool {
     let Some(value) = env::var_os(BLESS_JOURNAL_GOLDEN) else {
         return false;

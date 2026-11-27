@@ -2,8 +2,8 @@
 
 ``requirements.in`` is the deliberately small direct input, and
 ``requirements-constraints.txt`` bounds transitive packages that a direct
-input cannot use yet. ``requirements.txt`` is generated from both with uv's
-universal resolver and carries hashes for every supported distribution. This command resolves into a temporary file and never
+input cannot use yet.  ``requirements.txt`` is generated from both with uv's
+universal resolver and carries hashes for every supported distribution.  This command resolves into a temporary file and never
 rewrites the checked-in lock, so a stale lock is a hard failure in CI.
 """
 

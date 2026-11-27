@@ -86,6 +86,51 @@ def test_all_three_artefacts_land_where_the_guide_links_to_them(monkeypatch, art
     assert (site / "bench" / "index.html").read_text() == "the benchmark page"
 
 
+@pytest.mark.parametrize(
+    "directive",
+    [
+        '--8<-- "examples/rust/demo.rs"',
+        '&lt;!--8&lt;-- "examples/rust/demo.rs"',
+        '&#45;&#45;8&lt;&#45;&#45; "examples/rust/demo.rs"',
+    ],
+)
+def test_visible_unexpanded_snippets_fail_the_build(artefacts, directive):
+    page = artefacts["site"] / "tutorial" / "first-study" / "index.html"
+    page.parent.mkdir(parents=True)
+    page.write_text(f"<p>{directive}</p>", encoding="utf-8")
+
+    with pytest.raises(PluginError, match="unexpanded snippet directive"):
+        assemble.check_manual_pages(artefacts["site"])
+
+
+def test_snippet_notation_in_rendered_code_is_allowed(artefacts):
+    page = artefacts["site"] / "reference" / "snippets" / "index.html"
+    page.parent.mkdir(parents=True)
+    page.write_text(
+        '<pre><code>--8&lt;-- "examples/rust/demo.rs"</code></pre>',
+        encoding="utf-8",
+    )
+
+    assemble.check_manual_pages(artefacts["site"])
+
+
+def test_visible_snippet_after_nested_code_is_reported_with_page_route(artefacts):
+    page = artefacts["site"] / "tutorial" / "first-study" / "index.html"
+    page.parent.mkdir(parents=True)
+    page.write_text(
+        '<pre><code>--8&lt;-- "examples/ignored.rs"</code></pre>'
+        '<p>--8&lt;-- "examples/missing.rs"</p>',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(PluginError) as error:
+        assemble.check_manual_pages(artefacts["site"])
+
+    message = str(error.value)
+    assert "tutorial/first-study/index.html" in message
+    assert "--8<--" in message
+
+
 def test_the_guides_own_api_rust_page_survives_the_rustdoc_copy(monkeypatch, artefacts):
     """`docs/api/rust.md` renders to `site/api/rust/index.html` and must win.
 

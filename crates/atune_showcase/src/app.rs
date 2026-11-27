@@ -33,6 +33,8 @@ mod refresh;
 mod session;
 
 use crate::model_job::ModelKey;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use canvas::gap_reference;
 use session::{
     BEST, CMAES, Colors, FunctionMap, LEARNER_LANDSCAPE, LandscapeJob, MAP_LEFT, ModelJob,
     ModelPicture, ModelState, NEWEST, Observed, Replay, TITLE_HEIGHT, TPE_GOOD, UNIT_UV, tick,

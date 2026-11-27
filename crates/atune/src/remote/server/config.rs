@@ -4,13 +4,9 @@ use std::time::Duration;
 
 /// How many connections one server serves at once unless configured otherwise.
 ///
-/// An admitted connection costs a handler thread plus, while it is serializing
-/// an answer, up to one encoded page budget (4 MiB) plus framing and container
-/// overhead — so the number is a concurrency policy with an encoded-buffer
-/// accounting implication, not a total process-memory bound. 128 is far above
-/// the shape this protocol targets (tens of workers sharing one study; the
-/// widest existing coverage drives six) and far below the point where accepts
-/// turn into threads until the process dies.
+/// Each admitted connection uses a handler thread and may hold an encoded page
+/// buffer while sending a response. This limit bounds concurrent connections,
+/// not total process memory; framing and container overhead are additional.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 128;
 
 /// How many completed lifecycle mutations one server remembers for replay
@@ -60,20 +56,16 @@ pub const DEFAULT_MAX_IMPORT_STAGING_ENTRIES: usize = DEFAULT_MAX_PAGE_SESSION_E
 /// for by default. The account excludes allocator/container overhead.
 pub const DEFAULT_MAX_IMPORT_STAGING_BYTES: usize = DEFAULT_MAX_PAGE_SESSION_BYTES;
 
-/// What one [`super::serve_with`] loop is allowed to hold open.
+/// Resource limits for one [`super::serve_with`] loop.
 ///
-/// Every field bounds something a peer would otherwise size. The defaults are
-/// exactly what [`super::serve`] applies. They are resource policy, not
-/// authentication; deploy non-loopback listeners only behind a private VPN
-/// plus firewall/cloud/network ACL, or behind an mTLS proxy.
+/// The defaults are what [`super::serve`] applies. These limits control resource
+/// use and do not provide authentication. Deploy non-loopback listeners only
+/// behind a private VPN plus firewall/cloud/network ACL, or behind an mTLS proxy.
 ///
 /// # Invariants
 ///
-/// Both bounds are at least `1`: a value of `0` would describe a server that
-/// admits nobody or a ledger that remembers nothing, and silently running as
-/// one of those is worse than the caller's typo. Zero is therefore raised to
-/// one at construction rather than rejected, so a configuration mistake cannot
-/// stop a daemon that would otherwise have started.
+/// Limits that must be positive are raised to `1` during construction. A zero
+/// limit therefore does not disable connections or replay storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServeConfig {
     pub(super) max_connections: usize,

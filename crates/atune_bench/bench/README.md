@@ -1,38 +1,43 @@
 # The kurobako benchmark suite
 
-This harness runs `atune-solver` and an Optuna reference through kurobako on
-matched synthetic problems, budgets, and seeds. It is not shipped. Workflow
-outputs are candidates until reviewed; committed `summary.json` is the source
-for `benchmark.html` and the generated tables on
-[Benchmarks](../../../docs/explanation/benchmarks.md#the-kurobako-suite).
+This suite compares `atune-solver` with Optuna on the same synthetic
+problems, budgets, and seeds. Review the reports before accepting a run.
+`summary.json` contains the curves and per-repeat results used by `benchmark.html`
+and the [Benchmarks page](../../../docs/explanation/benchmarks.md#the-kurobako-suite).
+The committed results were measured on 2026-08-26 with `atune_bench` 0.1.0,
+`kurobako_solvers` 0.2.2, `kurobako_problems` 0.1.14, and Optuna 4.9.0. The
+native kurobako harness version was not recorded. The summary records the
+solver and problem package versions, budget, and seeds. These records identify
+the measured configuration. The generated provenance block on the Benchmarks
+page includes the SHA-256 of `summary.json` to identify the exact committed
+data.
 
 | File | Role |
 |---|---|
-| `run_suite.sh` | Builds solvers, assembles and preflights the matrix, runs kurobako, summarizes results |
-| `optuna_solver.py` | Optuna reference solver and compatibility checks |
-| `summarize.py` | Renders `summary.json` and `benchmark.html`; checks generated documentation blocks |
-| `summary.json`, `benchmark.html` | Reviewed artifacts from the last accepted run |
-| `oracle.json` | In-repository oracle data used by guide tables |
+| `run_suite.sh` | Builds solvers, checks the comparisons, runs kurobako, summarizes results |
+| `optuna_solver.py` | Optuna solver and compatibility checks |
+| `summarize.py` | Creates `summary.json` and `benchmark.html`, and checks generated documentation blocks |
+| `summary.json`, `benchmark.html` | Results from the last accepted run |
+| `oracle.json` | Values used in guide tables |
 | `overhead.py` | Pinned Python references for the separate storage-overhead protocol |
 
-Raw `result.json` is regenerable and not committed. The summary has the curves
-and per-repeat results used to redraw the page.
+Raw `result.json` can be regenerated and is not committed.
 
 ## Running it
 
 The [Benchmarks page](../../../docs/explanation/benchmarks.md#the-kurobako-suite)
-records the reproduction recipe and committed-run provenance. Run
-`run_suite.sh` as one operation so labels use that run's versions and
-metadata. Python references use the hash lock
+has the reproduction steps and records the versions used. Run `run_suite.sh`
+once so labels use the same run's versions and metadata. Python comparisons use
+the hash lock
 `.github/release/python-benchmark-requirements.txt`:
 
 ```sh
 python -m pip install --require-hashes --only-binary=:all: -r .github/release/python-benchmark-requirements.txt
 ```
 
-Native kurobako is separate and is not pinned by this lock.
+The lock does not pin the native kurobako version.
 
-The generated documentation blocks derive from `summary.json`:
+Update the generated documentation blocks from `summary.json`:
 
 ```console
 python3 crates/atune_bench/bench/summarize.py \
@@ -41,12 +46,14 @@ python3 crates/atune_bench/bench/summarize.py \
   --summary crates/atune_bench/bench/summary.json --write
 ```
 
-`--check` verifies the summary, HTML, and marked page blocks without writing;
-`--write` regenerates them while preserving narrative. `PYTHON` enables the
-optional Optuna comparison. `KUROBAKO_PIN` enables a native-version warning;
-`ARMS_ONLY` filters arms by shell glob but retains `kurobako-random`.
+`--check` verifies without writing; `--write` updates generated blocks and
+preserves surrounding text. `PYTHON` enables Optuna, `KUROBAKO_PIN` checks the
+native version, and `ARMS_ONLY` filters configurations but retains
+`kurobako-random`.
 
-### Opt-in arms (`OPTIN_ARMS=1`)
+<a id="opt-in-arms-optin_arms1"></a>
+
+### Optional configurations (`OPTIN_ARMS=1`)
 
 Off by default. This adds selected atune configurations and Optuna
 counterparts. Adapter details and flags are in the
@@ -55,10 +62,10 @@ atune defaults include multivariate TPE with discrete kernels, log scoring,
 the linear split, Optuna bandwidths, and sharpening; declaration-order Sobol;
 GP-EI with Optuna startup and acquisition search; and CMA-ES with Optuna
 initialization. `optuna-tpe` explicitly keeps independent TPE across Optuna
-versions. Arms that predate atune's defaults keep their meaning through
-`--opt-out`, and the `-legacy` arms run the earlier defaults.
+versions. Earlier atune configurations keep their meaning through `--opt-out`.
+The `-legacy` entries use the earlier defaults.
 
-| atune arm | Setting | Optuna counterpart |
+| atune configuration | Setting | Optuna counterpart |
 |---|---|---|
 | `atune-tpe-legacy` | earlier default: independent TPE, every promoted setting opted out | `optuna-tpe-independent` |
 | `atune-tpe-optin` | TPE log scoring, multivariate, discrete kernels only | `optuna-tpe` |
@@ -79,47 +86,34 @@ versions. Arms that predate atune's defaults keep their meaning through
 | `atune-auto-cost` | auto GP cost budget | — (compare with `atune-auto`) |
 
 Optuna solvers are skipped with a note if required APIs or packages are absent.
-The lock pins Optuna 5.1.0. Since Optuna 5 defaults TPE to multivariate, the
-base `optuna-tpe` arm sets `multivariate=False` to preserve the independent-TPE
-reference in the reviewed historical run. Constant-liar has no effect in this
-sequential suite. The multivariate arm remains opt-in; GP cost budget binds
-after about 256 completed trials by default.
+The lock pins Optuna 5.1.0. Optuna 5 defaults TPE to multivariate, so the base
+`optuna-tpe` configuration sets `multivariate=False` to match the independent-
+TPE historical reference. Constant-liar has no effect in this sequential suite.
+The multivariate configuration remains optional. GP cost budget binds after
+about 256 completed trials by default.
 
 ## Scope and interpretation
 
-The suite measures samplers on kurobako's synthetic single-objective evalset:
-continuous landscapes, all-integer, and log-uniform cases. It does not measure
-schedulers or multi-fidelity behavior;
-the per-algorithm oracles are listed in the
-[crate README](../README.md#in-repository-oracles). Multi-objective studies
-are refused by kurobako for this solver.
+The suite compares samplers on synthetic continuous, all-integer, and
+log-uniform problems with one objective. It does not cover schedulers,
+multi-fidelity, or multi-objective studies. Algorithm tests are in the
+[crate README](../README.md#in-repository-oracles). The
+[Benchmarks page](../../../docs/explanation/benchmarks.md#cross-problem-aggregate)
+explains promotion criteria. Aggregates use scale-free scores, pair repeats by
+seed, share ranks on ties, drop all-tied combinations, and include only problems
+completed by every configuration. Transformed problems count once. Seeds and
+versions come from run records.
 
-Cross-problem aggregates use scale-free scores because objective scales differ.
-Repeats pair by seed; baseline is `kurobako-random`; ties share ranks; all-tied
-cells are dropped; and comparisons use only problems all arms completed. A
-log-transformed problem stays in per-problem results but counts once in the
-aggregate. The summarizer reads seeds and versions from run records, not CLI
-flags. See `summarize.py` for the executable calculation.
-
-Beside the paired win rates, `summarize.py` runs a two-sided seed-paired
-Wilcoxon signed-rank test per problem against the baseline and `optuna-tpe`
-(a port of `atune-mo-suite`'s test) and reports the promotion verdict
-verdict in `benchmark.html`: an arm is promoted over an opponent only if it
-loses no problem (worse at p < 0.05) and wins at least half of them (paired
-win rate above one half). The opponents are the page's fixed arms, not each
-setting's current default, so the page is evidence for a benchmark promotion decision rather
-than the decision itself.
-
-Before changing the run matrix, preserve these harness constraints:
+Before changing the compared problems or configurations, keep these conditions:
 
 - Several evalset functions require canonical dimensions (Rastrigin 8,
   RosenbrockLog 11, Shekel05 4); an invalid dimension aborts the run.
-- One failed cell aborts the run and discards completed results. The script
-  preflights the arm/problem matrix before the full run.
+- A failed comparison aborts the run and discards completed results. The script
+  checks every configuration/problem pair before the full run.
 - A wrapper such as `ln(Ackley)` retains the underlying kurobako spec name;
   labels must come from the recipe so transformed and untransformed cases do
   not merge.
-- Studies finish out of seed order, so repeats must be paired by seed.
+- Studies finish out of seed order, so repeats must be matched by seed.
 - `kurobako plot` needs gnuplot; `summarize.py` renders inline SVG instead.
 
 The bundled Optuna adapter documents the compatibility patch for kurobako's
@@ -130,27 +124,29 @@ built-in bridge in `optuna_solver.py`.
 `overhead.py` implements the native `atune-overhead` JSON protocol for Optuna
 5.1.0 and rustuna 0.3.1. Both references run `RandomSampler`, one float
 suggestion, and a constant objective against memory, journal, and SQLite
-storage. Select references with `--arms optuna` or `--arms rustuna`; selected
+storage. Select comparisons with `--arms optuna` or `--arms rustuna`; selected
 package versions must match the lock. rustuna requires CPython 3.11 or newer.
 
 Install and run from the workspace root:
 
 ```sh
-python3.11 -m venv target/benchmark-work/overhead-venv
-target/benchmark-work/overhead-venv/bin/python -m pip install --require-hashes --only-binary=:all: -r.github/release/python-overhead-requirements.txt
-target/benchmark-work/overhead-venv/bin/python crates/atune_bench/bench/overhead.py --trials 1000,10000,100000 --backends mem,journal,sqlite --seed 20261010 --repeats 3 --out target/atune-python-overhead.json
+python3.11 -m venv .venv-overhead
+.venv-overhead/bin/python -m pip install --require-hashes --only-binary=:all: -r .github/release/python-overhead-requirements.txt
+.venv-overhead/bin/python crates/atune_bench/bench/overhead.py --trials 1000,10000,100000 --backends mem,journal,sqlite --seed 20261010 --repeats 3 --out atune-python-overhead.json
 ```
 
 The shared envelope is `schema = "atune.overhead"`, `version = 1`,
 `protocol = "random-ask-suggest-tell-zero-v1"`, `identity`,
-`cleanup_completed`, and `rows`. Rows contain arm/version, backend, trial
-count, repeat/seed, trailing-window statistics, completed/stored counts, and
-wall time. Setup, validation, and cleanup are outside wall time; per-trial time
-covers ask/suggest/tell. Every reported row is validated against stored
-completed records. Native TPE uses a separate square-objective protocol with
-no Python reference; see the [crate README](../README.md#tpe-per-ask-scale-arm).
+`cleanup_completed`, and `rows`. Each row records the configuration name
+(`arm`), version, backend, trial count, repeat/seed, trailing-window statistics,
+completed/stored counts, and wall time. Setup, validation, and cleanup are
+outside wall time; per-trial time covers ask/suggest/tell. Every reported row is
+checked against stored completed records. Native TPE uses a separate
+square-objective protocol with no Python reference; see the
+[crate README](../README.md#tpe-per-ask-scale-arm).
 
-The trailing window is `min(N, max(100, N // 100))`; quartiles linearly
-interpolate samples within each repeat. Scale ratios pair matching arm, seed,
-repeat, backend, and count. Python includes binding/runtime overhead; native
-Rust does not. The tiny storage smoke tests are `cargo test --locked -p atune_bench` and `python -m pytest crates/atune_bench/bench -q`.
+The trailing window is `min(N, max(100, N // 100))`. Quartiles linearly
+interpolate each repeat's samples. Ratios compare matching configurations,
+seeds, repeats, backends, and trial counts. Python timings include binding and
+runtime overhead. Rust timings do not. Quick storage checks:
+`cargo test --locked -p atune_bench` and `python -m pytest crates/atune_bench/bench -q`.

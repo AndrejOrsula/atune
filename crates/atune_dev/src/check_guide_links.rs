@@ -1,99 +1,34 @@
-//! `cargo dev check-guide-links` — every guide citation names a live page.
+//! `cargo dev check-guide-links` checks public documentation links.
+//! Rustdoc cannot resolve URLs. `MkDocs` does not inspect Rustdoc comments.
 //!
-//! # Why this is a separate command
+//! - Rejects GitHub repository links to docs, using [`REPOSITORY_DOCS_PREFIXES`].
 //!
-//! An earlier sweep de-internalised the public rustdoc: it replaced `repository-only`
-//! citations with links to the guide. With no site deployed it had to use the
-//! repository form — a `github.com/…/blob/main/docs/<page>.md` URL — which resolves
-//! but points at the *source file* rather than at the published page, and pins a
-//! moving `main` rather than a version. A later sweep moved all 131 of
-//! them — 127 in the six documented crates, 4 republished onto generated pages — to
-//! [`crate::markdown::SITE_PAGE_PREFIX`], and this command is what keeps them swept.
+//! - Requires site citations to use [`markdown::SITE_VERSION`] and resolve to
+//!   Markdown pages. It checks supplied heading anchors, skips [`NOT_A_PAGE`]
+//!   paths, and allows version exceptions listed in [`VERSION_EXEMPT`].
 //!
-//! It earns its place on the second check. Nothing in the tree notices today when a
-//! doc comment cites a guide page that has been renamed or deleted: rustdoc does
-//! not resolve URLs, `mkdocs build --strict` never sees a doc comment, and
-//! `check-api-links` checks the API map rather than prose. A citation of `concepts/storage/` after
-//! that page is renamed is a link that looks right in every review and 404s for
-//! every reader.
+//! - Checks generated Markdown for site-absolute URLs. The list comes from
+//!   [`generate_all::generators`], and
+//!   [`crate::markdown::site_links_page_relative`] defines page-relative rewrites.
 //!
-//! # The four checks
+//! - Resolves explicit local Markdown links in published crate Rustdoc to
+//!   workspace docs or package READMEs selected by metadata. Checks anchors.
 //!
-//! 1. **No repository form survives.** No file spells any of
-//!    [`REPOSITORY_DOCS_PREFIXES`] — both of GitHub's, the file form and the
-//!    directory form. The sweep stays swept: a doc comment written next year cannot
-//!    quietly reintroduce a repository link, which is how the first 131 accumulated.
-//! 2. **Every site-absolute citation names `latest`, and a page and anchor that
-//!    exist.** A `…/latest/<section>/<page>/` URL is parsed back to
-//!    `docs/<section>/<page>.md`; its fragment is checked against the heading
-//!    anchors the site renders for that page. This is the check nothing else in
-//!    the tree can make.
-//!
-//!    The scan keys on the site *root*, so it finds a citation naming **any**
-//!    version segment and then requires the segment to be
-//!    [`markdown::SITE_VERSION`]. Keying on the whole `…/latest/` literal — which is
-//!    what it once did — meant it could only ever see the
-//!    citations that were already right: `…/atune/dev/concepts/nonexistent/` was not
-//!    a citation to it at all, and passed every check while naming nothing. The
-//!    exceptions are [`VERSION_EXEMPT`] and are printed on every green run.
-//! 3. **No generated page under `docs/` carries a site-absolute URL.** Rule (4)'s
-//!    invariant, checked over the files on disk rather than trusted:
-//!    [`crate::markdown::site_links_page_relative`]
-//!    is what makes such a URL page-relative, so one surviving means the rewrite did
-//!    not fire — the page was hand-edited, the citation arrived in a spelling the
-//!    rewrite refuses (an autolink or bare prose, neither of which has a
-//!    page-relative form), or the rewrite no longer runs at all. The list of
-//!    generated pages comes from [`generate_all::generators`], never from a constant
-//!    here, so a tenth generator is covered by existing.
-//! 4. **No doc comment of a registry crate cites the internal corpus.** A sweep took
-//!    341 such lines out of the five crates that reach crates.io or `PyPI` and
-//!    nothing stood guard over the result, so the invariant held only until somebody
-//!    edited a doc comment. See [`REGISTRY_CRATES`] — including for the half that is
-//!    *counted* rather than gated, and why.
-//!
-//! # What this command covers, and what it does not
-//!
-//! It reads every UTF-8 file in the repository except the directories in
-//! [`SKIPPED`], symbolic links included and each target walked once, so a citation
-//! in a doc comment, a README, a page, a workflow, a
-//! manifest comment or a runtime message string is all equally in scope. That
-//! breadth is the point: the 131 occurrences the sweep found lived in `.rs`, `.md`
-//! and `.pyi` files, and two of them were `format!` strings a reader sees at run
-//! time rather than doc comments at all.
-//!
-//! **Nothing is exempt.** The internal plan at the repository root is kept off the
-//! site by `mkdocs.yml`, which publishes only `docs/`, but it obeys the same four
-//! rules: a decision about links names the rule rather than quoting a form the
-//! checks reject.
-//!
-//! A site URL under one of [`NOT_A_PAGE`] is skipped by check 2, and that is a
-//! genuine gap rather than a tidy exclusion — see the constant.
-//!
-//! Three things it cannot see, each already owned elsewhere:
-//!
-//! - **whether a page-relative link resolves.** `mkdocs build --strict` with
-//!   `validation.links.not_found` and `validation.links.anchors` does that, on every
-//!   build, which is the whole reason rules (3) and (4) emit relative links at all.
-//! - **whether a generated page equals what its generator would write.**
-//!   `generate-all --mode check` does that. This command reads the file on
-//!   disk, so the two are a pair in the same sense `--mode check` and
-//!   `check-api-links` are: a hand-edited
-//!   page that reintroduced an absolute URL fails *here*, and a generator that would
-//!   emit one fails *there*.
-//! - **whether a `docs.rs` URL is right.** `atune_derive` cannot use an intra-doc
-//!   link — `atune` depends on it, so the reverse dependency does not exist — so its
-//!   three citations are hand-spelled `docs.rs` URLs and must stay absolute. Nothing
-//!   here or anywhere else resolves them; the anchor they name was verified against
-//!   a real `cargo doc` tree by hand.
+//! Scans UTF-8 files outside [`SKIPPED`], following symlinks and deduplicating
+//! canonical directories. Rustdoc link checks ignore fenced and inline code,
+//! non-doc comments, and external links. It does not resolve `docs.rs` links.
+//! `MkDocs` checks relative links, and `generate-all --mode check` checks drift.
 
 use crate::error::{Error, Result};
 use crate::markdown::{self, SITE_PAGE_PREFIX};
-use crate::{generate_all, generated_doc};
+use crate::{generate_all, generated_doc, rust_source};
 use core::result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::{env, fs, io};
+use syn::{Attribute, Expr, ExprLit, Lit, Meta};
+use toml_edit::{DocumentMut, Item, Table};
 
 /// This command's name, for fail-closed error messages.
 const CHECKER: &str = "check-guide-links";
@@ -145,34 +80,22 @@ const SKIPPED: [&str; 8] = [
 
 /// Files allowed to name a version segment other than `latest`, with the reason.
 ///
-/// The macro-link test exercises both the pre-release `dev` URL and a released
-/// version URL, so it is exempt from the normal latest-version rule.
+/// A `(path, reason)` list rather than a comment, for the reason `check-api-links`
+/// keeps its `UNCLAIMABLE` that way: the version check is only worth having if
+/// every exception to it is stated, and the reason is printed on every green run
+/// so the exception cannot become invisible by being written down once.
+///
+/// One entry. `docs/_build/test_macros.py` asserts what the link resolver produces
+/// for each branch of the versioned Rust-link policy, and both branches are versions —
+/// `…/atune/dev/api/rust/…` when nothing is released, `…/atune/0.1/api/rust/…`
+/// under a release — so a test of the resolver has to be able to write the URLs
+/// the resolver emits: the file whose job is to describe a rule cannot be bound by
+/// it.
 const VERSION_EXEMPT: [(&str, &str); 1] = [(
     "docs/_build/test_macros.py",
-    "it asserts what the Rust-link resolver emits, and both resolver branches are \
+    "it asserts what the Rust-link resolver emits, and both branches of the versioned policy are \
      version segments — a test of the rule cannot be bound by the rule",
 )];
-
-/// The crates whose doc comments may not cite the internal plan.
-///
-/// The four crates published to crates.io plus `atune_py`, whose docstrings become
-/// the `PyPI` page: a reader of `docs.rs` or `PyPI` cannot open a repository file.
-/// The other crates' doc comments are counted rather than gated. publishes
-/// every crate's reference at `/atune/<version>/api/rust/`, so a nonzero count is
-/// debt that shows up on every green run.
-const REGISTRY_CRATES: [&str; 5] = [
-    "crates/atune_core/src",
-    "crates/atune/src",
-    "crates/atune_cli/src",
-    "crates/atune_derive/src",
-    "crates/atune_py/src",
-];
-
-/// The internal plan's file name, as a doc comment would spell it.
-///
-/// Two halves, for the reason [`REPOSITORY_DOCS_PREFIXES`] is: this file's own
-/// source must not match the scan it implements.
-const INTERNAL_CORPUS: &str = concat!("repository-only ", "document");
 
 /// Where a guide page lives, for turning a site URL back into a file.
 const DOCS_DIR: &str = "docs";
@@ -180,7 +103,7 @@ const DOCS_DIR: &str = "docs";
 /// Site paths that are **not** published from a `docs/**.md` page, so check 2 has no
 /// file to look for.
 ///
-/// The site has four subtrees under each version, and only `api/python/` among
+/// The published site puts four subtrees under each version, and only `api/python/` among
 /// them is an mkdocs page (`docs/api/python.md`). The other three are copied in:
 /// `api/rust/` is `cargo doc --workspace --all-features`, `demo/` is the
 /// `atune_showcase` and `atune_gui` wasm builds, `bench/` is `benchmark.html`.
@@ -190,7 +113,7 @@ const DOCS_DIR: &str = "docs";
 /// named rather than hidden: whether a page in the rustdoc tree exists is
 /// `check-api-links`'s question, and `/demo/` and `/bench/` arrive with the deploy
 /// that provisions them. What none of the three has today is any check that
-/// *prose* naming one of them resolves. goes further and says prose should never
+/// *prose* naming one of them resolves. The policy also says prose should never
 /// spell such a URL at all — it names a symbol and `api_links.yml` resolves it — so
 /// the eventual right answer here is probably to reject rather than skip.
 const NOT_A_PAGE: [&str; 3] = ["api/rust/", "demo/", "bench/"];
@@ -216,15 +139,20 @@ pub fn run() -> result::Result<(), Vec<Error>> {
     }
     files.sort();
 
+    let published_docs = match published_doc_inventory(root) {
+        Ok(inventory) => inventory,
+        Err(error) => return Err(vec![error]),
+    };
+
     let mut report = ScanReport::default();
     for path in &files {
-        scan_file(root, path, &mut report);
+        scan_file(root, path, &published_docs, &mut report);
     }
     report.failures.extend(check_generated_pages(root));
 
     if report.failures.is_empty() {
         println!(
-            "{} guide citation(s) in {} file(s) resolve to a page that exists",
+            "{} public documentation link(s) in {} file(s) resolve",
             report.resolved, report.scanned
         );
         println!(
@@ -238,7 +166,6 @@ pub fn run() -> result::Result<(), Vec<Error>> {
                 markdown::SITE_VERSION
             );
         }
-        report_internal_corpus(&report.corpus_debt);
         return Ok(());
     }
     Err(report.failures)
@@ -249,10 +176,123 @@ struct ScanReport {
     failures: Vec<Error>,
     resolved: usize,
     scanned: usize,
-    corpus_debt: BTreeMap<String, usize>,
 }
 
-fn scan_file(root: &Path, path: &Path, report: &mut ScanReport) {
+#[derive(Default)]
+struct PublishedDocInventory {
+    crates: BTreeSet<String>,
+    readmes: BTreeSet<PathBuf>,
+}
+
+/// Reads published crate roots and their public README paths from package metadata.
+fn published_doc_inventory(root: &Path) -> Result<PublishedDocInventory> {
+    let crates_root = root.join("crates");
+    let entries = fs::read_dir(&crates_root).map_err(|source| Error::io(&crates_root, source))?;
+    let mut inventory = PublishedDocInventory::default();
+    let root_readme = root.join("README.md");
+    if root_readme.is_file() {
+        inventory.readmes.insert(root_readme);
+    }
+
+    for entry in entries {
+        let entry = entry.map_err(|source| Error::io(&crates_root, source))?;
+        let crate_directory = entry.path();
+        if !entry
+            .file_type()
+            .map_err(|source| Error::io(&crate_directory, source))?
+            .is_dir()
+        {
+            continue;
+        }
+        let crate_name = entry.file_name().to_string_lossy().into_owned();
+        register_cargo_docs(root, &crate_directory, &crate_name, &mut inventory)?;
+        register_python_docs(root, &crate_directory, &crate_name, &mut inventory)?;
+    }
+    Ok(inventory)
+}
+
+fn register_cargo_docs(
+    root: &Path,
+    crate_directory: &Path,
+    crate_name: &str,
+    inventory: &mut PublishedDocInventory,
+) -> Result<()> {
+    let manifest = crate_directory.join("Cargo.toml");
+    if !manifest.is_file() {
+        return Ok(());
+    }
+    let document = read_metadata_document(&manifest)?;
+    let package = document
+        .get("package")
+        .and_then(Item::as_table)
+        .ok_or_else(|| unclassifiable(format!("{} has no [package] table", manifest.display())))?;
+    if package
+        .get("publish")
+        .and_then(Item::as_bool)
+        .is_none_or(|publish| publish)
+    {
+        register_package_docs(root, crate_directory, crate_name, package, inventory);
+    }
+    Ok(())
+}
+
+fn register_python_docs(
+    root: &Path,
+    crate_directory: &Path,
+    crate_name: &str,
+    inventory: &mut PublishedDocInventory,
+) -> Result<()> {
+    let manifest = crate_directory.join("pyproject.toml");
+    if !manifest.is_file() {
+        return Ok(());
+    }
+    let document = read_metadata_document(&manifest)?;
+    if let Some(project) = document.get("project").and_then(Item::as_table)
+        && project.get("name").and_then(Item::as_str).is_some()
+    {
+        register_package_docs(root, crate_directory, crate_name, project, inventory);
+    }
+    Ok(())
+}
+
+fn read_metadata_document(manifest: &Path) -> Result<DocumentMut> {
+    let source = fs::read_to_string(manifest).map_err(|source| Error::io(manifest, source))?;
+    source.parse().map_err(|error| {
+        unclassifiable(format!("{} is not valid TOML: {error}", manifest.display()))
+    })
+}
+
+fn register_package_docs(
+    root: &Path,
+    crate_directory: &Path,
+    crate_name: &str,
+    metadata: &Table,
+    inventory: &mut PublishedDocInventory,
+) {
+    inventory.crates.insert(crate_name.to_owned());
+    let readme = metadata
+        .get("readme")
+        .and_then(Item::as_str)
+        .map(|path| crate_directory.join(path))
+        .or_else(|| {
+            crate_directory
+                .join("README.md")
+                .is_file()
+                .then(|| crate_directory.join("README.md"))
+        });
+    if let Some(readme) = readme
+        && readme.starts_with(root)
+    {
+        inventory.readmes.insert(readme);
+    }
+}
+
+fn scan_file(
+    root: &Path,
+    path: &Path,
+    published_docs: &PublishedDocInventory,
+    report: &mut ScanReport,
+) {
     let Some(relative) = relative_to_root(root, path) else {
         return;
     };
@@ -260,46 +300,197 @@ fn scan_file(root: &Path, path: &Path, report: &mut ScanReport) {
         return;
     };
     report.scanned += 1;
-    let registry = REGISTRY_CRATES.iter().any(|src| relative.starts_with(src));
-    let crate_name = crate_of(&relative);
     for (number, line) in text.lines().enumerate() {
-        scan_line(
-            root,
-            &relative,
-            number + 1,
-            line,
-            registry,
-            crate_name.as_deref(),
-            report,
-        );
+        scan_line(root, &relative, number + 1, line, report);
+    }
+    scan_published_rustdoc_links(root, &relative, &text, published_docs, report);
+}
+
+fn scan_published_rustdoc_links(
+    root: &Path,
+    relative: &str,
+    source: &str,
+    published_docs: &PublishedDocInventory,
+    report: &mut ScanReport,
+) {
+    if !is_published_rust_source(relative, published_docs) {
+        return;
+    }
+    let blocks = match rustdoc_comment_blocks(source, relative) {
+        Ok(blocks) => blocks,
+        Err(error) => {
+            report.failures.push(error);
+            return;
+        }
+    };
+    scan_explicit_doc_links(root, relative, &blocks, published_docs, report);
+}
+
+fn is_published_rust_source(relative: &str, published_docs: &PublishedDocInventory) -> bool {
+    let Some(crate_path) = relative.strip_prefix("crates/") else {
+        return false;
+    };
+    let Some((crate_name, source_path)) = crate_path.split_once('/') else {
+        return false;
+    };
+    published_docs.crates.contains(crate_name)
+        && source_path.starts_with("src/")
+        && Path::new(source_path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
+        && !Path::new(source_path)
+            .file_stem()
+            .is_some_and(|stem| stem == "tests" || stem.to_string_lossy().ends_with("_tests"))
+}
+
+fn scan_explicit_doc_links(
+    root: &Path,
+    source: &str,
+    blocks: &[String],
+    published_docs: &PublishedDocInventory,
+    report: &mut ScanReport,
+) {
+    for block in blocks {
+        for target in markdown::explicit_link_targets(block) {
+            match check_public_markdown_target(root, source, &target, &published_docs.readmes) {
+                Ok(true) => report.resolved += 1,
+                Ok(false) => {}
+                Err(error) => report.failures.push(error),
+            }
+        }
     }
 }
 
-fn scan_line(
+fn rustdoc_comment_blocks(source: &str, relative: &str) -> Result<Vec<String>> {
+    let file = syn::parse_file(source)
+        .map_err(|error| unclassifiable(format!("{relative} does not parse: {error}")))?;
+    let mut blocks = doc_attribute_block(&file.attrs)
+        .into_iter()
+        .collect::<Vec<_>>();
+    for item in rust_source::items(&file) {
+        if let Some(block) = doc_attribute_block(rust_source::item_attributes(item)) {
+            blocks.push(block);
+        }
+    }
+    Ok(blocks)
+}
+
+fn doc_attribute_block(attributes: &[Attribute]) -> Option<String> {
+    let lines: Vec<String> = attributes
+        .iter()
+        .filter(|attribute| attribute.path().is_ident("doc"))
+        .filter_map(|attribute| {
+            let Meta::NameValue(pair) = &attribute.meta else {
+                return None;
+            };
+            let Expr::Lit(ExprLit {
+                lit: Lit::Str(value),
+                ..
+            }) = &pair.value
+            else {
+                return None;
+            };
+            let line = value.value();
+            Some(line.strip_prefix(' ').unwrap_or(&line).to_owned())
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn check_public_markdown_target(
     root: &Path,
-    relative: &str,
-    line_number: usize,
-    line: &str,
-    registry: bool,
-    crate_name: Option<&str>,
-    report: &mut ScanReport,
-) {
+    source: &str,
+    target: &str,
+    public_readmes: &BTreeSet<PathBuf>,
+) -> Result<bool> {
+    let Some((path, anchor)) = local_markdown_target(target) else {
+        return Ok(false);
+    };
+    let Some((page, relative)) =
+        resolve_public_markdown_target(root, source, target, path, public_readmes)?
+    else {
+        return Ok(false);
+    };
+    let display = relative.to_string_lossy();
+    let text = fs::read_to_string(&page).map_err(|_| {
+        unclassifiable(format!(
+            "{source} links to `{target}`, but `{display}` does not exist or cannot be read"
+        ))
+    })?;
+    if !anchor.is_empty() && !heading_ids(&text).contains(anchor) {
+        return Err(unclassifiable(format!(
+            "{source} links to `{target}`, but `{display}` has no heading with the anchor `{anchor}`"
+        )));
+    }
+    Ok(true)
+}
+
+fn local_markdown_target(target: &str) -> Option<(&str, &str)> {
+    if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("//") {
+        return None;
+    }
+    let (path, anchor) = target.split_once('#').unwrap_or((target, ""));
+    let path = path.split_once('?').map_or(path, |(path, _)| path);
+    (!path.is_empty() && markdown::is_markdown(path)).then_some((path, anchor))
+}
+
+fn resolve_public_markdown_target(
+    root: &Path,
+    source: &str,
+    target: &str,
+    path: &str,
+    public_readmes: &BTreeSet<PathBuf>,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    let Some(source_dir) = root.join(source).parent().map(Path::to_path_buf) else {
+        return Ok(None);
+    };
+    let (base, path) = if path.starts_with('/') || path.starts_with("docs/") {
+        (root, path.trim_start_matches('/'))
+    } else {
+        (source_dir.as_path(), path)
+    };
+    let Some(page) = normalize_public_path(root, base, path) else {
+        return Err(unclassifiable(format!(
+            "{source} links to `{target}`, which leaves the repository"
+        )));
+    };
+    let Ok(relative) = page.strip_prefix(root) else {
+        return Ok(None);
+    };
+    let relative = relative.to_path_buf();
+    let in_site_docs = relative
+        .components()
+        .next()
+        .is_some_and(|part| part.as_os_str() == "docs");
+    if !in_site_docs && !public_readmes.contains(&page) {
+        return Err(unclassifiable(format!(
+            "{source} links to `{target}`, which is not a published Markdown document"
+        )));
+    }
+    Ok(Some((page, relative)))
+}
+
+fn normalize_public_path(root: &Path, base: &Path, target: &str) -> Option<PathBuf> {
+    let mut relative = base.strip_prefix(root).ok()?.to_path_buf();
+    for component in Path::new(target).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !relative.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => relative.push(part),
+            Component::Prefix(_) | Component::RootDir => return None,
+        }
+    }
+    Some(root.join(relative))
+}
+
+fn scan_line(root: &Path, relative: &str, line_number: usize, line: &str, report: &mut ScanReport) {
     report
         .failures
         .extend(check_repository_form(relative, line_number, line));
-    match (registry, crate_name) {
-        (true, _) => {
-            report
-                .failures
-                .extend(check_internal_corpus(relative, line_number, line));
-        }
-        // Not gated, counted: the published `/api/rust/` tree carries these and
-        // the number belongs on every run rather than in a note nobody re-reads.
-        (false, Some(name)) if cites_corpus(line) => {
-            *report.corpus_debt.entry(name.to_owned()).or_default() += 1;
-        }
-        _ => {}
-    }
     for (segment, citation) in site_citations(line) {
         scan_citation(root, relative, line_number, segment, citation, report);
     }
@@ -328,10 +519,11 @@ fn scan_citation(
     if NOT_A_PAGE.iter().any(|tree| citation.starts_with(tree)) {
         return;
     }
-    report.resolved += 1;
-    report
-        .failures
-        .extend(check_page_exists(root, relative, line_number, citation));
+    if let Some(error) = check_page_exists(root, relative, line_number, citation) {
+        report.failures.push(error);
+    } else {
+        report.resolved += 1;
+    }
 }
 
 /// Check 1: no repository form appears anywhere.
@@ -469,7 +661,7 @@ fn heading_slug(content: &str) -> String {
 ///
 /// A run of underscores between two alphanumeric characters (`foo_bar`,
 /// `foo__bar`) is literal text, as in Python-Markdown, whose underscore
-/// emphasis never opens or closes inside a word; the toc slug keeps it.
+/// emphasis never opens or closes inside a word; the table-of-contents slug keeps it.
 fn strip_heading_markup(content: &str) -> String {
     let chars: Vec<char> = content.chars().collect();
     let mut plain = String::new();
@@ -620,63 +812,6 @@ fn check_generated_pages(root: &Path) -> Vec<Error> {
     failures
 }
 
-/// Does this line cite the internal corpus from a rendered doc comment?
-fn cites_corpus(text: &str) -> bool {
-    let trimmed = text.trim_start();
-    (trimmed.starts_with("///") || trimmed.starts_with("//!")) && text.contains(INTERNAL_CORPUS)
-}
-
-/// The crate a `crates/<name>/src/…` path belongs to.
-fn crate_of(relative: &str) -> Option<String> {
-    let rest = relative.strip_prefix("crates/")?;
-    let (name, tail) = rest.split_once('/')?;
-    tail.starts_with("src/").then(|| name.to_owned())
-}
-
-/// Prints what the published `/api/rust/` tree still carries, and from where.
-fn report_internal_corpus(debt: &BTreeMap<String, usize>) {
-    if debt.is_empty() {
-        return;
-    }
-    let listed: Vec<String> = debt
-        .iter()
-        .map(|(name, count)| format!("{name} {count}"))
-        .collect();
-    let total: usize = debt.values().sum();
-    println!(
-        "  not gated, counted: {total} doc-comment line(s) cite `{INTERNAL_CORPUS}…` in crates \
-         that reach no registry ({}) — they are published anyway, at \
-         `/<version>/api/rust/`, because the API site publishes every crate's Rust reference there \
-         precisely for not reaching docs.rs",
-        listed.join(", ")
-    );
-}
-
-/// Check 4: no doc comment of a registry crate cites the internal corpus.
-///
-/// A `///` or `//!` line only. A plain `//` was never in scope — the house rule draws the
-/// boundary at what the comment is *about* and who can act on it, and a comment
-/// rustdoc does not render reaches nobody who cannot open the file it cites.
-fn check_internal_corpus(relative: &str, line: usize, text: &str) -> Option<Error> {
-    let trimmed = text.trim_start();
-    if !(trimmed.starts_with("///") || trimmed.starts_with("//!")) {
-        return None;
-    }
-    if !text.contains(INTERNAL_CORPUS) {
-        return None;
-    }
-    Some(unclassifiable(format!(
-        "{relative}:{line} cites `{INTERNAL_CORPUS}…` in a doc comment. This crate's rustdoc is \
-         published to a package registry — `docs.rs` for the four crates.io crates, PyPI for \
-         `atune_py`'s docstrings — where the corpus is a plain-text reference to a file the \
-         reader cannot open. A sweep took 341 such lines out of these five crates and \
-         nothing has stood guard over the result since. The rule: if the fact is \
-         user-relevant, link the guide page that states it — `{SITE_PAGE_PREFIX}<page>/`; if it \
-         is a build note, move it to a plain `//` comment, out of the rendered docs; if the item \
-         is private or inside a test, it was never in scope and the comment shape is what says so"
-    )))
-}
-
 /// Every site-absolute citation on one line, as `(version segment, page path)`.
 ///
 /// Keyed on the site *root*, so a citation naming any version is found. Keying on
@@ -699,7 +834,7 @@ fn wrong_version(relative: &str, line: usize, segment: &str, citation: &str) -> 
          `docs.rs` renders as well as this site, so it cannot be page-relative, and `{}` is the \
          one alias that exists in every state of the project — before the first release it \
          aliases `dev`, and after it follows the newest release. Any other segment \
-         pins the sentence to a version the release train has not chosen, and a reader of a \
+         pins the sentence to a version not used by this site, and a reader of a \
          different version follows it out of the documentation they are reading. Write \
          `{SITE_PAGE_PREFIX}{citation}`",
         markdown::SITE_ROOT,
@@ -882,9 +1017,7 @@ mod tests {
 
     #[test]
     fn the_tree_passes_every_check() {
-        // The gate itself, as a test: a change that reintroduces a repository link or
-        // renames a guide page out from under a citation fails `cargo test` too,
-        // rather than only in whichever job runs the command.
+        // Keep the check covered in tests as well as in its command workflow.
         if let Err(failures) = super::run() {
             let listed: Vec<String> = failures.iter().map(ToString::to_string).collect();
             panic!(
@@ -986,70 +1119,6 @@ mod tests {
     }
 
     #[test]
-    fn a_registry_crate_may_not_cite_the_corpus_from_a_doc_comment() {
-        // A sweep took 341 lines out of these five crates and nothing has stood
-        // guard over the result since; the invariant held only until somebody edited
-        // a doc comment.
-        let corpus = format!("{}.md", super::INTERNAL_CORPUS);
-        let doc = format!("/// The seeding contract (`{corpus}`).");
-        let error = super::check_internal_corpus("crates/atune_core/src/lib.rs", 4, &doc).unwrap();
-        let message = error.to_string();
-        assert!(
-            message.contains("crates/atune_core/src/lib.rs:4"),
-            "{message}"
-        );
-        assert!(
-            message.contains("published to a package registry"),
-            "{message}"
-        );
-        // Both doc-comment shapes, and the indentation a nested item has.
-        assert!(super::check_internal_corpus("x", 1, &format!("    //! see {corpus}")).is_some());
-        // Plain `//` comments are ignored because rustdoc does not publish them.
-        assert!(super::check_internal_corpus("x", 1, &format!("// see {corpus}")).is_none());
-        assert!(super::check_internal_corpus("x", 1, "/// no citation here").is_none());
-    }
-
-    #[test]
-    fn the_registry_crates_are_the_ones_that_reach_a_registry() {
-        // The list is the gate's whole scope, so it is measured against the
-        // manifests rather than trusted: a crate that becomes publishable and is not
-        // added here is swept by nothing.
-        use super::REGISTRY_CRATES;
-        for src in REGISTRY_CRATES {
-            let manifest = generated_doc::repo_root()
-                .join(src.trim_end_matches("/src"))
-                .join("Cargo.toml");
-            let text = fs::read_to_string(&manifest).unwrap();
-            // `atune_py` is `publish = false` and still reaches PyPI through the
-            // wheel — the one entry the manifest cannot justify on its own.
-            let publishable = !text.contains("publish = false");
-            assert!(
-                publishable || src.contains("atune_py"),
-                "{src} is neither publishable nor `atune_py`"
-            );
-        }
-        // …and the crates the gate does NOT cover are exactly the ones whose
-        // citations the run reports as counted rather than gated.
-        assert_eq!(REGISTRY_CRATES.len(), 5);
-    }
-
-    #[test]
-    fn the_crate_a_source_path_belongs_to_is_read_from_the_path() {
-        assert_eq!(
-            super::crate_of("crates/atune_bench/src/lib.rs").as_deref(),
-            Some("atune_bench")
-        );
-        assert_eq!(
-            super::crate_of("crates/atune_bench/src/a/b.rs").as_deref(),
-            Some("atune_bench")
-        );
-        // Not source: a manifest, a README, a test fixture outside `src/`.
-        assert!(super::crate_of("crates/atune_bench/Cargo.toml").is_none());
-        assert!(super::crate_of("crates/atune_bench/tests/x.rs").is_none());
-        assert!(super::crate_of("docs/index.md").is_none());
-    }
-
-    #[test]
     fn the_one_file_that_may_name_a_version_is_named_and_still_needed() {
         // Measured, not asserted: the exempt file really does contain what the
         // check rejects everywhere else, so `the_tree_passes_every_check` cannot be
@@ -1066,51 +1135,164 @@ mod tests {
     }
 
     #[test]
-    fn scanning_files_updates_counts_routes_and_keeps_source_line_numbers() {
+    fn published_rustdoc_checks_explicit_local_documentation_links() {
         let fixture = TempDir::new("guide-links-scan-report");
         let root = fixture.path();
         let docs = root.join("docs/reference");
         fs::create_dir_all(&docs).unwrap();
-        fs::write(docs.join("example.md"), "# Example\n").unwrap();
-
-        let counted = root.join("crates/atune_dev/src/example.rs");
-        fs::create_dir_all(counted.parent().unwrap()).unwrap();
+        fs::write(docs.join("overview.md"), "# Overview\n\n## Intro\n").unwrap();
+        fs::create_dir_all(root.join("docs/concepts")).unwrap();
         fs::write(
-            &counted,
+            root.join("docs/concepts/storage.md"),
+            "# Storage\n\n## Backends\n",
+        )
+        .unwrap();
+
+        let source = root.join("crates/atune_core/src/example.rs");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(
+            root.join("crates/atune_core/Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            &source,
             format!(
-                "//! cites {}.md\nSee [the page]({SITE_PAGE_PREFIX}reference/example/)\n",
-                super::INTERNAL_CORPUS
+                "/// [Public guide](../../../docs/reference/overview.md#intro)\n\
+                 /// [Site guide]({SITE_PAGE_PREFIX}concepts/storage/#backends)\n\
+                 /// [Missing guide](../../../docs/reference/missing-guide.md#setup)\n\
+                 /// [Missing heading](../../../docs/reference/overview.md#missing-heading)\n\
+                 /// [External example](https://example.invalid/missing-guide.md#setup)\n\
+                 /// Example code: `[not a link](../../../docs/reference/example.md)`\n\
+                 // [Ordinary comment](../../../docs/reference/comment-only.md)\n\
+                 #[doc = \"[Doc attribute](../../../docs/reference/missing-attribute.md)\"]\n\
+                 pub fn doc_attribute() {{}}\n"
             ),
         )
         .unwrap();
 
-        let registry = root.join("crates/atune_core/src/lib.rs");
-        fs::create_dir_all(registry.parent().unwrap()).unwrap();
+        let direct_crates_source = root.join("crates/notes.rs");
         fs::write(
-            &registry,
-            format!("// build note\n/// cites {}.md\n", super::INTERNAL_CORPUS),
+            &direct_crates_source,
+            "/// [Guide](../docs/reference/overview.md#intro)\npub fn note() {}\n",
         )
         .unwrap();
 
-        let mut report = super::ScanReport::default();
-        super::scan_file(root, &counted, &mut report);
-        assert_eq!(report.scanned, 1);
-        assert_eq!(report.resolved, 1);
-        assert_eq!(report.corpus_debt.get("atune_dev"), Some(&1));
-        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        fs::create_dir_all(root.join("crates/helper/src")).unwrap();
+        fs::write(
+            root.join("crates/helper/Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\npublish = false\n",
+        )
+        .unwrap();
+        let unpublished_source = root.join("crates/helper/src/lib.rs");
+        fs::write(
+            &unpublished_source,
+            "/// [Non-public](../../../docs/reference/missing-helper.md)\n",
+        )
+        .unwrap();
 
-        super::scan_file(root, &registry, &mut report);
-        assert_eq!(report.scanned, 2);
-        assert_eq!(report.resolved, 1);
-        assert_eq!(report.corpus_debt.get("atune_dev"), Some(&1));
+        let published_docs = super::published_doc_inventory(root).unwrap();
+        let mut report = super::ScanReport::default();
+        super::scan_file(root, &source, &published_docs, &mut report);
+        super::scan_file(root, &unpublished_source, &published_docs, &mut report);
+        super::scan_file(root, &direct_crates_source, &published_docs, &mut report);
+        assert_eq!(report.scanned, 3);
+        assert_eq!(report.resolved, 2, "{:?}", report.failures);
+        let [missing_doc, missing_heading, missing_attribute] = report.failures.as_slice() else {
+            panic!(
+                "expected missing page, anchor, and doc-attribute failures, got: {:?}",
+                report.failures
+            );
+        };
+        assert!(missing_doc.to_string().contains("missing-guide.md#setup"));
+        assert!(missing_heading.to_string().contains("missing-heading"));
+        assert!(
+            missing_attribute
+                .to_string()
+                .contains("missing-attribute.md")
+        );
+    }
+
+    #[test]
+    fn published_rustdoc_links_allow_package_readmes_but_reject_repository_escape() {
+        let fixture = TempDir::new("guide-links-public-path-boundary");
+        let root = fixture.path();
+        let crate_dir = root.join("crates/demo");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(crate_dir.join("README.md"), "# Demo\n\n## Overview\n").unwrap();
+        let source = crate_dir.join("src/lib.rs");
+        fs::write(
+            &source,
+            "/// [Package README](../README.md#overview)\n\
+             /// [Outside](../../../../outside.md)\n\
+             pub fn documented() {}\n",
+        )
+        .unwrap();
+
+        let published_docs = super::published_doc_inventory(root).unwrap();
+        let mut report = super::ScanReport::default();
+        super::scan_file(root, &source, &published_docs, &mut report);
+
+        assert_eq!(report.resolved, 1, "{:?}", report.failures);
         let [failure] = report.failures.as_slice() else {
-            panic!("expected one registry failure, got: {:?}", report.failures);
+            panic!(
+                "expected repository escape failure, got: {:?}",
+                report.failures
+            );
         };
         let message = failure.to_string();
+        assert!(message.contains("../../../../outside.md"), "{message}");
+        assert!(message.contains("leaves the repository"), "{message}");
+    }
+
+    #[test]
+    fn python_published_bindings_are_checked_even_when_cargo_publish_is_disabled() {
+        let fixture = TempDir::new("guide-links-python-bindings");
+        let root = fixture.path();
+        let crate_dir = root.join("crates/atune_py");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"atune_py\"\nversion = \"0.1.0\"\npublish = false\n",
+        )
+        .unwrap();
+        fs::write(
+            crate_dir.join("pyproject.toml"),
+            "[project]\nname = \"atune\"\nreadme = \"README.md\"\n",
+        )
+        .unwrap();
+        fs::write(crate_dir.join("README.md"), "# atune\n").unwrap();
+        let source = crate_dir.join("src/lib.rs");
+        fs::write(
+            &source,
+            "/// [Missing guide](../../../docs/reference/missing.md)\n\
+             pub fn documented() {}\n",
+        )
+        .unwrap();
+
+        let published_docs = super::published_doc_inventory(root).unwrap();
+        assert!(published_docs.crates.contains("atune_py"));
         assert!(
-            message.contains("crates/atune_core/src/lib.rs:2"),
-            "{message}"
+            published_docs
+                .readmes
+                .contains(&crate_dir.join("README.md"))
         );
+        let mut report = super::ScanReport::default();
+        super::scan_file(root, &source, &published_docs, &mut report);
+        assert_eq!(report.scanned, 1);
+
+        let [failure] = report.failures.as_slice() else {
+            panic!(
+                "expected the Python-published binding link to fail, got: {:?}",
+                report.failures
+            );
+        };
+        assert!(failure.to_string().contains("missing.md"), "{failure}");
     }
 
     #[test]
@@ -1373,7 +1555,7 @@ mod tests {
             generated_doc::repo_root(),
             "crates/atune/src/lib.rs",
             12,
-            "../repository-only/",
+            "../outside/",
         )
         .expect("parent components must not resolve outside docs");
         let message = error.to_string();
@@ -1422,10 +1604,9 @@ mod tests {
 
     #[test]
     fn a_cargo_target_directory_under_any_name_is_not_scanned() {
-        // CI points `CARGO_TARGET_DIR` at `target-docs-build/` inside the checkout
-        // (an earlier source revision), and the rustdoc HTML there quotes `SITE_PAGE_PREFIX` as
-        // `…/latest/&quot`, which the scan read as a citation of `docs/&quot.md`
-        // (Documentation run 41743623063). Cargo marks every target directory it
+        // A custom `CARGO_TARGET_DIR` can put rustdoc HTML inside the checkout.
+        // The HTML quotes `SITE_PAGE_PREFIX` as `…/latest/&quot`, which the scan
+        // would read as a citation of `docs/&quot.md`. Cargo marks every target directory it
         // creates with a `CACHEDIR.TAG`, whatever the directory is called.
         let dir = TempDir::new("guide-links-target-dir");
         let root = dir.path();
@@ -1447,10 +1628,9 @@ mod tests {
 
     #[test]
     fn the_active_cargo_target_directory_is_not_scanned_even_without_a_tag() {
-        // Cargo writes `CACHEDIR.TAG` only into a target directory it creates. In
-        // the docs job maturin creates `target-docs-build/maturin/` first, so the
-        // tag never appears and Documentation run 41758081315 (an earlier source revision) still
-        // scanned the rustdoc HTML there. `CARGO_TARGET_DIR` names it either way.
+        // Cargo writes `CACHEDIR.TAG` only into a target directory it creates. A
+        // tool can create a child first, so the tag may not appear. `CARGO_TARGET_DIR`
+        // identifies the directory either way.
         let dir = TempDir::new("guide-links-active-target");
         let root = dir.path();
         fs::create_dir_all(root.join("target-docs-build/maturin")).unwrap();

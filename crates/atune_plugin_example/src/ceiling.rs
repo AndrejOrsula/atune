@@ -1,10 +1,3 @@
-//! [`Ceiling`]: an out-of-tree scheduler, written as the smallest useful pruner.
-//!
-//! The sampler next door had to become history-dependent to do its job. This
-//! scheduler shows the other end of the seam's table: it decides from the report
-//! alone, so it is **stateless** and order-independent, and the same study gives
-//! the same prunes under any number of workers.
-
 use atune_core::error::{Error, Result};
 use atune_core::scheduler::{Decision, FanReportMode, Scheduler};
 use atune_core::study::StudyView;
@@ -20,9 +13,8 @@ use atune_core::trial::TrialMeta;
 /// to the end. Reports before `from_step` always continue, which is the warm-up
 /// every learning curve needs before its value means anything.
 ///
-/// A pruner in the sense of the guide's *Write a scheduler* page: it only ever
-/// answers [`Decision::Continue`] or [`Decision::Prune`], so it needs neither
-/// `on_trial_end` nor `resume_candidates`, and it persists nothing.
+/// It returns only [`Decision::Continue`] or [`Decision::Prune`], so it needs
+/// neither `on_trial_end` nor `resume_candidates` and persists no state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ceiling {
     /// The value a trial must not be worse than.
@@ -264,7 +256,7 @@ mod tests {
             Decision::Prune,
             "diverged"
         );
-        // Only the first objective is gated; a second one cannot rescue a trial.
+        // Only the first objective is checked; a second one cannot rescue a trial.
         assert_eq!(
             decide(&minimizing, 4, &[1.5, 0.0])?,
             Decision::Prune,

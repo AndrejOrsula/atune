@@ -1,4 +1,4 @@
-//! The PB2 oracle's driver.
+//! The PB2 benchmark checks its GP-UCB explore step.
 //!
 //! It proves [`Pb2`] — the time-varying **GP-bandit** variant of PBT — beats a
 //! **random-perturbation** PBT on a non-stationary problem where modelling
@@ -22,11 +22,10 @@
 //! non-stationary problem the time-aware model tracks the drift with far fewer
 //! wasted evaluations, so at a matched budget PB2 reaches a higher total.
 //!
-//! The **regression-bite** the oracle rests on: run PB2 with its GP-UCB explore
-//! step turned **off** (<code>[Pb2::with_gp_exploit]\(false)</code>) and it *is* PBT's
-//! population machinery driven by a blind local perturbation — the win must
-//! collapse. It does (see `tests/pb2_oracle.rs`), which is what proves the win is
-//! the GP-bandit's doing rather than the fork/checkpoint plumbing's.
+//! The regression test uses <code>[Pb2::with_gp_exploit]\(false\)</code> to
+//! disable the GP-UCB explore step. PB2 then uses PBT's population machinery
+//! with blind local perturbation, so its performance should drop. It does (see
+//! `tests/pb2_oracle.rs`), showing that the GP bandit drives the win.
 //!
 //! # Determinism
 //!
@@ -34,7 +33,7 @@
 //! winner and its lineage replay bit-for-bit on a given platform
 //! (`docs/concepts/determinism.md`). The reward path uses `libm`
 //! transcendentals (`log10`/`powf`), so the *headline margins* are asserted with
-//! tolerance, not as exact goldens — the same stance
+//! tolerance rather than exact values, the same approach
 //! [`pbt_bench`] takes.
 
 use crate::pbt_bench::{
@@ -105,7 +104,7 @@ pub fn drift_problem() -> ScheduleProblem {
     }
 }
 
-/// The tuned PB2 scheduler the oracle uses over [`drift_problem`].
+/// The tuned PB2 scheduler used with [`drift_problem`].
 ///
 /// Ranks every segment (`interval = 1`), a wide exploit fraction so the population
 /// deepens through the schedule (matched to `tuned_pbt`), a fixed UCB weight
@@ -188,7 +187,7 @@ mod tests {
         assert_eq!(super::resolve(&store, "known").unwrap(), carried);
     }
 
-    /// A smoke run so the driver is exercised in the unit suite; the sharp margins
+    /// A small run so the driver is exercised in the unit suite; the sharp margins
     /// live in `tests/pb2_oracle.rs`.
     #[test]
     fn a_pb2_run_produces_a_report() {

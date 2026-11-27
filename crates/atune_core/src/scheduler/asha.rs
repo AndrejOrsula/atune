@@ -37,7 +37,7 @@ pub const DEFAULT_REDUCTION_FACTOR: u32 = 3;
 ///    reached a rung — [`Decision::Continue`]. (Deciding only at exact rung
 ///    steps is what lets the value being judged, and every competitor's value,
 ///    be the value *at that resource*; a trial whose cadence never lands on a
-///    rung is never gated there, a safe omission — it is never wrongly pruned.)
+///    rung is not compared there, so the trial cannot be wrongly pruned.)
 /// 2. Otherwise gather the values of every trial that reached this rung — from
 ///    the typed [`StudyView`], not a side-table — and apply
 ///    [`is_promotable`](crate::scheduler::is_promotable): promoted iff in the top `1/η`,
@@ -52,7 +52,7 @@ pub const DEFAULT_REDUCTION_FACTOR: u32 = 3;
 /// # Multi-objective
 ///
 /// Successive halving ranks a single objective, so a multi-objective study is
-/// never pruned (returns [`Decision::Continue`]) rather than gate on one
+/// never pruned (returns [`Decision::Continue`]) rather than compare one
 /// dimension and risk pruning a Pareto-optimal trial.
 ///
 /// # Determinism
@@ -88,7 +88,7 @@ pub const DEFAULT_REDUCTION_FACTOR: u32 = 3;
 pub struct AshaPruner {
     /// The resource ladder; shared with the reusable rung core.
     ladder: RungLadder,
-    /// Which objective dimension to gate on.
+    /// Objective dimension used for the rung comparison.
     obj: usize,
 }
 
@@ -123,14 +123,14 @@ impl AshaPruner {
         Self { ladder, obj: 0 }
     }
 
-    /// Selects which objective dimension to gate on (default `0`).
+    /// Selects the objective dimension used for comparison (default `0`).
     #[must_use]
     pub const fn with_objective(mut self, obj: usize) -> Self {
         self.obj = obj;
         self
     }
 
-    /// The resource ladder this pruner gates on.
+    /// The resource ladder where this pruner compares trial values.
     #[must_use]
     pub const fn ladder(&self) -> &RungLadder {
         &self.ladder
@@ -287,7 +287,7 @@ mod tests {
             Decision::Prune,
             "bottom of the rung"
         );
-        // Between rungs: never gated.
+        // Between rungs: no comparison is made.
         assert_eq!(
             asha.on_report(&v, &meta(), 5, &[999.0]).unwrap(),
             Decision::Continue

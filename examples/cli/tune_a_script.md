@@ -1,8 +1,8 @@
 ## Tune a program that knows nothing about atune
 
-Run `atune run` to sample parameters, pass them to a program, and read its
-objective from the last non-empty stdout line. The command below tunes
-`thermostat.sh` without an atune library integration.
+`atune run` passes sampled parameters to a program and reads the objective from
+its last non-empty stdout line. This example tunes `thermostat.sh` without the
+atune library.
 
 ### The program
 
@@ -15,10 +15,10 @@ mean squared error against a 21 degree target; lower is better.
 
 The program contract:
 
-- **A number on the last non-empty line of standard output** — the objective. A
+- **A number on the last non-empty line of standard output:** the objective. A
   bare number, or a JSON object carrying a `value` field. Anything else the
   program prints is ignored, so its own logging costs nothing.
-- **An exit status.** `0` means the number is real; `42`, by default, means
+- **An exit status:** `0` means the number is real; `42`, by default, means
   "prune this trial, there is no number"; any other non-zero status records the
   trial as failed and keeps its standard error in the study.
 
@@ -35,7 +35,7 @@ best trial #7: f = 2.293268
 
 ```
 
-Command inputs:
+Flags:
 
 - **`--param 'name=spec'`**, once per knob. `uniform(0.05, 1.0)` is a linear
   float range; `loguniform(1e-4, 1e-1)` spreads its draws evenly across the
@@ -52,15 +52,14 @@ Command inputs:
   value becomes one element of the child's argument vector, never a fragment of a
   shell command line, so a sampled value can never be re-read as a command.
 - **`--study thermostat.atj`** is a *file*, created here because it did not
-  exist. It holds the search space, every trial and every result. Nothing else is
-  running: there is no server, no database and no daemon.
-- **`--seed 7`** fixes the study's seed, which is the whole of the study's
-  randomness. The twelve trials above are not a sample of what atune might do —
-  they are what it does, every time, on this space and this seed.
+  exist. It holds the search space, trials and results; `atune run` needs no
+  separate service.
+- **`--seed 7`** fixes the study seed, which determines all study randomness.
+  The twelve trials above are the results for this space and seed.
 
-TPE starts with ten random trials before using its model. Here the best trial is
-trial #7; only two later trials use model-guided proposals. With `--sampler random`, all
-twelve are random, so only the first ten match.
+TPE makes ten random startup trials. Here the best is trial #7, and only the two
+remaining trials use model-guided proposals. With `--sampler random`, all
+twelve are random, so the first ten match.
 
 ```console
 $ atune best --study thermostat.atj

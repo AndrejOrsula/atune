@@ -1,10 +1,9 @@
-"""Population-based training (PBT) forks strong trials into the population.
+"""PBT copies a strong trial's settings to a weaker trial.
 
-Every ``INTERVAL`` resource units, PBT ranks reporting trials, copies a top
-trial's parameters and checkpoint to an underperformer, then perturbs its scalar
-parameters. This creates a genealogy; the best trial may be a fork.
+Every ``INTERVAL`` units, it copies a top trial's parameters and checkpoint to
+a weaker one, then changes scalar parameters. The best may be a fork.
 
-From the checkout, with a virtual environment active, run::
+From a checkout with the virtual environment active::
 
     maturin develop --release -m crates/atune_py/Cargo.toml
     python examples/python/pbt.py
@@ -12,35 +11,29 @@ From the checkout, with a virtual environment active, run::
 The parity block
 ----------------
 
-``examples/rust/pbt.rs`` is the Rust twin. ``cargo dev check-parity`` compares
-their ``atune-parity/1`` blocks field by field, including float bits. The fixed
-block omits lineage, printed above it; its best-trial fields still depend on
-ranking, perturbation, checkpoint round trips and warm restarts.
+``examples/rust/pbt.rs`` is the Rust version. ``cargo dev check-parity`` compares
+their parity fields, including float bits. The block omits lineage.
 
-What this example had to get right, and what it says about writing your own
-------------------------------------------------------------------------------
+PBT implementation details
+--------------------------
 
-* **One worker.** PBT decisions depend on which trials have finished at ask
-  time. One worker makes this history-dependent study deterministic.
-* **Checkpoint references.** atune stores the string passed to
-  ``record_checkpoint``, not the referenced state. Here ``repr(loss)`` and
-  ``float`` round-trip the loss exactly; roots start cold and forks warm.
-* **Falling loss.** Loss decays toward a learning-rate-dependent floor, so
-  trials that run longer improve.
-* **Short segments.** The eight-step segment preserves enough of the warm start
-  for a fork to beat a cold trial with the same learning rate.
+* **One worker** keeps history-dependent decisions deterministic.
+* **Checkpoints** store references. ``repr(loss)`` round-trips the loss exactly;
+  roots start cold and forks warm.
+* **Learning curve:** loss decays toward a learning-rate-dependent floor. Eight
+  steps at ``DECAY = 0.6`` leave 1.7% of the initial gap, letting a warm fork
+  beat a cold trial with the same rate.
 """
 
 import atune
 
-#: The study's name, which is also the parity block's ``study`` field.
+#: Study name printed in the parity block.
 STUDY = "pbt"
 
-#: How many configurations to evaluate — fork children included, since a fork is
-#: an ordinary trial that happens to have a parent.
+#: Total configurations, including forks.
 TRIALS = 24
 
-#: How many of them to evaluate at a time — see the module docstring.
+#: Concurrent workers; one keeps decisions repeatable.
 JOBS = 1
 
 SEED = 42
@@ -76,7 +69,6 @@ FLOOR_SLOPE = 0.5
 
 # --8<-- [start:objective]
 def floor_for(lr: float) -> float:
-    """Return the loss floor for this learning rate."""
     off = lr - LR_STAR
     return FLOOR_MIN + FLOOR_SLOPE * (off * off)
 
@@ -104,7 +96,6 @@ def objective(trial: atune.Trial) -> float:
 
 # --8<-- [start:parity]
 def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
-    """Prints the parity block."""
     print("atune-parity/1")
     print(f"study: {STUDY}")
     print(f"seed: {SEED}")
@@ -122,7 +113,6 @@ def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
 
 
 def main() -> None:
-    """Runs the population and prints the genealogy it produced."""
     # --8<-- [start:study]
     study = atune.create_study(
         direction="minimize",
@@ -154,8 +144,7 @@ def main() -> None:
     for name, param in sorted(best.params.items()):
         print(f"  {name} = {param}")
 
-    # Last, always: the comparator starts at the header line and ignores
-    # everything a reader-friendly example prints above it.
+    # The parity check reads this block through the end of output.
     print_parity_block(best, value)
 
 

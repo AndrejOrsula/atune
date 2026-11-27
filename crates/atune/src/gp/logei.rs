@@ -49,11 +49,10 @@
 //! `log EI`).
 //!
 //! Cross-checked against a 60-digit `mpmath` evaluation of `ln(φ(u) + u·Φ(u))` in
-//! the `gp` golden: injecting the classic
+//! the fixed-value tests: injecting the classic
 //! errors — the wrong sign of `u`, a dropped `ln σ`, or `ln(naive EI)` — reddens
-//! it, and the golden confirms `EI` underflows to exactly `0` at `u ≈ -1000`
+//! it, and the reference confirms `EI` underflows to exactly `0` at `u ≈ -1000`
 //! while `log_h` stays finite.
-// Design provenance: the exact-golden discipline — `docs/project/contributing.md#numerical-validation`.
 
 use atune_core::special;
 use atune_core::study::Direction;
@@ -259,7 +258,7 @@ mod tests {
         );
     }
 
-    /// THE logEI GOLDEN.
+    /// Checks `log_h` against fixed reference values.
     ///
     /// Reference `log_h(u) = ln(φ(u) + u·Φ(u))` at 60 decimal digits with
     /// `mpmath`, transcribed as constants. The cases span all three branches:
@@ -324,7 +323,7 @@ mod tests {
         close(lei, -500_014.734_452_091_16, 1e-9, "log_ei(-1000)");
     }
 
-    /// The classic errors each redden the golden — the exact-golden discipline.
+    /// Each classic error changes the fixed reference result.
     #[test]
     fn injected_errors_break_the_golden() {
         // Correct: maximizing, μ=1, best=0, σ=1 → u=+1 → log_ei = ln(1)+log_h(1).
@@ -357,7 +356,7 @@ mod tests {
     /// Monotonicity is the property the acquisition `argmax` rests on, and it is
     /// the one a branch seam breaks first: a cutoff moved the wrong way, or a
     /// sign slip in the asymptote, shows up here as an inversion long before it
-    /// moves any of the golden's transcribed digits. The sweep deliberately
+    /// changes any fixed reference digits. The sweep deliberately
     /// straddles both seams (`-1` and [`NEG_INV_SQRT_EPS`]) and continues past
     /// `|u| ≈ 1.34e154`, where `log h(u) ≈ -u²/2` is no longer representable:
     /// the documented behaviour there is `-∞` for every deeper `u`, which keeps
@@ -447,8 +446,9 @@ mod tests {
         close(super::std_normal_cdf(6.0), 1.0, 1e-8, "Φ(6)");
     }
 
-    /// The public `erfcx` is the shared one on both branches (its full golden
-    /// lives in `atune_core::special`); `mpmath` at 50 digits.
+    /// The public `erfcx` implementation is shared by both branches; its full
+    /// fixed-value test lives in `atune_core::special`. Reference: 50-digit
+    /// `mpmath`.
     #[test]
     fn public_erfcx_matches_the_reference() {
         close(

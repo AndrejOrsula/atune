@@ -1,13 +1,12 @@
-//! The journal [`crate::storage::Storage`] backend — immutable extents, no server. See [`JournalStorage`].
+//! The [`crate::storage::Storage`] backend backed by immutable journal extents. See [`JournalStorage`].
 //!
 //! # Operating a shared-filesystem journal (the HPC path)
 //!
-//! The journal exists so that *N* workers can tune one study by pointing at one
-//! file on a shared filesystem, with no database, no server and no coordinator
-//! This section is the operator's guide to
-//! running that on a cluster and recovering it when a node dies. The knobs it
-//! refers to are all on [`JournalOptions`]; the failure behaviour it describes
-//! is proven by the integration tests in `crates/atune_core/tests/journal_*.rs`.
+//! *N* workers can tune one study by opening the same file on a shared
+//! filesystem. The journal needs no database, server, or coordinator. This
+//! section explains how to run it on a cluster and recover when a node dies.
+//! Settings are on [`JournalOptions`]. Integration tests live in
+//! `crates/atune_core/tests/journal_*.rs`.
 //!
 //! ## A SLURM array of workers
 //!
@@ -35,24 +34,17 @@
 //! srun ./tune-worker
 //! ```
 //!
-//! There is no ordering requirement between tasks and no separate "create the
-//! study" step to run first: study and trial creation are ordinary appends
-//! serialised by the lock, so the first worker to reach an empty path writes the
-//! header and the `create-study` record, and every other worker replays it.
-//!
 //! ## Format compatibility
 //!
-//! New journals and ordinary compaction use v7. The first terminal that
-//! retains pruned objective values publishes a v8 header and its records in
-//! one fenced rename. That one-time upgrade reframes the unchanged
-//! operation prefix; existing v8-capable handles follow the version change.
-//! v8 readers still open and append v7 histories; v7 readers reject a v8
-//! header with [`crate::error::Error::Incompatible`]. Compaction bases keep
-//! v8, and snapshots containing pruned values use snapshot format 8 instead
-//! of the legacy format 5. Journal-only outbox encoding retains the same
-//! objective vector as the trial, including non-finite values. Histories
-//! without value-bearing pruning retain their v7 bytes, including snapshots
-//! and compaction bases.
+//! New journals and ordinary compaction use v7. When a terminal retains pruned
+//! objective values, one fenced rename upgrades the header and records to v8,
+//! leaving the operation prefix unchanged. Existing v8 handles follow
+//! the upgrade. V8 readers open and append v7 histories; v7 readers reject v8
+//! with [`crate::error::Error::Incompatible`]. Compaction bases retain v8 after
+//! the upgrade. Snapshots with pruned values use format 8 rather than format 5.
+//! Histories without value-bearing pruning keep their v7 bytes, including
+//! snapshots and compaction bases. Journal outbox records retain the trial's
+//! objective vector, including non-finite values.
 //!
 //! ## The durability knob
 //!
@@ -72,34 +64,33 @@
 //!
 //! ## Heartbeats, grace periods and a dead node
 //!
-//! A running worker records a [`heartbeat`](crate::storage::Storage::heartbeat) periodically.
-//! A live lifecycle trial using Journal has its owner lease renewed
-//! independently every one second by the system build. This is not the Journal
-//! policy cadence: the default
+//! Workers record [`heartbeat`](crate::storage::Storage::heartbeat)
+//! timestamps. In system builds, Journal also renews each live lifecycle lease
+//! every second. This renewal interval is independent of the fail-over grace:
 //! [`heartbeat_interval_millis`](JournalOptions::heartbeat_interval_millis)
-//! is 30 seconds and supplies a 60-second stale-trial grace (twice the
-//! interval), unless [`stale_after_millis`](JournalOptions::stale_after_millis)
-//! overrides it. Journal persists each lifecycle renewal; it does not coalesce
-//! them, and compaction (see [`JournalStorage`]) keeps the persisted renewals
-//! within the record and byte caps. An explicit grace shorter than the one-second renewal cadence, or
-//! without margin for scheduling and storage I/O, can fail over a live trial.
-//! The cadence is not a timing guarantee, and other lifecycle backends need
-//! not share Journal's behavior or timing.
-//! When a node is preempted, hits its wall-clock limit or is `kill -9`ed, its
-//! trials stop beating. Any surviving worker calls
-//! [`fail_over_stale`](JournalStorage::fail_over_stale), which fails over every
-//! `Running` trial whose last heartbeat is older than the grace period — by
-//! default twice [`heartbeat_interval_millis`](JournalOptions::heartbeat_interval_millis),
-//! or the explicit [`stale_after_millis`](JournalOptions::stale_after_millis) —
-//! and, if [`requeue_on_failover`](JournalOptions::requeue_on_failover) is on,
-//! re-enqueues the failed configuration as a fresh trial so it is still
-//! evaluated. Exactly one worker wins each fail-over; the rest see the trial as
-//! already finished and move on.
+//! defaults to 30 seconds and sets a 60-second grace unless
+//! [`stale_after_millis`](JournalOptions::stale_after_millis) overrides it.
+//! Journal persists every lease renewal; compaction keeps renewals within its
+//! record and byte caps. Scheduling and I/O can delay renewal, so a shorter
+//! grace can fail over live work. The one-second cadence is not guaranteed.
+//!
+//! Fail-over is explicit. [`JournalStorage::fail_over_stale`] keeps its
+//! unchanged-lease observations across calls on the same handle. The first
+//! call records an observation; a later call fails the lifecycle-managed trial
+//! only if the complete observation is unchanged and the grace has elapsed on
+//! the caller's monotonic clock. The observation includes the heartbeat
+//! timestamp, but it is not compared with the sweeper's clock. Zero grace still
+//! requires a second call, but permits it to fail immediately if the lease is
+//! unchanged. Only the shared
+//! [`fail_over_stale`](crate::storage::fail_over_stale) helper with
+//! [`FailoverPolicy::with_exclusive_owner`] can skip that second observation.
+//! Exactly one concurrent worker wins. Re-enqueueing the configuration as a
+//! fresh trial is controlled by [`requeue_on_failover`](JournalOptions::requeue_on_failover).
 //!
 //! Two grace periods are deliberately distinct:
 //!
-//! - the **fail-over** grace above governs a stale *trial* — how long a silent
-//!   heartbeat is tolerated before another worker takes the trial over;
+//! - the **fail-over** grace above is the minimum interval between unchanged
+//!   lease observations before another worker may fail the trial;
 //! - the **lock** grace, [`lock_grace_millis`](JournalOptions::lock_grace_millis),
 //!   governs a renewable lease — a worker `kill -9`ed while holding the append
 //!   lock leaves its owner/epoch behind, and it may be broken only after that
@@ -126,29 +117,23 @@
 //! dead node's in-flight trials are re-queued rather than left `Running`
 //! forever.
 //!
-//! ## The honest limits of the NFS story
+//! <a id="the-honest-limits-of-the-nfs-story"></a>
 //!
-//! The lock is a renewable owner/nonce/epoch lease directory rather than
-//! `flock`/`fcntl`, precisely because POSIX record locks are unreliable over
-//! NFS (they need a working `rpc.lockd`/NLM, silently degrade to no-ops on some
-//! exports, and are lost across a server reboot). A fully initialized lease
-//! candidate is published by atomic `rename`; its nonce-specific claim and the
-//! non-recursive release protocol prevent a delayed predecessor from unlinking
-//! a successor. The correctness of a multi-worker journal therefore rests on
-//! exclusive creation, atomic rename within one directory, lease fencing and
-//! newline-framing, and on atomic same-directory replacement rather than
-//! reliance on append being atomic.
+//! ## Check an NFS mount
 //!
-//! What this crate's tests cannot establish is that a *particular* server and
-//! mount actually deliver those guarantees: `sync` vs `async` exports, the
-//! `actimeo` attribute-cache window, `nolock`, and `NFSv3` vs `NFSv4` all change the
-//! picture, and no in-process test stands in for them. Before trusting a new
-//! shared filesystem, run the multi-process contention check against a scratch
-//! directory on it — see `nfs_real_filesystem_contention` in
-//! `crates/atune_core/tests/journal_nfs.rs`, driven by the `ATUNE_NFS_DIR`
-//! environment variable. If that passes, the journal's assumptions hold on your
-//! mount; if it does not, prefer a single-host backend (sqlite) or the
-//! remote backend over a shared-fs journal there.
+//! The journal uses a renewable lease directory to coordinate writers. It
+//! relies on exclusive creation, atomic same-directory renames, lease fencing
+//! and newline framing. Each lease owns its claim, so an old holder cannot
+//! release its successor.
+//!
+//! On each client, point `ATUNE_NFS_DIR` at a scratch directory on the export
+//! and run `nfs_real_filesystem_contention` in
+//! `crates/atune_core/tests/journal_nfs.rs`. It checks stale-writer fencing
+//! and unique, contiguous trial numbers under six local writers. To check
+//! contention between clients, overlap their writes to the same journal.
+//! Repeat for the NFS versions and export or mount options you use (`sync`,
+//! `async`, `actimeo`, `nolock`). If the check fails, use the remote backend or
+//! keep the study on one host with `SQLite`.
 //!
 //! The lease fence is generation-bound: every lease pre-creates a nonce-specific
 //! append ticket, and a mutation publishes a bounded head by atomically

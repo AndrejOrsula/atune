@@ -1,13 +1,13 @@
-"""Run a study on real Optuna when it needs something atune does not have.
+"""Run a study on real Optuna when its configuration needs an unsupported feature
 
-atune runs every study it can. A study whose configuration needs a feature
-atune lacks (a custom Python sampler, an Optuna option with no atune
-equivalent, an Optuna database or journal file) runs on a real Optuna
-installation instead, behind the same facade :class:`~atune.optuna.study.Study`
-interface, and the facade warns once per reason with
-:class:`~atune.optuna.exceptions.OptunaFallbackWarning`. Without Optuna, or with
-the fallback switched off by :func:`set_fallback`, the same configuration raises
-``NotImplementedError`` naming the reason and the atune alternative.
+Supported configurations run on atune. Configurations that need a custom
+Python sampler, an Optuna option with no atune equivalent, an Optuna database,
+or a journal file run on an installed Optuna behind the same
+:class:`~atune.optuna.study.Study` interface. The facade emits
+:class:`~atune.optuna.exceptions.OptunaFallbackWarning` once for each reason.
+If Optuna is unavailable or :func:`set_fallback` disables fallback, the
+configuration raises ``NotImplementedError`` with the reason and an atune
+alternative.
 """
 
 from __future__ import annotations

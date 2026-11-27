@@ -1,9 +1,8 @@
-//! Multi-objective comparison: dominance, fronts, crowding, constraints and
-//! hypervolume.
+//! Multi-objective comparison tools for dominance, fronts, crowding, constraints,
+//! and hypervolume.
 //!
-//! This is the arithmetic multi-objective optimization rests on, kept free of
-//! any sampler, study or storage state so every piece can be pinned by an
-//! exact golden computed by hand.
+//! These calculations do not depend on sampler, study, or storage state. Their
+//! results can be checked with hand-computed expected values.
 //! [`Nsga2`](crate::sampler::Nsga2) is its first consumer;
 //! [`StudyView::pareto_front`](crate::study::StudyView::pareto_front) is the
 //! second.
@@ -21,20 +20,19 @@
 //!
 //! # Multi-objective is not a bolt-on
 //!
-//! The seams were built for this from the start: a trial's
-//! [`values`](crate::trial::FrozenTrial::values) is a `Vec<f64>`,
-//! [`Scheduler::on_report`](crate::scheduler::Scheduler::on_report) takes a
-//! **values slice** so pruning is multi-objective-aware, and
-//! [`StudyView::best`](crate::study::StudyView::best) deliberately returns
-//! `None` for a multi-objective study because there is no total order on a
-//! Pareto front. This module is the answer that replaces it.
+//! A trial stores its objectives in
+//! [`values`](crate::trial::FrozenTrial::values), a `Vec<f64>`.
+//! [`Scheduler::on_report`](crate::scheduler::Scheduler::on_report) receives a
+//! values slice so pruning can account for every objective. Also,
+//! [`StudyView::best`](crate::study::StudyView::best) returns `None` for a
+//! multi-objective study because a Pareto front has no total order. This module
+//! provides comparison operations for those studies.
 //!
 //! # Two decisions that run through everything
 //!
-//! **A `NaN` objective never wins.** A vector that carries a `NaN` — or that has
-//! the wrong number of objectives — is *incomparable rubbish*: it dominates
-//! nothing and is dominated by every well-formed vector, so it sinks to the last
-//! front instead of silently colonising the Pareto set. This matches
+//! **A `NaN` objective never wins.** A vector containing `NaN` or with the wrong
+//! number of objectives is incomparable: it dominates nothing and is dominated
+//! by each well-formed vector, so it appears on the last front. This matches
 //! [`Direction::is_better`](crate::study::Direction::is_better) (where `NaN` is
 //! never better than anything) and the multi-seed aggregates (where `NaN`
 //! propagates and simply cannot win). `±∞` is an ordinary float here and

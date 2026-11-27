@@ -1,19 +1,17 @@
 //! # Gaussian-process sampler
 //!
-//! GP-EI is enabled by the `gp` feature. It models the objective in unit space
-//! with a Matérn-5/2 kernel and maximizes analytic log expected improvement,
-//! following Ament et al. (2023). [`faer`] supplies Cholesky factorization.
+//! The `gp` feature adds GP-EI, which models the objective in unit space with a
+//! Matérn-5/2 kernel and maximizes analytic log expected improvement (Ament et
+//! al. 2023). [`faer`] provides Cholesky factorization.
 //!
-//! The default fit standardizes targets and uses a median-distance lengthscale,
-//! signal variance `1`, and fixed observation noise `1e-6` times the signal
-//! variance. If Cholesky still
-//! fails, factorization retries with additional diagonal jitter; that retry
-//! jitter is separate from the observation-noise term. Fits are deterministic
-//! and history-dependent: completed trials are refit on each decision. Fixed-
-//! seed single-worker runs are reproducible; parallel runs are replayable.
+//! By default, the fit standardizes targets, uses a median-distance lengthscale,
+//! signal variance `1`, and observation noise `1e-6` times the signal variance.
+//! Failed Cholesky factorization retries with extra diagonal jitter, separate
+//! from observation noise. The model refits completed trials at each decision.
+//! Fixed-seed single-worker runs are reproducible; parallel runs are replayable.
 //!
-//! Below `max(MIN_WARMUP, 2 × dimensions)`, for multiple objectives, or if the
-//! model cannot be fit, the sampler falls back to [`Qmc`](crate::Qmc).
+//! With fewer than `max(MIN_WARMUP, 2 × dimensions)` completed trials, multiple
+//! objectives, or an unfit model, it falls back to [`Qmc`](crate::Qmc).
 //!
 //! <a id="where-it-lives-and-why"></a>
 //! <a id="the-gaussian-process-precisely"></a>
@@ -24,17 +22,17 @@
 //!
 //! [`GpEi::with_ard`], [`GpEi::with_constraints`],
 //! [`GpEi::with_pending_points`], [`GpEi::with_mixed_space`], and
-//! [`GpEi::with_multi_objective`] are off by default.
-//! [`GpEi::with_optuna_search`] is on by default; disabling it restores the
-//! earlier seeded candidate search. See each option for details.
+//! [`GpEi::with_multi_objective`] are opt-in. The Optuna candidate search is
+//! enabled by default; [`GpEi::with_optuna_search`] can disable it and restore
+//! the earlier seeded candidate search. See each method for details.
 //!
 //! <a id="single-objective-and-the-mixed-space-stance"></a>
 //! <a id="model-depth-and-search"></a>
 //!
 //! # Determinism
 //!
-//! The fit has no random component by default; candidate generation is seeded
-//! from the trial seed. See the
+//! The fit is deterministic by default, and candidate generation uses the trial
+//! seed. See the
 //! [determinism contract](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
 
 mod acquisition;
@@ -70,12 +68,14 @@ pub use logei::{
 };
 pub use mle::HyperFit;
 use model::GpKernel;
+#[cfg(any(test, feature = "pb2"))]
+pub(crate) use model::heuristic_lengthscale;
 pub use model::{Gp, MAX_TRAIN, Posterior};
 pub(crate) use model::{NOISE_FRACTION, SIGNAL_VARIANCE};
 #[cfg(feature = "pb2")]
-pub(crate) use model::{Standardized, finite_targets_frame, standardize_labeled};
-#[cfg(any(test, feature = "pb2"))]
-pub(crate) use model::{heuristic_lengthscale, posterior_weights};
+pub(crate) use model::{
+    Standardized, finite_targets_frame, posterior_weights, standardize_labeled,
+};
 
 #[cfg(test)]
 use atune_core::error::Error;

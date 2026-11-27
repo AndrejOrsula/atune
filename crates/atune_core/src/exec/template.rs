@@ -13,8 +13,8 @@
 //! # Escaping
 //!
 //! A literal brace is written doubled: `{{` renders `{` and `}}` renders `}`.
-//! An unbalanced or unterminated brace is a parse error, never a silent
-//! truncation — the parse is total.
+//! Parsing returns an error for an unbalanced or unterminated brace instead of
+//! silently truncating the argument.
 // Design provenance:
 // the execution model — `docs/extending/objective-and-executor.md`.
 

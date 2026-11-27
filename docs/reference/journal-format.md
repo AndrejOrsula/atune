@@ -1,103 +1,79 @@
 # Journal format
 
-The on-disk format of a `.atj` study file, record by record.
+An `.atj` journal records the operations needed to reconstruct a study. Read
+the format version first and refuse newer versions your reader cannot handle.
 
-A journal is the log of the mutations that produced a study, so resuming is a
-replay. Since format v6 it is a small file at the study path, holding the header
-and a bounded head, plus a `<journal>.d/` directory of append-only data files,
-each created and written by one writer, whose operations are JSON Lines grouped
-into immutable extents. A writer appends one extent to its own data file and
-then publishes it by
-replacing the head through a generation-bound ticket rename under a renewable
-lease; nothing already published is rewritten, and bytes past the last
-published extent, such as a torn append, are never read (see
-[Storage](../concepts/storage.md)). The operations stay readable with the tools
-you already have — `tail -f` on a data file follows a writer, and
-`grep '"kind":"set-values"'` across `<journal>.d/` lists finished trials — but a
-data file can hold records no head has published yet, so only a reader that
-walks the head's back-pointers sees exactly the study.
-
-You do not need this page to use atune. It is here for the cases where the file
-itself is the interface: reading a study from another language, auditing what a
-worker wrote, or writing a tool over the log. Nothing on the page is a promise
-about the *values* — the format version at the top is the compatibility contract,
-and a reader must refuse a version higher than it knows.
-
-The record types and their field names are generated from
-`crates/atune_core/src/storage/journal/record.rs`, including the serde attributes
-that decide the wire spelling, and the worked example at the end is the byte golden
-a test compares the writer against — quoted, not retyped.
-
-**Generated file.** Do not edit between the pragmas below — run
-`cargo dev generate-all --mode write` instead. Everything outside them is
-hand-written and is never touched.
+Since v6, each writer appends data to its own file in `<journal>.d/`. You can
+follow one writer with `tail -f` or find trial values with `grep '"kind":"set-values"'`.
+Data files can contain torn or unpublished writes. To reconstruct the published
+study, start at the head in the journal file and follow its links. See [Storage](../concepts/storage.md).
 
 <!-- Begin auto-generated journal -->
 
 ## The file
 
-Since v6, a journal publishes a header and bounded head at the canonical path. Operations retain [JSON Lines](https://jsonlines.org) encoding inside immutable extents in `<journal>.d/`. Each writer exclusively creates its own append-only data file. The head names the tip extent and totals; each extent names its predecessor. Readers walk only published back-pointers and apply forward. A raw data-file `grep` can include unpublished records.
+Since v6, the journal header and bounded head live at the canonical path. Operations use [JSON Lines](https://jsonlines.org) in immutable extents under `<journal>.d/`. Each writer creates its own append-only data file. The head records the latest extent and totals; each extent points to its predecessor. Readers follow these links and apply records in order. Searching a raw data file may find unpublished records.
 
-This build reads through **format version 8** (`FORMAT_VERSION` in `crates/atune_core/src/storage/journal/record.rs`) and writes **format version 7** by default (`DEFAULT_FORMAT_VERSION`). A journal whose header names a *higher* version is refused rather than guessed at; a lower one still opens read-only. Writable v1-v5 opens migrate once under the lease; stop all older handles before upgrading writers. Logical offsets remain positions in the virtual header-and-operation stream. Failed or uncertain appends seal the data file; missing or short committed extents are corruption. Ordinary appends write one extent plus a bounded head, committed through the generation-bound ticket rename. New-file data and both directories are synced before the first referencing head.
+This build reads through **format version 8** (`FORMAT_VERSION` in `crates/atune_core/src/storage/journal/record.rs`) and writes **format version 7** by default (`DEFAULT_FORMAT_VERSION`). It refuses a higher version and opens lower versions read-only. Writable v1-v5 journals migrate once under a lease; stop older handles before upgrading writers. Logical offsets count positions in the virtual header-and-operation stream. Failed or uncertain appends seal the data file. Missing or short committed extents mean corruption. Each append writes an extent and bounded head, committed by a generation-bound ticket rename. New data and both directories are synced before the first head points to them.
 
-A writable v7/v8 handle compacts online. When the next record would exceed the journal's record or byte cap, and the compacted image fits half the byte cap, the writer publishes, under its lease, a header whose `compaction` generation is one higher and one extent in a new data file: a `base` record holding the whole state as record 1, then the pending record as record 2. It then deletes the data files it listed before creating that one; the head's counted totals restart at the base. `JournalStorage::compact` does the same on demand. A reader that sees the generation rise rewinds and replays from the base. Without value-bearing pruning, a v6 journal keeps its header until compaction, and builds before v7 refuse a compacted or newly created v7 journal.
+Writable v7/v8 handles compact when the next record would exceed the record or byte cap, if the compacted image fits within half the byte cap. Under its lease, the writer increases the header's `compaction` generation and writes a new extent file: a `base` record with the full state as record 1, followed by the pending record as record 2. Before creating that file, it deletes the data files listed in the old head. The head's totals restart at the base. `JournalStorage::compact` does this on demand. Readers rewind and replay from the base when the generation increases. A v6 journal without value-bearing pruning keeps its header until compaction. Builds before v7 refuse compacted or newly created v7 journals.
 
-Journal v8 adds value-bearing pruning. The first pruned terminal retaining objectives publishes its v8 header and records in one fenced rename, reframing the unchanged operation prefix once. v8-capable handles follow that version change; v7 readers refuse it with `Incompatible`. Other histories keep v7 output byte for byte. A `lifecycle-terminal` pruned outcome omits `values` in v7 and carries a JSON-safe objective vector only in v8. Compaction bases retain v8 after the upgrade. Snapshots containing pruned values use snapshot format 8 instead of 5; their journal-only outbox terminal encodes `{"PrunedValues":[...]}` while legacy valueless pruning remains `"Pruned"`. Both trial and outbox pruned vectors use the journal float encoding.
+In v8, the first pruned terminal that keeps objectives writes the v8 header and records in one fenced rename, while reframing the unchanged operation prefix once. Handles that support v8 follow the version change; v7 readers return `Incompatible`. Other histories keep writing v7 bytes. A pruned `lifecycle-terminal` omits `values` in v7 and stores a JSON-safe objective vector in v8. Compaction bases keep v8 after the upgrade. Snapshots with pruned values use snapshot format 8 instead of 5. Their journal-only outbox terminal stores `{"PrunedValues":[...]}`; legacy pruning without values stays `"Pruned"`. Trial and outbox pruned vectors use the journal's float encoding.
 
 ### The header line
 
 `"record": "header"`, then:
 
-- `format` — The on-disk format version: v7 by default, v8 after value-bearing pruning.
-- `atune` — The `atune_core` version that created the journal, for forensics.
-- `created_at_millis` — When the journal was created, from the creator's `Clock`.
-- `created_by` — Which worker created it.
-- `compaction` — The latest compaction, absent until the first one (v7).
+- `format`: The on-disk format version: v7 by default, v8 after value-bearing pruning.
+- `atune`: The `atune_core` version that created the journal, for forensics.
+- `created_at_millis`: When the journal was created, from the creator's `Clock`.
+- `created_by`: Which worker created it.
+- `compaction`: The latest compaction, absent until the first one (v7).
 
 ### The compaction marker
 
 The header's `compaction` value, present from the first compaction:
 
-- `generation` — One more than the previous compaction's, starting at 1.
-- `at_millis` — When it ran, from the compacting writer's clock.
-- `by` — Which worker ran it.
+- `generation`: One more than the previous compaction's, starting at 1.
+- `at_millis`: When it ran, from the compacting writer's clock.
+- `by`: Which worker ran it.
 
 ### An operation line
 
 `"record": "op"`, then:
 
-- `seq` — The record's position in the file: 1 for the first op.
-- `worker` — The worker that appended it.
-- `at_millis` — The writer's clock reading when it did.
-- `op` — What happened.
+- `seq`: The record's position in the file: 1 for the first op.
+- `worker`: The worker that appended it.
+- `at_millis`: The writer's clock reading when it did.
+- `op`: What happened.
 
 ### An extent pointer
 
-- `file` — The safe basename of one writer's data file under `<journal>.d/`.
-- `offset` — The physical byte offset of the immutable extent in that file.
-- `len` — The complete physical extent length, metadata newline plus payload.
+- `file`: The safe basename of one writer's data file under `<journal>.d/`.
+- `offset`: The physical byte offset of the immutable extent in that file.
+- `len`: The complete physical extent length, metadata newline plus payload.
 
 ### The bounded head line
 
-- `tip` — The committed tip pointer, or null for a header-only history.
-- `ops` — The total committed operation sequence count.
-- `bytes` — The total logical bytes in the virtual header-and-operation stream.
+- `tip`: The committed tip pointer, or null for a header-only history.
+- `ops`: The total committed operation sequence count.
+- `bytes`: The total logical bytes in the virtual header-and-operation stream.
 
 ### An immutable extent header
 
-- `magic` — The literal format marker `atune.extent/6`.
-- `previous` — The previous committed extent, or null at the beginning of history.
-- `first` — The first operation sequence in this payload, inclusive.
-- `last` — The last operation sequence in this payload, inclusive.
-- `start` — The payload's starting logical byte offset in the virtual stream.
-- `payload_len` — The exact encoded JSONL payload length following this metadata line.
-- `checksum` — The unsigned FNV-1a 64-bit checksum of the payload bytes.
+- `magic`: The literal format marker `atune.extent/6`.
+- `previous`: The previous committed extent, or null at the beginning of history.
+- `first`: The first operation sequence in this payload, inclusive.
+- `last`: The last operation sequence in this payload, inclusive.
+- `start`: The payload's starting logical byte offset in the virtual stream.
+- `payload_len`: The exact encoded JSONL payload length following this metadata line.
+- `checksum`: The unsigned FNV-1a 64-bit checksum of the payload bytes.
 
-Head and extent metadata lines are capped at 2,048 bytes including their newline. Extent payloads retain the configured journal and per-record admission caps. FNV-1a detects accidental corruption and torn writes; it is not authentication.
+Head and extent metadata lines may be at most 2,048 bytes, including the newline. Extent payloads follow the configured journal and per-record size limits. FNV-1a detects accidental corruption and torn writes; it does not authenticate data.
 
 ## The operations
 
-There is exactly one variant per mutating `Storage` method, and the kebab-case `kind` is that method's name; the one other, `base`, only compaction writes. A state-machine audit must follow the published head; raw data files can include unpublished operations. 23 of them:
+Each mutating `Storage` method has one variant whose kebab-case `kind` matches its name. Compaction also writes `base`. To audit the state machine, follow the published head; raw data files can include unpublished operations. There are 23 operations:
 
 ### `"kind": "base"`
 
@@ -107,7 +83,7 @@ Only compaction writes it, only as record 1 of a journal whose header carries a 
 
 `Op::Base`. Fields:
 
-- `state` — The replayed state, as a snapshot stores it.
+- `state`: The replayed state, as a snapshot stores it.
 
 ### `"kind": "create-study"`
 
@@ -115,8 +91,8 @@ A study was created.
 
 `Op::CreateStudy`. Fields:
 
-- `study` — The identity assigned by the writer (derived from replay position).
-- `config` — The stored configuration.
+- `study`: The identity assigned by the writer (derived from replay position).
+- `config`: The stored configuration.
 
 ### `"kind": "create-trial"`
 
@@ -124,10 +100,10 @@ A trial was created.
 
 `Op::CreateTrial`. Fields:
 
-- `study` — The owning study.
-- `trial` — The identity assigned by the writer.
-- `number` — The per-study ordinal assigned by the writer.
-- `template` — The template it was created from, if any.
+- `study`: The owning study.
+- `trial`: The identity assigned by the writer.
+- `number`: The per-study ordinal assigned by the writer.
+- `template`: The template it was created from, if any.
 
 ### `"kind": "transition"`
 
@@ -135,9 +111,9 @@ A trial changed state. Only ever written by the caller that *won* the transition
 
 `Op::Transition`. Fields:
 
-- `trial` — The trial.
-- `from` — The state it was in.
-- `to` — The state it is in now.
+- `trial`: The trial.
+- `from`: The state it was in.
+- `to`: The state it is in now.
 
 ### `"kind": "params-batch"`
 
@@ -145,8 +121,8 @@ Sampled parameters were recorded, all-or-nothing.
 
 `Op::ParamsBatch`. Fields:
 
-- `trial` — The trial.
-- `params` — The whole batch, in the order it was written.
+- `trial`: The trial.
+- `params`: The whole batch, in the order it was written.
 
 ### `"kind": "report"`
 
@@ -154,9 +130,9 @@ An intermediate value was reported.
 
 `Op::Report`. Fields:
 
-- `trial` — The trial.
-- `step` — The step, in the study's resource unit.
-- `values` — The reported values.
+- `trial`: The trial.
+- `step`: The step, in the study's resource unit.
+- `values`: The reported values.
 
 ### `"kind": "set-values"`
 
@@ -164,8 +140,8 @@ Final objective values were recorded.
 
 `Op::SetValues`. Fields:
 
-- `trial` — The trial.
-- `values` — The values, one per direction.
+- `trial`: The trial.
+- `values`: The values, one per direction.
 
 ### `"kind": "set-error"`
 
@@ -173,8 +149,8 @@ A failure message was recorded.
 
 `Op::SetError`. Fields:
 
-- `trial` — The trial.
-- `message` — The message, verbatim.
+- `trial`: The trial.
+- `message`: The message, verbatim.
 
 ### `"kind": "heartbeat"`
 
@@ -182,8 +158,8 @@ A heartbeat was recorded.
 
 `Op::Heartbeat`. Fields:
 
-- `trial` — The trial.
-- `at_millis` — The **caller's** timestamp, never the writer's clock.
+- `trial`: The trial.
+- `at_millis`: The **caller's** timestamp, never the writer's clock.
 
 ### `"kind": "set-study-user-attr"`
 
@@ -191,9 +167,9 @@ A study user attribute was inserted or replaced.
 
 `Op::SetStudyUserAttr`. Fields:
 
-- `study` — The owning study.
-- `key` — The user key; the `atune:` namespace is reserved.
-- `value` — The portable JSON value.
+- `study`: The owning study.
+- `key`: The user key; the `atune:` namespace is reserved.
+- `value`: The portable JSON value.
 
 ### `"kind": "set-trial-user-attr"`
 
@@ -201,9 +177,9 @@ A raw trial user attribute was inserted or replaced.
 
 `Op::SetTrialUserAttr`. Fields:
 
-- `trial` — The owning trial.
-- `key` — The user key; the `atune:` namespace is reserved.
-- `value` — The portable JSON value.
+- `trial`: The owning trial.
+- `key`: The user key; the `atune:` namespace is reserved.
+- `value`: The portable JSON value.
 
 ### `"kind": "put-state"`
 
@@ -211,8 +187,8 @@ A state blob was written.
 
 `Op::PutState`. Fields:
 
-- `scope` — What it belongs to.
-- `blob` — The blob.
+- `scope`: What it belongs to.
+- `blob`: The blob.
 
 ### `"kind": "lifecycle-reserve"`
 
@@ -220,11 +196,11 @@ A lifecycle-managed trial was reserved and created under the budget.
 
 `Op::LifecycleReserve`. Fields:
 
-- `study` — The owning study.
-- `trial` — The identity assigned by the writer.
-- `number` — The per-study ordinal assigned by the writer.
-- `template` — The template it was created from, if any.
-- `managed` — Explicit schema marker distinguishing lifecycle records from raw `create-trial` records.
+- `study`: The owning study.
+- `trial`: The identity assigned by the writer.
+- `number`: The per-study ordinal assigned by the writer.
+- `template`: The template it was created from, if any.
+- `managed`: Explicit schema marker distinguishing lifecycle records from raw `create-trial` records.
 
 ### `"kind": "lifecycle-abandon"`
 
@@ -232,8 +208,8 @@ A reserved lifecycle trial was conditionally abandoned.
 
 `Op::LifecycleAbandon`. Fields:
 
-- `trial` — The reserved trial.
-- `reason` — The durable failure reason.
+- `trial`: The reserved trial.
+- `reason`: The durable failure reason.
 
 ### `"kind": "lifecycle-claim"`
 
@@ -241,14 +217,14 @@ A reservation or paused trial was claimed and started at a new epoch.
 
 `Op::LifecycleClaim`. Fields:
 
-- `trial` — The trial being claimed.
-- `from` — The state required by the claim target.
-- `worker` — The new owner.
-- `heartbeat_millis` — The first heartbeat supplied by the owner.
-- `epoch` — The new ownership epoch.
-- `heartbeat_seq` — The first heartbeat sequence in the new epoch.
-- `params` — Parameters written atomically with the claim.
-- `state` — Optional trial-owned state written atomically with the claim.
+- `trial`: The trial being claimed.
+- `from`: The state required by the claim target.
+- `worker`: The new owner.
+- `heartbeat_millis`: The first heartbeat supplied by the owner.
+- `epoch`: The new ownership epoch.
+- `heartbeat_seq`: The first heartbeat sequence in the new epoch.
+- `params`: Parameters written atomically with the claim.
+- `state`: Optional trial-owned state written atomically with the claim.
 
 ### `"kind": "lifecycle-renew"`
 
@@ -256,11 +232,11 @@ A lifecycle owner renewed its heartbeat.
 
 `Op::LifecycleRenew`. Fields:
 
-- `trial` — The owned trial.
-- `worker` — The owner fence.
-- `epoch` — The ownership epoch.
-- `heartbeat_millis` — The caller's new heartbeat timestamp.
-- `heartbeat_seq` — The resulting heartbeat sequence.
+- `trial`: The owned trial.
+- `worker`: The owner fence.
+- `epoch`: The ownership epoch.
+- `heartbeat_millis`: The caller's new heartbeat timestamp.
+- `heartbeat_seq`: The resulting heartbeat sequence.
 
 ### `"kind": "lifecycle-fail-stale"`
 
@@ -268,16 +244,16 @@ A stale trial was conditionally failed from a complete observation.
 
 `Op::LifecycleFailStale`. Fields:
 
-- `trial` — The observed trial.
-- `observed_state` — The complete observed state.
-- `owner` — The complete observed owner marker.
-- `epoch` — The complete observed epoch.
-- `heartbeat_millis` — The complete observed heartbeat timestamp.
-- `heartbeat_seq` — The complete observed heartbeat sequence.
-- `now_millis` — The timestamp used for the stale comparison.
-- `grace_millis` — The stale grace threshold.
-- `reason` — The durable failure reason.
-- `intent` — The initial outbox intent, absent on pre-v4 records.
+- `trial`: The observed trial.
+- `observed_state`: The complete observed state.
+- `owner`: The complete observed owner marker.
+- `epoch`: The complete observed epoch.
+- `heartbeat_millis`: The complete observed heartbeat timestamp.
+- `heartbeat_seq`: The complete observed heartbeat sequence.
+- `now_millis`: The timestamp used for the stale comparison.
+- `grace_millis`: The stale grace threshold.
+- `reason`: The durable failure reason.
+- `intent`: The initial outbox intent, absent on pre-v4 records.
 
 ### `"kind": "lifecycle-fenced"`
 
@@ -285,10 +261,10 @@ One ownership-fenced lifecycle mutation.
 
 `Op::LifecycleFenced`. Fields:
 
-- `trial` — The owned trial.
-- `worker` — The owner fence.
-- `epoch` — The ownership epoch.
-- `mutation` — The mutation payload.
+- `trial`: The owned trial.
+- `worker`: The owner fence.
+- `epoch`: The ownership epoch.
+- `mutation`: The mutation payload.
 
 ### `"kind": "lifecycle-terminal"`
 
@@ -296,11 +272,11 @@ One ownership-fenced terminal transition.
 
 `Op::LifecycleTerminal`. Fields:
 
-- `trial` — The owned trial.
-- `worker` — The owner fence.
-- `epoch` — The ownership epoch.
-- `outcome` — The terminal payload, including values/error and state.
-- `intent` — The initial outbox intent, absent on pre-v4 records.
+- `trial`: The owned trial.
+- `worker`: The owner fence.
+- `epoch`: The ownership epoch.
+- `outcome`: The terminal payload, including values/error and state.
+- `intent`: The initial outbox intent, absent on pre-v4 records.
 
 ### `"kind": "outbox-advance"`
 
@@ -308,11 +284,11 @@ Atomically persists callback state/effects and advances one outbox.
 
 `Op::OutboxAdvance`. Fields:
 
-- `key` — The durable terminal-finalization key.
-- `phase` — The phase being committed.
-- `sampler_state` — Replacement sampler seam state, if supplied.
-- `scheduler_state` — Replacement scheduler seam state, if supplied.
-- `effects` — Effects discovered at this callback boundary.
+- `key`: The durable terminal-finalization key.
+- `phase`: The phase being committed.
+- `sampler_state`: Replacement sampler state, if supplied.
+- `scheduler_state`: Replacement scheduler state, if supplied.
+- `effects`: Effects discovered at this callback boundary.
 
 ### `"kind": "outbox-effect-complete"`
 
@@ -320,7 +296,7 @@ Durably acknowledges one externally executed outbox effect.
 
 `Op::OutboxEffectComplete`. Fields:
 
-- `key` — The effect being acknowledged.
+- `key`: The effect being acknowledged.
 
 ### `"kind": "outbox-replacement"`
 
@@ -328,13 +304,13 @@ Atomically creates a replacement and marks its effect complete.
 
 `Op::OutboxReplacement`. Fields:
 
-- `effect` — The idempotency key of the replacement effect.
-- `study` — The study receiving the replacement.
-- `trial` — The identity assigned by the writer.
-- `number` — The per-study ordinal assigned by the writer.
-- `template` — The replacement's fixed template, if any.
-- `attempt` — The retry attempt metadata.
-- `retry_of` — The failed source trial when this is a retry.
+- `effect`: The idempotency key of the replacement effect.
+- `study`: The study receiving the replacement.
+- `trial`: The identity assigned by the writer.
+- `number`: The per-study ordinal assigned by the writer.
+- `template`: The replacement's fixed template, if any.
+- `attempt`: The retry attempt metadata.
+- `retry_of`: The failed source trial when this is a retry.
 
 ### `"kind": "lifecycle-finalized-state"`
 
@@ -342,9 +318,9 @@ Replaces a state blob on a terminal lifecycle trial.
 
 `Op::LifecycleFinalizedState`. Fields:
 
-- `trial` — The terminal trial receiving the state.
-- `scope` — The exact trial-owned scope.
-- `blob` — The replacement blob.
+- `trial`: The terminal trial receiving the state.
+- `scope`: The exact trial-owned scope.
+- `blob`: The replacement blob.
 
 ## Why the floats are special
 
@@ -358,7 +334,7 @@ and everything else as a plain JSON number.
 
 ## A whole study, byte for byte
 
-`crates/atune_core/tests/goldens/journal_full_study_v7.jsonl` — the journal of a 5-trial study, committed and compared byte for byte by `crates/atune_core/tests/journal_goldens.rs`, which also replays it back into the study that produced it. Regenerate it deliberately with `ATUNE_BLESS_JOURNAL_GOLDEN=1 cargo test -p atune_core --test journal_goldens`; the only normalised values are the writer's `atune` version and fixed-width writer filename. Extent bytes, checksums, offsets, lengths, and back-pointers remain pinned.
+`crates/atune_core/tests/goldens/journal_full_study_v7.jsonl` is the journal for a 5-trial study. `crates/atune_core/tests/journal_goldens.rs` compares its bytes and replays it into the study that produced it. Regenerate it with `ATUNE_BLESS_JOURNAL_GOLDEN=1 cargo test -p atune_core --test journal_goldens`. Only the writer's `atune` version and fixed-width writer filename are normalized; extent bytes, checksums, offsets, lengths, and back-pointers must match.
 
 ```json title="crates/atune_core/tests/goldens/journal_full_study_v7.jsonl"
 {"record":"header","format":7,"atune":"0.0.0","created_at_millis":1000000,"created_by":0}

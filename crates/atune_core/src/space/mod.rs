@@ -1,6 +1,5 @@
-//! Search spaces: values, distributions, transforms, schemas.
-//!
-//! The layer is four types deep and no deeper:
+//! Search spaces contain typed parameter values, their distributions, trial
+//! assignments, and study schemas.
 //!
 //! | Type | Answers |
 //! |---|---|
@@ -9,21 +8,19 @@
 //! | [`Assignment`] | what a whole trial was set to (sorted by name) |
 //! | [`SpaceSchema`] | which parameters a study declares (in declaration order) |
 //!
-//! Two invariants run through all of them — the guide states them under [the
-//! four kinds of parameter](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/):
+//! These types share two invariants, described in [the four kinds of
+//! parameter](https://andrejorsula.github.io/atune/latest/concepts/search-spaces/):
 //!
-//! - **Parameters are identified by stable string names, values are typed.**
-//!   Nothing is keyed on declaration order (the footgun that global-counter
-//!   designs hit), and a boolean never becomes the integer `1` (the collapse
-//!   that Optuna's `f64` union suffers).
+//! - Parameters use stable string names, and values retain their types. Names
+//!   do not depend on declaration order, and booleans remain distinct from the
+//!   integer `1`.
 //! - **There is exactly one transform layer.** [`Distribution::to_unit`] and
 //!   [`Distribution::from_unit`] are the only implementations of log scaling,
 //!   step snapping and categorical indexing in the codebase; a sampler that
 //!   wants numeric vectors goes through them explicitly.
 //!
-//! Declared conditional parameters (`enabled_if`) do not exist; a conditional
-//! is written define-by-run, by suggesting a parameter only on the branch that
-//! uses it.
+//! Conditional parameters are defined at runtime by suggesting a parameter
+//! only on the branch that uses it. The schema has no `enabled_if` field.
 
 // Design provenance: the two-layer space model and its invariants are
 // `docs/concepts/search-spaces.md`.

@@ -25,7 +25,7 @@ impl Study {
     /// this method's.
     ///
     /// An empty policy writes nothing at all — the property that keeps every
-    /// existing journal golden byte-identical.
+    /// existing journal bytes unchanged.
     ///
     /// # Errors
     ///

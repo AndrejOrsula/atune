@@ -1,32 +1,31 @@
-//! The shared [`Storage`](crate::storage::Storage) conformance suite — *"write your own backend"*.
+//! Shared conformance checks for [`Storage`](crate::storage::Storage).
 //!
-//! Every storage backend in the ecosystem — the in-memory reference
-//! ([`MemStorage`](crate::storage::MemStorage)), the journal, sqlite, remote, and
-//! anything you write out of tree — must uphold the same invariants
-//! ([writing your own backend](https://andrejorsula.github.io/atune/latest/concepts/storage/)).
-//! Those invariants are subtle, mostly
-//! concurrent, and easy to *almost* get right, so they are not re-tested per
-//! backend: they are asserted **once**, here, against a factory.
+//! Every backend, including [`MemStorage`](crate::storage::MemStorage), journal,
+//! `SQLite`, remote, and out-of-tree implementations, must uphold the same
+//! invariants described in the
+//! [storage guide](https://andrejorsula.github.io/atune/latest/concepts/storage/).
+//! Backend authors can run these checks against each implementation through a
+//! factory.
 //!
 //! # Running the suite against your backend
 //!
-//! 1. Depend on `atune_core` with the `conformance` feature enabled — for a
-//!    backend crate that is usually a dev-dependency, so the battery never
-//!    ships in release builds:
+//! 1. Add `atune_core` with the `conformance` feature enabled. Backend crates
+//!    usually add it as a dev-dependency, keeping the suite out of release
+//!    builds:
 //!
 //!    ```toml
 //!    [dev-dependencies]
 //!    atune_core = { version = "0.1", features = ["conformance"] }
 //!    ```
 //!
-//! 2. Write a **factory**: a closure returning a *fresh, empty* backend as a
-//!    `Box<dyn Storage>`. It is called once per check, so no check can be
-//!    polluted by another's state.
+//! 2. Write a factory that returns a fresh, empty backend as a
+//!    `Box<dyn Storage>`. The suite calls it once per check, so checks start
+//!    with independent state.
 //!
 //! 3. Invoke [`storage_conformance_tests!`](crate::storage_conformance_tests),
-//!    which expands to one `#[test]` per check, each named after the invariant
-//!    it pins. Put it in its own module: the macro defines items with fixed
-//!    names.
+//!    which expands to one `#[test]` per check. Each test name identifies its
+//!    invariant. Put the macro in its own module because it defines items with
+//!    fixed names.
 //!
 //!    ```
 //!    mod conformance {
@@ -38,20 +37,17 @@
 //!    }
 //!    ```
 //!
-//!    One test per check is the point: a failure names the invariant that
-//!    broke instead of reporting "the storage suite failed".
+//!    Each failing test names the invariant it found broken.
 //!
-//! If you would rather have a single test — for a smoke check in a doc
-//! example, say — call [`run_all`] instead.
+//! To run all checks inside one test, call [`run_all`].
 //!
 //! # What a check is
 //!
 //! A check is a `pub fn check_*(new_storage: &dyn Fn() -> Box<dyn Storage>)`
-//! that panics with a message naming the invariant and the observed
-//! violation. Checks use nothing but the [`Storage`](crate::storage::Storage) trait, so they are
-//! genuinely backend-agnostic; they never read a clock, never sleep, and use
-//! [`Barrier`](std::sync::Barrier)s rather than timing to make the concurrent
-//! ones deterministic and fast.
+//! that panics with the invariant and observed violation. Checks use only the
+//! [`Storage`](crate::storage::Storage) trait. They do not read a clock or sleep;
+//! concurrent checks use [`Barrier`](std::sync::Barrier)s for deterministic
+//! synchronization.
 //!
 //! # Concurrency and portability
 //!
@@ -59,20 +55,19 @@
 //! [`check_race_free_trial_numbering`],
 //! [`check_exactly_one_thread_wins_a_transition`] and
 //! [`check_sync_survives_interleaved_writers`], plus
-//! [`check_study_catalog_create_if_empty_is_atomic`]. They exist unconditionally so
-//! that the macro's expansion does not depend on your crate's feature set, but
-//! their bodies compile only with `atune_core`'s `system` feature on a
-//! non-`wasm` target. Everywhere else — a `wasm32` build, a
-//! `--no-default-features` build — they compile to a no-op, because there are
-//! no threads to race with.
+//! [`check_study_catalog_create_if_empty_is_atomic`]. Their declarations are
+//! unconditional, so macro expansion does not depend on your feature set. The
+//! threaded bodies compile only when `atune_core` has its `system` feature on a
+//! non-`wasm` target. On `wasm32` and with `--no-default-features`, they are
+//! no-ops because those builds cannot run the thread races.
 //!
 //! # Locations: reopening and several handles
 //!
-//! A backend whose handles share a *location* — a file, a database, a server —
-//! also runs [`storage_location_conformance_tests!`](crate::storage_location_conformance_tests).
-//! Its factory returns an **opener** for a fresh, empty location instead of a
-//! backend, and every call of the opener opens one more independent handle on
-//! it, as a restarted process or a second worker would:
+//! A backend whose handles share a location, such as a file, database, or
+//! server, can also run
+//! [`storage_location_conformance_tests!`](crate::storage_location_conformance_tests).
+//! Its factory returns an opener for a fresh, empty location. Each call opens
+//! another independent handle, as a restarted process or second worker would:
 //!
 //! ```
 //! # #[cfg(feature = "system")]
@@ -83,8 +78,8 @@
 //! }
 //! ```
 //!
-//! These checks pin what the storage guide promises on top of the trait: an
-//! acknowledged write is observed, unchanged, by a handle opened after the
+//! These checks cover guarantees the storage guide adds on top of the trait: an
+//! acknowledged write is observed unchanged by a handle opened after the
 //! writer was dropped ([`check_committed_state_survives_reopen`]); a refused
 //! or lost write leaves nothing behind
 //! ([`check_refused_writes_leave_nothing_after_reopen`]); live handles see
@@ -100,12 +95,11 @@
 //!
 //! # What the suite does *not* check
 //!
-//! Crash recovery — a process killed in the middle of a write — and visibility
-//! between real operating-system processes: a check can drop a handle, but it
-//! cannot kill one, and every handle it opens lives in the test's own process.
-//! Those stay backend-specific (the journal backend brings its own). Nor does
-//! the suite require unique study names — the trait leaves that to the
-//! backend.
+//! The suite does not test crash recovery or visibility between operating
+//! system processes. It can drop handles, but cannot kill a process, and all
+//! opened handles live in the test process. Backends must test crash recovery
+//! themselves; the journal backend has its own checks. The trait also leaves
+//! study-name uniqueness to each backend.
 
 #![expect(
     clippy::unwrap_used,

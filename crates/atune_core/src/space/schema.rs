@@ -32,13 +32,13 @@ impl ParamSpec {
         Ok(Self { name, distribution })
     }
 
-    /// The parameter's name — its stable identity across trials and storage.
+    /// The parameter name, stable across trials and storage.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// The parameter's support.
+    /// The parameter's declared support.
     #[must_use]
     pub const fn distribution(&self) -> &Distribution {
         &self.distribution
@@ -59,7 +59,7 @@ impl ParamSpec {
 ///
 /// Duplicate names are rejected at construction: a name is a parameter's
 /// identity, and two supports for one identity is exactly the ambiguity the
-/// compatibility gate exists to prevent.
+/// compatibility check exists to prevent.
 ///
 /// ```
 /// use atune_core::space::{Distribution, ParamSpec, SpaceSchema};
@@ -84,7 +84,7 @@ pub struct SpaceSchema {
 }
 
 impl SpaceSchema {
-    /// An empty schema.
+    /// Creates an empty schema.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -151,7 +151,7 @@ impl SpaceSchema {
         self.get(name).map(ParamSpec::distribution)
     }
 
-    /// `true` if `name` is declared.
+    /// Whether `name` is declared.
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
         self.index.contains_key(name)
@@ -173,7 +173,7 @@ impl SpaceSchema {
         self.specs.len()
     }
 
-    /// `true` if nothing is declared.
+    /// Whether no parameters are declared.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.specs.is_empty()

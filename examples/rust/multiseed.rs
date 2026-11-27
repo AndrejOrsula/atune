@@ -1,9 +1,8 @@
 //! Multi-seed evaluation and a held-out re-evaluation.
 //!
-//! [`with_tune_seeds`] evaluates replicates per trial; [`with_test_seeds`]
-//! reserves disjoint held-out seeds. Interquartile-mean aggregation limits lucky
-//! seed effects, and [`reevaluate`] re-ranks the top trials. A different
-//! test-ranked best signals overfitting to the tuning seeds.
+//! Each trial averages several tune seeds with the interquartile mean. Top
+//! trials are then ranked on separate test seeds; a different winner can signal
+//! overfitting to the tune seeds.
 //!
 //! Run it with:
 //!
@@ -13,25 +12,17 @@
 //!
 //! # The parity block
 //!
-//! The Rust and Python versions print the same `atune-parity/1` block;
-//! `cargo dev check-parity` compares every field, including floats **bit for
-//! bit**.
+//! `cargo dev check-parity` compares the Rust and Python `atune-parity/1`
+//! fields, including float bits.
 //!
-//! `best.*` reports the **test-ranked** best. Each trial is evaluated on three
-//! tuning replicates, aggregated by interquartile mean; the top ten are
-//! re-evaluated on two disjoint test seeds, aggregated, and ranked again. Thus
-//! the full protocol affects the compared fields. The tune-ranked best and
-//! overfit gaps appear above the block and are not compared.
+//! `best.*` reports the test-ranked best. Each trial uses three tune replicates;
+//! the top ten are re-evaluated on two disjoint test seeds. The tune-ranked best
+//! and overfit gaps print above the block and are not compared.
 //!
-//! Two details make the objective reproducible and expose overfitting:
-//!
-//! - Seed noise comes from a `SplitMix64` finalizer over [`replicate_seed`], not
-//!   a language RNG. Taking the top 53 bits and dividing by 2^53 uses exact
-//!   integer arithmetic and the same operations in both languages.
-//! - With [`Pairing::Paired`], tune seeds are shared across trials. Seed-only
-//!   noise would add the same offset to every trial, leaving the ranking
-//!   unchanged. Instead, each seed shifts the bowl's minimum, so a configuration
-//!   can fit tuning seeds and miss held-out ones.
+//! `SplitMix64` derives noise from [`replicate_seed`]. Its top 53 bits divided by
+//! 2^53 produce the same fraction in both languages. Paired tune seeds are
+//! shared across trials, so each seed shifts the bowl's minimum to let a
+//! configuration fit tune seeds and miss held-out ones.
 //!
 //! [`with_tune_seeds`]: atune::SeedProtocol::with_tune_seeds
 //! [`with_test_seeds`]: atune::SeedProtocol::with_test_seeds
@@ -43,7 +34,6 @@ use atune::{
     SeedProtocol, Study, StudyConfig, TrialCtx,
 };
 
-/// The study's name, which is also the parity block's `study` field.
 const STUDY: &str = "multiseed";
 
 const TRIALS: u64 = 60;
@@ -80,7 +70,7 @@ const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
 
 // --8<-- [start:objective]
 /// Maps `unit = (z >> 11) / 2^53` to `SHIFT_SPREAD * (unit - 0.5)` around
-/// [`TARGET`]. Wrapping arithmetic and division by 2^53 match in both arms;
+/// [`TARGET`]. Wrapping arithmetic and division by 2^53 match in both examples.
 /// 53 bits convert exactly to `f64`.
 fn seed_shift(seed: u64) -> f64 {
     let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -97,7 +87,6 @@ fn seed_shift(seed: u64) -> f64 {
 // --8<-- [end:objective]
 
 // --8<-- [start:parity]
-/// Prints the `atune-parity/1` block.
 fn print_parity_block(best: &FrozenTrial, value: f64) {
     println!("atune-parity/1");
     println!("study: {STUDY}");
@@ -188,7 +177,7 @@ fn main() -> Result<()> {
         Error::NotFound("the test-ranked best trial is not in the view".to_owned())
     })?;
 
-    // Keep the parity block last; the comparator starts at its header.
+    // The parity check reads this block through the end of output.
     print_parity_block(&best, entry.test_value);
     Ok(())
 }

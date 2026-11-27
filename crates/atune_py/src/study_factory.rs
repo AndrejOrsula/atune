@@ -21,53 +21,56 @@ use atune_facade::scheduler::NopScheduler;
 use atune_facade::study::ResourceUnit;
 use atune_facade::{Budget, Random, sampler, scheduler};
 
-/// Creates a study. Defaults: minimize, in-memory storage, seed `0`, uniform
-/// random sampling, no pruning, and one tuning seed.
+/// Creates a study. Defaults are name `"study"`, direction `"minimize"`,
+/// in-memory storage, seed `0`, uniform random sampling, no pruning, and one
+/// tuning seed.
 ///
-/// `direction` accepts `"minimize"`, `"maximize"`, or a list for multiple
-/// objectives; `metric_names` optionally names them. `search_space` is a dict
-/// of atune distribution descriptions (the shape returned by
-/// `FrozenTrial.distributions`). Population and GP samplers need it to sample
-/// jointly; otherwise they use their independent fallback. `Auto` carries its
-/// declared space into the study.
+/// Set `direction` to `"minimize"`, `"maximize"`, or a list of directions for
+/// multiple objectives. `metric_names` optionally names the objectives.
+/// `search_space` takes atune distribution descriptions in the same shape as
+/// `FrozenTrial.distributions`. Population and GP samplers use it for joint
+/// sampling and fall back to independent sampling when it is absent. `Auto`
+/// supplies its declared space automatically.
 ///
 /// Pass sampler and scheduler handles from `atune.samplers` and
 /// `atune.schedulers`. `storage` accepts `":memory:"`, a `*.atj` journal, a
-/// `SQLite` file (`*.db`), or `atune://host:port` (plaintext TCP, without
-/// authentication or TLS). Journal caps `journal_max_records` and
+/// `SQLite` file (`*.db`), or `atune://host:port`. Remote storage uses plaintext
+/// TCP without authentication or TLS. Journal caps `journal_max_records` and
 /// `journal_max_bytes` are positive integers, defaulting to 1,048,576 records
-/// and 128 MiB. They apply only to journals, are not stored, and must be passed
-/// again when reopening a journal that has grown beyond the defaults. Caps
-/// apply between compactions.
-/// Passing either cap for another storage spec raises.
-/// `seed` roots all derived sampler seeds; see the
+/// and 128 MiB. Caps apply only to journals, are not stored, and must be passed
+/// again when reopening a journal that has grown beyond the defaults. They apply
+/// between compactions. Passing either cap for another storage spec raises.
+/// `seed` determines all derived sampler seeds; see the
 /// [determinism guide](https://andrejorsula.github.io/atune/latest/concepts/determinism/).
 ///
 /// The [multi-seed protocol](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/)
-/// uses `n_seeds` tuning replicates, `n_test_seeds` held-out seeds for
-/// `Study.reevaluate`, `aggregate` (`"mean"`,
-/// `"median"`, `"iqm"`, or `"mean_minus_std"` with `risk_lambda`), and
-/// `pairing` (`"paired"` or `"independent"`). Defaults are one tuning seed, no
-/// held-out seeds, mean aggregation, paired seeds, and `risk_lambda=1.0`.
+/// uses `n_seeds` tuning replicates and `n_test_seeds` held-out seeds for
+/// `Study.reevaluate`. Choose `aggregate` from `"mean"`, `"median"`, `"iqm"`,
+/// or `"mean_minus_std"` with `risk_lambda`; `pairing` accepts `"paired"` or
+/// `"independent"`. Defaults are one tuning seed, no held-out seeds, mean
+/// aggregation, paired seeds, and `risk_lambda=1.0`.
 /// `resource_unit` labels `Trial.report` steps: `"steps"` (default),
 /// `"episodes"`, `"walltime"` (milliseconds, exposed as `"walltime_ms"`), or
 /// any non-empty custom name. It is stored with the study; reopening with a
 /// different unit raises. `Study.optimize(max_resource=...)` uses this unit.
 ///
-/// `fan_sync_steps` and `target_value` belong to the handle, not stored study
-/// state; pass them again to `load_study`. Positive `fan_sync_steps` require
-/// `n_seeds >= 2` and make a fan wait at each listed step before scheduler
-/// decisions. Objectives must save a
-/// checkpoint before reporting and propagate `atune.Paused`, then resume from
+/// `fan_sync_steps` and `target_value` belong to the handle and are not stored
+/// with the study, so pass them again to `load_study`. Positive `fan_sync_steps`
+/// require `n_seeds >= 2` and make a fan wait at each listed step before
+/// scheduler decisions. For synced fans, objectives must record a checkpoint
+/// before reporting and let `atune.Paused` propagate. Resume from
 /// `trial.parent_checkpoint` and `trial.parent_step`. A target ends `optimize`
 /// and prevents `ask` once a feasible best result meets or passes it in the
 /// study direction; it requires one objective.
 ///
-/// Each storage spec holds one study. An occupied storage raises unless
-/// `load_if_exists=True`, which reopens it and verifies `name`; `load_study`
-/// reopens without creating. The aliases `directions`, `pruner`, and
-/// `study_name` correspond to `direction`, `scheduler`, and `name`. Supplying
-/// both names for one setting raises; use the atune names in new code.
+/// Each storage spec holds one study. Creating another in occupied storage
+/// raises unless `load_if_exists=True`, which reopens the study and checks its
+/// name. If neither `name` nor `study_name` is provided, the expected name
+/// defaults to `"study"` and must match.
+/// `load_study` reopens without creating. Optuna aliases
+/// `directions`, `pruner`, and `study_name` correspond to `direction`,
+/// `scheduler`, and `name`. Passing both names for one setting raises. New code
+/// should use atune's names.
 #[pyfunction]
 #[pyo3(signature = (
     direction=None,
@@ -456,42 +459,32 @@ fn resource_unit_from_py(unit: &str) -> PyResult<ResourceUnit> {
 
 /// Loads the one study `storage` holds.
 ///
-/// The reopen half of the one-study-per-storage-spec model: `storage` is a spec
-/// string [`create_study`] would accept (a `*.atj` journal, a `*.db` `SQLite`
-/// file or an `atune://host:port` server), it holds exactly one study, and this
-/// returns a handle over it. The trial numbering, the seed, the direction, the
-/// metric names and the multi-seed protocol all come back **out of storage**, so
-/// a resumed study cannot silently disagree with the one it continues:
+/// `storage` accepts the same specs as [`create_study`]: a `*.atj` journal, a
+/// `*.db` `SQLite` file, or an `atune://host:port` server. Each spec holds one
+/// study. This function returns a handle to it. Trial numbering, seed,
+/// direction, metric names, and the multi-seed protocol are restored from
+/// storage:
 ///
 /// ```python
 /// study = atune.load_study("study.atj")
 /// study.optimize(objective, n_trials=20)   # trials 20..39, not 0..19
 /// ```
 ///
-/// Which is also why the recorded knobs are **not** accepted here.
-/// `direction`, `metric_names`, `seed` and the multi-seed arguments are part of
-/// the stored configuration; a `load_study(direction=...)` could only either be
-/// ignored or contradict the study on disk, and both are worse than not offering
-/// it. `fan_sync_steps=`, `target_value=`, `journal_max_records=` and
-/// `journal_max_bytes=` are accepted as [`create_study`] accepts them, because
-/// the study does not record them. `sampler=` and
-/// `scheduler=` *are* accepted, and default exactly as
-/// [`create_study`]'s do (uniform `Random`, prune nothing), because a sampler is
-/// a live object rather than something the study records — its persisted
-/// *state* is restored regardless, so a `Tpe` handed to a loaded study continues
-/// its model rather than restarting it.
+/// Stored settings such as `direction`, `metric_names`, `seed`, and the
+/// multi-seed arguments are not accepted here. `fan_sync_steps`, `target_value`,
+/// `journal_max_records`, and `journal_max_bytes` are accepted because the study
+/// does not store them. `sampler` and `scheduler` are also accepted. Their
+/// defaults match [`create_study`]: uniform `Random` sampling and no pruning.
+/// The sampler is a live object, while its saved state is restored from storage;
+/// for example, a supplied `Tpe` continues its stored model.
 ///
-/// `name` is optional. When supplied, the storage catalog resolves it; when no
-/// exact named match exists, the one-study fallback still loads the sole study
-/// so the compatibility check can report the stored and requested names. Omit
-/// it to load whatever the catalog says is the sole study.
+/// `name` is optional. When supplied, the catalog looks for an exact match. If
+/// none exists, the one-study fallback loads the sole study so the compatibility
+/// check can report both names. Omit `name` to load the catalog's sole study.
 ///
-/// `study_name=` is accepted for `name=` and `pruner=` for `scheduler=`, exactly
-/// as [`create_study`] accepts them and with the same rule: the canonical names
-/// are atune's, the Optuna spellings are accepted so a migrated script needs no
-/// edit, and passing both spellings of one argument raises. The two entry points
-/// take the same keywords deliberately — a `study_name=` that worked on one and
-/// not the other would be worse than not offering it at all.
+/// `study_name` aliases `name`, and `pruner` aliases `scheduler`, matching
+/// [`create_study`]. These Optuna spellings ease migration; passing both an alias
+/// and its atune name raises. Both functions accept the same aliases.
 #[pyfunction]
 #[pyo3(signature = (
     storage,

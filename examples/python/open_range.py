@@ -1,11 +1,7 @@
-"""An open search range that grows to find an optimum the seed excluded.
+"""Grow an open range from ``[0, 10]`` toward the optimum ``x = 100``, capped at 200.
 
-The guess is ``[0, 10]``; the true optimum sits at ``x = 100``. Declaring the
-range open (upward, capped at 200) lets the study report and fix the bad
-guess while it runs. Single worker on purpose: with one worker and a fixed
-seed an open study is fully reproducible, and this program ends by printing
-the same ``atune-parity/1`` block as its Rust twin
-(``examples/rust/open_range.rs``), growth trajectory included.
+One worker and a fixed seed keep growth reproducible. The parity block matches
+``examples/rust/open_range.rs``, including the growth trajectory.
 """
 
 import atune
@@ -28,7 +24,7 @@ def objective_value(x: float) -> float:
 
 # --8<-- [start:parity]
 def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
-    """Prints the ``atune-parity/1`` block — the only part the gate reads."""
+    """Print the ``atune-parity/1`` block read by the parity check."""
     print("atune-parity/1")
     print(f"study: {STUDY}")
     print(f"seed: {SEED}")
@@ -48,8 +44,7 @@ def print_parity_block(best: atune.FrozenTrial, value: float) -> None:
 
 def main() -> None:
     # --8<-- [start:study]
-    # TPE, not the default Random: a learning sampler is what
-    # concentrates the best trials against a wrong bound (see the Rust twin).
+    # TPE concentrates promising trials near a wrong bound (see the Rust twin).
     study = atune.create_study(name=STUDY, seed=SEED, sampler=atune.samplers.Tpe())
 
     def objective(trial: atune.Trial) -> float:

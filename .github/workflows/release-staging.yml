@@ -17,11 +17,15 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
   LC_ALL: C
   MSRV: "1.92.0"
   CURRENT_RUST: "1.100.0"
   PYTHON_VERSION: "3.10.22"
   MATURIN_VERSION: "1.16.0"
+  RUST_NIGHTLY: "nightly-2026-11-24"
+  GUI_RUST: "1.95.0"
   PIP_VERSION: "26.3"
   TRUNK_VERSION: "0.22.2"
   UV_VERSION: "0.13.10"
@@ -36,6 +40,8 @@ env:
   TRANSPORT_RETENTION_DAYS: "7"
   EVIDENCE_RETENTION_DAYS: "90"
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  RUST_TEST_THREADS: "2"
   PYTHON_RUNTIME_REQUIREMENTS: .github/release/python-runtime-requirements.txt
   PYTHON_DOCS_BUILD_REQUIREMENTS: .github/release/python-docs-build-requirements.txt
   PYTHON_TYPING_REQUIREMENTS: crates/atune_py/tests/typing/requirements.txt
@@ -56,24 +62,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: [self-hosted, Linux, X64], os: linux-x86_64, rust: "1.92.0" }
-          - { runner: [self-hosted, Linux, X64], os: linux-x86_64, rust: "1.100.0" }
-          - { runner: [self-hosted, Linux, ARM64], os: linux-aarch64, rust: "1.92.0" }
-          - { runner: [self-hosted, Linux, ARM64], os: linux-aarch64, rust: "1.100.0" }
-          - { runner: [self-hosted, macOS, X64], os: macos-x86_64, rust: "1.92.0" }
-          - { runner: [self-hosted, macOS, X64], os: macos-x86_64, rust: "1.100.0" }
-          - { runner: [self-hosted, macOS, ARM64], os: macos-aarch64, rust: "1.92.0" }
-          - { runner: [self-hosted, macOS, ARM64], os: macos-aarch64, rust: "1.100.0" }
-          - { runner: [self-hosted, Windows, X64], os: windows-x86_64, rust: "1.92.0" }
-          - { runner: [self-hosted, Windows, X64], os: windows-x86_64, rust: "1.100.0" }
+          - { runner: ubuntu-24.04, os: linux-x86_64, rust: "1.92.0" }
+          - { runner: ubuntu-24.04, os: linux-x86_64, rust: "1.100.0" }
+          - { runner: ubuntu-24.04-arm, os: linux-aarch64, rust: "1.92.0" }
+          - { runner: ubuntu-24.04-arm, os: linux-aarch64, rust: "1.100.0" }
+          - { runner: macos-15-intel, os: macos-x86_64, rust: "1.92.0" }
+          - { runner: macos-15-intel, os: macos-x86_64, rust: "1.100.0" }
+          - { runner: macos-15, os: macos-aarch64, rust: "1.92.0" }
+          - { runner: macos-15, os: macos-aarch64, rust: "1.100.0" }
+          - { runner: windows-2022, os: windows-x86_64, rust: "1.92.0" }
+          - { runner: windows-2022, os: windows-x86_64, rust: "1.100.0" }
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: bootstrap rustup PATH
-        if: runner.os != 'Windows'
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
@@ -100,18 +101,17 @@ jobs:
       fail-fast: false
       matrix:
         platform:
-          # Native labels preserve the supported matrix even when a platform
-          # runner is unavailable. Linux manylinux builds additionally require
-          # the Docker-capable `docker-build` label and prove Docker below.
-          - { runner: [self-hosted, Linux, X64, docker-build], os: linux, arch: x86_64, target: x86_64-unknown-linux-gnu, manylinux: "2_17", python: "3.10.22" }
-          - { runner: [self-hosted, Linux, ARM64, docker-build], os: linux, arch: aarch64, target: aarch64-unknown-linux-gnu, manylinux: "2_17", python: "3.10.22" }
-          - { runner: [self-hosted, macOS, X64], os: macos, arch: x86_64, target: x86_64-apple-darwin, manylinux: "", python: "3.10.22" }
+          # setup-python supports the pinned versions on these hosted images;
+          # macOS ARM keeps its last available CPython 3.10 build.
+          - { runner: ubuntu-24.04, os: linux, arch: x86_64, target: x86_64-unknown-linux-gnu, manylinux: "2_17", python: "3.10.22" }
+          - { runner: ubuntu-24.04-arm, os: linux, arch: aarch64, target: aarch64-unknown-linux-gnu, manylinux: "2_17", python: "3.10.22" }
+          - { runner: macos-15-intel, os: macos, arch: x86_64, target: x86_64-apple-darwin, manylinux: "", python: "3.10.22" }
           # setup-python has no macOS arm64 asset after 3.10.11 (none for
           # 3.10.12 through 3.10.22), and 3.10.11 still exercises the
           # abi3-py310 floor.
-          - { runner: [self-hosted, macOS, ARM64], os: macos, arch: aarch64, target: aarch64-apple-darwin, manylinux: "", python: "3.10.11" }
+          - { runner: macos-15, os: macos, arch: aarch64, target: aarch64-apple-darwin, manylinux: "", python: "3.10.11" }
           # The final CPython 3.10 Windows installer is likewise 3.10.11.
-          - { runner: [self-hosted, Windows, X64], os: windows, arch: x64, target: x86_64-pc-windows-msvc, manylinux: "", python: "3.10.11" }
+          - { runner: windows-2022, os: windows, arch: x64, target: x86_64-pc-windows-msvc, manylinux: "", python: "3.10.11" }
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -190,28 +190,25 @@ jobs:
           print(f"validated {wheel.name}: {sorted(expected_tags)}")
           PY
 
-      - name: install and smoke-test the staged wheel
+      - name: install and test the staged wheel
         shell: bash
         run: |
           set -euxo pipefail
           wheel="$(python -c 'from pathlib import Path; import sys; p=sorted(x for x in Path(sys.argv[1]).glob(sys.argv[2]) if x.is_file()); print(p[0]) if len(p) == 1 else sys.exit(f"expected one {sys.argv[2]}, got {len(p)}")' dist '*.whl')"
           python -m venv --clear --without-pip "$RUNNER_TEMP/atune-wheel-staging"
-          smoke_python="$RUNNER_TEMP/atune-wheel-staging/bin/python"
+          wheel_python="$RUNNER_TEMP/atune-wheel-staging/bin/python"
           if [ "$RUNNER_OS" = Windows ]; then
-            smoke_python="$RUNNER_TEMP/atune-wheel-staging/Scripts/python.exe"
+            wheel_python="$RUNNER_TEMP/atune-wheel-staging/Scripts/python.exe"
           fi
-          # `_temp` outlives jobs on these runners, so `--clear` drops a venv a
-          # cancelled job left behind; a bare `venv` would hide ensurepip's output.
-          "$smoke_python" -m ensurepip --upgrade --default-pip
-          "$smoke_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
+          "$wheel_python" -m ensurepip --upgrade --default-pip
+          "$wheel_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r "$GITHUB_WORKSPACE/$PYTHON_RUNTIME_REQUIREMENTS"
-          "$smoke_python" -m pip install --disable-pip-version-check --no-deps "$wheel"
-          "$smoke_python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
+          "$wheel_python" -m pip install --disable-pip-version-check --no-deps "$wheel"
+          "$wheel_python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
+          PYTHONPATH='' "$wheel_python" .github/release/check_installed_wheel_identity.py "$wheel"
           echo "staged and installed: $wheel" >> "$GITHUB_STEP_SUMMARY"
 
-      # pyright-python runs the first `node` on PATH, and a self-hosted runner's
-      # system Node can predate pyright's syntax; no `cache` input, so no Actions
-      # storage.
+      # pyright needs Node 26; leave setup-node caching disabled.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26.13.1"
@@ -230,8 +227,6 @@ jobs:
             typing_python="$typing_venv/Scripts/python.exe"
             typing_pyright="$typing_venv/Scripts/pyright.exe"
           fi
-          # `_temp` outlives jobs on these runners, so `--clear` drops a venv a
-          # cancelled job left behind; a bare `venv` would hide ensurepip's output.
           "$typing_python" -m ensurepip --upgrade --default-pip
           "$typing_python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r "$GITHUB_WORKSPACE/$PYTHON_TYPING_REQUIREMENTS"
@@ -331,6 +326,7 @@ jobs:
           path: dist
           if-no-files-found: error
           retention-days: ${{ env.TRANSPORT_RETENTION_DAYS }}
+          overwrite: true
 
   # This is intentionally a separate, uncached supply-chain check. It installs
   # the reviewed cargo-deny release binary (checksum-pinned per runner
@@ -341,17 +337,13 @@ jobs:
   # The result is an input to assembly, not an advisory note after publication.
   deny:
     name: fresh cargo-deny staging check
-    runs-on: [self-hosted, Linux]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
@@ -465,6 +457,7 @@ jobs:
             ${{ runner.temp }}/cargo-deny-deny.toml
           if-no-files-found: error
           retention-days: ${{ env.TRANSPORT_RETENTION_DAYS }}
+          overwrite: true
 
   # Linux is the deterministic assembly host for crate archives, the sdist,
   # docs, rustdoc and the WASM demo. Every output is written outside the checkout;
@@ -474,7 +467,7 @@ jobs:
   assemble:
     name: assemble local release evidence
     needs: [preflight, wheel_stage, deny]
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       ATUNE_STAGE: ${{ github.workspace }}/../atune-release-staging
@@ -485,9 +478,14 @@ jobs:
         with:
           ref: ${{ github.sha }}
 
-      - name: bootstrap rustup PATH
-        shell: bash
-        run: bash .github/release/bootstrap_rustup_path.sh
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
+        with:
+          toolchain: ${{ env.GUI_RUST }}
+          targets: wasm32-unknown-unknown
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
         with:
@@ -509,8 +507,7 @@ jobs:
       - name: verify documentation lock freshness
         run: python3 docs/_build/check_requirements_lock.py
 
-      # trunk's checksum-pinned upstream release binary for this runner's
-      # architecture, into a job-owned directory on GITHUB_PATH.
+      # Install Trunk through the checksum-pinned helper.
       - name: install pinned documentation bundler
         run: >-
           bash .github/release/install_pinned_tool.sh
@@ -611,7 +608,7 @@ jobs:
               if metadata["commit"] != commit or metadata["run_id"] != run_id:
                   raise SystemExit(f"wheel metadata does not match this run: {metadata_path}")
               if not metadata["native_import_smoke"] or not metadata["typing_smoke"]:
-                  raise SystemExit(f"wheel smoke evidence is incomplete: {metadata_path}")
+                  raise SystemExit(f"wheel test evidence is incomplete: {metadata_path}")
               if not metadata["wheel_filename_validated"] or not metadata["wheel_tags"]:
                   raise SystemExit(f"wheel tag evidence is incomplete: {metadata_path}")
               platform = metadata["platform"]
@@ -754,6 +751,7 @@ jobs:
             cd "$plugin_consumer"
             CARGO_TARGET_DIR="$plugin_target" cargo test --locked --package atune_plugin_example
           ) 2>&1 | tee -a "$log"
+          rm -r -- "$plugin_target"
           python3 - "$ATUNE_STAGE/external-consumer-build.json" "$ATUNE_STAGE/artifacts" \
             "$plugin_consumer/plugin-validation.json" "$GITHUB_SHA" <<'PY'
           import hashlib
@@ -819,9 +817,7 @@ jobs:
           # the isolated PEP 517 install below performs the actual Cargo build.
           "$build_venv/bin/maturin" sdist --manifest-path crates/atune_py/Cargo.toml --out "$ATUNE_STAGE/artifacts"
 
-      # pyright-python runs the first `node` on PATH, and a self-hosted runner's
-      # system Node can predate pyright's syntax; no `cache` input, so no Actions
-      # storage.
+      # pyright needs Node 26; leave setup-node caching disabled.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "26.13.1"
@@ -840,6 +836,7 @@ jobs:
             -r "$PYTHON_RUNTIME_REQUIREMENTS"
           "$wheel_venv/bin/python" -m pip install --disable-pip-version-check --no-deps "$wheel"
           "$wheel_venv/bin/python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
+          PYTHONPATH='' "$wheel_venv/bin/python" .github/release/check_installed_wheel_identity.py "$wheel"
           sdist_venv="$RUNNER_TEMP/atune-release-sdist-venv"
           python -m venv --clear --without-pip "$sdist_venv"
           "$sdist_venv/bin/python" -m ensurepip --upgrade --default-pip
@@ -918,6 +915,7 @@ jobs:
           PIP_FIND_LINKS="$builder_wheels" PIP_NO_INDEX=1 "$sdist_venv/bin/python" -m pip install \
             --disable-pip-version-check --no-deps "$sdist"
           "$sdist_venv/bin/python" -c 'import atune, atune.samplers, atune.schedulers, atune.pb2; print(atune.__file__)'
+          PYTHONPATH='' "$sdist_venv/bin/python" .github/release/check_installed_wheel_identity.py "$sdist"
           "$sdist_venv/bin/python" -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: \
             -r "$PYTHON_TYPING_REQUIREMENTS"
           sdist_fixture="$(mktemp -d "$RUNNER_TEMP/atune-sdist-typing-fixture.XXXXXX")"
@@ -1005,19 +1003,29 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --all-features --no-deps
+          RUSTDOCFLAGS='-D warnings -Zunstable-options --html-no-source' \
+            cargo +"$RUST_NIGHTLY" doc --locked --workspace --all-features --no-deps
           test -s "$CARGO_TARGET_DIR/doc/atune/index.html"
-          # The live demo is the root and the fixture gallery its `gallery/`
-          # child; `--dist` empties its destination, so root first.
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          export RUSTFLAGS="--remap-path-prefix=$cargo_home/registry/src=/cargo/registry/src \
+            --remap-path-prefix=$cargo_home/git/checkouts=/cargo/git/checkouts \
+            --remap-path-prefix=$rustup_home=/rustup \
+            --remap-path-prefix=$GITHUB_WORKSPACE=/atune"
+          # `--dist` empties the destination, so build the root before gallery.
           (
             cd crates/atune_showcase
-            trunk build index.html --release --locked --dist "$ATUNE_STAGE/docs/demo" --public-url ./
+            RUSTUP_TOOLCHAIN="$GUI_RUST" trunk build index.html --release --locked --dist "$ATUNE_STAGE/docs/demo" --public-url ./
           )
           (
             cd crates/atune_gui
-            trunk build index.html --release --locked --dist "$ATUNE_STAGE/docs/demo/gallery" --public-url ./
+            RUSTUP_TOOLCHAIN="$GUI_RUST" trunk build index.html --release --locked --dist "$ATUNE_STAGE/docs/demo/gallery" --public-url ./
           )
           bash crates/atune_showcase/scripts/check_demo_tree.sh "$ATUNE_STAGE/docs/demo"
+          if grep -rlaF -e "$HOME" -e "$GITHUB_WORKSPACE" "$ATUNE_STAGE/docs/demo"; then
+            echo "::error::a staged demo file embeds a runner path"
+            exit 1
+          fi
           cp crates/atune_bench/bench/benchmark.html "$ATUNE_STAGE/docs/benchmark.html"
 
       - name: assemble and validate the documentation site
@@ -1113,7 +1121,7 @@ jobs:
           cargo dev check-api-links --doc-dir "$CARGO_TARGET_DIR/doc" --site-dir "$ATUNE_STAGE/docs/site"
 
       # Keep this binary/version and the measured exclusions aligned with the
-      # documentation workflow's offline gate. The assembled site lives below
+      # documentation workflow's offline check. The assembled site lives below
       # the checkout, so pass its absolute path to the same action.
       - name: no broken internal documentation link
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2
@@ -1685,7 +1693,7 @@ jobs:
               "schema": "atune-provenance-policy/v1",
               "commit": sys.argv[2],
               "ref": sys.argv[3],
-              "hosted_attestation": "not produced by this read-only rehearsal; protected OIDC attestation is a maintainer publication gate",
+              "hosted_attestation": "not produced by this rehearsal; protected OIDC attestation is required for maintainer publication",
               "signing": "no repository-held signing key",
               "subjects": subjects,
           }
@@ -1856,17 +1864,13 @@ jobs:
             cat "$ATUNE_STAGE/rollback-rehearsal.json"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # The final evidence bundle is the only assembled output retained as a
-      # release candidate. Per-matrix wheel and cargo-deny artifacts are
-      # immutable, bounded-retention transport inputs; they are not publication
-      # outputs. Artifact v4 names are immutable; the run ID binds this bundle
-      # to the exact dispatch and its commit, while publication remains a
-      # separate maintainer-authorized action.
+      # Final evidence stays attempt-specific; the short-lived inputs are
+      # transport only. Publication remains a separate authorized action.
       - name: retain one immutable staging evidence bundle
         if: ${{ always() && env.ATUNE_STAGE != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-staging-evidence-${{ github.run_id }}
+          name: release-staging-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.ATUNE_STAGE }}
           if-no-files-found: error
           retention-days: ${{ env.EVIDENCE_RETENTION_DAYS }}

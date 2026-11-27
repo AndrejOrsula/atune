@@ -602,7 +602,7 @@ fn later_cycles_breed_instead_of_promoting() {
     );
 }
 
-// ---- in-flight promotions ------------------------------------------------
+// --- in-flight promotions ------------------------------------------
 
 /// Drives bracket 0 of a `[1, 3, 9]` ladder to its promoting rung with exactly
 /// one bottom survivor evaluated: trials 0..9 are asked at the bottom fidelity,
@@ -1124,7 +1124,7 @@ fn restoring_a_foreign_blob_is_an_error() {
         Err(error::Error::Incompatible { .. })
     ));
     // A v1 blob predates the ladder identity, so it is refused by the version
-    // gate rather than adopted with an unknown shape.
+    // version check rather than adopted with an unknown shape.
     let v1 = StateBlob::new("dehb", 1, serde_json::json!({}));
     assert!(matches!(
         dehb.restore_state(&v1),
@@ -1682,7 +1682,7 @@ fn a_reopened_dehb_study_continues_identically() {
     assert_ne!(
         reference[..HALF],
         reference[HALF..],
-        "the stateful sampler must be non-constant for the test to bite"
+        "the stateful sampler must vary for the test to catch a lost restore"
     );
     assert_eq!(
         resumed, reference,
@@ -1691,7 +1691,7 @@ fn a_reopened_dehb_study_continues_identically() {
 }
 
 /// DEHB paired with the Hyperband scheduler over the same ladder — the intended
-/// deployment. The pairing runs cleanly and the multi-fidelity gating fires.
+/// deployment. The pairing runs successfully and prunes at multiple fidelities.
 #[test]
 fn dehb_pairs_with_the_hyperband_scheduler() {
     let study = Study::builder()
@@ -1719,7 +1719,7 @@ fn dehb_pairs_with_the_hyperband_scheduler() {
     );
     assert!(
         states.contains(&TrialState::Pruned),
-        "the paired Hyperband scheduler must gate at least one trial"
+        "the paired Hyperband scheduler must prune at least one trial"
     );
     // A pruned trial still fed DE selection with its adopted last intermediate,
     // so the best value found is finite and real.

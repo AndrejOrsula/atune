@@ -176,15 +176,13 @@ impl Cmaes {
 
     /// Turns **separable** mode (sep-CMA-ES) on or off (off by default).
     ///
-    /// Ros & Hansen, *A Simple Modification in CMA-ES Achieving Linear Time and
-    /// Space Complexity*, PPSN 2008: the covariance is constrained to be
-    /// diagonal and its rank-μ learning rate `c_μ` is multiplied by
-    /// `(d + 2)/3`, so it adapts faster on separable problems and never needs an
-    /// eigendecomposition. `c₁` keeps the full model's rank-one rate, as the
-    /// reference `cmaes` library's `SepCMA` does. Optuna's `use_separable_cma=True`.
-    /// One departure, as pycma does: the scaled `c_μ` is capped at `1 − c₁`,
-    /// so the covariance decay stays non-negative. The two match wherever the
-    /// cap does not bind; it binds only for large populations relative to `d`.
+    /// Uses a diagonal covariance, multiplying the rank-μ learning rate `c_μ`
+    /// by `(d + 2)/3` (Ros & Hansen, *A Simple Modification in CMA-ES Achieving
+    /// Linear Time and Space Complexity*, PPSN 2008). The rank-one rate `c₁`
+    /// stays unchanged, matching `SepCMA` and Optuna's
+    /// `use_separable_cma=True`. As in pycma, `c_μ` is capped at `1 − c₁` to
+    /// keep covariance decay non-negative; the cap binds only for large
+    /// populations relative to `d`.
     /// See the [module documentation](super#opt-in-settings).
     ///
     /// # Errors
@@ -215,15 +213,12 @@ impl Cmaes {
 
     /// Turns **CMA-ES with margin** on or off (off by default).
     ///
-    /// Hamano, Saito, Nomura & Shirakawa, *CMA-ES with Margin:
+    /// Follows Hamano, Saito, Nomura & Shirakawa, *CMA-ES with Margin:
     /// Lower-Bounding Marginal Probability for Mixed-Integer Black-Box
-    /// Optimization*, GECCO 2022; Optuna's `with_margin=True`. Integer axes
-    /// and stepped float axes join the CMA-ES-driven dimensions, and after
-    /// every generation the probability of sampling outside the mean's cell on
-    /// each of them is kept at or above `α = 1/(d·λ)`, so a discrete parameter
-    /// cannot freeze while the continuous ones converge. Categoricals and
-    /// booleans stay independent draws. See the [module
-    /// documentation](super#opt-in-settings).
+    /// Optimization*, GECCO 2022, and Optuna's `with_margin=True`. Integer and
+    /// stepped-float axes are adapted with CMA-ES. After each generation, the
+    /// probability of sampling outside the mean's cell stays at least
+    /// `α = 1/(d·λ)`. Categorical and boolean axes remain independent draws.
     ///
     /// # Errors
     ///
@@ -248,15 +243,13 @@ impl Cmaes {
 
     /// **Warm starts** the search from a related study's trials (WS-CMA-ES).
     ///
-    /// Nomura, Watanabe, Akimoto, Ozaki & Onishi, *Warm Starting CMA-ES for
-    /// Hyperparameter Optimization*, AAAI 2021; Optuna's `source_trials`. The
-    /// completed single-objective trials with a finite value are kept; at the
-    /// first sample, those whose parameter and recorded-distribution name sets
-    /// exactly match the live search space and whose values fit its support are
-    /// ranked under the live study's direction, and
-    /// the best [`WARM_START_GAMMA`] of them give the initial mean, step size
-    /// and covariance (see the [module documentation](super#opt-in-settings)),
-    /// replacing the box centre, [`with_initial_sigma`](Cmaes::with_initial_sigma)
+    /// Follows Nomura, Watanabe, Akimoto, Ozaki & Onishi, *Warm Starting CMA-ES
+    /// for Hyperparameter Optimization*, AAAI 2021, and Optuna's
+    /// `source_trials`. At the first sample, it ranks completed single-objective
+    /// trials with finite values whose parameter and distribution names match
+    /// the live space and whose values fit its support. The best
+    /// [`WARM_START_GAMMA`] initialize the mean, step size, and covariance,
+    /// replacing the box center, [`with_initial_sigma`](Cmaes::with_initial_sigma),
     /// and `C = I`.
     ///
     /// # Errors
@@ -665,37 +658,17 @@ impl Sampler for Cmaes {
         Random::new().draw(trial.sampler_seed, name, dist)
     }
 
-    /// Admits the finished trial's offspring to the current generation and, when
-    /// the generation is full, runs the update.
+    /// Adds the finished offspring to its generation, updating CMA-ES when the
+    /// generation is full. It always removes the pending offspring first.
     ///
-    /// The trial's in-flight offspring is taken **unconditionally and first**, so
-    /// every path out of this method releases it and the pending map cannot grow
-    /// with trials that ended without contributing (the leak a review
-    /// found in DEHB). The offspring then joins the generation only if all of
-    /// the following hold; otherwise it is dropped, which is never an error:
-    ///
-    /// - it belongs to the **current** generation. An offspring drawn before a
-    ///   generation boundary and told after it was sampled from a distribution
-    ///   that no longer exists; scoring it against the new one would attribute a
-    ///   fitness to the wrong `N(m, σ²C)`. Unreachable under a single worker.
-    /// - the study is single-objective and the trial carries a value;
-    /// - the loss is **finite**. `NaN` is the diverged run and `±∞` the standard
-    ///   report of a blown-up configuration; either would propagate through the
-    ///   weighted recombination into the mean, the paths and the covariance, and
-    ///   from there into the JSON state blob, which then refuses to encode
-    ///   it. Refusing it here is what makes the module's "nothing
-    ///   non-finite reaches the blob" true at the source rather than only at the
-    ///   sanitizer.
-    /// - the trial **evaluated the driven coordinates that were bred**. The study
-    ///   loop samples every trial, including one created from a
-    ///   [`TrialTemplate`](atune_core::trial::TrialTemplate) (enqueued, retried
-    ///   or forked by PBT) whose fixed values then override the drawn ones —
-    ///   DEHB's poisoned-population bug. The check re-derives each driven value
-    ///   forward through `from_unit` (exact: the same pure function on the same
-    ///   input, where `to_unit` would need a tolerance) and compares it to the
-    ///   record. Non-driven parameters are deliberately **not** compared: they
-    ///   are not part of the distribution CMA-ES adapts, so an override there
-    ///   leaves the fitness a perfectly valid sample of the driven coordinates.
+    /// Offspring are discarded without error unless they belong to the current
+    /// generation, carry a finite single-objective loss, and the trial evaluated
+    /// the driven coordinates that were sampled. Non-finite losses would corrupt
+    /// the update and cannot be serialized. Driven values are checked by mapping
+    /// their coordinates back through `from_unit` and comparing the recorded
+    /// values exactly. This catches enqueued, retried, or forked trials whose
+    /// fixed values override the sample. Other parameters do not affect the
+    /// adapted distribution.
     ///
     /// # Errors
     ///
@@ -729,14 +702,10 @@ impl Sampler for Cmaes {
         Ok(())
     }
 
-    /// The whole CMA-ES machine as a versioned blob — mean, `σ`, `C`, the cached
-    /// `B`/`D`, both evolution paths, the generation counter, the current
-    /// generation's scored offspring and the in-flight offspring map.
-    ///
-    /// `C^(−1/2)` is deliberately **not** persisted: it is an exact function of
-    /// `B` and `D` through this crate's own loops, so recomputing it on restore
-    /// is bit-identical and saves a `dim²` block in a blob the loop rewrites
-    /// after every trial.
+    /// Encodes the mean, `σ`, covariance `C`, cached `B`/`D`, evolution paths,
+    /// generation, scored offspring, and in-flight offspring in a versioned
+    /// blob. `C^(−1/2)` is recomputed from `B` and `D` on restore, saving a
+    /// `dim²` block while preserving bit-identical results.
     ///
     /// # Errors
     ///
@@ -745,10 +714,8 @@ impl Sampler for Cmaes {
     /// serialized.
     fn state(&self) -> Result<Option<SamplerState>> {
         let state = self.lock_state()?;
-        // An initialized machine owns its equations even if a builder is
-        // later applied to the live sampler's configuration, so its own
-        // setting picks the version and the configuration it ran under can
-        // restore it; a blank machine follows the configuration.
+        // An initialized machine's equations determine its version; a blank
+        // machine uses the current configuration.
         let optuna_init = if state.initialised {
             state.settings.optuna_init
         } else {
@@ -762,36 +729,20 @@ impl Sampler for Cmaes {
         Ok(Some(StateBlob::encode(STATE_KIND, version, &*state)?))
     }
 
-    /// Rebuilds the CMA-ES machine from a persisted blob so a reopened study
-    /// continues identically.
+    /// Restores persisted CMA-ES state after validating it. The blob preserves
+    /// accumulated covariance and evolution paths, which cannot be reconstructed
+    /// from trial records.
     ///
-    /// This is the seam CMA-ES exists to test: the covariance and the evolution
-    /// paths are accumulated history that **cannot** be recomputed from the trial
-    /// record, so a resume that lost them would keep running and silently search
-    /// a different landscape.
-    ///
-    /// The blob is validated before it is adopted — never trusted (the second
-    /// trap the DEHB review left behind). Everything checkable without the
-    /// live space is checked here: the producer and version, the **dimension**
-    /// (bounded by [`MAX_DIMENSION`] *before* any other branch, because it is
-    /// what every allocation below is sized from), the structural consistency of
-    /// every persisted vector against that dimension,
-    /// <code>2 ≤ μ·2 ≤ λ ≤ [MAX_POPULATION]</code>, a strictly positive finite `σ`,
-    /// strictly positive axis scales, that every float is finite, that the
-    /// cached eigendecomposition is not stamped in the *future* of the
-    /// generation counter (which would freeze the lazy update and leave `B`,
-    /// `D` and `C^(−1/2)` describing a covariance that kept moving), that a blob
-    /// claiming to be **uninitialised** really is blank rather than carrying a
-    /// distribution the flag would have exempted from every check, and that the
-    /// recorded `λ` matches an explicitly configured one, and that the opt-in
-    /// settings (active, separable, margin, Optuna initialization) match the configured ones, with
-    /// margin's axis scaling and separable mode's diagonal covariance shaped
-    /// accordingly. The one thing that
-    /// cannot be checked here is the identity of the **driven parameters**,
-    /// because the framework restores state before any space is known; that
-    /// check runs at the first
-    /// [`sample_relative`](Sampler::sample_relative) instead, and is equally a
-    /// typed [`Error::Sampler`].
+    /// Validation checks the producer and version, dimension (at most
+    /// [`MAX_DIMENSION`]), vector shapes, <code>2 ≤ μ·2 ≤ λ ≤ [MAX_POPULATION]</code>,
+    /// positive finite `σ` and axis scales, finite values, and a cached
+    /// eigendecomposition no newer than the generation. It also checks that an
+    /// uninitialized state is blank and that configured population size and
+    /// options (active, separable, margin, and Optuna initialization) match the
+    /// saved state. Margin scales and separable covariance shape must also
+    /// match. Driven parameter names are checked on the first
+    /// [`sample_relative`](Sampler::sample_relative), after the study space is
+    /// known.
     ///
     /// # Errors
     ///
@@ -814,18 +765,16 @@ impl Sampler for Cmaes {
         blob.ensure_schema(STATE_KIND, version, "sampler state")?;
         let mut restored: CmaesState = blob.decode()?;
         restored.validate(&self.config)?;
-        // `C^(-1/2)` is derived, not persisted; rebuild it before the state goes
-        // live so no sampling path can meet an empty one.
+        // Rebuild derived `C^(-1/2)` before making the state live.
         restored.inv_sqrt = linalg::inv_sqrt(&restored.basis, &restored.scales, restored.dim);
         let mut state = self.lock_state()?;
         *state = restored;
         Ok(())
     }
 
-    /// A no-op: CMA-ES's randomness is keyed on
-    /// [`TrialMeta::sampler_seed`](atune_core::trial::TrialMeta::sampler_seed)
-    /// and the study seed, so there is no auxiliary stream for a reseed to move —
-    /// the same argument [`Tpe`](crate::Tpe) and [`Dehb`](crate::Dehb) document.
+    /// No-op. Draws use the study and
+    /// [`TrialMeta::sampler_seed`](atune_core::trial::TrialMeta::sampler_seed),
+    /// with no separate random stream.
     fn reseed(&self, _seed: u64) {}
 }
 

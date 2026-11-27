@@ -54,7 +54,7 @@ def Carbs(*, n_startup_trials: int | None = None, n_candidates: int = 24, search
     """
 
 def CmaEs(*, sigma0: float | None = None, popsize: int | None = None, use_separable_cma: bool = False, with_margin: bool = False, active: bool = False, optuna_init: bool = True, source_trials: Sequence[Any] | None = None) -> Sampler:
-    """The in-house CMA-ES sampler (`atune.samplers.CmaEs`).
+    """The CMA-ES sampler (`atune.samplers.CmaEs`).
 
     The reference continuous black-box optimizer: it learns the shape of the
     landscape into a covariance matrix. `sigma0` is the initial global
@@ -121,44 +121,22 @@ def GpEi(*, n_startup_trials: int | None = None, n_candidates: int = 512, refine
 def Grid(search_space: dict[str, Sequence[Any]]) -> Sampler:
     """The exhaustive grid sampler (`atune.samplers.Grid`).
 
-    Walks every point of a finite space, once each, in a fixed order: trial `n`
-    gets grid point `n`, with the **last-declared parameter varying fastest**. It
-    is stateless (the point is computed from the trial number, so 16 workers cover
-    the grid exactly once and a resumed study picks up where the numbering left
-    off), and it **ends**: once every point has been handed out `optimize` returns
-    normally instead of raising, so `n_trials` larger than the grid — or no
-    `n_trials` at all — runs the grid and stops.
+    Tries every combination once in a fixed order, with the last-declared
+    parameter in `search_space` changing fastest. Trial numbers determine grid
+    points, so workers and resumed studies follow the same order. Once the grid is
+    exhausted, `optimize` stops normally. The final ask has already created a
+    durable record, so exhaustion leaves one trailing `failed` trial with error
+    `search space exhausted`. It has no parameters or value, is ignored by
+    `best_trial` and `best_value`, appears in `study.trials` and
+    `get_trials(states=...)`, and counts toward `max_trials`.
 
-    **Expect one trailing `failed` trial**, whose error is `search space
-    exhausted`. The ask that discovers the end has already created its trial record
-    durably (creation and the lifecycle reservation are one atomic step), so the
-    record cannot be withdrawn and is finished `failed` with the reason recorded. It
-    carries no parameters and no value, no sampler ever sees it, and `best_trial`
-    and `best_value` ignore it — but `study.trials` lists it, `get_trials(states=…)`
-    returns it, and it counts against `max_trials`. A four-point grid therefore
-    leaves five records, four of them `complete`.
-
-    `search_space` is a dict of `name -> choices`, as Optuna's
-    `GridSampler(search_space)` takes it — a grid cannot be enumerated before its
-    space is known. There is no
-    `seed`: the order is fixed, not random.
-
-    **Each axis is a categorical over the values given, so the objective must
-    suggest that parameter with `suggest_categorical(name, choices)` and the same
-    choices in the same order.** One rule rather than an inference from the
-    values' Python types: a `[16, 32, 64]` axis guessed into an integer range
-    would silently stop matching a `suggest_categorical`, and a `[1, 2, 3]` axis
-    guessed the other way would silently stop matching a `suggest_int` — the grid
-    would then be quietly ignored for that parameter, which is the one outcome
-    worth engineering against. As a categorical it either matches the objective's
-    own distribution or raises. The numbers survive the round trip: a categorical
-    over numeric choices reads back out of
-    `params` as `int`/`float`, under the rule
-    `categorical_value` documents.
-
-    A continuous parameter cannot be gridded and an empty choice list is
-    rejected, both as the core's own error; so is a space whose point count
-    exceeds the core's `MAX_GRID_POINTS` ceiling.
+    Give `search_space` as a dict of parameter names to choice lists. Each axis
+    is categorical. The objective must use `suggest_categorical` with the same
+    choices in the same order. On retrieval, `params`
+    keeps numeric choices as `int` or `float`, as
+    `categorical_value` documents. Grid has
+    no seed because its order is fixed. Empty lists and grids above the point
+    limit raise an error.
     """
 
 def Nsga2(*, population_size: int = 50, crossover_eta: float = 20.0, mutation_eta: float = 20.0, swapping_prob: float = 0.5, mutation_prob: float | None = None) -> Sampler:
@@ -211,33 +189,28 @@ def Qmc(*, qmc_type: str = "sobol", scramble: bool = False, seed: int | None = N
 def Random(*, seed: int | None = None) -> Sampler:
     """The uniform-random sampler (`atune.samplers.Random`).
 
-    `seed` is **not** the reproducibility knob and passing it raises: determinism
-    is governed by the *study* seed passed to `create_study(seed=...)`, from which
-    every per-trial sampler seed is derived (see
+    Set `seed` on `create_study`. Atune derives each trial's sampler seed from
+    it. A non-`None` sampler `seed` raises (see
     [Determinism](https://andrejorsula.github.io/atune/latest/concepts/determinism/)).
-    The keyword is kept in the signature purely so that mistake can be answered
-    with that sentence instead of being ignored.
     """
 
 def Tpe(*, seed: int | None = None, n_startup_trials: int = 10, n_ei_candidates: int = 24, gamma: float = 0.25, prior_weight: float = 1.0, constant_liar: bool = True, constraints: bool = False, multivariate: bool = True, discrete_kernels: bool = True, log_scoring: bool = True, hssp: bool = False, linear_split: bool = True, optuna_bandwidth: bool = True, sharpening: bool = True) -> Sampler:
     """The Tree-structured Parzen Estimator sampler (`atune.samplers.Tpe`).
 
-    The knobs map one-for-one onto the core `Tpe` builder and share its
-    defaults. `seed` raises for the same reason as `random`'s: TPE here is
-    seeded per trial number from the study seed, so it is single-worker
-    deterministic and replayable (the history-dependent-sampler clause) and a
-    per-sampler seed could only contradict that.
-    `constraints=True` opts into feasibility-first splits using the canonical
-    values recorded by `Trial.set_constraint`; default False ignores them.
-    `hssp=True` opts into Optuna 5's multi-objective split with hypervolume
-    subset selection; default False samples multi-objective studies uniformly.
-    `multivariate`, `discrete_kernels`, `log_scoring`, `linear_split`,
-    `optuna_bandwidth` and `sharpening` default to True (one joint mixture of
-    product kernels, grid-mass and Aitchison–Aitken kernels, log-space scoring,
-    the `TPESampler` default split `min(ceil(0.1·n), 25)`, which ignores
-    `gamma`, Optuna's per-estimator numeric bandwidths, and, with
-    `multivariate`, candidates and scoring from dimension-aware sharpened
-    kernels). They became defaults together; passing False for all six
-    reproduces the earlier default's seeded trajectory, and False for one
-    turns that ingredient back to its earlier behavior.
+    Options use the core TPE defaults. Set `seed` on `create_study` to derive
+    each trial's sampler seed. With `constraints=True`, feasible trials come
+    first when atune forms the good and bad sets. With `hssp=True`, multi-objective
+    studies use hypervolume subset selection.
+
+    Constraints default to `False`. When enabled, feasibility orders trials for
+    the good/bad split. TPE then scores candidates with its density ratio.
+    `hssp=False` leaves multi-objective studies on uniform random sampling.
+    Enabling it uses nondomination and hypervolume subset selection.
+    These six options default to `True`: `multivariate`, `discrete_kernels`,
+    `log_scoring`, `linear_split`, `optuna_bandwidth`, and `sharpening`.
+    Other defaults are 10 startup trials, 24 candidates, `gamma=0.25`,
+    `prior_weight=1.0`, and `constant_liar=True`.
+    The default linear split uses `min(ceil(0.1·n), 25)` and ignores `gamma`
+    (which it still validates). Setting all six options to `False` restores the
+    earlier default seeded trajectory.
     """

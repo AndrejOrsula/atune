@@ -140,6 +140,29 @@ pub fn items_including_tests(file: &syn::File) -> Vec<&Item> {
     flat
 }
 
+/// Attributes attached to a Rust item.
+#[must_use]
+pub fn item_attributes(item: &Item) -> &[Attribute] {
+    match item {
+        Item::Const(item) => &item.attrs,
+        Item::Enum(item) => &item.attrs,
+        Item::ExternCrate(item) => &item.attrs,
+        Item::Fn(item) => &item.attrs,
+        Item::ForeignMod(item) => &item.attrs,
+        Item::Impl(item) => &item.attrs,
+        Item::Macro(item) => &item.attrs,
+        Item::Mod(item) => &item.attrs,
+        Item::Static(item) => &item.attrs,
+        Item::Struct(item) => &item.attrs,
+        Item::Trait(item) => &item.attrs,
+        Item::TraitAlias(item) => &item.attrs,
+        Item::Type(item) => &item.attrs,
+        Item::Union(item) => &item.attrs,
+        Item::Use(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
 /// Appends `items` and the contents of their inline modules to `flat`.
 fn push_items<'a>(items: &'a [Item], skip_tests: bool, flat: &mut Vec<&'a Item>) {
     for item in items {
@@ -155,7 +178,7 @@ fn push_items<'a>(items: &'a [Item], skip_tests: bool, flat: &mut Vec<&'a Item>)
     }
 }
 
-/// Is this item gated on `#[cfg(test)]`?
+/// Is this item compiled only for tests (`#[cfg(test)]`)?
 #[must_use]
 pub fn is_test_gated(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
@@ -171,8 +194,8 @@ pub fn is_test_gated(attrs: &[Attribute]) -> bool {
 /// Only the single-feature form is understood. Anything else — an `all(…)`, an
 /// `any(…)`, a `not(…)`, a `target_os` — returns `Ok(None)` with the attribute
 /// still present, which the caller must treat as unclassifiable rather than as
-/// "no gate": publishing a conditional item as unconditional is exactly the kind
-/// of invented structure a generator must never emit.
+/// unconditional. Otherwise the page could claim availability the code does not
+/// promise.
 #[must_use]
 pub fn cfg_feature(attrs: &[Attribute]) -> Option<String> {
     attrs.iter().find_map(|attr| {
@@ -288,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn a_feature_gate_is_read_off_the_re_export() {
+    fn a_feature_condition_is_read_from_the_re_export() {
         let files = super::walk("test", "crates/atune/src").unwrap();
         let facade = files
             .iter()

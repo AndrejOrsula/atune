@@ -1,13 +1,13 @@
-//! Sequential ask/suggest/tell overhead; full runs require owner authorization.
+//! Measures sequential ask/suggest/tell overhead. Full runs require owner
+//! authorization.
 //!
-//! Two arms share one harness. `--sampler random` (the default) is the storage
+//! Both arms use the same harness. `--sampler random` (the default) is the storage
 //! arm: `Random`, a constant zero objective, protocol
 //! `random-ask-suggest-tell-zero-v1`. `--sampler tpe` is the TPE per-ask scale
 //! arm: univariate `Tpe` (the earlier default, every promoted setting off, as
 //! the protocol was recorded), objective `x²`, protocol
-//! `tpe-ask-suggest-tell-square-v1`; the timed window is the last
-//! trials of each count, so a row reads as the per-ask cost of TPE once that
-//! many trials are in the history.
+//! `tpe-ask-suggest-tell-square-v1`. For each count, it times the final
+//! `min(N, max(100, N / 100))` asks.
 
 use atune::objective::Outcome;
 use atune::sampler::{Random, Sampler, Tpe};

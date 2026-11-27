@@ -1,20 +1,19 @@
 //! Open a storage backend from a spec string.
 //!
-//! One shared front door — [`open_storage`] — that turns a short, human-typed
-//! spec (`":memory:"`, a `*.atj` path, a `*.db`/`*.sqlite` path) into an
-//! `Arc<dyn Storage>`. It is the seam the Python bindings, `atune import` and
-//! `atune serve` all route through, so that "how a study file's name selects a
-//! backend" is decided in exactly one place.
+//! [`open_storage`] turns a short spec (`":memory:"`, a `*.atj` path, or a
+//! `*.db`/`*.sqlite` path) into an `Arc<dyn Storage>`. The Python bindings,
+//! `atune import`, and `atune serve` use this function to select a backend from
+//! the study spec.
 //!
-//! Every arm is feature-gated so that **every** feature combination compiles:
+//! Each backend arm compiles only when its required feature is enabled:
 //! the `:memory:` arm is always present ([`MemStorage`] lives in `atune_core`
 //! and is `wasm32`-clean), the `*.atj` arm needs `system`, the `SQLite` arm
 //! needs `sqlite`, and the `atune://host:port` arm needs `remote`. A spec that
 //! names a backend this build was compiled without is a *typed* error naming
-//! the missing feature, not a compile error. The ordinary wasm gate excludes
-//! `JournalStorage`, `SqliteStorage`, and `RemoteStorage`; explicitly enabling
-//! `remote` on `wasm32-unknown-unknown` is compile-only because that target's
-//! `std::net` operations fail at runtime.
+//! the missing feature, not a compile error. Without `system`, `sqlite`, or
+//! `remote`, the corresponding backend arm is absent. On
+//! `wasm32-unknown-unknown`, enabling `remote` only allows compilation; TCP calls
+//! fail at runtime.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -322,7 +321,7 @@ fn open_remote(spec: &str) -> crate::Result<Arc<dyn Storage>> {
 /// - `sqlite:///x.db` (and the `sqlite+pysqlite://` driver spelling) — a path
 ///   wearing a scheme. The message names the plain path, but only for an atune
 ///   study or a new file: the database behind an Optuna URL is usually Optuna's
-///  own, which atune refuses, so it also names the import route.
+///   own, which atune refuses, so it also names the import route.
 /// - `postgresql://…`, `mysql://…` and their relatives — a server atune has no
 ///   backend for and will not grow one. The message names the export route
 ///   instead of leaving the reader to guess there is one.

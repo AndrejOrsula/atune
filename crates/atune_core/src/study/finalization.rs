@@ -213,7 +213,7 @@ pub(crate) struct FinalizationRuntime {
     state: Mutex<State>,
     /// Signalled after every `state` change a waiting seam admission must
     /// observe: finalization release, callback entry and exit, and seam-call
-    /// exit (replaces the `yield_now` spin).
+    /// exit.
     changed: Condvar,
     /// Independent of `state`: callback unwinding can poison that mutex, but
     /// absent-baseline callbacks must still block future local work.
@@ -314,8 +314,7 @@ impl FinalizationRuntime {
         }
     }
 
-    /// Blocks until the active finalizer leaves user callback code or
-    /// releases, however long that takes.
+    /// Blocks until the active finalizer leaves user callback code or releases.
     ///
     /// For a seam call that met backpressure while the finalizer ran a
     /// callback: the caller retries admission afterwards instead of spinning.

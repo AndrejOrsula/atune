@@ -191,7 +191,7 @@ enum CleanupIntent {
     Retire,
 }
 
-// OPEN accepts one cleanup intent; CLOSE_CLAIMED permanently gates finalizing.
+// OPEN accepts one cleanup intent; CLOSE_CLAIMED permanently prevents finalizing.
 const OPEN: u8 = 0;
 const CLOSE_PENDING: u8 = 1;
 const RETIRE_PENDING: u8 = 2;
@@ -238,7 +238,7 @@ impl Drop for ParkedFrame<'_> {
             }
         } else {
             // This cannot occur through healthy transitions, but do not lose
-            // the context or skip the independent cleanup gate.
+            // the context or skip the independent cleanup state transition.
             *slot = ParkedSlot::Closed;
             true
         };
@@ -428,8 +428,8 @@ impl ParkedTrial {
 
 impl Drop for ParkedTrial {
     fn drop(&mut self) {
-        // This independent gate handles a poisoned slot without inspecting its
-        // contents. The slot field then drops before `finalizer`, preserving
+        // This independent state transition handles a poisoned slot without
+        // inspecting its contents. The slot field then drops before `finalizer`, preserving
         // the erased context's borrow of the retained core Study.
         self.request_close();
         self.finalize_pending_close();

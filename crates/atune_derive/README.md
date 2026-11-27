@@ -1,11 +1,11 @@
 # `atune_derive`
 
-Procedural macros re-exported by [`atune`](https://crates.io/crates/atune).
+Derive macros re-exported by [`atune`](https://crates.io/crates/atune).
 
 ## `#[derive(Space)]`
 
-Turns a flat configuration struct into a typed search space. The string DSL
-and derive macro both use the same `SpaceSchema` and `Distribution` engine.
+Turns a configuration struct into a typed search space using the same
+`SpaceSchema` and `Distribution` engine as the string DSL.
 
 ```rust
 use atune::Space;
@@ -21,19 +21,20 @@ struct Ppo {
 ```
 
 Ranges can grow during a study, for example
-`#[space(range = 0.0..=10.0, open = up, limit = ..=200.0)]`; `around`, `times`,
-`plus`, and `sides` also declare growth policies. The generated `Space`
-implementation provides `schema()`, `decode(&Assignment)`, `encode(&self)`,
-and `policy()`.
+`#[space(range = 0.0..=10.0, open = up, limit = ..=200.0)]`. `around`, `times`,
+`plus`, and `sides` also declare growth policies. Generated methods are
+`schema()`, `decode(&Assignment)`, `encode(&self)`, and `policy()`.
 
-Use `#[space(crate = path)]` to override generated code's default `::atune`
-path. The full grammar, field mapping, and compile-time errors are in the
+Use `#[space(crate = path)]` to override the default `::atune` path. The grammar,
+field mapping, and compile-time errors are in the
 [search-space reference](https://andrejorsula.github.io/atune/latest/reference/space-dsl/).
 
-## Don't depend on this crate directly
+<a id="dont-depend-on-this-crate-directly"></a>
 
-Generated code refers to `::atune`. Depend on the facade, which re-exports
-`#[derive(Space)]` and the `Space` trait.
+## Depend on `atune` instead
+
+Generated code refers to `::atune`; depend on the facade for the re-exported
+derive macro and `Space` trait.
 
 ## Compatibility
 
