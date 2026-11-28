@@ -12,10 +12,28 @@
 
 ## Install
 
+Python 3.10+:
+
 ```sh
-pip install atune         # Python 3.10+
-cargo add atune           # Rust 1.92+
-cargo install atune_cli   # the `atune` command
+pip install atune
+```
+
+Rust 1.92+:
+
+```sh
+cargo add atune
+```
+
+The `atune` command on Linux and macOS:
+
+```sh
+curl -LsSf https://github.com/AndrejOrsula/atune/releases/latest/download/install.sh | sh
+```
+
+The `atune` command on Windows (PowerShell):
+
+```powershell
+irm https://github.com/AndrejOrsula/atune/releases/latest/download/install.ps1 | iex
 ```
 
 ## Python

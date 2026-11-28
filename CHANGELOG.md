@@ -46,6 +46,11 @@ No release has shipped yet. See the
   controllers and `AtuneError` subclasses. `RetryableError` means the error
   can be retried. `OutcomeUncertainError` means the commit outcome is unknown.
 - Seeded decisions are bit-reproducible and checked between Rust and Python.
+- Each GitHub release carries prebuilt `atune` binaries for Linux and macOS
+  on x86_64 and aarch64, and for Windows on x86_64; the Linux builds are
+  static. `install.sh` (Linux and macOS) and `install.ps1` (Windows) pick the
+  archive for the machine, check its SHA-256 digest and install the binary
+  into `~/.local/bin`.
 
 ### Changed
 

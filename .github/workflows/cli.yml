@@ -1,0 +1,145 @@
+name: CLI binaries
+
+# Build the `atune` command for each hosted platform. A published release gets
+# the archives, their SHA-256 files and the installers `install.sh` and
+# `install.ps1` as assets; the installers download the archives from there. A manual run builds and checks the archives only.
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+# Serialize same-ref runs without cancelling an active build.
+concurrency:
+  group: "${{ github.workflow }} @ ${{ github.ref }}"
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  LC_ALL: C
+  RUST_VERSION: "1.100.0"
+  ARTIFACT_RETENTION_DAYS: "30"
+
+jobs:
+  build:
+    name: atune (${{ matrix.platform.target }})
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          # Linux binaries link musl statically, so one archive runs on any
+          # distribution regardless of its glibc.
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+          - { runner: macos-15, target: aarch64-apple-darwin }
+          - { runner: windows-2022, target: x86_64-pc-windows-msvc }
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The bundled SQLite is C, so the musl targets need musl's compiler.
+      - name: install musl-gcc
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.platform.target }}
+
+      - name: build atune
+        shell: bash
+        env:
+          TARGET: ${{ matrix.platform.target }}
+        run: |
+          set -euo pipefail
+          if [[ $TARGET == *-linux-musl ]]; then
+            export "CC_${TARGET//-/_}=musl-gcc"
+          fi
+          cargo build --release --locked -p atune_cli --target "$TARGET"
+
+      - name: check and package the binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.platform.target }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          exe=atune
+          [[ $TARGET == *-windows-* ]] && exe=atune.exe
+          bin="target/$TARGET/release/$exe"
+
+          version="$("$bin" --version)"
+          echo "$TARGET: $version"
+          if [[ -n $TAG ]]; then
+            [[ $version == "atune ${TAG#v}" ]] || { echo "::error::$version does not match the release tag $TAG"; exit 1; }
+          else
+            [[ $version =~ ^atune\ [0-9]+\.[0-9]+\.[0-9]+ ]] || { echo "::error::unexpected version output: $version"; exit 1; }
+          fi
+          if [[ $TARGET == *-linux-musl ]]; then
+            file -b "$bin" | grep -Eq 'static-pie linked|statically linked' || { file "$bin"; echo "::error::$bin is not static"; exit 1; }
+          fi
+
+          name="atune-$TARGET"
+          mkdir -p "dist/$name"
+          cp "$bin" LICENSE-APACHE LICENSE-MIT "dist/$name/"
+          cd dist
+          if [[ $TARGET == *-windows-* ]]; then
+            archive="$name.zip"
+            7z a -tzip -bso0 "$archive" "$name"
+          else
+            archive="$name.tar.gz"
+            tar -czf "$archive" "$name"
+          fi
+          rm -r "$name"
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+          cat "$archive.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-${{ matrix.platform.target }}
+          path: dist
+          if-no-files-found: error
+          overwrite: true
+          retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
+
+  publish:
+    name: attach to the release
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cli-*
+          path: dist
+          merge-multiple: true
+
+      - name: upload the archives and the installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          count="$(find dist -maxdepth 1 -type f | wc -l)"
+          [[ $count -eq 10 ]] || { ls -l dist; echo "::error::expected 5 archives and 5 digests, found $count files"; exit 1; }
+          (cd dist && sha256sum -c ./*.sha256)
+          cp install.sh install.ps1 dist/
+          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber

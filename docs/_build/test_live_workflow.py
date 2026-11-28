@@ -518,6 +518,7 @@ def test_every_external_action_uses_an_immutable_commit() -> None:
 def test_every_workflow_job_resolves_only_to_fixed_hosted_labels() -> None:
     expected_files = {
         "bench.yml",
+        "cli.yml",
         "docs.yml",
         "release-staging.yml",
         "rust.yml",

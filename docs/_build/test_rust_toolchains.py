@@ -91,6 +91,7 @@ TOOLCHAIN_STEPS = (
         "${{ matrix.platform.target }}",
     ),
     ("wheels.yml", "sdist", 0, "1.100.0", "", ""),
+    ("cli.yml", "build", 0, "1.100.0", "", "${{ matrix.platform.target }}"),
 )
 
 

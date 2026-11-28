@@ -24,6 +24,7 @@ ARTIFACT_NAMES = {
             "benchmark-page-diagnostics-",
         )
     },
+    "cli.yml": {"cli-${{ matrix.platform.target }}"},
     "docs.yml": {"docs-wheel", "docs-deploy-inputs"},
     "release-staging.yml": {
         "release-wheel-${{ matrix.platform.os }}-${{ matrix.platform.arch }}",
@@ -62,6 +63,7 @@ ARTIFACT_PATHS = {
             "benchmark-evidence/page/*",
         ),
     },
+    "cli.yml": {"cli-${{ matrix.platform.target }}": ("dist",)},
     "docs.yml": {
         "docs-wheel": ("dist/*.whl",),
         "docs-deploy-inputs": ("deploy-inputs/",),

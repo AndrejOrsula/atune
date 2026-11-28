@@ -7,7 +7,8 @@ Use the Rust library, Python package, or `atune` CLI independently. Version
 
 | Form | Requirements |
 |---|---|
-| Rust library or CLI | Rust 1.92 or newer. The CLI also needs a C compiler to build bundled SQLite. |
+| Rust library | Rust 1.92 or newer. |
+| CLI | Nothing for the prebuilt binary. Building it needs Rust 1.92 or newer and a C compiler for the bundled SQLite. |
 | Python | GIL-enabled CPython 3.10 or newer. Building from source needs Rust, maturin and a C compiler. `trials_dataframe()` additionally needs `numpy` 1.21 or newer from `atune[dataframe]`. |
 
 Published Python wheels use `abi3-py310`; installing one will not need Rust.
@@ -51,7 +52,28 @@ Python remote storage is client-only; run its server with the CLI's
 
 ## The command-line tool
 
-After release: `cargo install atune_cli` (`atune_cli` crate, `atune` binary).
+After release, install the prebuilt binary on Linux or macOS:
+
+```sh
+curl -LsSf https://github.com/AndrejOrsula/atune/releases/latest/download/install.sh | sh
+```
+
+The script downloads the archive for your machine from the
+[latest release](https://github.com/AndrejOrsula/atune/releases/latest), checks
+its SHA-256 digest and copies `atune` into `~/.local/bin`. Set `ATUNE_VERSION`
+(such as `0.2.0`) to install another release or `ATUNE_INSTALL_DIR` to choose
+the directory. The Linux binaries are statically linked and run on any
+distribution.
+
+On Windows, run this in PowerShell:
+
+```powershell
+irm https://github.com/AndrejOrsula/atune/releases/latest/download/install.ps1 | iex
+```
+
+It installs `atune.exe` into `~\.local\bin` the same way, reads the same two
+variables and adds the directory to your user `PATH`; open a new terminal
+afterwards. `cargo install atune_cli` builds the same binary from crates.io.
 
 From the clone, install the CLI (`atune_cli` crate, `atune` binary):
 
