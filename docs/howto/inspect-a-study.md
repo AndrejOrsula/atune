@@ -1,7 +1,5 @@
 # Inspect a study
 
-Run these CLI commands while workers are writing or after they finish. They only read the study; `atune top` refreshes without changing it.
-
 --8<-- "examples/cli/inspect_a_study.md"
 
 ## The same study, in a DataFrame

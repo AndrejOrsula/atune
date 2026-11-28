@@ -102,6 +102,8 @@ internal = [
     "TEMP",
     "TMP",
     "TMPDIR",
+    # `trycmd` reads it to rewrite expected output; the CLI doc test copies the result back.
+    "TRYCMD",
 ]
 
 # Files that read a variable whose *name* is decided at run time, so the scan has

@@ -11,7 +11,7 @@ a top-ranked trial.
 
 <!-- Begin auto-generated environment -->
 
-atune documents **18** environment variables. It also uses 73 internal variables for tests and tools. `crates/atune_dev/env_public.toml` lists both groups; an unlisted variable stops the build.
+atune documents **18** environment variables. It also uses 74 internal variables for tests and tools. `crates/atune_dev/env_public.toml` lists both groups; an unlisted variable stops the build.
 
 The first 14 are set on each trial's child process. Scripts can read them without an atune library.
 

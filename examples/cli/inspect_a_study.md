@@ -1,49 +1,60 @@
-## Read a study after the fact
+## Read a finished or running study
 
-Run `atune best --study thermostat.atj` to print the best completed trial and
-its parameter values:
+These commands read a study file and never change it, so they also work while
+a study is still running. The examples use `thermostat.atj` from
+[Tune any program](https://andrejorsula.github.io/atune/latest/howto/tune-any-program/).
+To follow along from scratch, create it with the same command:
 
 ```console
-$ atune best --study thermostat.atj
-best trial #11: f = 1.277267
-  ki = 0.006384897690004964
-  kp = 0.17669643604604707
+$ atune run --study thermostat.atj --trials 12 --seed 7 --param 'kp=uniform(0.05, 1.0)' \
+>   --param 'ki=loguniform(1e-4, 1e-1)' -- ./thermostat.sh --kp={kp} --ki={ki}
+atune run: study `thermostat` (new), 12 trials on 1 worker(s), sampler tpe
+atune run: done — 12 trial(s): 12 complete, 0 pruned, 0 failed
+best trial #7: f = 2.293268
+  ki = 0.004628114171275669
+  kp = 0.27918163068368484
 
 ```
 
-`best` returns the lowest objective among completed trials, excluding failed
-and pruned trials. Atune reports if no trial completed or the best has no
-objective.
+### The best trial
 
-### Every trial, not just the winner
+`atune best` prints the completed trial with the lowest score and its
+parameters:
+
+```console
+$ atune best --study thermostat.atj
+best trial #7: f = 2.293268
+  ki = 0.004628114171275669
+  kp = 0.27918163068368484
+
+```
+
+### Every trial
 
 ```console
 $ atune trials --study thermostat.atj
     #  state      objective       params
     0  complete   3.322138        ki=0.0034819579592845363, kp=0.5012336925289743
-    1  complete   13.394008       ki=0.039101304968955725, kp=0.2547237018611348
+    1  complete   13.394008       ki=0.03910130496895571, kp=0.25472370186113485
     2  complete   3.412599        ki=0.000714370374511827, kp=0.8407289772013433
-    3  complete   5.522128        ki=0.03881321733522724, kp=0.7960007293930891
+    3  complete   5.522128        ki=0.038813217335227225, kp=0.7960007293930891
     4  complete   14.356134       ki=0.04616660919004419, kp=0.26247773763569154
-    5  complete   3.313078        ki=0.00016890595699964954, kp=0.7223439826404747
-    6  complete   5.059334        ki=0.023588706479886545, kp=0.6528072499791381
+    5  complete   3.313078        ki=0.00016890595699964924, kp=0.7223439826404747
+    6  complete   5.059334        ki=0.023588706479886534, kp=0.6528072499791381
     7  complete   2.293268        ki=0.004628114171275669, kp=0.27918163068368484
     8  complete   2.77851         ki=0.0003839609809752733, kp=0.3840225049116744
     9  complete   2.61171         ki=0.001195683640589912, kp=0.35479434495689055
-   10  complete   3.840758        ki=0.0025578412844008956, kp=0.06082720787618445
-   11  complete   1.277267        ki=0.006384897690004964, kp=0.17669643604604707
+   10  complete   4.870135        ki=0.001386060955590071, kp=0.06649595162692327
+   11  complete   2.657803        ki=0.005451768536171135, kp=0.3135919491616894
 
 ```
 
-`#` is the stable trial number. `state` is `waiting`, `running`, `paused`,
-`complete`, `pruned` or `failed`; a trial without an objective shows `—`.
+`#` is the trial number and `objective` is the score; a trial without a score
+shows `—`. `state` is one of `waiting`, `running`, `paused`, `complete`,
+`pruned` or `failed`. Trials 0 to 9 are TPE's random start; trials 10 and 11 are
+its first model-based proposals.
 
-Trials 0–9 are random startup trials; TPE proposes trials 10 and 11. Trial 11
-has the lowest objective in this run.
-
-<a id="for-a-script-not-a-screen"></a>
-
-### JSON output
+### JSON for scripts
 
 Add `--format json` for machine-readable output:
 
@@ -51,56 +62,51 @@ Add `--format json` for machine-readable output:
 $ atune best --study thermostat.atj --format json
 {
   "error": null,
-  "id": 11,
-  "number": 11,
+  "id": 7,
+  "number": 7,
   "params": {
-    "ki": 0.006384897690004964,
-    "kp": 0.17669643604604707
+    "ki": 0.004628114171275669,
+    "kp": 0.27918163068368484
   },
   "state": "complete",
-  "value": 1.277267,
+  "value": 2.293268,
   "values": [
-    1.277267
+    2.293268
   ]
 }
 
 ```
 
-`values` contains one value per objective direction. `value` repeats the single
-objective, or is `null` for multi-objective studies. `error` contains a failed
-trial's message and is otherwise `null`.
+`value` is the score, and `values` lists one score per objective; `value` is
+`null` when a study has several objectives. `error` holds the message of a
+failed trial. `number` is the trial number within the study, while `id` is the
+trial's key in the storage backend.
 
-Use `number` as the study's deterministic trial index. `id` identifies a trial
-within its storage backend, is unique across studies there, and may have gaps.
-
-<a id="which-knob-mattered"></a>
-
-### Parameter importance
+### Which parameter mattered
 
 ```console
 $ atune importance --study thermostat.atj
 parameter        importance
-ki                 0.817735
-kp                 0.182265
+kp                 0.748405
+ki                 0.251595
 
 ```
 
-PED-ANOVA scores each parameter's share of objective variation and normalises
-the scores to sum to one; `--raw` omits normalisation. Interpret them within this
-study: twelve trials and narrow parameter ranges can hide effects. Here `ki` is
-most important, consistent with poor results at trials 1 and 4.
+Each parameter gets its share of the variation in the score, and the shares sum
+to one; `--raw` prints the scores before that normalization. With twelve trials
+this is a rough guide: here the score depends mostly on `kp`.
 
-<a id="a-report-you-can-send-to-someone"></a>
+### An HTML report
 
-### HTML report
+`atune report` writes a self-contained HTML page with charts of the study:
 
 ```console
 $ atune report --study thermostat.atj --out report.html
 
 ```
 
-`--out` writes a self-contained HTML file; omit it to write the report to stdout.
-The `...` below marks omitted output in this checked example:
+Without `--out`, the report goes to standard output (`...` marks the omitted
+rest of the page):
 
 ```console
 $ atune report --study thermostat.atj
@@ -109,13 +115,10 @@ $ atune report --study thermostat.atj
 
 ```
 
-<a id="while-it-is-still-running"></a>
+### Watch a running study
 
-### Live view
+`atune top --study thermostat.atj` shows a live view that refreshes every
+second; `--interval MS` changes the period.
 
-Run `atune top --study thermostat.atj` for a read-only live view; it refreshes
-every second. Set `--interval MS` to change the refresh period.
-
-Use `atune export` to create an Optuna journal or SQLite database. `atune doctor`
-reports likely search-space issues and gives paste-ready fixes; see *Read a doctor
-report* for an example.
+`atune export` converts a study to an Optuna journal or SQLite database, and
+`atune doctor` points out likely search-space problems with suggested fixes.

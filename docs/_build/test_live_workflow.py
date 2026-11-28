@@ -268,7 +268,7 @@ def test_cli_example_preflight_uses_the_real_script_and_fails_closed(
         "test -x /bin/sh",
         "command -v awk",
         "awk 'BEGIN {",
-        "./examples/cli/tune_a_script.in/thermostat.sh --kp=0.18 --ki=0.0064 2>&1",
+        "./examples/cli/thermostat.sh --kp=0.18 --ki=0.0064 2>&1",
         "value != value",
     ):
         assert required in script
@@ -344,7 +344,7 @@ def test_cli_example_machine_numbers_ignore_inherited_locale(
         ]
     else:
         command = [
-            str(ROOT / "examples/cli/tune_a_script.in/thermostat.sh"),
+            str(ROOT / "examples/cli/thermostat.sh"),
             "--kp=0.18",
             "--ki=0.0064",
         ]
