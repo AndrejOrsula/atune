@@ -1090,8 +1090,13 @@ jobs:
               "history_scope": "git rev-list --all",
               "commit_count": len(commit_lines),
               "commit_set_sha256": hashlib.sha256(commits.read_bytes()).hexdigest(),
-              "ignore_file": str(ignore),
-              "ignore_sha256": hashlib.sha256(ignore.read_bytes()).hexdigest(),
+              # The repository has no ignore file; record it when one is added.
+              "ignore_file": str(ignore) if ignore.is_file() else None,
+              "ignore_sha256": (
+                  hashlib.sha256(ignore.read_bytes()).hexdigest()
+                  if ignore.is_file()
+                  else None
+              ),
               "redaction_percent": 100,
               "reports": reports,
           }
