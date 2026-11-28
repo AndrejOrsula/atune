@@ -18,9 +18,10 @@ on:
         description: >-
           Publish `dev` to the canonical GitHub Pages site. Dispatch this
           workflow from the repository's default branch with the matching
-          Pages configuration. This does not republish a release. Rerun the
-          original release workflow to preserve its release content; if its
-          one-day inputs expired, rerun all jobs.
+          Pages configuration. This does not republish a release, and the
+          next release deploy drops `dev` again. Rerun the original release
+          workflow to preserve its release content; if its one-day inputs
+          expired, rerun all jobs.
         type: boolean
         default: false
 
@@ -503,7 +504,11 @@ jobs:
         run: uv run --with-requirements docs/requirements.txt python docs/_build/pages.py check
 
   # mike rebuilds the site, so its post-build hook adds rustdoc, demo and
-  # benchmark artifacts to each published version.
+  # benchmark artifacts to each published version. The versioned tree lives
+  # only in this job: mike commits to a local gh-pages branch seeded from the
+  # newest release's `docs-site.bundle`, Pages serves the exported tree, and a
+  # release keeps the updated branch as its own `docs-site.bundle` asset. The
+  # repository has no gh-pages branch.
   deploy:
     needs: [build, pages-identity]
     # Publish only releases or explicit default-branch dispatches.
@@ -518,7 +523,7 @@ jobs:
       PAGES_ARTIFACT_NAME: github-pages-${{ github.run_attempt }}
 
     permissions:
-      # mike writes versioned content to gh-pages.
+      # A release stores its versioned site as a release asset.
       contents: write
       pages: write
       id-token: write
@@ -533,10 +538,10 @@ jobs:
       cancel-in-progress: false
 
     steps:
-      # Full history lets mike update the existing gh-pages versions.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -593,6 +598,31 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # Seed the local branch from the newest other release's site bundle.
+      # No bundle means a first deploy; a failed query stops the deploy so
+      # published versions are never dropped by mistake.
+      - name: restore the versioned site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITE_BUNDLE: ${{ runner.temp }}/atune-site-seed.bundle
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          set -euxo pipefail
+          if ! releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft | not) | select(any(.assets[]; .name == "docs-site.bundle")) | [.published_at, .tag_name] | @tsv')"; then
+            echo "::error::failed to list releases; refusing to deploy without the published versions"
+            exit 1
+          fi
+          seed="$(printf '%s\n' "$releases" | awk -F '\t' -v tag="$TAG_NAME" 'NF == 2 && $2 != tag' | sort -r | head -n 1 | cut -f 2)"
+          if [ -z "$seed" ]; then
+            echo "no release has a docs-site.bundle; mike starts a new site"
+            exit 0
+          fi
+          gh release download "$seed" --repo "$GITHUB_REPOSITORY" --pattern docs-site.bundle --output "$SITE_BUNDLE"
+          git bundle verify "$SITE_BUNDLE"
+          git fetch --no-tags "$SITE_BUNDLE" refs/heads/gh-pages:refs/heads/gh-pages
+          echo "Seeded the site from $seed" >> "$GITHUB_STEP_SUMMARY"
+
       - name: mike deploy
         env:
           ATUNE_DOCS_VERSION: ${{ steps.version.outputs.version }}
@@ -606,19 +636,6 @@ jobs:
           set -euxo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # Distinguish a missing branch from transport/auth failures before
-          # fetching, while this job holds contents: write.
-          if git ls-remote --exit-code --heads origin refs/heads/gh-pages >/dev/null; then
-            git fetch origin gh-pages:gh-pages
-          else
-            status=$?
-            if [ "$status" -eq 2 ]; then
-              echo "no gh-pages branch yet; mike creates it"
-            else
-              echo "::error::failed to query origin/gh-pages (git ls-remote exit $status)"
-              exit "$status"
-            fi
-          fi
 
           mike="uv run --with-requirements docs/requirements.txt mike"
           # Use the validated step output; never interpolate a release tag into
@@ -656,13 +673,13 @@ jobs:
             esac
           fi
           if [ "$EVENT_NAME" = "release" ] && [ "$IS_PRERELEASE" = "true" ]; then
-            $mike deploy --alias-type redirect --push "$version"
+            $mike deploy --alias-type redirect "$version"
           elif [ "$EVENT_NAME" = "release" ]; then
-            $mike deploy --alias-type redirect --push --update-aliases "$version" latest
+            $mike deploy --alias-type redirect --update-aliases "$version" latest
           elif [ "$released" = true ]; then
-            $mike deploy --alias-type redirect --push "$version"
+            $mike deploy --alias-type redirect "$version"
           else
-            $mike deploy --alias-type redirect --push --update-aliases "$version" latest
+            $mike deploy --alias-type redirect --update-aliases "$version" latest
           fi
 
           # Set the root redirect only when `latest` exists; capture list output
@@ -672,7 +689,7 @@ jobs:
             exit 1
           fi
           if printf '%s\n' "$versions" | grep -q '\[latest\]'; then
-            $mike set-default --push latest
+            $mike set-default latest
           else
             echo "::warning::No version has the \`latest\` alias. The site root has no redirect, and /atune/latest/<page> links fail until a default-branch deployment adds the alias."
           fi
@@ -699,3 +716,17 @@ jobs:
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         with:
           artifact_name: ${{ env.PAGES_ARTIFACT_NAME }}
+
+      # Keep the deployed versions for the next deploy, only once Pages
+      # serves them.
+      - name: store the versioned site with the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITE_BUNDLE: ${{ runner.temp }}/docs-site.bundle
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          set -euxo pipefail
+          git bundle create "$SITE_BUNDLE" refs/heads/gh-pages
+          git bundle verify "$SITE_BUNDLE"
+          gh release upload "$TAG_NAME" "$SITE_BUNDLE" --repo "$GITHUB_REPOSITORY" --clobber

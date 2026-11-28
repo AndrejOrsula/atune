@@ -99,7 +99,7 @@ def not_found_page(site_url: str) -> str:
 def export_tree(
     repository: Path, destination: Path, not_found: str | None = None
 ) -> str:
-    """Export one immutable gh-pages commit, rejecting links and source trees.
+    """Export the local gh-pages commit, rejecting links and source trees.
 
     `not_found`, when given, is written as the root `404.html` if the commit
     carries none; a committed root 404 always wins.

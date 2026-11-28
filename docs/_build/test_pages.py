@@ -217,3 +217,32 @@ def test_workflow_delivers_pages_with_scoped_permissions() -> None:
     assert "--alias-type redirect" in steps[names.index("mike deploy")]["run"]
     assert workflow.get("permissions", {}).get("pages") != "write"
     assert workflow["jobs"]["build"].get("permissions", {}).get("pages") != "write"
+
+
+def test_workflow_keeps_the_versioned_site_out_of_the_repository() -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/docs.yml").read_text())
+    steps = workflow["jobs"]["deploy"]["steps"]
+    names = [step.get("name", "") for step in steps]
+    scripts = "\n".join(step.get("run", "") for step in steps)
+    # mike commits only to the job's local branch; nothing is pushed.
+    assert "--push" not in scripts
+    assert "git push" not in scripts
+    assert "origin" not in scripts
+    checkout = next(
+        s for s in steps if s.get("uses", "").startswith("actions/checkout@")
+    )
+    assert checkout["with"]["persist-credentials"] is False
+    restore = steps[names.index("restore the versioned site")]
+    assert names.index("restore the versioned site") < names.index("mike deploy")
+    assert "docs-site.bundle" in restore["run"]
+    assert "git bundle verify" in restore["run"]
+    assert "$2 != tag" in restore["run"]
+    store = steps[names.index("store the versioned site with the release")]
+    actions = [step.get("uses", "").split("@")[0] for step in steps]
+    assert actions.index("actions/deploy-pages") < names.index(
+        "store the versioned site with the release"
+    )
+    assert store["if"] == "github.event_name == 'release'"
+    assert 'git bundle create "$SITE_BUNDLE" refs/heads/gh-pages' in store["run"]
+    assert 'gh release upload "$TAG_NAME" "$SITE_BUNDLE"' in store["run"]
+    assert store["env"]["SITE_BUNDLE"].endswith("/docs-site.bundle")
