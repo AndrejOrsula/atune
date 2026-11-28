@@ -12,10 +12,10 @@
 
 ## Install
 
-Python 3.10+:
+Python 3.10+, built from source with Rust until the PyPI release:
 
 ```sh
-pip install atune
+pip install "atune @ git+https://github.com/AndrejOrsula/atune#subdirectory=crates/atune_py"
 ```
 
 Rust 1.92+:

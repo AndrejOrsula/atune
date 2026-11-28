@@ -519,6 +519,7 @@ def test_every_workflow_job_resolves_only_to_fixed_hosted_labels() -> None:
     expected_files = {
         "bench.yml",
         "cli.yml",
+        "crates.yml",
         "docs.yml",
         "release-staging.yml",
         "rust.yml",

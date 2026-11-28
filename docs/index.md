@@ -10,8 +10,8 @@ function.
 
 ### 1. Install
 
-Follow [the install guide](tutorial/install.md) to build from a source checkout.
-Registry packages are not published yet.
+Follow [the install guide](tutorial/install.md): `cargo add atune` for Rust, a
+one-line installer for the `atune` command, or a source build for Python.
 
 ### 2. Minimise the Rastrigin function
 

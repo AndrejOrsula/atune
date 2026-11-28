@@ -6,9 +6,9 @@ minor bump may break any API.
 
 <!-- --8<-- [start:body] -->
 
-## [Unreleased]
+## [0.2.0] - 2026-11-28
 
-No release has shipped yet. See the
+The first public release. See the
 [documentation](https://andrejorsula.github.io/atune/latest/).
 
 ### Added

@@ -1,0 +1,64 @@
+name: Crates
+
+# Publish the library and CLI crates to crates.io when a release is published.
+# The release tag must match the workspace version. A rerun skips crates whose
+# version is already on crates.io, so a partly failed publish can be resumed.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-publish
+  cancel-in-progress: false
+
+env:
+  LC_ALL: C
+  RUST_VERSION: "1.100.0"
+  # Dependencies come first.
+  PACKAGES: atune_core atune_derive atune atune_cli
+
+jobs:
+  publish:
+    name: publish to crates.io
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: publish the crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z $CARGO_REGISTRY_TOKEN ]]; then
+            echo "::error::the CARGO_REGISTRY_TOKEN secret is not set"
+            exit 1
+          fi
+          metadata="$(cargo metadata --locked --no-deps --format-version 1)"
+          for package in $PACKAGES; do
+            version="$(jq -r --arg name "$package" '.packages[] | select(.name == $name) | .version' <<<"$metadata")"
+            if [[ "v$version" != "$TAG" ]]; then
+              echo "::error::$package $version does not match the release tag $TAG"
+              exit 1
+            fi
+          done
+          for package in $PACKAGES; do
+            status="$(curl -sS -o /dev/null -w '%{http_code}' -A "atune release (github.com/$GITHUB_REPOSITORY)" \
+              "https://crates.io/api/v1/crates/$package/${TAG#v}")"
+            if [[ $status == 200 ]]; then
+              echo "$package ${TAG#v} is already on crates.io"
+              continue
+            fi
+            # cargo waits until the index serves the crate, so the next
+            # package can depend on it.
+            cargo publish --locked -p "$package"
+          done

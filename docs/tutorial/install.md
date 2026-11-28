@@ -1,7 +1,8 @@
 # Install atune
 
-Use the Rust library, Python package, or `atune` CLI independently. Version
-0.2.0 is not published yet; build from a clone to use atune now.
+Use the Rust library, Python package, or `atune` CLI independently. The Rust
+crates are on crates.io and the CLI has prebuilt binaries. The Python package
+is not on PyPI yet, so pip builds it from source.
 
 ## What you need
 
@@ -21,9 +22,7 @@ demo](https://andrejorsula.github.io/atune/latest/demo/).
 
 ## The Rust library
 
-After release: `cargo add atune`.
-
-For now, add the clone's `crates/atune` as a path dependency:
+Run `cargo add atune`, or add a clone's `crates/atune` as a path dependency:
 
 ```toml
 atune = { path = "/path/to/atune/crates/atune" }
@@ -35,9 +34,14 @@ enables OS facilities; other features are opt-in. See the
 
 ## The Python package
 
-After release: `pip install atune`.
+Until the PyPI release, let pip build the package from the repository. This
+needs Rust and a C compiler; pip fetches maturin itself:
 
-From the checkout, create and activate a virtual environment, then build into
+```sh
+pip install "atune @ git+https://github.com/AndrejOrsula/atune#subdirectory=crates/atune_py"
+```
+
+To work on atune itself, create and activate a virtual environment, then build into
 it:
 
 ```sh
@@ -52,7 +56,7 @@ Python remote storage is client-only; run its server with the CLI's
 
 ## The command-line tool
 
-After release, install the prebuilt binary on Linux or macOS:
+Install the prebuilt binary on Linux or macOS:
 
 ```sh
 curl -LsSf https://github.com/AndrejOrsula/atune/releases/latest/download/install.sh | sh
