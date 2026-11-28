@@ -1,6 +1,8 @@
 version: 2
 
-# Test benchmark Python updates with setup-python. Regenerate hashed locks with uv.
+# The Python requirement files are universal, hash-locked `uv pip compile`
+# outputs, which Dependabot's pip updater cannot regenerate. Update them with
+# the command at the top of each file.
 updates:
   - package-ecosystem: github-actions
     directory: /
@@ -27,55 +29,3 @@ updates:
     labels:
       - dependencies
       - cargo
-
-  - package-ecosystem: pip
-    directory: /docs
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      docs-python:
-        patterns:
-          - "*"
-    labels:
-      - dependencies
-      - python
-
-  - package-ecosystem: pip
-    directory: /.github/release
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      release-python:
-        patterns:
-          - "*"
-    labels:
-      - dependencies
-      - python
-
-  - package-ecosystem: pip
-    directory: /crates/atune_py
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      atune-py-python:
-        patterns:
-          - "*"
-    labels:
-      - dependencies
-      - python
-
-  - package-ecosystem: pip
-    directory: /crates/atune_py/tests/typing
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      atune-py-typing:
-        patterns:
-          - "*"
-    labels:
-      - dependencies
-      - python
