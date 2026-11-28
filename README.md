@@ -1,53 +1,92 @@
+<div align="center">
+
 # atune
 
-Tune hyperparameters in Rust or Python. The CLI passes parameters to your program and reads its score.
+**Hyperparameter optimization for Rust, Python and any program.**
 
-[Try the browser demo](https://andrejorsula.github.io/atune/latest/demo/)
+<img src="docs/assets/hyperparameter-search.svg" width="100%" alt="atune tuning the thermostat example: eight trials run at a time, samples gather where the loss is low, and the room settles at 21 °C as the best loss falls.">
 
-<img src="docs/assets/rastrigin-search.png" width="600" alt="Across 256 trials, the best Rastrigin score drops from 23.37 to 1.865 at trial 151 and stays there.">
+[Browser demo](https://andrejorsula.github.io/atune/latest/demo/) · [User guide](https://andrejorsula.github.io/atune/) · [Examples](examples/)
 
-## Quickstart
+</div>
 
-Run the 256-trial search from the root of a source checkout. The crates.io and PyPI releases are pending.
-
-**[Rust](examples/rust/rastrigin.rs)** (1.92 or newer)
+## Install
 
 ```sh
-cargo run -p atune --example rastrigin
+pip install atune         # Python 3.10+
+cargo add atune           # Rust 1.92+
+cargo install atune_cli   # the `atune` command
 ```
 
-**[Python](examples/python/rastrigin.py)** · [Install the bindings](docs/tutorial/install.md#the-python-package)
+## Python
+
+```python
+import math
+
+import atune
+
+
+def objective(trial):
+    lr = trial.suggest_float("lr", 1e-5, 1e-1, log=True)
+    layers = trial.suggest_int("layers", 1, 8)
+    return (math.log10(lr) + 3) ** 2 + (layers - 4) ** 2  # your validation loss
+
+
+study = atune.create_study(sampler=atune.samplers.Tpe(), seed=42)
+study.optimize(objective, n_trials=50)
+print(study.best_params)  # {'layers': 4, 'lr': 0.000997...}
+```
+
+### Coming from Optuna?
+
+Change one import and your Optuna code runs on atune, no Optuna install needed:
+
+```python
+import atune.optuna as optuna  # instead of: import optuna
+
+study = optuna.create_study(sampler=optuna.samplers.TPESampler(seed=42))
+study.optimize(objective, n_trials=50)  # same objective, same result as above
+```
+
+Unsupported calls fall back to Optuna when installed ([migration guide](https://andrejorsula.github.io/atune/latest/howto/migrate-from-optuna/)).
+
+## Rust
+
+```rust
+use std::sync::Arc;
+
+use atune::{Budget, Result, Scale, Study, StudyConfig, Tpe};
+
+fn main() -> Result<()> {
+    let study = Study::builder()
+        .sampler(Arc::new(Tpe::default()))
+        .budget(Budget::new_with_trials(50))
+        .create(StudyConfig::new("demo").with_seed(42))?;
+
+    study.optimize(|trial| {
+        let lr = trial.suggest_f64("lr", 1e-5..=1e-1, Scale::Log)?;
+        let layers = trial.suggest_int("layers", 1..=8, Scale::Linear)?;
+        let loss = (lr.log10() + 3.0).powi(2) + (layers as f64 - 4.0).powi(2); // your validation loss
+        Ok(loss.into())
+    })?;
+
+    for (name, value) in &study.best_trial()?.expect("a completed trial").params {
+        println!("{name} = {value}"); // layers = 4, lr = 0.000997...
+    }
+    Ok(())
+}
+```
+
+## Command line
+
+Tune any program that prints its score last, like this
+[thermostat simulation](examples/cli/thermostat.sh):
 
 ```sh
-python examples/python/rastrigin.py
+atune run --study thermostat.atj --trials 100 --parallel 8 \
+  --param 'kp=uniform(0.05, 1.0)' --param 'ki=loguniform(1e-4, 1e-1)' \
+  -- ./examples/cli/thermostat.sh --kp={kp} --ki={ki}
+atune best --study thermostat.atj
 ```
 
-Both examples use seed `42` and print `best trial #151: f = 1.865055`.
-
-## Documentation
-
-- [Change the search space or trial budget](https://andrejorsula.github.io/atune/latest/tutorial/first-study/).
-- [Run a CLI study](examples/cli/tune_a_script.md#one-command) on the [thermostat script](examples/cli/tune_a_script.in/thermostat.sh).
-- [Read the user guide](https://andrejorsula.github.io/atune/).
-
-<details>
-<summary>More guides and project links</summary>
-
-[Build from source](docs/tutorial/install.md) ·
-[Multi-seed evaluation](https://andrejorsula.github.io/atune/latest/howto/multi-seed-rl-protocol/) ·
-[Why atune](https://andrejorsula.github.io/atune/latest/explanation/why-atune/) ·
-[Prior art](https://andrejorsula.github.io/atune/latest/explanation/prior-art/)
-
-### Repository layout
-
-[Crates](crates/) · [Examples](examples/) · [Guide source](docs/index.md)
-
-### Versioning
-
-[Stability policy](docs/project/versioning-and-stability.md) · [Changelog](CHANGELOG.md)
-
-</details>
-
-## License
-
-Licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
+More in the [CLI examples](examples/cli/tune_a_script.md).
