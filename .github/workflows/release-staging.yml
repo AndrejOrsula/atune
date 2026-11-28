@@ -470,8 +470,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      ATUNE_STAGE: ${{ github.workspace }}/../atune-release-staging
-      CARGO_TARGET_DIR: ${{ github.workspace }}/../atune-release-cargo-target
+      # Beside the checkout, never inside it. upload-artifact rejects a path
+      # with `..`, so name the sibling directly.
+      ATUNE_STAGE: ${{ github.workspace }}-release-staging
+      CARGO_TARGET_DIR: ${{ github.workspace }}-release-cargo-target
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

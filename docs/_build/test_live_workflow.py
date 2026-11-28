@@ -753,9 +753,10 @@ def test_staging_and_release_wheel_matrices_match() -> None:
 def test_staging_paths_share_one_checkout_external_root() -> None:
     parsed = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
     assemble = parsed["jobs"]["assemble"]
-    assert assemble["env"]["ATUNE_STAGE"] == (
-        "${{ github.workspace }}/../atune-release-staging"
-    )
+    assert assemble["env"]["ATUNE_STAGE"] == "${{ github.workspace }}-release-staging"
+    # upload-artifact refuses any path containing `.` or `..` segments.
+    assert ".." not in assemble["env"]["ATUNE_STAGE"]
+    assert ".." not in assemble["env"]["CARGO_TARGET_DIR"]
     create = next(
         step["run"]
         for step in assemble["steps"]
