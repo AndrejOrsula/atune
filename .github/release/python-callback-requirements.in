@@ -1,5 +1,5 @@
 # Linux x86_64 / CPython 3.12 CPU examples. No CUDA dependency or GPU execution.
-torch==2.14.1+cpu
+torch==2.15.0
 lightning==2.6.6
 stable-baselines3==2.9.2
 gymnasium==1.4.0
