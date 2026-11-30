@@ -10,7 +10,7 @@ mike==2.2.0
 mkdocs-macros-plugin==1.5.0
 
 # Site theme, search, and Markdown extensions.
-mkdocs-material==9.7.7
+mkdocs-material==9.8.2
 
 # Python API reference.
-mkdocstrings[python]==1.0.6
+mkdocstrings[python]==1.0.8
