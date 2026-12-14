@@ -73,16 +73,16 @@ jobs:
 
       # Install nightly for docs.rs, Rust 1.95 plus wasm for the GUI, then MSRV
       # last so ordinary cargo commands use the workspace floor.
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.RUST_NIGHTLY }}
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.GUI_RUST }}
           targets: wasm32-unknown-unknown
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # upstream commit of 2026-11-15
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # upstream commit of 2026-11-15
         with:
           toolchain: ${{ env.MSRV }}
 
@@ -100,7 +100,7 @@ jobs:
           test -s "${pythonLocation:?}/lib/libpython3.10.so"
           printf 'LIBRARY_PATH=%s/lib%s\n' "$pythonLocation" "${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
 
@@ -494,7 +494,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
 
@@ -547,7 +547,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
 
