@@ -49,14 +49,14 @@ atune_core.workspace = true
 atune = { workspace = true, features = ["importance", "diagnose"] }
 # Immediate-mode GUI toolkit. Charts use `egui::Painter`; the optional
 # `monochrome_emoji_fonts` feature keeps glyphs consistent across targets.
-egui = { version = "0.37", default-features = false, features = [
+egui = { version = "0.38", default-features = false, features = [
     "monochrome_emoji_fonts",
 ] }
 
 # Native glow/OpenGL windowing on X11 or Wayland. Clipboard support is enabled;
 # browser links and system fonts are unused.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
     "glow",
     "default_fonts",
     "clipboard",
@@ -70,7 +70,7 @@ tracing-subscriber = { workspace = true, features = ["tracing-log"] }
 
 # The browser build: eframe on glow → WebGL2, `default_fonts`, no winit/glutin.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
     "glow",
     "default_fonts",
 ] }
